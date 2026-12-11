@@ -56,7 +56,6 @@ import {
   installationStatus,
   signedOutSession,
 } from './beacon-session'
-import { startClientPerformance } from './client-performance-runtime'
 import AccountMenu from './components/AccountMenu.vue'
 import AccountMethods from './components/AccountMethods.vue'
 import AccountSecurity from './components/AccountSecurity.vue'
@@ -97,9 +96,6 @@ let pendingAccountDraftReturn = props.accountDraftReturn
 let restoredDraftScope = ''
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
 const PluginOAuthCallback = defineAsyncComponent(() => import('./views/PluginOAuthCallback.vue'))
-const PerformanceSettings = defineAsyncComponent(() => import('./components/PerformanceSettings.vue'))
-const performanceDiagnostics = startClientPerformance(useRouter())
-onScopeDispose(() => performanceDiagnostics.stop())
 
 const session = ref<AccountSession | null>(null)
 const options = ref({ google: false, github: false, passkeys: false })
@@ -108,7 +104,6 @@ const showSecurity = ref(false)
 const showIdentityConfirmation = ref(false)
 const confirmationTitle = ref('')
 const showNotifications = ref(false)
-const showPerformance = ref(false)
 const ready = ref(false)
 const navigationPending = ref(false)
 const email = ref('')
@@ -1031,9 +1026,6 @@ onMounted(async () => {
           <NotificationSettings />
         </section>
         <div class="border-b border-line py-6">
-          <PerformanceSettings :performance="performanceDiagnostics" />
-        </div>
-        <div class="border-b border-line py-6">
           <AccountMethods
             :email="session.account?.email || ''"
             :options="options"
@@ -1353,9 +1345,6 @@ onMounted(async () => {
         <UiButton class="w-full" :disabled="busy" @click="showNotifications = true">
           Notifications
         </UiButton>
-        <UiButton class="w-full" :disabled="busy" @click="showPerformance = true">
-          Performance diagnostics
-        </UiButton>
         <UiButton class="w-full" :disabled="busy" @click="openMethods">
           Sign-in methods
         </UiButton>
@@ -1516,11 +1505,6 @@ onMounted(async () => {
   <Modal v-if="session?.authenticated && showNotifications" title="Notifications" @close="showNotifications = false">
     <div class="p-6 phone:p-4">
       <NotificationSettings />
-    </div>
-  </Modal>
-  <Modal v-if="session?.authenticated && showPerformance" title="Performance diagnostics" @close="showPerformance = false">
-    <div class="p-6 phone:p-4">
-      <PerformanceSettings :performance="performanceDiagnostics" />
     </div>
   </Modal>
 </template>

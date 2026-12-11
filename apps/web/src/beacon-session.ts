@@ -1,7 +1,6 @@
 import type { SelectOption } from './select'
 import { beaconAccountFetch } from './beacon-account-fetch'
 import { beaconOrigin } from './beacon-location'
-import { clientPerformance } from './client-performance'
 
 export interface BeaconInstallation {
   id: string
@@ -59,7 +58,7 @@ export function buildInstallationOptions(installations: BeaconInstallation[]): S
   }))
 }
 
-async function accountRequestOnce(route: string, csrf: string, body: unknown, scope: ReturnType<typeof clientPerformance.capture>) {
+export async function beaconAccountRequest(route: string, csrf: string, body?: unknown) {
   const response = await beaconAccountFetch(`/api/account/${route}`, {
     method: body === undefined ? 'GET' : 'POST',
     credentials: 'same-origin',
@@ -72,25 +71,10 @@ async function accountRequestOnce(route: string, csrf: string, body: unknown, sc
     return signedOutSession
 
   const text = await response.text()
-  clientPerformance.probe('API')
-  const value = text ? clientPerformance.measure('JSON_DECODE', () => JSON.parse(text), scope) : undefined
+  const value = text ? JSON.parse(text) : undefined
   if (!response.ok)
     throw new Error(value?.error || 'Unable to reach Cairn. Please try again.')
   return value
-}
-
-export async function beaconAccountRequest(route: string, csrf: string, body?: unknown) {
-  const scope = clientPerformance.capture()
-  const finish = clientPerformance.begin(body === undefined ? 'API_READ' : 'API_WRITE', scope)
-  try {
-    const value = await accountRequestOnce(route, csrf, body, scope)
-    finish?.('ok')
-    return value
-  }
-  catch (error) {
-    finish?.('error')
-    throw error
-  }
 }
 
 export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'DELETE' = 'POST') {

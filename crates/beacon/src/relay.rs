@@ -1,4 +1,3 @@
-pub(crate) mod direct;
 pub(crate) mod nodes;
 
 #[cfg(test)]
@@ -21,7 +20,6 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{Html, IntoResponse, Response},
 };
-use cairn_protocol::direct::{DirectRevocation, SignalBudget, unix_time};
 use cairn_protocol::{
     ApiRequest, ApiResponse, Frame, MAX_BODY, MAX_FILE_IN_FLIGHT, MAX_FRAME, MAX_IN_FLIGHT,
     MAX_NODE_CHANNELS, MAX_NOTIFICATION_IN_FLIGHT, MAX_PUBLIC_IN_FLIGHT, MAX_STREAM_CHUNK,
@@ -30,7 +28,7 @@ use cairn_protocol::{
 use futures_util::{SinkExt, StreamExt};
 use sqlx_core::query_as::query_as;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
@@ -70,13 +68,9 @@ struct Command {
 struct Tunnel {
     commands: mpsc::Sender<Command>,
     control: mpsc::Sender<Frame>,
-    signaling: mpsc::Sender<Frame>,
     access: Mutex<Access>,
     access_changed: Notify,
     webhook_ready: Arc<Notify>,
-    signing: ring::signature::Ed25519KeyPair,
-    signaling_window: Mutex<SignalBudget>,
-    signal_replies: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     slots: Arc<Semaphore>,
     stream_slots: Arc<Semaphore>,
     public_slots: Arc<Semaphore>,
@@ -86,13 +80,10 @@ struct Tunnel {
     node_requests: mpsc::Sender<Frame>,
     // Node sockets waiting for the installation to open its side.
     node_channels: Mutex<HashMap<String, oneshot::Sender<WebSocket>>>,
-    // Node offers waiting for the installation's answer.
-    node_offers: Mutex<HashMap<String, oneshot::Sender<Option<String>>>>,
     node_slots: Arc<Semaphore>,
     node_address_slots: Mutex<HashMap<String, Weak<Semaphore>>>,
     // Replacing a connection closes the old generation and its pending replies.
     stop: watch::Sender<bool>,
-    installation_revoked: AtomicBool,
 }
 
 impl Tunnel {
@@ -115,7 +106,6 @@ pub struct Relay {
     identity_checks: Arc<Mutex<session_expiry_tests::IdentityChecks>>,
     #[cfg(test)]
     identity_monitor: Arc<Mutex<session_stream_tests::IdentityMonitor>>,
-    stun_url: Arc<Mutex<Option<String>>>,
     pub(super) webhook_ingress: super::provider_webhooks::Ingress,
     connections: Arc<Mutex<HashMap<String, Arc<Tunnel>>>>,
     closing: Arc<AtomicBool>,
@@ -127,8 +117,6 @@ pub struct Relay {
 struct Access {
     generations: HashMap<String, u64>,
     streams: HashMap<String, StreamAccess>,
-    direct: HashMap<String, direct::Connection>,
-    direct_revocations: VecDeque<DirectRevocation>,
 }
 
 struct StreamAccess {
@@ -153,51 +141,12 @@ impl Relay {
             .map(|tunnel| tunnel.webhook_ready.clone())
     }
 
-    pub fn set_stun_url(&self, value: String) -> Result<(), &'static str> {
-        if !value.starts_with("stun:") || value.len() > 256 {
-            return Err("Invalid beacon STUN URL");
-        }
-        *self.stun_url.lock().unwrap() = Some(value);
-        Ok(())
-    }
-
-    fn stun_url(&self, origin: &str) -> String {
-        self.stun_url
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| crate::stun::url(origin).expect("validated beacon origin"))
-    }
-
     /// Close only this browser session; other devices keep their access.
     pub(super) fn revoke_session(&self, session: &str) {
         for tunnel in self.connections.lock().unwrap().values() {
             for stream in tunnel.access.lock().unwrap().streams.values() {
                 if stream.session.as_deref() == Some(session) {
                     stream.revoked.send_replace(true);
-                }
-            }
-            {
-                let mut access = tunnel.access.lock().unwrap();
-                let affected: Vec<_> = access
-                    .direct
-                    .iter()
-                    .filter(|(_, connection)| connection.session_digest == session)
-                    .map(|(id, _)| id.clone())
-                    .collect();
-                let public_id = affected
-                    .first()
-                    .and_then(|id| access.direct.get(id))
-                    .map(|connection| connection.authorization.claims.session_id.clone());
-                for id in affected {
-                    if let Some(connection) = access.direct.remove(&id) {
-                        connection.revoked.send_replace(true);
-                    }
-                }
-                if let Some(session_id) = public_id {
-                    access
-                        .direct_revocations
-                        .push_back(DirectRevocation::Session { session_id });
                 }
             }
             tunnel.access_changed.notify_one();
@@ -230,21 +179,6 @@ impl Relay {
         if let Some(account) = account {
             let mut access = tunnel.access.lock().unwrap();
             *access.generations.entry(account.to_owned()).or_default() += 1;
-            let generation = access.generations[account];
-            access.direct.retain(|_, connection| {
-                if connection.authorization.claims.account_id == account {
-                    connection.revoked.send_replace(true);
-                    false
-                } else {
-                    true
-                }
-            });
-            access
-                .direct_revocations
-                .push_back(DirectRevocation::Account {
-                    account_id: account.to_owned(),
-                    generation,
-                });
             for stream in access
                 .streams
                 .values()
@@ -255,7 +189,6 @@ impl Relay {
             // Cancellation must not wait for a backpressured HTTP body to poll.
             tunnel.access_changed.notify_one();
         } else {
-            tunnel.installation_revoked.store(true, Ordering::SeqCst);
             tunnel.stop.send_replace(true);
         }
     }
@@ -385,25 +318,13 @@ async fn serve_socket(
     let (stop, mut stopped) = watch::channel(false);
     let (control, mut controls) =
         mpsc::channel::<Frame>((MAX_IN_FLIGHT + MAX_PUBLIC_IN_FLIGHT + MAX_FILE_IN_FLIGHT) * 2);
-    let (signaling, mut signals) = mpsc::channel::<Frame>(cairn_protocol::direct::MAX_DIRECT_QUEUE);
     let (node_requests, mut node_frames) = mpsc::channel::<Frame>(MAX_NODE_CHANNELS);
-    let Ok(key) = ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
-    else {
-        return;
-    };
-    let Ok(signing) = ring::signature::Ed25519KeyPair::from_pkcs8(key.as_ref()) else {
-        return;
-    };
     let tunnel = Arc::new(Tunnel {
         commands,
         control,
-        signaling,
         access: Mutex::new(Access::default()),
         access_changed: Notify::new(),
         webhook_ready: Arc::default(),
-        signing,
-        signaling_window: Mutex::new(SignalBudget::default()),
-        signal_replies: Mutex::new(HashMap::new()),
         slots: Arc::new(Semaphore::new(MAX_IN_FLIGHT)),
         stream_slots: Arc::new(Semaphore::new(cairn_protocol::MAX_STREAMS)),
         public_slots: Arc::new(Semaphore::new(MAX_PUBLIC_IN_FLIGHT)),
@@ -411,32 +332,16 @@ async fn serve_socket(
         account_file_slots: Mutex::new(HashMap::new()),
         node_requests,
         node_channels: Mutex::new(HashMap::new()),
-        node_offers: Mutex::new(HashMap::new()),
         node_slots: Arc::new(Semaphore::new(MAX_NODE_CHANNELS)),
         node_address_slots: Mutex::new(HashMap::new()),
         stop,
-        installation_revoked: AtomicBool::new(false),
     });
-    {
-        let frame = Frame::DirectKey {
-            public_key: direct::public_key(&tunnel),
-            stun_url: service.relay.stun_url(&service.origin),
-        };
-        if socket
-            .send(Message::Text(serde_json::to_string(&frame).unwrap().into()))
-            .await
-            .is_err()
-        {
-            return;
-        }
-    }
     {
         let mut tunnels = relay.connections.lock().unwrap();
         if relay.closing.load(Ordering::SeqCst) {
             return;
         }
         if let Some(previous) = tunnels.insert(installation.clone(), tunnel.clone()) {
-            previous.installation_revoked.store(true, Ordering::SeqCst);
             previous.stop.send_replace(true);
         }
     }
@@ -504,10 +409,7 @@ async fn serve_socket(
                             failures = 0;
                             false
                         }
-                        Ok(Ok(false)) => {
-                            check_tunnel.installation_revoked.store(true, Ordering::SeqCst);
-                            true
-                        },
+                        Ok(Ok(false)) => true,
                         _ => {
                             failures += 1;
                             tracing::warn!(failures, "Relay identity check unavailable");
@@ -538,29 +440,13 @@ async fn serve_socket(
                 .values()
                 .filter(|stream| !*stream.revoked.borrow())
                 .filter_map(|stream| stream.expires_at)
-                .chain(
-                    access
-                        .direct
-                        .values()
-                        .map(|connection| connection.session_deadline),
-                )
                 .min()
         };
 
         tokio::select! {
             biased;
 
-            _ = stopped.changed() => {
-                let revoked = tunnel.installation_revoked.load(Ordering::SeqCst);
-                if revoked {
-                    let frame = Frame::DirectRevoke {
-                        scope: DirectRevocation::Installation,
-                    };
-                    let message = serde_json::to_string(&frame).unwrap();
-                    let _ = socket.send(Message::Text(message.into())).await;
-                }
-                break;
-            },
+            _ = stopped.changed() => break,
             () = async {
                 match expiry {
                     Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -571,24 +457,6 @@ async fn serve_socket(
                 for stream in tunnel.access.lock().unwrap().streams.values() {
                     if stream.expires_at.is_some_and(|deadline| deadline <= now) {
                         stream.revoked.send_replace(true);
-                    }
-                }
-                {
-                    let mut access = tunnel.access.lock().unwrap();
-                    let sessions: std::collections::HashSet<_> = access.direct.values()
-                        .filter(|connection| connection.session_deadline <= now)
-                        .map(|connection| connection.authorization.claims.session_id.clone())
-                        .collect();
-                    access.direct.retain(|_, connection| {
-                        if sessions.contains(&connection.authorization.claims.session_id) {
-                            connection.revoked.send_replace(true);
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    for session_id in sessions {
-                        access.direct_revocations.push_back(DirectRevocation::Session { session_id });
                     }
                 }
                 tunnel.access_changed.notify_one();
@@ -614,15 +482,6 @@ async fn serve_socket(
                 }
             }
             () = tunnel.access_changed.notified() => {
-                let revocations: Vec<_> = tunnel.access.lock().unwrap()
-                    .direct_revocations.drain(..).collect();
-                for scope in revocations {
-                    let frame = Frame::DirectRevoke { scope };
-                    let message = serde_json::to_string(&frame).unwrap();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
-                        break 'connection;
-                    }
-                }
                 let revoked = {
                     let mut access = tunnel.access.lock().unwrap();
                     let ids: Vec<_> = access.streams.iter()
@@ -647,14 +506,6 @@ async fn serve_socket(
                 }
             }
             _ = deadline_sweep.tick() => {
-                tunnel.access.lock().unwrap().direct.retain(|_, connection| {
-                    if connection.authorization.claims.expires_at <= unix_time() {
-                        connection.revoked.send_replace(true);
-                        false
-                    } else {
-                        true
-                    }
-                });
                 // Expire file bodies independently of downstream polling,
                 // including readers that stopped granting stream credit.
                 let expired: Vec<_> = pending.iter()
@@ -739,35 +590,6 @@ async fn serve_socket(
                     break;
                 }
             }
-            Some(frame) = signals.recv() => {
-                let current = match &frame {
-                    Frame::DirectAuthorize { authorization, .. }
-                    | Frame::DirectRenew { authorization, .. } => {
-                        let access = tunnel.access.lock().unwrap();
-                        access.direct.get(&authorization.claims.connection_id)
-                            .is_some_and(|connection| {
-                                connection.authorization == *authorization
-                                    && connection.reply.is_some()
-                            })
-                    }
-                    Frame::DirectSignal { id, .. } => {
-                        let access = tunnel.access.lock().unwrap();
-                        access.direct.get(id).is_some_and(|connection| connection.accepted)
-                    }
-                    _ => false,
-                };
-                if !current
-                    && let Frame::DirectSignal { request_id: Some(id), .. } = &frame
-                    && let Some(reply) = tunnel.signal_replies.lock().unwrap().remove(id) {
-                    let _ = reply.send(false);
-                }
-                if current {
-                    let message = serde_json::to_string(&frame).unwrap();
-                    if socket.send(Message::Text(message.into())).await.is_err() {
-                        break;
-                    }
-                }
-            }
             message = socket.next() => {
                 received = tokio::time::Instant::now();
                 match message {
@@ -797,26 +619,6 @@ async fn serve_socket(
                                             .await.unwrap_or(false)
                                     });
                                     notification_ids.insert(task.id(), id);
-                                }
-                                None
-                            }
-                            Frame::DirectAuthorized { id, accepted } => {
-                                direct::acknowledge(&tunnel, &id, accepted);
-                                None
-                            }
-                            Frame::DirectSignalAck { id, accepted } => {
-                                if let Some(reply) = tunnel.signal_replies.lock().unwrap().remove(&id) {
-                                    let _ = reply.send(accepted);
-                                }
-                                None
-                            }
-                            Frame::DirectSignal { id, signal, .. } => {
-                                direct::receive_signal(&tunnel, &id, signal);
-                                None
-                            }
-                            Frame::NodeAnswer { id, sdp } => {
-                                if let Some(reply) = tunnel.node_offers.lock().unwrap().remove(&id) {
-                                    let _ = reply.send(sdp);
                                 }
                                 None
                             }

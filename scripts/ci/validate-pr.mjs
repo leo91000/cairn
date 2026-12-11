@@ -7,17 +7,16 @@ const root = fileURLToPath(new URL('../..', import.meta.url))
 
 export const suites = {
   quality: [
+    ['pnpm', 'generate:contracts'],
     ['pnpm', 'check'],
     ['python3', '-B', '-m', 'unittest', 'discover', '-s', 'scripts/tests', '-p', 'test_microvm_docker_service.py', '-v'],
   ],
   contracts: [
-    ['pnpm', 'check:contracts'],
-    ['apps/android/gradlew', '-p', 'scripts/contracts-kotlin', 'spotlessCheck', 'test', '--no-daemon'],
+    ['pnpm', 'generate:contracts'],
     ['git', 'diff', '--exit-code', '--', 'crates/installation/schemas/'],
   ],
   rust: [['cargo', 'clippy', '--locked', '--workspace', '--all-targets', '--', '-D', 'warnings']],
   backend: [['pnpm', 'test:backend'], ['pnpm', 'test:backend', '--doc']],
-  android: [['apps/android/gradlew', '-p', 'apps/android', 'spotlessCheck', 'testDebugUnitTest', 'lintDebug', '--no-daemon']],
   browser: [
     ['cargo', 'build', '--locked', '--bin', 'cairn', '--bin', 'cairn-beacon', '--example', 'worker_fixture', '--example', 'browser_fixture', '--example', 'beacon_sql_fixture'],
     ['pnpm', 'build'],

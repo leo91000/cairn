@@ -1373,7 +1373,6 @@ async fn typed_project_lifecycle_has_the_same_contract_on_both_tools() {
 
 #[tokio::test]
 async fn typed_agent_profiles_preview_and_avatars_match_on_both_tools() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
@@ -1479,27 +1478,8 @@ async fn typed_agent_profiles_preview_and_avatars_match_on_both_tools() {
                 .unwrap(),
             replaced
         );
-        let configured = invoke("get_agent_avatar_configuration", json!({})).await;
-        assert_eq!(result(&configured), &json!({ "configured": false }));
-        let unavailable = invoke("generate_agent_avatar", json!({ "agentId": created.id })).await;
-        assert_eq!(unavailable["result"]["isError"], true);
-        let mut image =
-            include_bytes!("../../../../tests/fixtures/artifacts/thumbnail.png").to_vec();
-        image.resize(200_000, 0); // A valid image beyond the ordinary small-command body limit.
-        let uploaded = invoke(
-            "set_agent_avatar",
-            json!({ "agentId": created.id, "data": STANDARD.encode(image) }),
-        )
-        .await;
-        let uploaded: cairn_contracts::Agent =
-            serde_json::from_value(result(&uploaded).clone()).unwrap();
-        assert_eq!(uploaded.avatar.as_ref().unwrap().status, "ready");
-        assert_eq!(
-            uploaded.revision, replaced.revision,
-            "Portrait completion preserves the settings revision"
-        );
         let read = invoke("get_agent", json!({ "agentId": created.id })).await;
-        assert_eq!(result(&read), &serde_json::to_value(&uploaded).unwrap());
+        assert_eq!(result(&read), &serde_json::to_value(&replaced).unwrap());
         // The owner grants a restricted connection. Agents may remove it, but cannot
         // turn its selected tools into unrestricted tools while retaining the connection.
         let granted = s

@@ -18,11 +18,6 @@ function run(command, args) {
 const before = diff()
 run('pnpm', ['lint:fix'])
 
-const staged = execFileSync('git', ['diff', '--cached', '--name-only', '-z'], { encoding: 'utf8' }).split('\0')
-
-if (staged.some(file => file.startsWith('apps/android/') && /\.kts?$/.test(file)))
-  run('pnpm', ['format:android'])
-
 if (!before.equals(diff())) {
   console.error('Lint fixes changed tracked files. Review and stage the fixes, then retry your commit.')
   process.exit(1)

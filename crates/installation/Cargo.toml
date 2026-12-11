@@ -101,11 +101,6 @@ blake3 = "1.8.7"
 flate2 = { workspace = true }
 tokio-tungstenite = { workspace = true, features = [ "rustls-tls-webpki-roots" ] }
 tower = { workspace = true, features = [ "util" ] }
-webrtc = { workspace = true, features = [
-  "runtime-tokio",
-  "crypto-aws-lc-rs"
-] }
-rtc = { workspace = true, features = [ "crypto-aws-lc-rs" ] }
 rcgen = { version = "0.14", default-features = false, features = [ "aws_lc_rs" ] }
 tokio-rustls = { workspace = true, features = [ "aws_lc_rs" ] }
 zip = { version = "6", default-features = false, features = [ "deflate-flate2" ] }

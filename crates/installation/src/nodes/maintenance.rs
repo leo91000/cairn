@@ -20,9 +20,6 @@ mod diagnostic;
 
 use diagnostic::{Drain, Outcome, Phase};
 
-#[cfg(test)]
-mod diagnostic_tests;
-
 /// Maintenance progress of a node, persisted in `node.maintenance`.
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]

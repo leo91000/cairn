@@ -2166,11 +2166,6 @@ async fn one_android_device_receives_both_installations_without_installation_sub
                 version: cairn_protocol::PROTOCOL_VERSION
             }
         ));
-        let key = socket.next().await.unwrap().unwrap();
-        assert!(matches!(
-            serde_json::from_str::<Frame>(key.to_text().unwrap()).unwrap(),
-            Frame::DirectKey { .. }
-        ));
         let event = Frame::Notification(NotificationEvent {
             id: "e".repeat(64),
             chat_id: uuid::Uuid::new_v4().to_string(),

@@ -359,11 +359,6 @@ pub(crate) const AGENT_OPERATIONS: &[AgentOperation] = &[
         description: "Replace plugin grants at the agent revision. Public MCP with manage may change grants and credential suppliers. Installation agents can only reduce existing grants and cannot reduce grants protected by another account's rule (all accounts outside an eligible conversation).",
     },
     AgentOperation {
-        name: "set_agent_avatar",
-        scope: "manage",
-        description: "Upload a PNG, JPEG or WebP portrait as base64 (at most 5 MiB); normalization and status match the apps.",
-    },
-    AgentOperation {
         name: "list_agents",
         scope: "read",
         description: "List typed agent profiles.",
@@ -399,19 +394,9 @@ pub(crate) const AGENT_OPERATIONS: &[AgentOperation] = &[
         description: "Merge an idle agent into a destination already covering all its grants, preserving resumable work.",
     },
     AgentOperation {
-        name: "get_agent_avatar_configuration",
-        scope: "read",
-        description: "Whether avatar generation is configured; no account details are returned.",
-    },
-    AgentOperation {
         name: "list_agent_accounts",
         scope: "read",
         description: "List the member accounts the owner allowed to use an agent; the owner uses every agent. Only the owner gives or removes this access, from the apps.",
-    },
-    AgentOperation {
-        name: "generate_agent_avatar",
-        scope: "manage",
-        description: "Schedule an agent portrait. Read get_agent for generation status.",
     },
 ];
 
@@ -430,10 +415,6 @@ impl AgentOperation {
             "replace_agent_plugin_grants" => (
                 schema_for::<ReplaceAgentPluginGrantsInput>(Contract::Deserialize),
                 schema_for::<AgentPluginGrants>(Contract::Serialize),
-            ),
-            "set_agent_avatar" => (
-                schema_for::<SetAgentAvatarInput>(Contract::Deserialize),
-                schema_for::<Agent>(Contract::Serialize),
             ),
             "list_agents" => (
                 schema_for::<ListAgentsInput>(Contract::Deserialize),
@@ -459,10 +440,6 @@ impl AgentOperation {
                 schema_for::<MergeAgentsInput>(Contract::Deserialize),
                 schema_for::<MergeAgentsOutput>(Contract::Serialize),
             ),
-            "get_agent_avatar_configuration" => (
-                schema_for::<ListAgentsInput>(Contract::Deserialize),
-                schema_for::<AvatarConfiguration>(Contract::Serialize),
-            ),
             "list_agent_accounts" => (
                 schema_for::<AgentInput>(Contract::Deserialize),
                 schema_for::<ListAgentAccountsOutput>(Contract::Serialize),
@@ -481,7 +458,7 @@ impl AgentOperation {
             "annotations": {
                 "readOnlyHint": self.scope == "read" || self.name == "preview_agent",
                 "destructiveHint": self.scope != "read" && self.name != "preview_agent",
-                "openWorldHint": self.name == "generate_agent_avatar",
+                "openWorldHint": false,
             },
         })
     }
@@ -567,14 +544,6 @@ impl AgentOperation {
         let authorization =
             crate::installation_mcp::management_authorization(s, bearer.as_deref()).await?;
         match self.name {
-            "set_agent_avatar" => {
-                let input: SetAgentAvatarInput = decode(input)?;
-                Ok(serde_json::to_value(
-                    s.avatars
-                        .upload_live(s, &input.agent_id.to_string(), &input.data, authorization)
-                        .await?,
-                )?)
-            }
             "save_agent" => Ok(serde_json::to_value(
                 s.save_profile_live(
                     crate::agents::SaveProfile::Create(decode(input)?),
@@ -600,14 +569,6 @@ impl AgentOperation {
                 s.merge_agents_live(decode(input)?, authorization, merge_authority)
                     .await?,
             )?),
-            "generate_agent_avatar" => {
-                let input: AgentInput = decode(input)?;
-                Ok(serde_json::to_value(
-                    s.avatars
-                        .generate_live(s, &input.agent_id.to_string(), authorization)
-                        .await?,
-                )?)
-            }
             "delete_agent" => {
                 let input: AgentInput = decode(input)?;
                 let id = input.agent_id.to_string();
@@ -647,12 +608,6 @@ impl AgentOperation {
                     let _: ListAgentsInput = decode(input)?;
                     None
                 };
-                let configured = if name == "get_agent_avatar_configuration" {
-                    s.avatars.configured(s).await?
-                } else {
-                    false
-                };
-                let list = name == "list_agents";
                 s.store
                     .read(move |db| {
                         let tx = rusqlite::Transaction::new_unchecked(
@@ -666,12 +621,10 @@ impl AgentOperation {
                                 db.agent(&id.to_string())?,
                                 "Agent not found",
                             )?)?
-                        } else if list {
+                        } else {
                             serde_json::to_value(ListAgentsOutput {
                                 agents: db.agents()?,
                             })?
-                        } else {
-                            serde_json::to_value(AvatarConfiguration { configured })?
                         };
                         tx.commit()?;
                         Ok(result)

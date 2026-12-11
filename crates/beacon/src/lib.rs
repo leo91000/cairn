@@ -8,8 +8,6 @@ extern crate self as cairn_beacon;
 
 mod account;
 mod audit;
-mod client_performance_ingress;
-mod fcm;
 mod hosts;
 pub mod html;
 mod installations;
@@ -24,11 +22,7 @@ mod plugin_oauth;
 mod provider_webhooks;
 mod relay;
 mod sharing;
-pub mod stun;
-mod telemetry;
 
-pub use client_performance_ingress::observe_performance_uploads;
-pub use fcm::{AccountPushSender, FcmPushSender};
 pub use hosts::InstallationHosts;
 pub use network::TrustedProxies;
 pub use notifications::{PushError, PushSender, PushSubscription, WebPushSender};
@@ -187,7 +181,6 @@ pub async fn router_with_installation_hosts(
         push_pool,
     };
     let router = Router::new()
-        .route("/.well-known/assetlinks.json", get(passkeys::assetlinks))
         .route("/api/account/email-code", post(request_code))
         .route("/api/account/verify", post(verify_code))
         .route("/api/account/reauth/email", post(reauthenticate_email))
@@ -196,12 +189,6 @@ pub async fn router_with_installation_hosts(
         .route("/api/account/sessions", get(account::sessions))
         .route("/api/account/delete", post(account::delete))
         .route("/api/account/audit", get(audit::list))
-        .route(
-            "/api/account/telemetry/performance",
-            post(telemetry::receive)
-                .get(telemetry::list)
-                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
-        )
         .route(
             "/api/account/sessions/revoke-others",
             post(account::revoke_others),
@@ -300,22 +287,6 @@ pub async fn router_with_installation_hosts(
         )
         .route("/api/account/methods/remove", post(methods::remove))
         .route("/api/installations", get(installations::status))
-        .route(
-            "/api/installations/{installation}/direct/authorize",
-            post(relay::direct::authorize).layer(relay::direct::body_limit()),
-        )
-        .route(
-            "/api/installations/{installation}/direct/{connection}/renew",
-            post(relay::direct::renew).layer(relay::direct::body_limit()),
-        )
-        .route(
-            "/api/installations/{installation}/direct/{connection}/signal",
-            post(relay::direct::signal).layer(relay::direct::body_limit()),
-        )
-        .route(
-            "/api/installations/{installation}/direct/{connection}/events",
-            get(relay::direct::events),
-        )
         .route(
             "/api/installations/claim-code",
             post(installations::claim_code),
@@ -426,12 +397,6 @@ pub async fn router_with_installation_hosts(
                 .route(
                     "/api/relay/{installation}/nodes/connect",
                     get(relay::nodes::connect),
-                )
-                .route(
-                    "/api/relay/{installation}/nodes/direct",
-                    get(relay::nodes::ice)
-                        .post(relay::nodes::offer)
-                        .layer(relay::nodes::offer_limit()),
                 )
                 .route(
                     "/api/relay/{installation}/nodes/{channel}/accept",

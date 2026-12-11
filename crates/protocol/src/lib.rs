@@ -1,7 +1,5 @@
 //! Versioned frames for the authenticated, installation-initiated tunnel.
 //! Requests are independent: future streaming frames can share their request ID.
-pub mod data_channel;
-pub mod direct;
 pub mod mcp_oauth;
 pub mod nodes;
 pub mod provider_webhooks;
@@ -10,6 +8,14 @@ pub mod slugs;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 6;
+
+pub fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 pub const MAX_STREAM_CHUNK: usize = 65_536;
 pub const MAX_BODY: usize = 8_000_000;
 // Base64 expands by four bytes per three body bytes, plus envelope metadata.
@@ -162,40 +168,6 @@ pub enum Frame {
     Welcome {
         version: u16,
     },
-    // Control plane only, on the authenticated installation tunnel.
-    DirectKey {
-        public_key: String,
-        stun_url: String,
-    },
-    DirectAuthorize {
-        id: String,
-        authorization: direct::DirectAuthorization,
-    },
-    DirectRenew {
-        id: String,
-        authorization: direct::DirectAuthorization,
-    },
-    DirectAuthorized {
-        id: String,
-        accepted: bool,
-    },
-    DirectSignal {
-        id: String,
-        signal: direct::DirectSignal,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        request_id: Option<String>,
-    },
-    DirectSignalAck {
-        id: String,
-        accepted: bool,
-    },
-    DirectRevoke {
-        scope: direct::DirectRevocation,
-    },
-    // Terminal refusal on an authenticated DataChannel; no application request was admitted.
-    UpdateRequired {
-        message: String,
-    },
     Request(ApiRequest),
     Response(ApiResponse),
     // Credit permits one bounded chunk, independently per stream.
@@ -230,20 +202,6 @@ pub enum Frame {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<String>,
-    },
-    // Beacon forwards a node's WebRTC offer, with every
-    // candidate already gathered, so the node can reach the manager directly.
-    NodeOffer {
-        id: String,
-        sdp: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        address: Option<String>,
-    },
-    // The installation's complete answer, or no SDP to refuse the offer.
-    NodeAnswer {
-        id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        sdp: Option<String>,
     },
 }
 

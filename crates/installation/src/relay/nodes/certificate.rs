@@ -1,6 +1,6 @@
-//! The manager's node certificate. Its key ends both node paths: DTLS on a
-//! direct connection and TLS inside a Beacon channel. A node pins it from its
-//! install command, so Beacon can neither read nor impersonate the manager.
+//! The manager's node certificate. Its key ends TLS inside a Beacon channel.
+//! A node pins it from its install command, so Beacon can neither read nor
+//! impersonate the manager.
 use crate::error::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -9,7 +9,6 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
-    time::SystemTime,
 };
 use tokio::sync::Mutex;
 
@@ -76,19 +75,6 @@ impl NodeCertificate {
         )
         .map_err(Error::internal)?;
         Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
-    }
-
-    pub(crate) fn webrtc(&self) -> Result<rtc::peer_connection::certificate::RTCCertificate> {
-        let provider = rtc::crypto::default_provider().map_err(Error::internal)?;
-        rtc::peer_connection::certificate::RTCCertificate::from_pkcs8(
-            provider.crypto(),
-            rtc::crypto::SignatureScheme::EcdsaP256Sha256,
-            vec![self.certificate.clone()],
-            self.key.secret_pkcs8_der(),
-            // The pin, not a validity period, is what the node trusts.
-            SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_799),
-        )
-        .map_err(Error::internal)
     }
 }
 

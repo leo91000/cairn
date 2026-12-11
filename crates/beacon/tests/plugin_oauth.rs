@@ -78,14 +78,13 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
         .unwrap()
         .1;
     let stop = tokio_util::sync::CancellationToken::new();
-    let connector = tokio::spawn(cairn_installation::relay::connect_with_direct(
+    let connector = tokio::spawn(cairn_installation::relay::connect(
         identity,
         cairn_installation::http::router(second.clone())
             .await
             .unwrap(),
         second.clone(),
         stop.clone(),
-        cairn_installation::direct::DirectConnections::default(),
     ));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -255,7 +254,6 @@ async fn one_beacon_callback_routes_two_installations_and_rejects_altered_state(
     stop.cancel();
     connector.await.unwrap().unwrap();
     second.shutdown.cancel();
-    second.avatars.close().await;
     server.abort();
     relay.close().await;
 }

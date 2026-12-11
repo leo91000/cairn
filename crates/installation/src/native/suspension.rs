@@ -265,7 +265,3 @@ mod tests {
         assert!(pause.bind().await.is_err());
     }
 }
-
-#[cfg(test)]
-#[path = "suspension_measurements.rs"]
-mod measurements;

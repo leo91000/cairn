@@ -21,7 +21,6 @@ import {
   useRoute,
   useRouter,
 } from 'vue-router'
-import { useAgentPortraits } from './agent-avatars'
 import {
   notify,
   ownerPage,
@@ -116,7 +115,6 @@ import {
 
 const emit = defineEmits<{ newComposer: [] }>()
 
-useAgentPortraits()
 const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)

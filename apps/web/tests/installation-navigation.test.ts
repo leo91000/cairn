@@ -20,14 +20,6 @@ async function navigationSetup() {
     hidden: false,
   }))
   vi.stubGlobal('navigator', { onLine: true })
-
-  class Peer {
-    createDataChannel() { return Object.assign(new EventTarget(), { close() {} }) }
-    async createOffer() { return { sdp: `v=0\r\na=fingerprint:sha-256 ${'AA:'.repeat(31)}AA\r\n` } }
-    close() {}
-  }
-
-  vi.stubGlobal('RTCPeerConnection', Peer)
   const installation = {
     id: 'install',
     slug: 'quiet-cedar',
@@ -72,15 +64,6 @@ async function navigationSetup() {
       installationUrl: (_slug: string, path: string) => new URL(path, 'https://quiet-cedar.cairn.test').href,
       workspaceReturn() {},
     },
-    './client-performance': {
-      clientPerformance: {
-        capture() {},
-        begin() {},
-        probe() {},
-        measure: (_name: string, read: () => unknown) => read(),
-      },
-    },
-    './client-performance-runtime': { startClientPerformance: () => ({ stop() {} }) },
     './draft-transfer': { transferInstallationDrafts: handoff, transferParameter: 'cairn_draft_transfer' },
     './workspace-drafts': workspaceDrafts,
   }
@@ -106,14 +89,12 @@ async function navigationSetup() {
   const scope = vue.effectScope()
   const page = scope.run(() => exports.default.setup({}, { expose() {} }))
   await page.loadSession()
-  const authorizations = () => fetch.mock.calls.filter(([path]) => path.endsWith('/direct/authorize'))
   const availability = () => fetch.mock.calls.filter(([path]) => path === '/api/installations')
   const destination = 'https://quiet-cedar.cairn.test/mcps/callback?code=fixture-code#return'
   return {
     ...api,
     page,
     fetch,
-    authorizations,
     availability,
     handoff,
     transfer,
@@ -129,20 +110,18 @@ afterEach(async () => {
   vi.unstubAllGlobals()
 })
 
-it('keeps direct authorization stopped while canonical navigation waits for browser drafts', async () => {
+it('waits for browser drafts before canonical navigation', async () => {
   const fixture = await navigationSetup()
   try {
     await vue.nextTick()
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(fixture.handoff).toHaveBeenCalledWith('install', 'quiet-cedar', 'account')
-    expect(fixture.authorizations()).toEqual([])
     expect(fixture.state.redirecting).toBe(true)
     expect(fixture.location.assign).not.toHaveBeenCalled()
     fixture.transfer.resolve('opaque-handoff')
     const destination = new URL(fixture.destination)
     destination.searchParams.set('cairn_draft_transfer', 'opaque-handoff')
     await vi.waitFor(() => expect(fixture.location.assign).toHaveBeenCalledWith(destination.href))
-    expect(fixture.authorizations()).toEqual([])
   }
   finally {
     fixture.transfer.resolve(undefined)
@@ -151,7 +130,7 @@ it('keeps direct authorization stopped while canonical navigation waits for brow
   }
 })
 
-it('resumes direct authorization and availability polls if the draft handoff fails before navigation', async () => {
+it('resumes availability polls if the draft handoff fails before navigation', async () => {
   const fixture = await navigationSetup()
   try {
     expect(fixture.availability()).toEqual([])
@@ -160,8 +139,7 @@ it('resumes direct authorization and availability polls if the draft handoff fai
     expect(fixture.state.redirecting).toBe(false)
     expect(fixture.page.error.value).toBe('Draft handoff failed')
     expect(fixture.location.assign).not.toHaveBeenCalled()
-    await vi.waitFor(() => expect(fixture.authorizations()).toHaveLength(1))
-    expect(fixture.availability()).toHaveLength(1)
+    await vi.waitFor(() => expect(fixture.availability()).toHaveLength(1))
   }
   finally {
     fixture.scope.stop()

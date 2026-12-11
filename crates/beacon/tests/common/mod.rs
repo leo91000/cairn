@@ -210,7 +210,6 @@ impl Fixture {
         )
         .await
         .unwrap();
-        let app = cairn_beacon::observe_performance_uploads(app);
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -349,7 +348,6 @@ pub struct RelayedInstallation {
     pub beacon_origin: String,
     pub stop: tokio_util::sync::CancellationToken,
     pub connector: JoinHandle<cairn_installation::error::Result<()>>,
-    pub direct: cairn_installation::direct::DirectConnections,
     pub root: tempfile::TempDir,
 }
 
@@ -478,13 +476,11 @@ impl RelayedInstallation {
             .unwrap();
         let id = session["installations"][0]["id"].as_str().unwrap();
         let stop = CancellationToken::new();
-        let direct = cairn_installation::direct::DirectConnections::default();
-        let connector = tokio::spawn(cairn_installation::relay::connect_with_direct(
+        let connector = tokio::spawn(cairn_installation::relay::connect(
             identity_dir,
             router.clone(),
             installation.clone(),
             stop.clone(),
-            direct.clone(),
         ));
         let base = format!("{}/api/installations/{id}/api", app.url);
         let fixture = Self {
@@ -497,7 +493,6 @@ impl RelayedInstallation {
             beacon_origin,
             stop,
             connector,
-            direct,
             root,
         };
         // This bounds fixture startup on the shared HTTP/Postgres host, not an
@@ -529,7 +524,6 @@ impl RelayedInstallation {
         self.stop.cancel();
         self.connector.await.unwrap().unwrap();
         self.installation.shutdown.cancel();
-        self.installation.avatars.close().await;
         self.app.close().await;
     }
 }

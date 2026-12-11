@@ -1,5 +1,4 @@
 //! The installation owns the outbound connection and dispatches through its real HTTP router.
-pub(crate) mod application;
 pub(crate) mod nodes;
 
 use crate::{
@@ -631,68 +630,16 @@ pub async fn connect(
     service: std::sync::Arc<crate::service::Service>,
     stop: CancellationToken,
 ) -> Result<()> {
-    let config = crate::direct::peer::PeerConfig::load().unwrap_or_else(|error| {
-        // Configuration errors contain fixed messages only, never environment values.
-        tracing::warn!(reason = %error.message, "Invalid direct configuration; retaining relay with direct disabled");
-        crate::direct::peer::PeerConfig {
-            enabled: false,
-            stun_urls: Vec::new(),
-            public_ip: None,
-        }
-    });
-    connect_with_peer(directory, router, service, stop, config).await
-}
-
-pub async fn connect_with_peer(
-    directory: PathBuf,
-    router: Router,
-    service: std::sync::Arc<crate::service::Service>,
-    stop: CancellationToken,
-    config: crate::direct::peer::PeerConfig,
-) -> Result<()> {
-    let direct = crate::direct::DirectConnections::default();
-    direct.set_enabled(config.enabled);
-    let peer_stop = stop.child_token();
-    let peers = tokio::spawn(crate::direct::peer::run(
-        router.clone(),
-        direct.clone(),
-        config,
-        peer_stop.clone(),
-    ));
-    let result = connect_with_direct(directory, router, service, stop, direct).await;
-    peer_stop.cancel();
-    let _ = peers.await;
-    result
-}
-
-pub async fn connect_with_direct(
-    directory: PathBuf,
-    router: Router,
-    service: std::sync::Arc<crate::service::Service>,
-    stop: CancellationToken,
-    direct: crate::direct::DirectConnections,
-) -> Result<()> {
     let identity = read_identity(&directory)
         .await?
         .ok_or_else(|| Error::bad("Run cairn claim before starting the relay."))?;
     let beacon = origin(&identity.origin)?;
-    // Direct node connections outlive a reconnect of this tunnel.
-    let nodes = nodes::NodePeers::new(
-        router.clone(),
-        directory.clone(),
-        direct.clone(),
-        stop.clone(),
-    );
     let mut delay = Duration::from_millis(250);
     loop {
         let started = tokio::time::Instant::now();
         tokio::select! {
-            () = stop.cancelled() => {
-                direct.detach();
-                return Ok(());
-            },
-            result = connected(&identity, &beacon, router.clone(), &service, direct.clone(), &nodes) => {
-                direct.detach();
+            () = stop.cancelled() => return Ok(()),
+            result = connected(&directory, &identity, &beacon, router.clone(), &service) => {
                 if let Err(error) = result {
                     if error.status == 401 {
                         tracing::warn!("Installation identity revoked; run cairn claim, then restart the manager");
@@ -722,12 +669,11 @@ struct NotificationSchedule {
 }
 
 async fn connected(
+    directory: &Path,
     identity: &Identity,
     beacon: &url::Url,
     router: Router,
     service: &crate::service::Service,
-    direct: crate::direct::DirectConnections,
-    nodes: &nodes::NodePeers,
 ) -> Result<()> {
     service.synchronize_task_authors().await?;
     let mut url = beacon
@@ -824,9 +770,6 @@ async fn connected(
         poll: true,
         ..NotificationSchedule::default()
     };
-    let (direct_output, mut direct_frames) =
-        mpsc::channel::<Frame>(cairn_protocol::direct::MAX_DIRECT_QUEUE);
-    direct.attach(direct_output);
     loop {
         if notification_schedule.poll {
             notification_schedule.poll = false;
@@ -908,59 +851,11 @@ async fn connected(
                     .map_err(Error::internal)?;
             }
             Some(_) = node_channels.join_next(), if !node_channels.is_empty() => {}
-            Some(frame) = direct_frames.recv() => {
-                let message = serde_json::to_string(&frame)?;
-                socket
-                    .send(Message::Text(message.into()))
-                    .await
-                    .map_err(Error::internal)?;
-            }
             message = tokio::time::timeout(Duration::from_secs(45), socket.next()) => {
                 let message = message.map_err(|_| Error::unavailable("Relay heartbeat lost."))?;
                 match message {
                     Some(Ok(Message::Text(message))) => {
                         let request = match serde_json::from_str::<Frame>(&message)? {
-                            Frame::DirectKey { public_key, stun_url } => {
-                                direct.configure_stun(stun_url)?;
-                                direct.set_key(&identity.installation_id, &public_key)?;
-                                continue;
-                            }
-                            Frame::DirectAuthorize { id, authorization } => {
-                                let accepted = direct.authorize(authorization, false);
-                                let acknowledgement = Frame::DirectAuthorized { id, accepted };
-                                let message = serde_json::to_string(&acknowledgement)?;
-                                socket
-                                    .send(Message::Text(message.into()))
-                                    .await
-                                    .map_err(Error::internal)?;
-                                continue;
-                            }
-                            Frame::DirectRenew { id, authorization } => {
-                                let accepted = direct.authorize(authorization, true);
-                                let acknowledgement = Frame::DirectAuthorized { id, accepted };
-                                let message = serde_json::to_string(&acknowledgement)?;
-                                socket
-                                    .send(Message::Text(message.into()))
-                                    .await
-                                    .map_err(Error::internal)?;
-                                continue;
-                            }
-                            Frame::DirectRevoke { scope } => {
-                                direct.revoke(scope);
-                                continue;
-                            }
-                            Frame::DirectSignal { id, signal, request_id } => {
-                                let accepted = direct.receive_signal(id, signal);
-                                if let Some(id) = request_id {
-                                    let acknowledgement = Frame::DirectSignalAck { id, accepted };
-                                    let message = serde_json::to_string(&acknowledgement)?;
-                                    socket
-                                        .send(Message::Text(message.into()))
-                                        .await
-                                        .map_err(Error::internal)?;
-                                }
-                                continue;
-                            }
                             Frame::NodeChannel { id, address } => {
                                 if node_channels.len() >= MAX_NODE_CHANNELS {
                                     continue;
@@ -969,9 +864,9 @@ async fn connected(
                                 let installation = identity.installation_id.clone();
                                 let token = identity.token.clone();
                                 let router = router.clone();
-                                let nodes = nodes.clone();
+                                let directory = directory.to_path_buf();
                                 node_channels.spawn(async move {
-                                    let accepted = match nodes.certificate().await {
+                                    let accepted = match nodes::NodeCertificate::load(&directory).await {
                                         Ok(certificate) => nodes::accept(
                                             &beacon,
                                             &installation,
@@ -987,19 +882,6 @@ async fn connected(
                                     if accepted.is_err() {
                                         tracing::debug!("Node channel was not accepted");
                                     }
-                                });
-                                continue;
-                            }
-                            Frame::NodeOffer { id, sdp, address } => {
-                                if node_channels.len() >= MAX_NODE_CHANNELS {
-                                    continue;
-                                }
-                                let nodes = nodes.clone();
-                                let output = output.clone();
-                                node_channels.spawn(async move {
-                                    let address = address.and_then(|value| value.parse().ok());
-                                    let sdp = nodes.answer(sdp, address).await;
-                                    let _ = output.send(Frame::NodeAnswer { id, sdp }).await;
                                 });
                                 continue;
                             }

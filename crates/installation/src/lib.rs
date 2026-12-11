@@ -1,6 +1,5 @@
 pub mod accounts;
 pub(crate) mod agent_access;
-pub mod agent_avatars;
 pub mod agent_grants;
 mod agent_merge;
 mod agent_plan;
@@ -32,7 +31,6 @@ pub mod conversation_lifecycle;
 mod conversation_sharing;
 pub(crate) mod conversation_writers;
 pub mod delegation;
-pub mod direct;
 pub mod environment_expiration;
 pub mod error;
 pub mod execution;

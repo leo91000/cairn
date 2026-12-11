@@ -288,7 +288,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     .unwrap();
 
     let stop = tokio_util::sync::CancellationToken::new();
-    let after_reconnect = tokio::spawn(cairn_installation::relay::connect_with_direct(
+    let after_reconnect = tokio::spawn(cairn_installation::relay::connect(
         relay
             .installation
             .config
@@ -297,7 +297,6 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         relay.router.clone(),
         relay.installation.clone(),
         stop.clone(),
-        cairn_installation::direct::DirectConnections::default(),
     ));
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {

@@ -85,7 +85,7 @@ pub(super) fn verify(
             _ => true,
         };
         if hook {
-            payload["receivedAt"] = json!(cairn_protocol::direct::unix_time());
+            payload["receivedAt"] = json!(cairn_protocol::unix_time());
             events.push(Event::Github {
                 name: name.into(),
                 repository: repository.into(),

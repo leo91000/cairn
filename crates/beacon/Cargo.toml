@@ -63,17 +63,12 @@ crc32fast = "=1.5.1"
 [dev-dependencies]
 flate2 = { workspace = true }
 libc = { workspace = true }
-rtc = { workspace = true, features = [ "crypto-aws-lc-rs" ] }
 tokio-tungstenite = { workspace = true }
 webauthn-authenticator-rs = { version = "0.5.4", features = [ "softpasskey" ] }
 cairn-installation = { workspace = true }
 cairn-node-gateway = { workspace = true }
 tempfile = { workspace = true }
 tokio-util = { workspace = true, features = [ "rt" ] }
-webrtc = { workspace = true, features = [
-  "runtime-tokio",
-  "crypto-aws-lc-rs"
-] }
 bytes = { workspace = true }
 
 [lints]

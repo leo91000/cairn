@@ -19,8 +19,6 @@ import {
   installationSubdomains,
 } from './beacon-location'
 import { clearBeaconOAuthReturns, pruneBeaconOAuthReturns } from './beacon-oauth-return'
-import { clientPerformance } from './client-performance'
-import { ProtocolMismatch } from './direct-channel'
 import {
   departDocument,
   documentLifetime,
@@ -28,7 +26,7 @@ import {
   resumeDocument,
 } from './document-lifetime'
 import { clearHistoryCache } from './history-cache'
-import { InstallationTransport } from './installation-transport'
+import { InstallationTransport, ProtocolMismatch } from './installation-transport'
 import { observeTransport } from './transport-observation'
 import { forgetAccountDrafts, forgetUnauthenticatedWorkspaceDrafts, rotateDraftGeneration } from './workspace-drafts'
 
@@ -282,7 +280,6 @@ function failure(status: number, data: any, retryAfter: string | null = null) {
 async function requestOnce<T = any>(
   url: string,
   options: RequestInit = {},
-  measurement = clientPerformance.capture(),
 ): Promise<T> {
   let response: Response
   let text: string
@@ -301,8 +298,7 @@ async function requestOnce<T = any>(
 
   let data: any
   try {
-    clientPerformance.probe('API')
-    data = clientPerformance.measure('JSON_DECODE', () => JSON.parse(text), measurement)
+    data = JSON.parse(text)
   }
   catch (error) {
     if (response.status >= 502 && response.status <= 504)
@@ -331,26 +327,16 @@ async function requestOnce<T = any>(
 
 async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false): Promise<T> {
   options = { ...options, signal: documentSignal(options.signal) }
-  const measurement = clientPerformance.capture()
-  const method = (options.method || 'GET').toUpperCase()
-  const finish = clientPerformance.begin(method === 'GET' || method === 'HEAD' ? 'API_READ' : 'API_WRITE', measurement)
-  try {
-    const result = await recoverableRequest<T>(url, options, account, measurement)
-    options.signal?.throwIfAborted()
-    finish?.('ok')
-    return result
-  }
-  catch (error) {
-    finish?.(options.signal?.aborted ? 'cancelled' : 'error')
-    throw error
-  }
+  const result = await recoverableRequest<T>(url, options, account)
+  options.signal?.throwIfAborted()
+  return result
 }
 
-async function recoverableRequest<T = any>(url: string, options: RequestInit, account: boolean, measurement: ReturnType<typeof clientPerformance.capture>): Promise<T> {
+async function recoverableRequest<T = any>(url: string, options: RequestInit, account: boolean): Promise<T> {
   const scope = connectionScope()
   while (true) {
     try {
-      return await requestOnce<T>(url, options, measurement)
+      return await requestOnce<T>(url, options)
     }
     catch (error) {
       const active = !!state.installationId && connectionScope() === scope && state.authenticated && !state.signingOut

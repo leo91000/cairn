@@ -188,6 +188,7 @@ impl Authorization {
 
     /// Only a concrete accepted-job handoff may detach from the turn's bearer.
     /// Extra guards and final-publication provenance remain attached.
+    #[cfg(test)]
     pub(crate) async fn accepted(mut self) -> Result<Self> {
         self.recheck().await?;
         if let Some(bearer) = &self.job_bearer {

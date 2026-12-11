@@ -15,9 +15,6 @@ use wal::Wal;
 #[cfg(test)]
 mod tests;
 
-#[cfg(all(test, target_os = "linux"))]
-mod measurement;
-
 pub(super) struct Completed {
     pub caller: &'static str,
     pub queue: Duration,

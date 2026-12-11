@@ -7,6 +7,7 @@ import {
 } from 'vitest'
 
 vi.mock('../src/installation-transport', () => ({
+  ProtocolMismatch: class extends Error {},
   InstallationTransport: class {
     start() {}
     stop() {}

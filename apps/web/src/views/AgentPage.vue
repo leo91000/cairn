@@ -83,7 +83,6 @@ import AgentNodesSection from '../components/AgentNodesSection.vue'
 import AgentOverview from '../components/AgentOverview.vue'
 import AgentPeopleSection from '../components/AgentPeopleSection.vue'
 import AgentPluginsSection from '../components/AgentPluginsSection.vue'
-import AgentPortraitEditor from '../components/AgentPortraitEditor.vue'
 import AgentReview from '../components/AgentReview.vue'
 import AgentSelection from '../components/AgentSelection.vue'
 import AssistantPicker from '../components/AssistantPicker.vue'
@@ -1237,12 +1236,6 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
             </p>
 
             <template v-if="section === 'identity'">
-              <AgentPortraitEditor
-                :key="id"
-                :agent-id="isNew ? null : id"
-                :name="draft.name"
-                :disabled="busy"
-              />
               <label>Name<input
                 v-model="draft.name"
                 required

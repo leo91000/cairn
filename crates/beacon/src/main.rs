@@ -17,8 +17,8 @@ use axum::{
 };
 use cairn_beacon::html::escape_html;
 use cairn_beacon::{
-    AccountPushSender, EmailSender, FcmPushSender, OAuthProvider, OAuthProviders, Relay,
-    TrustedProxies, WebPushSender, router_with_installation_hosts,
+    EmailSender, OAuthProvider, OAuthProviders, Relay, TrustedProxies, WebPushSender,
+    router_with_installation_hosts,
 };
 use reqwest::Client;
 use serde_json::json;
@@ -270,33 +270,8 @@ async fn run() -> Result<(), String> {
             );
         }
     };
-    let fcm_json = env::var("CAIRN_BEACON_FCM_SERVICE_ACCOUNT_JSON")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let fcm_file = env::var("CAIRN_BEACON_FCM_SERVICE_ACCOUNT")
-        .ok()
-        .filter(|value| !value.is_empty());
-    let android_push = match (fcm_json, fcm_file) {
-        (None, None) => None,
-        (Some(account), None) => Some(FcmPushSender::new(&account)?),
-        (None, Some(path)) => {
-            let account = std::fs::read_to_string(path)
-                .map_err(|_| "Could not read FCM service account file")?;
-            Some(FcmPushSender::new(&account)?)
-        }
-        (Some(_), Some(_)) => {
-            return Err("Configure only one FCM service account source".into());
-        }
-    };
     let push: Option<Arc<dyn cairn_beacon::PushSender>> =
-        if web_push.is_some() || android_push.is_some() {
-            Some(Arc::new(AccountPushSender {
-                web: web_push,
-                android: android_push,
-            }))
-        } else {
-            None
-        };
+        web_push.map(|sender| Arc::new(sender) as Arc<dyn cairn_beacon::PushSender>);
     let mut relay = Relay::default();
     if let Ok(value) = env::var("CAIRN_BEACON_WEBHOOK_KEY")
         && !value.is_empty()
@@ -305,24 +280,6 @@ async fn run() -> Result<(), String> {
         hex::decode_to_slice(value, &mut key).map_err(|_| "Invalid CAIRN_BEACON_WEBHOOK_KEY")?;
         relay = relay.with_webhook_key(key);
     }
-    relay.set_stun_url(
-        env::var("CAIRN_BEACON_STUN_URL").unwrap_or(cairn_beacon::stun::url(&origin)?.to_owned()),
-    )?;
-    let stun_address = env::var("CAIRN_BEACON_STUN_LISTEN").unwrap_or_else(|_| {
-        if loopback {
-            "127.0.0.1:0".into()
-        } else {
-            "0.0.0.0:3478".into()
-        }
-    });
-    let stun_socket = tokio::net::UdpSocket::bind(&stun_address)
-        .await
-        .map_err(|_| "Could not bind beacon STUN listener")?;
-    let stun_status = cairn_beacon::stun::Status::default();
-    let stun = tokio::spawn(cairn_beacon::stun::serve_with_status(
-        stun_socket,
-        stun_status.clone(),
-    ));
     let health_pool = pool.clone();
     let readiness = Arc::new(AtomicBool::new(false));
     let health_readiness = readiness.clone();
@@ -366,7 +323,6 @@ async fn run() -> Result<(), String> {
         "/health",
         get(move || {
             let ready = health_readiness.load(Ordering::Relaxed);
-            let stun = stun_status.snapshot();
             let commit = commit.clone();
             let runtime_id = runtime_id.clone();
             async move {
@@ -382,7 +338,6 @@ async fn run() -> Result<(), String> {
                         "status": if ready { "ok" } else { "unavailable" },
                         "commit": commit,
                         "runtimeId": runtime_id,
-                        "stun": stun,
                     })),
                 )
             }
@@ -410,7 +365,7 @@ async fn run() -> Result<(), String> {
         ));
     }
 
-    app = cairn_beacon::observe_performance_uploads(hosts.layer(app, pool.clone()));
+    app = hosts.layer(app, pool.clone());
 
     let listener = tokio::net::TcpListener::bind(address)
         .await
@@ -481,7 +436,6 @@ async fn run() -> Result<(), String> {
     readiness_probe.abort();
     maintenance.abort();
     webhook_maintenance.abort();
-    stun.abort();
     result
 }
 

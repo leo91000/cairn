@@ -10,7 +10,9 @@ COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 RUN --mount=type=cache,id=pnpm-store,target=/pnpm/store pnpm install --frozen-lockfile
 COPY apps/web ./apps/web
 COPY packages/contracts ./packages/contracts
-RUN pnpm build
+COPY scripts/dev/generate-contracts.mjs ./scripts/dev/generate-contracts.mjs
+COPY --from=backend /build/packages/contracts/generated ./packages/contracts/generated
+RUN node scripts/dev/generate-contracts.mjs --skip-cargo && pnpm build
 
 FROM rust:1.97.1-bookworm AS backend
 RUN apt-get update && apt-get install -y --no-install-recommends clang libclang-dev \
@@ -19,7 +21,6 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
-COPY vendor ./vendor
 COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
 COPY crates/beacon/Cargo.toml ./crates/beacon/Cargo.toml
 COPY crates/protocol/Cargo.toml ./crates/protocol/Cargo.toml
@@ -58,9 +59,11 @@ COPY plugins ./plugins
 COPY crates/installation ./crates/installation
 COPY crates/protocol ./crates/protocol
 COPY deploy/nodes ./deploy/nodes
+COPY tests/fixtures ./tests/fixtures
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     touch crates/code-mode/src/lib.rs crates/contracts/src/lib.rs crates/installation/src/main.rs crates/installation/src/lib.rs crates/protocol/src/lib.rs \
     crates/plugin-api/src/lib.rs crates/plugin-host/src/lib.rs crates/plugin-runtime/src/lib.rs crates/rules-eval/src/lib.rs && \
+    cargo run --locked -p cairn-contracts --example export -- /build/packages/contracts/generated && \
     cargo build --locked --release --bin cairn && cp target/release/cairn /usr/local/bin/cairn
 
 # Beacon builds independently: no worker CLI, VM or kernel layers.
@@ -77,7 +80,6 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/code-mode/Cargo.toml ./crates/code-mode/Cargo.toml
 COPY crates/contracts/Cargo.toml ./crates/contracts/Cargo.toml
-COPY vendor ./vendor
 COPY crates/installation/Cargo.toml ./crates/installation/Cargo.toml
 COPY crates/beacon/Cargo.toml ./crates/beacon/Cargo.toml
 COPY crates/protocol/Cargo.toml ./crates/protocol/Cargo.toml

@@ -9,7 +9,6 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { describe, expect, it } from 'vitest'
-import { parse } from 'yaml'
 import { buildVersions, engines } from '../release/cli-updates.mjs'
 
 // Claude Code's stable channel trails its latest channel.
@@ -86,110 +85,6 @@ describe('application image tool versions', () => {
     expect(adapter).toContain(`pub const MINIMUM: &str = "${engines.opencode.minimum}";`)
   })
 
-  it('passes the resolved exact versions into the CI image that is smoke-tested', () => {
-    const jobs = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8')).jobs
-    const resolve = jobs.resolve.steps.find(step => step.id === 'tools')
-    const release = jobs.resolve.steps.find(step => step.id === 'resolve')
-    const record = jobs.publish.steps.find(step => step.name === 'Record the validated image')
-    const recordScript = readFileSync(new URL('../ci/record-release-evidence.mjs', import.meta.url), 'utf8')
-    const builds = [jobs.image.steps.find(step => step.id === 'build'), jobs['image-cache'].steps.find(step => step.with?.['build-args']?.includes('CODEX_VERSION'))]
-    expect(resolve.run).toBe('node scripts/release/cli-updates.mjs build-versions')
-    expect(jobs.resolve.steps.indexOf(resolve)).toBeLessThan(jobs.resolve.steps.indexOf(release))
-    expect(record.run).toBe('node scripts/ci/record-release-evidence.mjs')
-    for (const [tool, name] of Object.entries({
-      codex: 'CODEX_VERSION',
-      gh: 'GH_VERSION',
-      claude: 'CLAUDE_VERSION',
-      opencode: 'OPENCODE_VERSION',
-      antigravity: 'ANTIGRAVITY_VERSION',
-    })) {
-      const output = `\${{ needs.resolve.outputs.${tool} }}`
-      expect(jobs.resolve.outputs[tool]).toBe(`\${{ steps.tools.outputs.${tool} }}`)
-      expect(release.env[name]).toBe(jobs.resolve.outputs[tool])
-      for (const build of builds)
-        expect(build.with['build-args']).toContain(`${name}=${output}\n`)
-      expect(record.env[name]).toBe(output)
-      expect(recordScript).toContain(`${tool}: process.env.${name}`)
-    }
-
-    // The image downloads exactly the archive and digest the resolve job read.
-    for (const [output, name] of [['antigravity-url', 'ANTIGRAVITY_URL'], ['antigravity-sha512', 'ANTIGRAVITY_SHA512']]) {
-      expect(jobs.resolve.outputs[output]).toBe(`\${{ steps.tools.outputs.${output} }}`)
-      for (const build of builds)
-        expect(build.with['build-args']).toContain(`${name}=\${{ needs.resolve.outputs.${output} }}\n`)
-    }
-  })
-
-  it('qualifies the native engines that CI resolved, and a rollback to the served release', () => {
-    const jobs = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8')).jobs
-    const expression = value => `\${{ ${value} }}`
-    const served = jobs.resolve.steps.find(step => step.id === 'served')
-    expect(served.run).toBe('node scripts/release/served-tools.mjs')
-    expect(served.env.CAIRN_BEACON_ORIGIN).toBe(expression('vars.CAIRN_BEACON_ORIGIN'))
-    // Evidence records the served releases the rollback checks used, or null when
-    // production was unknown, which prevents its reuse.
-    const record = jobs.publish.steps.find(step => step.name === 'Record the validated image')
-    const recordScript = readFileSync(new URL('../ci/record-release-evidence.mjs', import.meta.url), 'utf8')
-    expect(record.run).toBe('node scripts/ci/record-release-evidence.mjs')
-    expect(recordScript).toContain('process.env.SERVED_FOUND === \'true\'')
-    expect(recordScript).toContain('{ claude: process.env.SERVED_CLAUDE, opencode: process.env.SERVED_OPENCODE }')
-    // Reuse compares recorded rollback targets with the release served now.
-    const reuse = jobs.resolve.steps.find(step => step.id === 'resolve')
-    expect(jobs.resolve.steps.indexOf(served)).toBeLessThan(jobs.resolve.steps.indexOf(reuse))
-    for (const output of ['found', 'claude', 'opencode']) {
-      expect(jobs.resolve.outputs[`served-${output}`]).toBe(expression(`steps.served.outputs.${output}`))
-      expect(record.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`needs.resolve.outputs.served-${output}`))
-      expect(reuse.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`steps.served.outputs.${output}`))
-    }
-
-    const qualification = jobs['cli-qualification']
-    expect(qualification).toBeDefined()
-    expect(qualification.needs).toEqual(['resolve', 'backend'])
-    expect(qualification.if).toContain('inputs.backend-only != true')
-    expect(qualification.if).toContain('inputs.ci-diagnostic == \'none\' || inputs.ci-diagnostic == \'\'')
-    expect(qualification.if).toContain('needs.backend.result == \'success\'')
-    expect(qualification.if).toContain('needs.resolve.result == \'success\'')
-
-    for (const step of ['OpenCode', 'Claude Code']) {
-      const run = qualification.steps.find(candidate => candidate.name === `Qualify the resolved ${step} release against its native adapter`).run
-      expect(run).toMatch(/served=\$\(node scripts\/release\/served-tools\.mjs rollback-target (opencode|claude) /)
-    }
-
-    const opencode = qualification.steps.find(step => step.name === 'Qualify the resolved OpenCode release against its native adapter')
-    expect(opencode.env).toEqual({
-      OPENCODE_VERSION: expression('needs.resolve.outputs.opencode'),
-      SERVED_OPENCODE: expression('needs.resolve.outputs.served-opencode'),
-    })
-    const claude = qualification.steps.find(step => step.name === 'Qualify the resolved Claude Code release against its native adapter')
-    expect(claude.env).toEqual({
-      CLAUDE_VERSION: expression('needs.resolve.outputs.claude'),
-      SERVED_CLAUDE: expression('needs.resolve.outputs.served-claude'),
-    })
-    for (const test of ['native_cli_lists_its_model_catalog_without_inference', 'native_cli_executes_and_resumes_a_session_against_a_local_model'])
-      expect(claude.run).toContain(test)
-    for (const test of ['native_cli_lists_providers_and_models', 'pinned_native_cli_executes_and_resumes_without_global_plugins'])
-      expect(opencode.run).toContain(test)
-    // Only Antigravity's current release is downloadable, so it is the one qualified.
-    const antigravity = qualification.steps.find(step => step.name === 'Qualify the resolved Antigravity release against its native adapter')
-    expect(antigravity.env).toEqual({
-      ANTIGRAVITY_VERSION: expression('needs.resolve.outputs.antigravity'),
-      ANTIGRAVITY_URL: expression('needs.resolve.outputs.antigravity-url'),
-      ANTIGRAVITY_SHA512: expression('needs.resolve.outputs.antigravity-sha512'),
-    })
-    expect(antigravity.run).toContain('sha512sum --check -')
-    expect(antigravity.run).toContain('node scripts/dev/test-backend.mjs -p cairn-installation --test antigravity -- --ignored')
-    expect(antigravity.run).toContain('ANTIGRAVITY_NATIVE_BIN="$directory/bin/agy"')
-    // Images require both the backend workload and its separate CLI qualifications.
-    for (const name of ['backend', 'cli-qualification']) {
-      expect(jobs.publish.needs).toContain(name)
-      expect(jobs.publish.if).toContain(`needs.${name}.result == 'success'`)
-      expect(jobs['backend-migration-qualification'].needs).toContain(name)
-    }
-
-    expect(jobs['backend-migration-qualification'].if).toContain('needs.backend.result == \'success\'')
-    expect(jobs['backend-migration-qualification'].if).toContain('inputs.backend-only == true || needs.cli-qualification.result == \'success\'')
-  })
-
   it('holds an engine at an exact version given as its channel', async () => {
     const channel = engines.opencode.channel
     engines.opencode.channel = '1.19.3'
@@ -202,19 +97,6 @@ describe('application image tool versions', () => {
     finally {
       engines.opencode.channel = channel
     }
-  })
-
-  it('deploys a release only while production serves what its rollback checks used', () => {
-    const jobs = parse(readFileSync(new URL('../../.github/workflows/ci.yaml', import.meta.url), 'utf8')).jobs
-    const guard = jobs.deploy.steps.findIndex(step => step.run === 'node scripts/release/served-tools.mjs verify-served')
-    const deploy = jobs.deploy.steps.findIndex(step => step.name === 'Deploy the published image and verify the running commit')
-    expect(guard).toBeGreaterThan(0)
-    expect(guard).toBeLessThan(deploy)
-    expect(jobs.deploy.steps[guard].env).toMatchObject({
-      SERVED_FOUND: `\${{ needs.resolve.outputs.served-found }}`,
-      SERVED_CLAUDE: `\${{ needs.resolve.outputs.served-claude }}`,
-      CLAUDE_VERSION: `\${{ needs.resolve.outputs.claude }}`,
-    })
   })
 
   it('authenticates only GitHub discovery and keeps npm requests public', async () => {

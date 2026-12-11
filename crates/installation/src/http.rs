@@ -410,7 +410,7 @@ fn owner_operation(method: &str, path: &str) -> bool {
         // Storage configuration lives under nodes; credentials also include
         // MCP connection flows and plugin instances, with their sign-ins and sources.
         [
-            "nodes" | "accounts" | "plugins" | "mcps" | "settings" | "audit" | "agent-avatars",
+            "nodes" | "accounts" | "plugins" | "mcps" | "settings" | "audit",
             ..,
         ] => true,
         ["agents"] | ["agents", _, "avatar"] => !read,
@@ -670,9 +670,6 @@ async fn raw_route(app: &App, path: &str, request: Request) -> Result<Route> {
     let s = &app.service;
     let segments: Vec<_> = path.split('/').collect();
     let response = match segments.as_slice() {
-        ["", "api", "agents", agent, "avatar"] => {
-            crate::agent_avatars::http(s, agent, request).await?
-        }
         ["", "api", "shared-conversations", token] => {
             crate::conversation_sharing::http(s, token, None, request).await?
         }

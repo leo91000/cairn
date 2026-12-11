@@ -331,7 +331,7 @@ pub(super) async fn receive(
             }
             _ => return Err(absent()),
         };
-        let expires_at = i64::try_from(cairn_protocol::direct::unix_time()).map_err(|_| unavailable())?
+        let expires_at = i64::try_from(cairn_protocol::unix_time()).map_err(|_| unavailable())?
             .saturating_mul(1_000).saturating_add(86_400_000);
         let deliveries = events.into_iter().map(|event| {
             let id = if matches!(event, Event::GithubHint { .. }) { format!("{id}:ci") } else { id.clone() };

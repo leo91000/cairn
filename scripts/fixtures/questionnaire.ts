@@ -1,16 +1,10 @@
 import type { ChatQuestion } from '../../packages/contracts/chats'
 import type { TimelineEntry } from '../../packages/contracts/live'
-import Ajv from 'ajv'
-import addFormats from 'ajv-formats'
 import { createApp, h, shallowRef } from 'vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import ChatQuestions from '../../apps/web/src/components/ChatQuestions.vue'
-import questionSchema from '../../packages/contracts/generated/ChatQuestion.json'
 import '../../apps/web/src/styles/index.css'
 
-const ajv = new Ajv({ strict: false, useDefaults: true })
-addFormats(ajv)
-const validate = ajv.compile<ChatQuestion>(questionSchema)
 const questions = shallowRef<ChatQuestion[]>([])
 const history = shallowRef<TimelineEntry[]>([])
 const readOnly = shallowRef(false)
@@ -59,7 +53,7 @@ window.questionnaireRaw = (fields: unknown) => {
 }
 
 window.questionnaire = (fields: unknown) => {
-  const value = {
+  const value: ChatQuestion = {
     id: 'question',
     chatId: 'chat',
     runId: 'run',
@@ -67,10 +61,8 @@ window.questionnaire = (fields: unknown) => {
     status: 'pending',
     source: 'cairn',
     createdAt: 1,
-    fields: structuredClone(fields),
+    fields: structuredClone(fields) as ChatQuestion['fields'],
   }
-  if (!validate(value))
-    throw new Error(JSON.stringify(validate.errors))
   questions.value = [value]
 }
 

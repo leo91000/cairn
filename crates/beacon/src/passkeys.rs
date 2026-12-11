@@ -28,32 +28,6 @@ fn webauthn(service: &Service) -> Result<Webauthn, ApiError> {
     builder.rp_name("Cairn").build().map_err(|_| rejected())
 }
 
-pub(super) async fn assetlinks(State(service): State<Service>) -> Json<Value> {
-    let fingerprints: Vec<String> = service
-        .oauth
-        .android_certificates
-        .iter()
-        .map(|certificate| {
-            certificate
-                .iter()
-                .map(|byte| format!("{byte:02X}"))
-                .collect::<Vec<_>>()
-                .join(":")
-        })
-        .collect();
-    if fingerprints.is_empty() {
-        return Json(json!([]));
-    }
-    Json(json!([{
-        "relation": ["delegate_permission/common.get_login_creds"],
-        "target": {
-            "namespace": "android_app",
-            "package_name": "build.cairn.app",
-            "sha256_cert_fingerprints": fingerprints,
-        },
-    }]))
-}
-
 pub(super) fn available(service: &Service) -> bool {
     Url::parse(&service.origin)
         .ok()

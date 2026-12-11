@@ -24,7 +24,6 @@ pub struct Service {
     pub(crate) native_authority_refresh: Arc<tokio::sync::Mutex<()>>,
     pub node_storage_operation: Arc<crate::nodes::coordination::Coordination>,
     pub node_transport: Arc<crate::nodes::transport::Transport>,
-    pub avatars: Arc<crate::agent_avatars::AgentAvatars>,
     pub artifacts: Arc<crate::artifacts::Artifacts>,
     pub worker: Arc<crate::worker::Worker>,
     pub mcps: Arc<crate::mcps::Mcps>,
@@ -73,7 +72,6 @@ impl Service {
             native_authority_refresh: Arc::default(),
             node_storage_operation: Arc::default(),
             node_transport: Arc::default(),
-            avatars: Arc::default(),
             artifacts: Arc::default(),
             worker: Arc::default(),
             mcps: Arc::default(),
@@ -107,7 +105,6 @@ impl Service {
             .recover_workspace_cleanup_reservations(&service)
             .await?;
         service.bootstrap_main_agent().await?;
-        service.avatars.recover(&service).await?;
         service.reconcile_attachments().await?;
         crate::delegation::snapshot::recover(&service).await?;
         tokio::spawn(crate::artifacts::preview::recover(service.clone()));
@@ -229,17 +226,12 @@ impl Service {
             crate::native::policy::refresh_for(self, &snapshot).await?;
         }
         authorize.recheck().await?;
-        let portrait_authorization = if creating {
-            Some(authorize.clone().accepted().await?)
-        } else {
-            None
-        };
-        let (agent, created) = self.store.transaction(move |db| {
+        let agent = self.store.transaction(move |db| {
             authorize.authorize(db)?;
             let current = db.agent(&agent.id.to_string())?;
             if creating {
                 if let Some(current) = &current {
-                    if creation_id.is_some() { return Ok((current.clone(), false)); }
+                    if creation_id.is_some() { return Ok(current.clone()); }
                     return Err(Error::conflict("Agent already exists."));
                 }
                 if db.0.query_row("SELECT EXISTS(SELECT 1 FROM records WHERE id=? UNION ALL SELECT 1 FROM projects WHERE id=? UNION ALL SELECT 1 FROM conversations WHERE id=?)", rusqlite::params![agent.id.to_string(), agent.id.to_string(), agent.id.to_string()], |row| row.get::<_, bool>(0))? {
@@ -310,17 +302,10 @@ impl Service {
             for connection in &review.reapprove_delegations {
                 crate::plugins::connections::reapprove(db, connection, &agent, &origin)?;
             }
-            Ok((agent, creating))
+            Ok(agent)
         }).await?;
         if reapproved {
             self.plugins.changed.notify_one();
-        }
-        if created && self.avatars.configured(self).await? {
-            return Ok(self
-                .avatars
-                .generate_live(self, &agent.id.to_string(), portrait_authorization.unwrap())
-                .await
-                .unwrap_or(agent));
         }
         Ok(agent)
     }

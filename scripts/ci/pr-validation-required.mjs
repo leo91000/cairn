@@ -7,7 +7,7 @@ export function validationFailures(needs) {
       failures.push(`${name} did not pass`)
   }
 
-  for (const name of ['contracts', 'android']) {
+  for (const name of ['contracts']) {
     const selected = needs.scope?.outputs?.[name]
     let expected = 'success'
     if (selected === 'false')

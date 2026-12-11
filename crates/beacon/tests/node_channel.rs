@@ -15,14 +15,13 @@ struct Gateway {
 }
 
 impl Gateway {
-    async fn start(beacon: &str, installation: &str, pin: &str, direct: bool) -> Self {
+    async fn start(beacon: &str, installation: &str, pin: &str) -> Self {
         let root = tempfile::tempdir().unwrap();
         let config = cairn_node_gateway::Config {
             beacon: beacon.to_owned(),
             installation_id: installation.to_owned(),
             pin: pin.to_owned(),
             port: 0,
-            direct,
         };
         let gateway = cairn_node_gateway::Gateway::bind(config, root.path())
             .await
@@ -40,11 +39,8 @@ impl Gateway {
         }
     }
 
-    fn carried(&self) -> (u64, u64) {
-        (
-            self.statistics.direct.load(Ordering::Relaxed),
-            self.statistics.relay.load(Ordering::Relaxed),
-        )
+    fn relayed(&self) -> u64 {
+        self.statistics.relay.load(Ordering::Relaxed)
     }
 }
 
@@ -217,7 +213,7 @@ async fn exercise(relay: &RelayedInstallation, gateway: &Gateway) -> String {
 }
 
 #[tokio::test]
-async fn a_node_without_a_manager_address_connects_directly_after_beacon_introduces_it() {
+async fn beacon_carries_tls_to_the_pinned_manager_for_nodes_without_an_address() {
     logs();
     let (relay, installation) = echoing_installation().await;
 
@@ -261,46 +257,13 @@ async fn a_node_without_a_manager_address_connects_directly_after_beacon_introdu
     assert_eq!(direct["route"], "direct");
     assert_eq!(direct["managerUrl"], "https://manager.vpn.example");
 
-    let gateway = Gateway::start(&relay.app.url, &installation, &pin, true).await;
-    // Connections use Beacon until the direct connection is up.
-    let client = client();
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while gateway.carried().0 == 0 {
-            let _ = client
-                .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
-                .timeout(Duration::from_secs(5))
-                .json(&json!({"runtimeId": "development"}))
-                .send()
-                .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("direct connection");
-    let (_, relayed) = gateway.carried();
-    exercise(&relay, &gateway).await;
-    // Every connection after that went direct: Beacon carried none.
-    assert_eq!(gateway.carried().1, relayed);
-
-    drop(gateway);
-    relay.close().await;
-}
-
-#[tokio::test]
-async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() {
-    logs();
-    let (relay, installation) = echoing_installation().await;
-    let pin =
-        pin(&create_enrollment(&relay, json!({ "name": "Office", "backend": "native" })).await);
-
-    let gateway = Gateway::start(&relay.app.url, &installation, &pin, false).await;
+    let gateway = Gateway::start(&relay.app.url, &installation, &pin).await;
     let token = exercise(&relay, &gateway).await;
-    assert_eq!(gateway.carried().0, 0);
-    assert!(gateway.carried().1 > 0);
+    assert!(gateway.relayed() > 0);
 
-    // Another certificate is refused on both paths: Beacon cannot pose as
-    // the manager, and the node is told why.
-    let impostor = Gateway::start(&relay.app.url, &installation, &"0".repeat(64), true).await;
+    // Another certificate is refused: Beacon cannot pose as the manager, and
+    // the node is told why.
+    let impostor = Gateway::start(&relay.app.url, &installation, &"0".repeat(64)).await;
     let refused = client()
         .post(format!("{}/internal/nodes/heartbeat", impostor.origin))
         .bearer_auth(&token)
@@ -317,7 +280,7 @@ async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() 
             .contains("certificate does not match"),
         "{refused}"
     );
-    assert_eq!(impostor.carried(), (0, 0));
+    assert_eq!(impostor.relayed(), 0);
 
     // Channels end with the installation's tunnel; the node is told why.
     relay.stop.cancel();
@@ -352,13 +315,13 @@ async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() 
 }
 
 #[tokio::test]
-async fn beacon_accepts_node_channels_and_offers_only_for_current_installations() {
+async fn beacon_accepts_node_channels_only_for_current_installations() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let identity = identity(&relay);
     let installation = identity["installationId"].as_str().unwrap();
     let ws = relay.app.url.replace("http:", "ws:");
 
-    // An unknown installation has no tunnel to carry the channel or the offer.
+    // An unknown installation has no tunnel to carry the channel.
     let unknown = uuid::Uuid::new_v4();
     let refused =
         tokio_tungstenite::connect_async(format!("{ws}/api/relay/{unknown}/nodes/connect"))
@@ -368,63 +331,6 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
         panic!("expected an HTTP refusal, got {refused:?}");
     };
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let offer = relay
-        .app
-        .client
-        .post(format!(
-            "{}/api/relay/{unknown}/nodes/direct",
-            relay.app.url
-        ))
-        .json(&json!({ "sdp": "v=0" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(offer.status(), StatusCode::SERVICE_UNAVAILABLE);
-    // Oversized offers never reach the installation.
-    let oversized = relay
-        .app
-        .client
-        .post(format!(
-            "{}/api/relay/{installation}/nodes/direct",
-            relay.app.url
-        ))
-        .json(&json!({ "sdp": "a".repeat(cairn_protocol::nodes::MAX_SDP + 1) }))
-        .send()
-        .await
-        .unwrap();
-    assert!(oversized.status().is_client_error());
-    // An invalid offer gets no answer, so the node uses Beacon.
-    let invalid = relay
-        .app
-        .client
-        .post(format!(
-            "{}/api/relay/{installation}/nodes/direct",
-            relay.app.url
-        ))
-        .json(&json!({ "sdp": "v=0" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(invalid.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let ice: Value = relay
-        .app
-        .client
-        .get(format!(
-            "{}/api/relay/{installation}/nodes/direct",
-            relay.app.url
-        ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert!(
-        ice["iceServers"][0]["urls"][0]
-            .as_str()
-            .unwrap()
-            .starts_with("stun:")
-    );
 
     // Only the installation's own identity may accept a channel.
     for token in ["", "wrong"] {
@@ -503,63 +409,4 @@ async fn beacon_serves_the_node_gateway_with_its_checksum_in_the_bootstrap() {
     let script = String::from_utf8(script.to_vec()).unwrap();
     assert!(script.contains("does not provide the node gateway"));
     assert!(script.contains("exit 1"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn concurrent_direct_channels_keep_their_responses_when_streams_are_reused() {
-    logs();
-    let (relay, installation) = echoing_installation().await;
-
-    let pin =
-        pin(&create_enrollment(&relay, json!({ "name": "Desktop", "backend": "native" })).await);
-    let gateway = Gateway::start(&relay.app.url, &installation, &pin, true).await;
-    // Connections use Beacon until the direct connection is up.
-    let client = client();
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while gateway.carried().0 == 0 {
-            let _ = client
-                .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
-                .timeout(Duration::from_secs(5))
-                .json(&json!({"runtimeId": "development"}))
-                .send()
-                .await;
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    })
-    .await
-    .expect("direct connection");
-    let (_, relayed) = gateway.carried();
-
-    // A production gateway serves concurrent TCP connections. Closing each
-    // response repeatedly reuses the finite set of SCTP wire stream IDs.
-    for _ in 0..16 {
-        let mut requests = tokio::task::JoinSet::new();
-        for _ in 0..8 {
-            let address = gateway.origin.trim_start_matches("http://").to_owned();
-            requests.spawn(async move {
-                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
-                let request = b"GET /internal/nodes/../execution/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-                tokio::io::AsyncWriteExt::write_all(&mut stream, request)
-                    .await
-                    .unwrap();
-                let mut response = String::new();
-                tokio::time::timeout(
-                    Duration::from_secs(10),
-                    tokio::io::AsyncReadExt::read_to_string(&mut stream, &mut response),
-                )
-                .await
-                .expect("a concurrent direct channel must answer")
-                .unwrap();
-                assert!(response.starts_with("HTTP/1.1 404"), "expected traversal rejection, got {response:?}");
-            });
-        }
-        while let Some(result) = requests.join_next().await {
-            result.unwrap();
-        }
-    }
-    // Every connection after that went direct: Beacon carried none.
-    assert_eq!(gateway.carried().1, relayed);
-
-    drop(gateway);
-    relay.close().await;
 }

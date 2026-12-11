@@ -1,13 +1,10 @@
-//! Nodes added without a manager address. They connect directly when the
-//! networks allow it ([`direct`]); otherwise Beacon pairs the node's
-//! connection with a WebSocket opened here and carries TLS between them. Both
-//! end on the manager's [`NodeCertificate`], and the manager answers only the
-//! node routes, each request still carrying the node's own code, token or grant.
+//! Nodes added without a manager address. Beacon pairs the node's connection
+//! with a WebSocket opened here and carries TLS between them, ending on the
+//! manager's [`NodeCertificate`]. The manager answers only the node routes,
+//! each request still carrying the node's own code, token or grant.
 mod certificate;
-mod direct;
 
 pub(crate) use certificate::NodeCertificate;
-pub(crate) use direct::NodePeers;
 
 use crate::error::{Error, Result};
 use axum::{

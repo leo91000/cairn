@@ -1591,7 +1591,7 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
         StatusCode::NO_CONTENT
     );
     relay.stop = tokio_util::sync::CancellationToken::new();
-    relay.connector = tokio::spawn(cairn_installation::relay::connect_with_direct(
+    relay.connector = tokio::spawn(cairn_installation::relay::connect(
         relay
             .installation
             .config
@@ -1600,7 +1600,6 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
         relay.router.clone(),
         relay.installation.clone(),
         relay.stop.clone(),
-        relay.direct.clone(),
     ));
     let retired: Value = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {

@@ -597,7 +597,6 @@ where
         serving.await?;
     }
     service.shutdown.cancel();
-    service.avatars.close().await;
     service.worker.close().await;
     if let Err(error) = service.accounts.cancel(&service).await {
         tracing::warn!(error = %error, "Account shutdown failed");

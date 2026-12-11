@@ -1,8 +1,8 @@
 import type { LiveBatch } from '../../../packages/contracts/live'
 import { watch } from 'vue'
 import { apiUrl, installationTransport, state } from './api'
-import { ProtocolMismatch } from './direct-channel'
 import { documentLifetime } from './document-lifetime'
+import { ProtocolMismatch } from './installation-transport'
 import { observeTransport } from './transport-observation'
 
 export type LiveStatus = 'connecting' | 'live' | 'reconnecting' | 'offline'
