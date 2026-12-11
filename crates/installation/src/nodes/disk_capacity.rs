@@ -652,9 +652,7 @@ impl Model {
         Some(Self::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes,
-            // Use the most optimistic quota credit for a reconciled pool.
-            // Retain genuine unspent grants even when metadata is uncertain.
-            backed_bytes: backed_bytes.map(|_| u64::MAX),
+            backed_bytes,
             observed_free_bytes: Some(free_bytes),
         })
     }
@@ -1594,6 +1592,19 @@ fn shortfall(
         // If a workload frees and reallocates between reads, subtracting its
         // sampled ownership can also subtract unrelated retained data.
         Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
+        Model::Reflink {
+            backed_bytes: Some(backed),
+            observed_free_bytes: Some(_),
+            ..
+        } => {
+            // Destructive pressure requires a lower bound. If a project wrote
+            // after its quota was read, the later inventory can prove more
+            // backing. If it freed space, retain the earlier quota credit.
+            let optimistic = unused(attempts, node, sample)
+                .0
+                .min(active().saturating_sub(backed));
+            (sample.used_bytes, optimistic.saturating_add(allowance))
+        }
         Model::Reflink { backed_bytes, .. } => {
             let (remaining, _) =
                 unused_with_credit(attempts, node, sample, backed_bytes.unwrap_or(0));
@@ -2710,6 +2721,41 @@ mod tests {
             admission_shortfall(&node, &attempts, &sample, "waiting", 32 * gib, false, proof),
             16 * gib
         );
+    }
+
+    #[test]
+    fn late_writes_cannot_trigger_expiry_against_an_earlier_empty_quota() {
+        let gib = 1024 * MIB;
+        let mut node = node();
+        node["limits"]["diskMiB"] = (128 * 1024).into();
+        node["diskCapacity"]["usedBytes"] = (85 * gib).into();
+        node["diskCapacity"]["freeBytes"] = (43 * gib).into();
+        node["diskCapacity"]["ownedBytes"] = json!({"one": 0});
+        let attempts = [crate::attempt_fixture::attempt(&json!({
+            "id": "one", "nodeId": "node", "resources": { "diskMiB": 32 * 1024 }
+        }))
+        .unwrap()];
+        let basis = ExclusivePoolUsage {
+            matched_attempts: HashSet::from(["one".into()]),
+            unowned_pool_bytes: 60 * gib,
+            outside_pool_bytes: 0,
+            usable_pool_bytes: 128 * gib,
+        };
+        let model = model(
+            true,
+            &HashMap::new(),
+            PreparationCharges::default(),
+            &node,
+            &attempts,
+        )
+        .with_distinct_usage(Some(&basis), &node, &attempts);
+        assert!(!fits(&node, &attempts, 32 * gib, model));
+        assert!(fits(
+            &node,
+            &attempts,
+            32 * gib,
+            model.reserve_pressure_floor(43 * gib, true)
+        ));
     }
 
     #[test]

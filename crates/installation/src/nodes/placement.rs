@@ -282,15 +282,16 @@ impl Fleet<'_> {
                 .unwrap_or(free);
             let pending = self.active_on(id).count() as u64;
             let reserve = storage_policy.reserve(total.saturating_mul(1_048_576)) / 1_048_576;
-            let budget_free = node["limits"]["diskMiB"]
-                .as_u64()
-                .unwrap_or(free)
-                .saturating_sub(node["usage"]["diskMiB"].as_u64().unwrap_or(0));
+            let limit = node["limits"]["diskMiB"].as_u64().unwrap_or(free);
+            let used = node["usage"]["diskMiB"].as_u64().unwrap_or(0);
             let images = (pending + 1) * IMAGE_HEADROOM_MIB;
             // The VM policy requires strictly more than the image floor.
             let minimum = images.saturating_add(1);
             return DiskDeficit {
-                budget: minimum.saturating_sub(budget_free).saturating_mul(MIB),
+                budget: used
+                    .saturating_add(minimum)
+                    .saturating_sub(limit)
+                    .saturating_mul(MIB),
                 physical: minimum
                     .saturating_add(reserve)
                     .saturating_sub(free)
@@ -823,12 +824,16 @@ impl Snapshot {
         let mut provisional: Option<Candidate> = None;
         let mut full = Vec::new();
         for node in &self.nodes {
-            if !request.eligible(node, configured)
-                || self.retiring.iter().any(|id| node["id"] == id.as_str())
-            {
+            if !request.eligible(node, configured) {
                 continue;
             }
             let name = node["name"].as_str().unwrap_or_else(|| text(node, "id"));
+            if self.retiring.iter().any(|id| node["id"] == id.as_str()) {
+                full.push(format!(
+                    "{name} is retiring the previous disk in the background"
+                ));
+                continue;
+            }
             let slots = fleet.free_slots(node);
             if slots == 0 {
                 full.push(format!("{name} has 0 free slots"));
@@ -837,7 +842,11 @@ impl Snapshot {
             let native = crate::native::policy::node_native(node);
             let staging_pressure =
                 native && node["pressure"] == super::disk_capacity::STAGING_PRESSURE;
-            if let Some(pressure) = node["pressure"].as_str().filter(|_| !staging_pressure) {
+            let disk_pressure = node["pressure"] == "disk";
+            if let Some(pressure) = node["pressure"]
+                .as_str()
+                .filter(|_| !staging_pressure && !disk_pressure)
+            {
                 full.push(format!("{name} has {slots} free slots; check {pressure}"));
                 continue;
             }
@@ -959,6 +968,14 @@ impl Snapshot {
                     name,
                     deficit.bytes(),
                     disk_reason(&deficit, active),
+                ));
+                continue;
+            }
+            if disk_pressure {
+                // A controller's positive pressure signal outranks a stale or
+                // rounded free-space observation even if no deficit is visible.
+                full.push(format!(
+                    "{name} reports disk pressure and is updating its capacity measurement"
                 ));
                 continue;
             }
@@ -2561,6 +2578,9 @@ mod tests {
                     assert!(is_no_capacity(&error));
                     error.message
                 };
+                snapshot.retiring.push(id.clone());
+                assert!(reason(&snapshot).contains("Titan is retiring the previous disk in the background"));
+                snapshot.retiring.clear();
                 assert!(reason(&snapshot).contains("Titan is measuring disk capacity"));
                 report(
                     db,
@@ -2622,6 +2642,49 @@ mod tests {
                 request.preparation = PreparationProof::Measured(preparation);
                 let message = snapshot.select(db, &request, true).err().unwrap().message;
                 assert!(message.contains("Titan needs 6.45 GB more"), "{message}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vm_disk_pressure_reports_the_full_quota_deficit_and_still_blocks_stale_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let id = crate::config::id();
+                let node = json!({
+                    "id": id, "name": "VM", "accepting": true, "lastSeen": now(),
+                    "executionReady": true, "runtimeId": super::super::component_runtime(),
+                    "capabilities": {"kvm": true, "diskMiB": 131072, "diskTotalMiB": 262144},
+                    "limits": {"cpu": 2, "memoryMiB": 4096, "diskMiB": 65536},
+                    "usage": {"diskMiB": 66560}, "pressure": "disk",
+                });
+                let run = json!({
+                    "id": "waiting", "snapshot": {"agent": {"access": {"backend": "firecracker"}}}
+                });
+                let mut snapshot = Snapshot {
+                    access: json!({"backend": "firecracker", "nodes": [id]}),
+                    priorities: vec![],
+                    checkpoint: Value::Null,
+                    retiring: vec![],
+                    nodes: vec![node],
+                    attempts: vec![],
+                    volumes: vec![],
+                };
+                let request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
+                let message = snapshot.select(db, &request, true).err().unwrap().message;
+                assert!(
+                    message.contains("VM needs 1.21 GB more disk space (pool quota)"),
+                    "{message}"
+                );
+                snapshot.nodes[0]["usage"]["diskMiB"] = 0.into();
+                let message = snapshot.select(db, &request, true).err().unwrap().message;
+                assert!(message.contains("VM reports disk pressure"), "{message}");
+                snapshot.nodes[0]["pressure"] = Value::Null;
+                assert!(snapshot.select(db, &request, true).is_ok());
                 Ok(())
             })
             .await
