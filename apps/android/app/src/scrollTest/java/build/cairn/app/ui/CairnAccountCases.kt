@@ -59,6 +59,10 @@ abstract class CairnAccountCases {
                                     return MockResponse()
                                         .setResponseCode(409)
                                         .setBody("""{"error":"Unavailable"}""")
+                                if (saves.size == 3)
+                                    return MockResponse()
+                                        .setResponseCode(401)
+                                        .setBody("""{"error":"Session expired"}""")
                                 installations.set(installations.get().replace("original", "leo"))
                                 MockResponse().setBody("""{"slug":"leo"}""")
                             }
@@ -130,6 +134,20 @@ abstract class CairnAccountCases {
                         vm.state.value.installation?.role == InstallationRole.Member
                 }
                 input.assertDoesNotExist()
+
+                installations.set(installations.get().replace("member", "owner"))
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                input.performScrollTo().performTextReplacement("expired")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertFalse(vm.state.value.session.authenticated)
+                assertNull(vm.state.value.installation)
             } finally {
                 releasePoll.countDown()
                 compose.runOnIdle {

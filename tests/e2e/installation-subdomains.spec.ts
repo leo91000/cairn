@@ -300,6 +300,14 @@ async function runInstallationSubdomainJourney(
         await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
       }
 
+      await page.goto(current + path)
+      await field.fill('expired')
+      // Keep the poll successful so only the failed save can trigger sign-out.
+      await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
+      await page.context().clearCookies({ name: 'cairn_session' })
+      await save.click()
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      expect(new URL(page.url()).origin).toBe(origin)
       return
     }
 

@@ -852,7 +852,14 @@ internal constructor(
         val account = checkNotNull(accountConnection)
         check(selectedConnection.installationId == id && state.value.isOwner)
         // Beacon remains available even when the installation protocol needs an update.
-        account.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
+        try {
+            account.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
+        } catch (e: ApiException) {
+            if (connection !== selectedConnection || accountConnection !== account) return
+            if (e.status != 401) throw e
+            report(e)
+            return
+        }
 
         if (connection !== selectedConnection || accountConnection !== account) return
         mutable.update { current ->

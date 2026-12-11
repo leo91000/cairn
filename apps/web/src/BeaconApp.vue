@@ -716,13 +716,23 @@ async function saveSubdomain() {
     return
   busy.value = true
   subdomainError.value = ''
+  const current = session.value
   try {
     const route = `${encodeURIComponent(installation.value.id)}/subdomain`
     const { slug } = await beaconInstallationRequest(route, state.csrf, { slug: subdomain.value }, 'PUT')
+    if (session.value !== current)
+      return
     const { pathname, search, hash } = window.location
     redirect(installationUrl(slug, pathname + search + hash))
   }
   catch (cause) {
+    if (session.value !== current)
+      return
+    if (cause instanceof Error && cause.cause === 401) {
+      endUnauthenticatedBeaconSession()
+      return
+    }
+
     subdomainError.value = cause instanceof Error ? cause.message : 'Unable to change this subdomain.'
   }
   finally {

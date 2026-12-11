@@ -104,6 +104,6 @@ export async function beaconInstallationRequest(route: string, csrf: string, bod
     return
   const value = await response.json()
   if (!response.ok)
-    throw new Error(value.error || 'Unable to update the installation.')
+    throw new Error(value.error || 'Unable to update the installation.', { cause: response.status })
   return value
 }
