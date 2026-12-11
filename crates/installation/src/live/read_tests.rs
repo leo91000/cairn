@@ -908,15 +908,25 @@ fn measure_summarized_activity_storage() {
     }
     // One turn: a request, 40 commands (start and completion, 8 KiB output each), a
     // subagent with 60 steps of 8 KiB output, a reply and the turn's end.
-    fn turn(db: &Db<'_>, turn: usize) -> crate::error::Result<()> {
+    // Each event commits on its own, as the writer actor commits them; returns each commit's
+    // latency.
+    fn turn(connection: &rusqlite::Connection, turn: usize) -> crate::error::Result<Vec<u128>> {
+        let latencies = std::cell::RefCell::new(Vec::new());
+        let write = |kind: &EventKind, text: &str, payload: Option<&Value>| {
+            let started = Instant::now();
+            let tx = connection.unchecked_transaction()?;
+            Db(&tx).event(RUN, kind, text, payload)?;
+            tx.commit()?;
+            latencies.borrow_mut().push(started.elapsed().as_micros());
+            crate::error::Result::Ok(())
+        };
         let output = "compiling crate v0.1.0\n".repeat(360);
         let item = |kind: EventKind, item: Value| {
             let event = json!({ "type": kind.as_str(), "item": item });
-            db.event(RUN, &kind, "", Some(&event))
+            write(&kind, "", Some(&event))
         };
-        db.event(RUN, &EventKind::ChatUser, &format!("Request {turn}"), None)?;
-        db.event(
-            RUN,
+        write(&EventKind::ChatUser, &format!("Request {turn}"), None)?;
+        write(
             &EventKind::TurnStarted,
             "",
             Some(&json!({"type": "turn.started"})),
@@ -951,12 +961,12 @@ fn measure_summarized_activity_storage() {
             EventKind::ItemCompleted,
             json!({"id": format!("reply-{turn}"), "type": "agent_message", "text": "Done."}),
         )?;
-        db.event(
-            RUN,
+        write(
             &EventKind::TurnCompleted,
             "",
             Some(&json!({"type": "turn.completed"})),
-        )
+        )?;
+        Ok(latencies.into_inner())
     }
 
     // The wire before summarized activity: every event whole, reply snapshots replaced
@@ -1006,11 +1016,7 @@ fn measure_summarized_activity_storage() {
         let mut writes = Vec::new();
         let cpu_before = cpu_micros();
         for n in 0..20 {
-            let tx = connection.unchecked_transaction().unwrap();
-            let started = Instant::now();
-            turn(&Db(&tx), n).unwrap();
-            tx.commit().unwrap();
-            writes.push(started.elapsed().as_micros());
+            writes.extend(turn(&connection, n).unwrap());
         }
         let write_cpu = cpu_micros() - cpu_before;
         let events: i64 = connection
@@ -1145,10 +1151,10 @@ fn measure_summarized_activity_storage() {
         }
         let (write_p50, write_p95) = median(writes);
         eprintln!(
-            "{} writes: {events} events in 20 turns, {file_bytes} B on disk, turn p50 {write_p50} µs \
-             p95 {write_p95} µs ({} µs/event), CPU {write_cpu} µs",
+            "{} writes: {events} events in 20 turns, {file_bytes} B on disk, per-event commit \
+             p50 {write_p50} µs p95 {write_p95} µs, CPU {} µs/event",
             if reference { "reference" } else { "candidate" },
-            write_p50 / (events as u128 / 20),
+            write_cpu / events as u128,
         );
     }
 }
