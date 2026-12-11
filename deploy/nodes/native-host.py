@@ -55,6 +55,7 @@ STOP = False
 # exceptions can carry manager URLs, credentials or response bodies and remain
 # masked by the entrypoint's generic handler.
 PREREQUISITES = {
+    'protocol': 'Incompatible native supervisor protocol. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.',
     'systemd': 'Native rootless enclaves require systemd 255 or newer; older versions force NoNewPrivileges on mapping helpers.',
     'userns': 'Native Docker requires enabled unprivileged user namespaces; global restrictions are not changed automatically.',
     'uidmap': 'Native Docker requires the distribution uidmap package (newuidmap/newgidmap).',
@@ -342,8 +343,14 @@ def request(manager, endpoint, payload=None, token=None, limit=1_000_000):
         headers['Authorization'] = 'Bearer ' + token
     data = json.dumps(payload or {}).encode()
     query = urllib.request.Request(origin(manager) + endpoint, data=data, headers=headers, method='POST')
-    response = HTTP.open(query, timeout=30)
-    return response
+    try:
+        return HTTP.open(query, timeout=30)
+    except urllib.error.HTTPError as error:
+        # Only this endpoint reserves 422 for a host protocol refusal.
+        if endpoint == '/internal/nodes/native-release' and error.code == 422:
+            error.close()
+            raise PrerequisiteError('protocol') from None
+        raise
 
 
 def json_request(manager, endpoint, payload=None, token=None):
@@ -376,8 +383,10 @@ def validate_release(value):
     for field in ('sha256', 'toolsSha256'):
         if not re.fullmatch('[0-9a-f]{64}', value.get(field, '')):
             raise ValueError('Invalid native release digest.')
-    if value.get('os') != 'linux' or value.get('arch') != 'x86_64' or value.get('nativeHostProtocol') != NATIVE_HOST_PROTOCOL:
-        raise ValueError('Native release platform/protocol is incompatible.')
+    if value.get('nativeHostProtocol') != NATIVE_HOST_PROTOCOL:
+        raise PrerequisiteError('protocol')
+    if value.get('os') != 'linux' or value.get('arch') != 'x86_64':
+        raise ValueError('Native release platform is incompatible.')
     if value.get('binaryPath') != '/internal/nodes/native-binary' or value.get('toolsPath') != '/internal/nodes/native-tools':
         raise ValueError('Unexpected native artifact endpoint.')
     for field, maximum in (('size', 256 * 1024 * 1024), ('toolsSize', TOOLS_COMPRESSED)):

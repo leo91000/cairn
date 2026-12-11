@@ -296,6 +296,19 @@ class NativeHostTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'prjquota'):
                     host.require_data_pool()
 
+    def test_protocol_refusals_only_report_local_recovery_instructions(self):
+        refusal = host.urllib.error.HTTPError('https://manager.test', 422, 'synthetic-private-credential',
+                                              {}, io.BytesIO(b'{"code":"native_supervisor_incompatible"}'))
+        with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.PrerequisiteError) as error:
+            host.json_request('https://manager.test', '/internal/nodes/native-release')
+        self.assertIn('installation command shown by the manager', error.exception.diagnostic)
+        self.assertIn('restart cairn-native-node', error.exception.diagnostic)
+        self.assertNotIn('synthetic-private-credential', error.exception.diagnostic)
+        with self.assertRaises(host.PrerequisiteError):
+            host.validate_release(release(nativeHostProtocol=4))
+        with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.urllib.error.HTTPError):
+            host.json_request('https://manager.test', '/internal/nodes/maintenance')
+
     def test_release_metadata_without_the_host_protocol_is_refused(self):
         value = release()
         value.pop('nativeHostProtocol')

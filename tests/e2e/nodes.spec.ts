@@ -741,18 +741,48 @@ test('finishing the first step keeps an agent allowed while it was open', async 
   expect(saved.agents.map((item: { id: string }) => item.id).sort()).toEqual([MAIN_AGENT_ID, nightShift.id].sort())
 })
 
+const nativeCapabilities = {
+  backend: 'native',
+  os: 'linux',
+  arch: 'x86_64',
+  cpu: 8,
+  memoryMiB: 16384,
+  diskMiB: 65536,
+  diskTotalMiB: 65536,
+  kvm: false,
+}
+
+test('shows native supervisor recovery in the fleet and node overview', async ({ page, workspace }) => {
+  const name = 'Previous supervisor'
+  const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name, backend: 'native' })
+  const nodes = `${workspace.installationUrl}/internal/nodes`
+  const enrollment = await page.request.post(`${nodes}/enroll`, {
+    data: {
+      code: invitation.code,
+      name,
+      runtimeId: 'development',
+      capabilities: nativeCapabilities,
+    },
+  })
+  expect(enrollment.ok()).toBe(true)
+  const headers = { authorization: `Bearer ${(await enrollment.json()).token}` }
+  const release = await page.request.post(`${nodes}/native-release`, { headers, data: {} })
+  expect(release.status()).toBe(422)
+  const heartbeat = await page.request.post(`${nodes}/heartbeat`, { headers, data: { runtimeId: 'previous-release' } })
+  expect(heartbeat.status()).toBe(422)
+
+  await page.goto(workspacePath('/nodes'))
+  await authenticateWorkspace(page)
+  const recovery = 'Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+  const row = nodeRow(page, name)
+  await expect(row).toContainText(recovery)
+  await expect(row.getByText(recovery, { exact: false })).not.toHaveCSS('white-space', 'nowrap')
+  const panel = await openNode(page, name)
+  await expect(panel.getByRole('region', { name: 'Health' })).toContainText(recovery)
+})
+
 test('native enrollment requires explicit people and native agent grants', async ({ page, workspace }) => {
   test.setTimeout(90000)
-  const nativeCapabilities = {
-    backend: 'native',
-    os: 'linux',
-    arch: 'x86_64',
-    cpu: 8,
-    memoryMiB: 16384,
-    diskMiB: 65536,
-    diskTotalMiB: 65536,
-    kvm: false,
-  }
   // A native agent already runs on another native machine.
   const laptopInvitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Native laptop', backend: 'native' })
   const laptop = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {

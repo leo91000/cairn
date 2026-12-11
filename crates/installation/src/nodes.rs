@@ -29,7 +29,7 @@ use crate::{
     config::{id, now},
     error::{Error, Result},
     http::{App, Input},
-    native::policy as native_policy,
+    native::{policy as native_policy, releases},
     service::Service,
     storage::policy::Policy,
     store::Db,
@@ -1345,6 +1345,11 @@ fn record_heartbeat(
             node.last_seen = Some(now());
         }
         db.save_node(&node)?;
+        if node.capabilities.backend == NodeBackend::Native
+            && releases::supervisor_outdated(node.update_error.as_deref())
+        {
+            return Ok(Err(releases::supervisor_refusal()));
+        }
         return Ok(Err(Error::conflict(
             "Node/controller version mismatch; deploy all components at the same version.",
         )));

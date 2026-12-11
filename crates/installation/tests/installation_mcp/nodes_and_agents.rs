@@ -478,6 +478,17 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
             );
         }
 
+        let outdated = common::request("POST", "/internal/nodes/native-release")
+            .header(
+                "authorization",
+                format!("Bearer {}", identities[1]["token"].as_str().unwrap()),
+            )
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let response = common::send(&app, outdated).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refusal = common::read_json(response).await;
         let (_, listed) =
             node_management_call(&app, endpoint, token, "list_nodes", json!({})).await;
         let node = result(&listed)
@@ -486,6 +497,7 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
             .iter()
             .find(|node| node["id"] == next)
             .unwrap();
+        assert_eq!(node["updateError"], refusal["error"]);
         assert_eq!(node["nativeAccounts"], json!([trusted]));
         assert_eq!(node["slots"], 6);
         s.store

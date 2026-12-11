@@ -181,6 +181,13 @@ function runnerSilence(node: ExecutionNode, clock: number | null) {
   return lag != null && lag >= HEARTBEAT_TIMEOUT_MS ? relativeAge(node.lastSeen!, clock!) : null
 }
 
+const SUPERVISOR_RECOVERY = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+
+// The first sentence also identifies the warning saved by the previous manager.
+function supervisorOutdated(node: ExecutionNode) {
+  return node.capabilities.backend === 'native' && node.updateError?.startsWith('The native supervisor on this node cannot install this Cairn release.')
+}
+
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins.
  * Online follows the server's 60-second heartbeat timeout; placement wants a heartbeat within 30 seconds,
@@ -200,6 +207,8 @@ export function nodeHealth(node: ExecutionNode, now = Date.now(), clock: number 
   }
 
   const native = node.capabilities.backend === 'native'
+  if (supervisorOutdated(node))
+    return { state: 'attention', label: 'Needs attention', detail: SUPERVISOR_RECOVERY }
   if (!native && !node.capabilities.kvm)
     return { state: 'attention', label: 'Needs attention', detail: 'KVM is unavailable' }
   // A privilege change blocks placements until the supervisor confirms it. The server reports
@@ -308,10 +317,13 @@ export function nodeDiagnostics(node: ExecutionNode, now = Date.now(), clock: nu
     const readiness = privilegeReason(node) ?? (node.budgetError != null ? `The shared budget could not be applied: ${node.budgetError}` : null)
     if (readiness != null)
       reasons.push(readiness)
-    if (node.updateError != null)
+    if (node.updateError != null && !supervisorOutdated(node))
       reasons.push(`The runtime is not ready: ${node.updateError}`)
-    else if (readiness == null)
+    else if (readiness == null && node.updateError == null)
       reasons.push('The runtime is not ready yet or does not match the version approved by the master.')
+  }
+  else if (node.status !== 'online' && supervisorOutdated(node)) {
+    reasons.push(SUPERVISOR_RECOVERY)
   }
 
   if (node.maintenance != null)
