@@ -4,7 +4,7 @@ import process from 'node:process'
 import {
   expect,
   signIn,
-  test,
+  isolatedWorkspaceTest as test,
   workspacePath,
 } from './fixtures'
 import { createNativeAndroidDevice } from './native-android-device'
@@ -275,7 +275,9 @@ test('native rules persist edits, integer waits and every creator control agains
   await scrollTo('Syntaxe JSON')
   await fill('Valeur à mémoriser', '{"count":')
   await finishStep()
-  await expect.poll(async () => nativeNodes(await screen()).some(node => node.attributes.text === 'Enregistrer' && !node.enabled)).toBe(true)
+  // Save stays accessible so activating it can explain why the draft is incomplete.
+  await tap('Enregistrer')
+  await expect.poll(async () => nativeNodes(await screen()).some(node => node.attributes.text?.includes('Saisissez une valeur JSON valide.'))).toBe(true)
   expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(2)
   await scrollTo('Syntaxe JSON')
   // The exact invalid text must survive dismissing/reopening its native sheet.
