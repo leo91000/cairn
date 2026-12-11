@@ -1466,7 +1466,12 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
             turn: String::new(),
             output_probe: None,
         };
-        assert!(!execution.wait_for_next_turn(&mut workspace).await.unwrap());
+        assert!(
+            !execution
+                .wait_for_next_turn(&mut workspace, None)
+                .await
+                .unwrap()
+        );
     } else {
         service.worker.initialize(&service).await.unwrap();
         if late {
@@ -1760,7 +1765,12 @@ async fn held_deadline_failure_survives_successful_physical_close() {
             turn: String::new(),
             output_probe: None,
         };
-        assert!(!execution.wait_for_next_turn(&mut workspace).await.unwrap());
+        assert!(
+            !execution
+                .wait_for_next_turn(&mut workspace, None)
+                .await
+                .unwrap()
+        );
         let pending = service.store.run_state(&id).await.unwrap();
         assert_eq!(pending.status, RunStatus::Queued);
         assert!(pending.recovery_pending);
@@ -1852,6 +1862,7 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
             output_probe: None,
         };
         let exit = Exit {
+            native: None,
             code: Some(if timed_out { STOPPED } else { 0 }),
             timed_out,
             exhausted: false,
@@ -2044,6 +2055,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         .finish(
             &workspace,
             &Exit {
+                native: None,
                 code: Some(STOPPED),
                 timed_out,
                 exhausted: false,
@@ -2209,6 +2221,7 @@ async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
         .finish(
             &workspace,
             &Exit {
+                native: None,
                 code: Some(STOPPED),
                 timed_out: false,
                 exhausted: false,
@@ -2287,6 +2300,7 @@ async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real
             output_probe: None,
         };
         let exit = Exit {
+            native: None,
             code: Some(crate::runner::CONTROLLER_FAILED),
             timed_out,
             exhausted: false,

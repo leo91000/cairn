@@ -279,6 +279,7 @@ struct Turn<'a> {
     finished_items: HashSet<String>,
     wire_counter: u64,
     resumed_prompt: Option<String>,
+    abort_confirmed: bool,
     started: bool,
 }
 
@@ -430,6 +431,12 @@ impl Turn<'_> {
         Ok(())
     }
 
+    /// OpenCode publishes an error for its own successful abort. Only
+    /// tolerate that exact outcome on the session we just stopped.
+    fn expected_abort(&self, error: &Value) -> bool {
+        self.abort_confirmed && error["name"] == "MessageAbortedError"
+    }
+
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
         let props = &event["properties"];
         if self.cancel.is_cancelled()
@@ -462,7 +469,7 @@ impl Turn<'_> {
                             .is_some();
                         self.deliver(&id, resumed).await?;
                     }
-                } else if !info["error"].is_null() {
+                } else if !info["error"].is_null() && !self.expected_abort(&info["error"]) {
                     return Err(native_error(
                         &info["error"],
                         self.plan["backend"] == "native",
@@ -504,7 +511,9 @@ impl Turn<'_> {
                     .await?;
                 }
             }
-            "session.error" if props["sessionID"] == self.session => {
+            "session.error"
+                if props["sessionID"] == self.session && !self.expected_abort(&props["error"]) =>
+            {
                 return Err(native_error(
                     &props["error"],
                     self.plan["backend"] == "native",
@@ -660,7 +669,7 @@ impl Turn<'_> {
                 .is_some_and(|(_, wire)| info["parentID"] == wire.as_str());
             // A replacement account resumes the same native history. Its new
             // submission must not inherit the previous account's terminal error.
-            if recovering || !current {
+            if recovering || !current || self.expected_abort(&info["error"]) {
                 return Ok(false);
             }
             return Err(native_error(
@@ -871,6 +880,7 @@ async fn execute(
         finished_items: HashSet::new(),
         wire_counter: 0,
         resumed_prompt: None,
+        abort_confirmed: false,
         started: false,
     };
     let mut stream = turn.server.subscribe().await?;
@@ -921,10 +931,11 @@ async fn execute(
                 }
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
+                turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
                 if turn.drain_for_pause(&mut stream).await? {
                     return turn.complete().await;
                 }
-                if !matches!(confirmed, Ok(Ok(true))) {
+                if !turn.abort_confirmed {
                     return Err(Error::bad_gateway("OpenCode execution stopped."));
                 }
                 return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));

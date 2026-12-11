@@ -650,44 +650,47 @@ async fn planned_native_stop_during_opencode_subscription_never_sends_the_prompt
 
 #[tokio::test]
 async fn cancellation_stops_a_busy_native_turn() {
-    let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    connect(&s).await;
-    let lease = s
-        .accounts
-        .acquire(&s, "cancel-test", Provider::Opencode, MODEL)
-        .await
-        .unwrap()
-        .unwrap();
-    let _broker = broker::serve(&s, &lease).await.unwrap();
-    let mut config = s.config.clone();
-    config.home = lease.home.parent().unwrap().to_owned();
-    let cancel = CancellationToken::new();
-    let (tx, mut rx) = mpsc::channel(128);
-    let mut input = plan(&root, "fixture:opencode-hang");
-    input["backend"] = "native".into();
-    input["opencodeConfig"] = json!({ "fixtureIdleBeforeAbort": true });
-    let stopping = cancel.clone();
-    let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(event) = rx.recv().await {
-            if event["type"] == "turn.started" {
-                break;
+    for error in ["MessageAbortedError", "APIError"] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let lease = s
+            .accounts
+            .acquire(&s, "cancel-test", Provider::Opencode, MODEL)
+            .await
+            .unwrap()
+            .unwrap();
+        let _broker = broker::serve(&s, &lease).await.unwrap();
+        let mut config = s.config.clone();
+        config.home = lease.home.parent().unwrap().to_owned();
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::channel(128);
+        let mut input = plan(&root, "fixture:opencode-hang");
+        input["backend"] = "native".into();
+        input["opencodeConfig"] = json!({ "fixtureAbortError": error });
+        let stopping = cancel.clone();
+        let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "turn.started" {
+                    break;
+                }
             }
-        }
-    })
-    .await
-    .unwrap();
-    cancel.cancel();
-    let stopped = tokio::time::timeout(Duration::from_secs(2), task)
+        })
         .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        stopped.code.as_deref(),
-        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
-    );
+        .unwrap();
+        cancel.cancel();
+        let stopped = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            stopped.code.as_deref()
+                == Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
+            error == "MessageAbortedError"
+        );
+    }
 }
 
 /// Optional native qualification: the real OpenCode release reports the provider and

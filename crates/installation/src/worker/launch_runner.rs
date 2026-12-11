@@ -18,12 +18,25 @@ async fn pause_native_turn(
         request_id: id.clone(),
         turn_id: turn.clone(),
     };
-    let reply = super::super::held::request_bound(s, &run, Some(runner), &request).await?;
-    if !matches!(reply, Event::Accepted { request_id } if request_id == id) {
-        return Err(Error::conflict("Native turn pause was not accepted."));
-    }
-    let code = child.child.wait().await?.code().unwrap_or(STOPPED);
-    let receipt = if code == NATIVE_TURN_PAUSED {
+    // A terminal result can overtake PauseTurn. Keep draining the normal
+    // relay even on refusal, within the caller's single bounded deadline.
+    let sending = super::super::held::request_bound(s, &run, Some(runner), &request);
+    tokio::pin!(sending);
+    let waiting = child.child.wait();
+    tokio::pin!(waiting);
+    let (status, reply) = tokio::select! {
+        reply = &mut sending => (waiting.await?, reply),
+        status = &mut waiting => {
+            let status = status?;
+            if status.code() != Some(NATIVE_TURN_PAUSED) {
+                return Ok((status.code().unwrap_or(STOPPED), None));
+            }
+            (status, sending.await)
+        }
+    };
+    let code = status.code().unwrap_or(STOPPED);
+    let accepted = matches!(reply, Ok(Event::Accepted { request_id }) if request_id == id);
+    let receipt = if accepted && code == NATIVE_TURN_PAUSED {
         super::super::held::turn_receipt(s, text(&run, "id"), &turn, false)
             .await
             .ok()
@@ -1469,7 +1482,7 @@ impl Execution<'_> {
                 () = super::super::held::wait_for_pause(
                     s, native.as_mut().map(|turn| &mut turn.maintenance),
                 ), if running => {
-                    if let Some(turn) = &native {
+                    if let Some(turn) = &mut native {
                         // A bounded relay queue can fill while the controller
                         // waits for the wrapper to finish. Drain it concurrently.
                         let request = pause_native_turn(
@@ -1498,6 +1511,9 @@ impl Execution<'_> {
                             }
                         }
                         if exit.code.is_some() {
+                            // Carry maintenance into the ordinary completion
+                            // path even if this select consumed its signal.
+                            turn.maintenance.mark_changed();
                             continue;
                         }
                     }
@@ -1603,7 +1619,9 @@ impl Execution<'_> {
                 })
                 .await?;
         }
-        if let Some(turn) = native {
+        if exit.code == Some(0) {
+            exit.native = native;
+        } else if let Some(turn) = native {
             s.worker.native_turns.lock().await.remove(&turn.runner);
         }
         Ok(exit)

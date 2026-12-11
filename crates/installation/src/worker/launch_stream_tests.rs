@@ -654,6 +654,7 @@ enum PauseCase {
     FirstTurn,
     BeforeSubmission,
     BeforeResumedSubmission,
+    CompletedDuringPause,
 }
 
 #[tokio::test]
@@ -739,6 +740,11 @@ async fn planned_native_maintenance_resumes_codex() {
 }
 
 #[tokio::test]
+async fn planned_native_maintenance_keeps_a_completed_turn_readable_after_pause_refusal() {
+    planned_pause(Provider::Claude, true, PauseCase::CompletedDuringPause).await;
+}
+
+#[tokio::test]
 async fn planned_native_maintenance_resumes_antigravity() {
     planned_pause(Provider::Antigravity, true, PauseCase::FirstTurn).await;
     planned_pause(Provider::Antigravity, true, PauseCase::Active).await;
@@ -764,6 +770,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     let retained = case != PauseCase::FirstTurn;
     let unsent = case == PauseCase::BeforeSubmission;
     let repeated = case == PauseCase::BeforeResumedSubmission;
+    let completed = case == PauseCase::CompletedDuringPause;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (root, service) = service_with_runner(
         "unused",
@@ -871,7 +878,10 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
         ],
     );
     let (sender, mut events) = mpsc::channel(32);
-    let sender = Arc::new(tokio::sync::Mutex::new(agy.then_some(sender)));
+    let sender = Arc::new(tokio::sync::Mutex::new(
+        (agy || completed).then_some(sender),
+    ));
+    let wire_turn = turn.clone();
     let native = NativeTurn::register(&service, &runner).await;
     let route = format!("/internal/execution/{node}/runs/{runner}");
     let peer = Router::new().fallback(move |request: Request| {
@@ -890,6 +900,27 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                 let request: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(request["operation"], "pause_turn");
                 assert_eq!(request["turnId"], turn);
+                if completed {
+                    let tx = sender.lock().await.take().unwrap();
+                    tokio::spawn(async move {
+                        // The sealed receipt precedes the final output packet.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        output::read_output(
+                            b"{\"type\":\"turn.completed\"}\n".as_slice(),
+                            false,
+                            tx,
+                            Vec::new(),
+                        )
+                        .await;
+                        std::fs::write(marker, "0").unwrap();
+                    });
+                    return Json(json!({
+                        "event": "refused",
+                        "requestId": request["requestId"],
+                        "message": "No active native turn to pause.",
+                    }))
+                    .into_response();
+                }
                 if let Some(tx) = sender.lock().await.take() {
                     let frame = json!({
                         "type": "antigravity.stop_disposition",
@@ -910,9 +941,13 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             }
 
             if request.uri().path() == format!("{route}/turn/{turn}") {
+                if std::fs::read_to_string(marker).unwrap_or_default() == "75" {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
                 return Json(json!({
                     "attemptId": runner, "turnId": if matching { &turn } else { "another" },
-                    "generation": "generation", "code": 76, "logStart": 0, "logEnd": 128,
+                    "generation": "generation", "code": if completed { 0 } else { 76 },
+                    "logStart": 0, "logEnd": 128,
                 }))
                 .into_response();
             }
@@ -953,12 +988,31 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
             retained_stop: None,
         },
     ));
+    let observe = async {
+        let exit = wait.await.unwrap();
+        if completed {
+            assert_eq!(exit.code, Some(0));
+            assert!(exit.native.is_some());
+            assert!(checkpoint.read(RunCheckpoint::completed).await);
+            assert!(!checkpoint.read(RunCheckpoint::native_turn_paused).await);
+            let receipt = crate::worker::held::turn_receipt(&service, &run_id, &wire_turn, false)
+                .await
+                .unwrap();
+            assert_eq!(receipt.code, 0);
+        }
+        exit.code
+    };
     let (exit, ()) = tokio::time::timeout(Duration::from_secs(15), async {
-        tokio::join!(biased; wait, trigger)
+        tokio::join!(biased; observe, trigger)
     })
     .await
     .expect("the live turn must drain before maintenance finishes");
-    assert_ne!(exit.unwrap().code, Some(0));
+    if completed {
+        service.shutdown.cancel();
+        server.abort();
+        return;
+    }
+    assert_ne!(exit, Some(0));
     crate::worker::execution::record_failure_fixture(
         &service,
         &checkpoint,

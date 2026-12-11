@@ -414,7 +414,20 @@ async function main() {
       return
     }
 
-    if (route[2] === '/abort' && config.fixtureIdleBeforeAbort) {
+    if (route[2] === '/abort' && config.fixtureAbortError) {
+      const error = { name: config.fixtureAbortError, data: { message: 'Interrupted' } }
+      const info = {
+        id: id('msg'),
+        sessionID: session.id,
+        parentID: session.messages.at(-1).info.id,
+        role: 'assistant',
+        error,
+        time: { created: Date.now(), completed: Date.now() },
+      }
+      session.messages.push({ info, parts: [] })
+      await persist()
+      emit('session.error', { sessionID: session.id, error })
+      emit('message.updated', { info })
       emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
       await new Promise(resolve => setTimeout(resolve, 50))
       json(200, true)
