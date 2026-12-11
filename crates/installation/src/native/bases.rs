@@ -454,6 +454,16 @@ impl Bases {
         crate::project_archives::available(&self.data, archives).await
     }
 
+    pub(super) async fn begin_build_write(&self) -> Result<crate::file_lock::Guard> {
+        #[cfg(test)]
+        if matches!(self.build_fixture, BuildFixture::WaitForCancellation(_)) {
+            // This fixture checks cancellation and ownership during cleanup.
+            // Hold the writer guard without a durable generation update.
+            return disk::lock_independent_storage_write(&self.state).await;
+        }
+        disk::begin_independent_storage_write(&self.state).await
+    }
+
     /// Runs inside an owning blocking worker: cancellation cannot drop its
     /// storage lease or temporary directory while nested I/O still writes.
     pub async fn warm(

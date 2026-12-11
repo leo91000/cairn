@@ -435,9 +435,12 @@ async fn background_preparation_yields_to_foreground_intent_and_then_finishes_ch
         )
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), warmer.retried.notified())
-        .await
-        .expect("native base warmer did not defer to foreground intent");
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        warmer.foreground_deferred.notified(),
+    )
+    .await
+    .expect("native base warmer did not defer to foreground intent");
     assert!(!bases.state.join("environments").exists());
     assert!(
         crate::file_lock::exclusive(
@@ -496,19 +499,21 @@ async fn active_background_build_releases_its_temporary_files_before_foreground_
         )
         .await
         .unwrap();
-    let foreground = tokio::time::timeout(Duration::from_secs(60), async {
+    tokio::time::timeout(Duration::from_secs(5), async {
         tokio::select! {
             biased;
             () = entered.notified() => panic!("a background build started with an active allowance"),
-            () = warmer.retried.notified() => {},
+            () = warmer.allowance_deferred.notified() => {},
         }
         capacity.lock().await.attempts.clear();
         entered.notified().await;
-        super::disk::lock(&bases.state).await
     })
     .await
-    .expect("native base warmer stalled during deferral, build entry, or cancellation")
-    .unwrap();
+    .expect("native base warmer stalled during allowance deferral or build entry");
+    let foreground = tokio::time::timeout(Duration::from_secs(5), super::disk::lock(&bases.state))
+        .await
+        .expect("foreground admission stalled while cancelling the background build")
+        .unwrap();
     assert!(
         bases
             .lookup(std::slice::from_ref(&archive), 128)
