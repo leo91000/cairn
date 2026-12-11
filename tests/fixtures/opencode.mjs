@@ -414,6 +414,13 @@ async function main() {
       return
     }
 
+    if (route[2] === '/abort' && config.fixtureIdleBeforeAbort) {
+      emit('session.status', { sessionID: session.id, status: { type: 'idle' } })
+      await new Promise(resolve => setTimeout(resolve, 50))
+      json(200, true)
+      return
+    }
+
     if (route[2] === '/prompt_async') {
       if (config.fixtureHoldSubscription)
         await writeFile(path.join(root, 'prompt-after-stop'), 'sent')

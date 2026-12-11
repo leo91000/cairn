@@ -666,6 +666,7 @@ async fn cancellation_stops_a_busy_native_turn() {
     let (tx, mut rx) = mpsc::channel(128);
     let mut input = plan(&root, "fixture:opencode-hang");
     input["backend"] = "native".into();
+    input["opencodeConfig"] = json!({ "fixtureIdleBeforeAbort": true });
     let stopping = cancel.clone();
     let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
     tokio::time::timeout(Duration::from_secs(5), async {

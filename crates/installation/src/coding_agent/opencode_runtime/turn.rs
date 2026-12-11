@@ -587,6 +587,30 @@ impl Turn<'_> {
         Ok(false)
     }
 
+    /// The abort acknowledgement and subscription use separate connections.
+    /// Drain a bounded batch on each side of the response, retaining terminal
+    /// outcomes and rejecting a disconnect or a stream that never settles.
+    async fn drain_for_pause(
+        &mut self,
+        stream: &mut mpsc::Receiver<Result<Value>>,
+    ) -> Result<bool> {
+        for _ in 0..stream.max_capacity() {
+            match stream.try_recv() {
+                Ok(event) => {
+                    if self.on_event(&event?).await? && self.pending.is_empty() {
+                        return Ok(true);
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(false),
+                Err(mpsc::error::TryRecvError::Disconnected) => break,
+            }
+        }
+        if stream.is_closed() || !stream.is_empty() {
+            return Err(Error::bad_gateway("OpenCode execution stopped."));
+        }
+        Ok(false)
+    }
+
     async fn settle(&mut self, recovering: bool) -> Result<bool> {
         let messages = self
             .server
@@ -892,17 +916,15 @@ async fn execute(
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                // Do not turn a pending refusal or disconnect into proof
-                // of a successful abort. Drain the events already received.
-                for _ in 0..stream.len() {
-                    let Ok(event) = stream.try_recv() else { break };
-                    if turn.on_event(&event?).await? && turn.pending.is_empty() {
-                        return turn.complete().await;
-                    }
+                if turn.drain_for_pause(&mut stream).await? {
+                    return turn.complete().await;
                 }
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
-                if !matches!(confirmed, Ok(Ok(true))) || stream.is_closed() || !stream.is_empty() {
+                if turn.drain_for_pause(&mut stream).await? {
+                    return turn.complete().await;
+                }
+                if !matches!(confirmed, Ok(Ok(true))) {
                     return Err(Error::bad_gateway("OpenCode execution stopped."));
                 }
                 return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
