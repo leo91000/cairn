@@ -609,6 +609,46 @@ async fn cancelling_during_native_startup_kills_the_waiting_process() {
 }
 
 #[tokio::test]
+async fn planned_native_stop_during_opencode_subscription_never_sends_the_prompt() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let lease = s
+        .accounts
+        .acquire(&s, "cancel-test", Provider::Opencode, MODEL)
+        .await
+        .unwrap()
+        .unwrap();
+    let _broker = broker::serve(&s, &lease).await.unwrap();
+    let mut config = s.config.clone();
+    config.home = lease.home.parent().unwrap().to_owned();
+    let data = lease.home.join("data/opencode");
+    let mut input = plan(&root, "fixture:opencode-hang");
+    input["backend"] = "native".into();
+    input["opencodeConfig"] = json!({ "fixtureHoldSubscription": true });
+    let cancel = CancellationToken::new();
+    let stopping = cancel.clone();
+    let (tx, _rx) = mpsc::channel(128);
+    let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !data.join("subscribing").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    std::fs::write(data.join("release-subscription"), "go").unwrap();
+    let error = task.await.unwrap().unwrap_err();
+    assert_ne!(
+        error.code.as_deref(),
+        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+    );
+    assert!(!data.join("prompt-after-stop").exists());
+    assert!(!root.path().join("result.opencode-receipt.json").exists());
+}
+
+#[tokio::test]
 async fn cancellation_stops_a_busy_native_turn() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

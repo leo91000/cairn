@@ -345,6 +345,12 @@ async function main() {
     }
 
     if (request.method === 'GET' && url.pathname === '/event') {
+      if (config.fixtureHoldSubscription) {
+        await writeFile(path.join(root, 'subscribing'), 'waiting')
+        while (!(await readFile(path.join(root, 'release-subscription')).catch(() => null)))
+          await new Promise(resolve => setTimeout(resolve, 10))
+      }
+
       response.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
       response.write('data: {"type":"server.connected","properties":{}}\n\n')
       streams.add(response)
@@ -409,6 +415,8 @@ async function main() {
     }
 
     if (route[2] === '/prompt_async') {
+      if (config.fixtureHoldSubscription)
+        await writeFile(path.join(root, 'prompt-after-stop'), 'sent')
       response.writeHead(204)
       response.end()
       const fail = () => emit('session.error', { sessionID: session.id, error: { name: 'FixtureError' } })

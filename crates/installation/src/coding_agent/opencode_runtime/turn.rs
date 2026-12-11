@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -264,6 +265,7 @@ fn native_error(error: &Value, native: bool) -> Error {
 
 struct Turn<'a> {
     server: Server,
+    cancel: &'a CancellationToken,
     plan: &'a Value,
     events: mpsc::Sender<Value>,
     session: String,
@@ -325,9 +327,12 @@ impl Turn<'_> {
         if !text(self.plan, "reasoning").is_empty() {
             message["variant"] = self.plan["reasoning"].clone();
         }
-        self.server
-            .post(&format!("/session/{}/prompt_async", self.session), &message)
-            .await?;
+        let path = format!("/session/{}/prompt_async", self.session);
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
+            result = self.server.post(&path, &message) => result?,
+        }
         if id == self.receipt.message_id && self.plan["execution"]["recovery"] == true {
             self.resumed_prompt = Some(wire);
         }
@@ -427,6 +432,11 @@ impl Turn<'_> {
 
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
         let props = &event["properties"];
+        if self.cancel.is_cancelled()
+            && matches!(text(event, "type"), "permission.asked" | "question.asked")
+        {
+            return Err(Error::bad_gateway("OpenCode execution stopped."));
+        }
         match text(event, "type") {
             "session.created" if self.sessions.contains(text(&props["info"], "parentID")) => {
                 self.sessions.insert(text(&props["info"], "id").into());
@@ -712,11 +722,17 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let running = execute(config, plan, events, cancel.clone());
+    // Only an active prompt needs time to abort. A stop before dispatch
+    // must drop preparation, including subscription and history reads.
+    let active = AtomicBool::new(false);
+    let running = execute(config, plan, events, cancel.clone(), &active);
     tokio::pin!(running);
     tokio::select! {
         result = &mut running => result,
         () = cancel.cancelled() => {
+            if !active.load(Ordering::Relaxed) {
+                return Err(Error::bad_gateway("OpenCode execution stopped."));
+            }
             tokio::time::timeout(Duration::from_millis(1200), &mut running).await
                 .unwrap_or_else(|_| Err(Error::bad_gateway("OpenCode execution stopped.")))
         }
@@ -728,6 +744,7 @@ async fn execute(
     plan: Value,
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
+    active: &AtomicBool,
 ) -> Result<()> {
     if plan["sandbox"] != "yolo" {
         return Err(Error::bad(
@@ -813,6 +830,7 @@ async fn execute(
     .await?;
     let mut turn = Turn {
         server,
+        cancel: &cancel,
         plan: &plan,
         events,
         sessions: HashSet::from([session.clone()]),
@@ -869,6 +887,7 @@ async fn execute(
     }
     turn.submit(initial, &message, &plan["execution"]["attachments"])
         .await?;
+    active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
         tokio::select! {

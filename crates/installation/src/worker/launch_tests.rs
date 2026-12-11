@@ -826,8 +826,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 None
             };
             if maintenance {
-                let mut pause = std::pin::pin!(service.worker.pause_native_turn(&runner));
-                assert!(futures_util::poll!(&mut pause).is_pending());
+                let _pause = service.worker.pause_native_turn(&runner).await.unwrap();
                 release_clock.cancel();
             } else if planned {
                 service.shutdown.cancel();
@@ -1044,12 +1043,11 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 // Admission already launched the remote turn. A maintenance
                 // request must survive the gap before the observation relay.
                 let mut native = launch.native.take().unwrap();
-                let mut pause = std::pin::pin!(service.worker.pause_native_turn(&runner));
-                assert!(futures_util::poll!(&mut pause).is_pending());
+                let pause = service.worker.pause_native_turn(&runner).await.unwrap();
                 assert!(native.maintenance.has_changed().unwrap());
                 native.maintenance.changed().await.unwrap();
                 drop(native);
-                pause.await;
+                pause.closed().await;
             } else {
                 assert!(launch.native.is_none());
                 assert_eq!(execution.turn, turn);

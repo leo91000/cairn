@@ -657,6 +657,73 @@ enum PauseCase {
 }
 
 #[tokio::test]
+async fn planned_native_maintenance_signals_all_slots_before_waiting_for_one() {
+    use crate::{attempt_fixture::DbAttemptFixture, config::id, node_fixture::StoreNodeFixture};
+    use axum::{Router, http::StatusCode};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (_root, service) = service_with_runner(
+        "unused",
+        format!("http://{}", listener.local_addr().unwrap()),
+    )
+    .await;
+    let server = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            Router::new().fallback(|| async { StatusCode::NO_CONTENT }),
+        )
+        .await
+        .unwrap();
+    });
+
+    let node = id();
+    service
+        .store
+        .put_node_fixture(json!({
+            "id": node, "capabilities": { "backend": "native" },
+        }))
+        .await
+        .unwrap();
+    let mut slots = Vec::new();
+    for _ in 0..2 {
+        let (run, runner, node) = (id(), id(), node.clone());
+        slots.push(NativeTurn::register(&service, &runner).await);
+        service
+            .store
+            .transaction(move |db| {
+                db.add_run_fixture(&json!({
+                    "id": run, "taskId": run, "status": "running", "nodeId": node,
+                    "snapshot": { "agent": { "access": { "backend": "native" } } },
+                }))?;
+                db.save_checkpoint_boundary(&run, &json!({ "nodeId": node, "runnerId": runner }))?;
+                db.put_attempt_fixture(&json!({
+                    "id": runner, "runId": run, "nodeId": node, "released": false,
+                }))
+            })
+            .await
+            .unwrap();
+    }
+
+    nodes::maintenance::request(&service, &node, &json!({ "action": "drain" }))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Neither receiver closes until both pause requests have arrived.
+        for slot in &mut slots {
+            slot.maintenance.changed().await.unwrap();
+        }
+        drop(slots);
+        while service.node_maintenance_tasks.lock().await.contains(&node) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn planned_native_shutdown_resumes_claude() {
     planned_pause(Provider::Claude, false, PauseCase::Active).await;
 }

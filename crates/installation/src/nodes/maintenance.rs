@@ -234,6 +234,7 @@ async fn finish_drain(s: &Service, node: &str, generation: String, error: Value)
 
 async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
     let mut failure = None;
+    let mut retiring = Vec::new();
     for attempt in s
         .store
         .attempts()
@@ -270,10 +271,20 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
                 None,
             )
             .await?;
+        // Every slot shares the same drain deadline. Signal all current
+        // providers before waiting for a slow relay or environment deletion.
+        let pause = if native {
+            s.worker.pause_native_turn(&attempt.id).await
+        } else {
+            None
+        };
+        retiring.push((attempt, native, pause));
+    }
+    for (attempt, native, pause) in retiring {
         diagnostic.next(Phase::PauseRequest);
         diagnostic.counters.pause_requests += 1;
-        if native {
-            s.worker.pause_native_turn(&attempt.id).await;
+        if let Some(turn) = pause {
+            let _ = tokio::time::timeout(Duration::from_secs(10), turn.closed()).await;
         }
         let stopped = s
             .http
