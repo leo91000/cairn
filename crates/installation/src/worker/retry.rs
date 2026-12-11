@@ -169,7 +169,19 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
         .as_ref()
         .and_then(RunCheckpoint::account_wait_deadline)
         .is_some_and(|deadline| now() >= deadline);
-    if !quota_expired && !Retry::expired(run.retry.as_ref(), now()) {
+    // An earlier transient retry can have completed its delay long before
+    // this quota refusal. Keep its budget for future transient errors only.
+    let rotating = saved.as_ref().is_some_and(|saved| {
+        saved.codex_quota == Some(true)
+            && (saved.turn_pending == Some(true) || saved.confirmed_codex_quota())
+    });
+    let pending_retry = run
+        .retry
+        .as_ref()
+        .is_some_and(|retry| retry.next_attempt_at.is_some());
+    if !quota_expired
+        && ((rotating && !pending_retry) || !Retry::expired(run.retry.as_ref(), now()))
+    {
         return Ok(false);
     }
     match crate::conversation_lifecycle::require_active_run(db, id) {

@@ -1959,10 +1959,22 @@ async fn native_quota_rotation_survives_restart_before_replacement_placement() {
         .store
         .transaction(move |db| {
             let deadline = now() + 120_000;
+            let cause = crate::run_retry::Cause::classify(&json!({
+                "code": "server_error", "message": "Provider unavailable",
+            }))
+            .unwrap();
+            let mut retry = crate::run_retry::Retry::next(
+                None,
+                cause,
+                now() - crate::run_retry::MAX_RECOVERY_MS - 1,
+            )
+            .unwrap();
+            retry.next_attempt_at = None;
             db.change_run(
                 &id,
                 crate::runs::RunChanges {
                     session_id: Some(Some("saved-session".into())),
+                    retry: Some(Some(retry.clone())),
                     recovery_pending: Some(true),
                     ..Default::default()
                 },
@@ -1989,6 +2001,8 @@ async fn native_quota_rotation_survives_restart_before_replacement_placement() {
             let next = RunCheckpoint::load_in(db, &id)?.unwrap();
             assert_eq!(next.account_wait_deadline(), Some(deadline));
             assert!(next.terminal_code().is_none());
+            assert!(!super::super::retry::expire_in(db, &id)?);
+            assert_eq!(db.run_state(&id)?.unwrap().retry, Some(retry));
             assert!(!next.native_replay_refused());
             assert!(finish_recovery(db, &id, Some(&next))?);
             assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Queued);
