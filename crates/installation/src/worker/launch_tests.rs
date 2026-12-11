@@ -2669,6 +2669,11 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
         .await
         .unwrap_err();
     assert!(placement::is_no_capacity(&error), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("staging reserve and shared disk budget")
+    );
     let saved = checkpoint.snapshot().await;
     assert_eq!(saved.start_rejected, Some(true));
     assert!(saved.native_preparation_refused_at.is_some());

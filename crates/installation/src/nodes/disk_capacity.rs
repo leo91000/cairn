@@ -222,6 +222,14 @@ pub(crate) struct ExclusivePoolUsage {
 }
 
 impl ExclusivePoolUsage {
+    /// A temporary allocation can be present at only one statvfs read
+    /// even if all quota readings agree. Its apparent pressure cannot
+    /// justify expiry. Both usable and free exclude the metadata reserve.
+    pub(crate) fn consistent_reads(&self, used: u64, free: u64) -> bool {
+        used.checked_sub(self.outside_pool_bytes)
+            .is_some_and(|pool_used| pool_used.checked_add(free) == Some(self.usable_pool_bytes))
+    }
+
     /// A quota sample alone does not establish physical ownership. Independently
     /// bound the credit on both sides of the non-atomic statvfs reads.
     pub(crate) fn backed_bytes(&self, used: u64, free: u64) -> u64 {
@@ -2625,7 +2633,8 @@ mod tests {
         assert_eq!(deficit(fallback), 43_891_896_832);
         let mut basis = ExclusivePoolUsage {
             matched_attempts: sample.owned_bytes.keys().cloned().collect(),
-            unowned_pool_bytes: 100_000_000_000,
+            // Includes an allowance for indexes and future inode chunks.
+            unowned_pool_bytes: 238_000_000_000,
             outside_pool_bytes: 2_000_000_000,
             usable_pool_bytes: 512 * 1024 * MIB,
         };
@@ -2637,7 +2646,7 @@ mod tests {
         // physical blocks while quotas still report 191 GB.
         basis.unowned_pool_bytes = 270_000_000_000;
         assert!(deficit(measured(&basis)) > 0);
-        basis.unowned_pool_bytes = 100_000_000_000;
+        basis.unowned_pool_bytes = 238_000_000_000;
         basis.matched_attempts.insert("released".into());
         assert!(measured(&basis) == fallback);
     }
@@ -2759,6 +2768,21 @@ mod tests {
             32 * gib,
             model.reserve_pressure_floor(43 * gib, true)
         ));
+    }
+
+    #[test]
+    fn transient_allocations_during_either_pool_read_withhold_reservation_pressure() {
+        let gib = 1024 * MIB;
+        let basis = ExclusivePoolUsage {
+            matched_attempts: HashSet::from(["one".into()]),
+            unowned_pool_bytes: 80 * gib,
+            outside_pool_bytes: 2 * gib,
+            usable_pool_bytes: 128 * gib,
+        };
+        assert!(basis.consistent_reads(63 * gib, 67 * gib));
+        for (used, free) in [(83, 67), (63, 47)] {
+            assert!(!basis.consistent_reads(used * gib, free * gib));
+        }
     }
 
     #[test]

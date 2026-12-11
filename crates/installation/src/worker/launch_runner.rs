@@ -921,7 +921,7 @@ impl Execution<'_> {
                     })
                     .await?;
                 return Err(Error::unavailable(format!(
-                    "{} has enough disk space for the native staging reserve. Source files are preserved.",
+                    "{} can stage this native workspace yet. Waiting for a new measurement of the staging reserve and shared disk budget. Source files are preserved.",
                     placement::NO_CAPACITY,
                 )));
             }

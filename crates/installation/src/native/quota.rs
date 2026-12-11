@@ -649,25 +649,32 @@ fn xfs_overhead(
         return Ok(None);
     }
 
+    let quota_files = quotas.files.iter().fold(0u64, |total, file| {
+        total.saturating_add(file.blocks_512.saturating_mul(512))
+    });
+    let reserved = xfs_metadata_reserve(&geometry, work, counts[3], exceptional, attributed);
+    Ok(Some(reserved.saturating_add(quota_files)))
+}
+
+fn xfs_metadata_reserve(
+    geometry: &XfsGeometry,
+    work: WorkQuotaGeometry,
+    allocated: u64,
+    exceptional: u64,
+    attributed: u64,
+) -> u64 {
+    let block = u64::from(geometry.block_size);
     // allocino includes free inodes in allocated chunks. Reserve index space
     // even for single-block extents: two free-space records (8 bytes each)
     // and a refcount record (12) per physical block, a reverse mapping (24)
     // per charged block, plus room for splits, internal nodes and AG roots.
-    let inodes = inode_reserve(work, u64::from(geometry.inode_size), counts[3], exceptional);
-    let quota_files = quotas.files.iter().fold(0u64, |total, file| {
-        total.saturating_add(file.blocks_512.saturating_mul(512))
-    });
+    let inodes = inode_reserve(work, u64::from(geometry.inode_size), allocated, exceptional);
     let groups = u64::from(geometry.group_count).saturating_mul(super::disk::MIB);
     let indexes = geometry
         .data_blocks
         .saturating_mul(128)
         .saturating_add(attributed.div_ceil(block).saturating_mul(128));
-    Ok(Some(
-        inodes
-            .saturating_add(quota_files)
-            .saturating_add(groups)
-            .saturating_add(indexes),
-    ))
+    inodes.saturating_add(groups).saturating_add(indexes)
 }
 
 /// Inventory every other project, including project zero, independently of
@@ -1319,6 +1326,32 @@ pub(super) async fn retire(control_root: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn titan_has_room_for_the_new_grant_even_with_xfs_metadata() {
+        let gib = 1024 * super::super::disk::MIB;
+        let gb = 1_000_000_000;
+        let geometry = XfsGeometry {
+            block_size: 4096,
+            inode_size: 512,
+            group_count: 4,
+            inode_max_percent: 25,
+            data_blocks: 512 * gib / 4096,
+            ..XfsGeometry::default()
+        };
+        let maximum = xfs_inode_capacity(&geometry);
+        let work = WorkQuotaGeometry {
+            total_bytes: 512 * gib,
+            workload_inodes: maximum - maximum / 100,
+            allocation_unit: 4096,
+        };
+        // Assume a million allocated inodes, 100 GB of other projects,
+        // 2 GB outside, and another 100 MB for internal quota files.
+        let overhead = xfs_metadata_reserve(&geometry, work, 1_000_000, 0, 291 * gb);
+        let reserved = 100 * gb + 100_000_000 + overhead;
+        assert!(reserved + 2 * gb + (248 + 32) * gib <= 512 * gib);
+        assert!(291 * gb - reserved >= 44 * gb);
+    }
 
     #[test]
     fn xfs_reserves_future_inode_chunks_even_at_zero_current_usage() {

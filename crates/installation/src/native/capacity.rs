@@ -807,7 +807,8 @@ impl Capacity {
                 // the physical credit. Require matching counters at inventory
                 // and after the free-space read for reservation-based expiry.
                 stable &= exclusive_pool_usage.as_ref().is_some_and(|basis| {
-                    basis.matched_attempts.len() == attempts.len()
+                    basis.consistent_reads(used_bytes, free_bytes)
+                        && basis.matched_attempts.len() == attempts.len()
                         && attempts.iter().all(|(id, attempt)| {
                             owned_backing(&state, attempt).ok().as_ref() == owned_bytes.get(id)
                         })
