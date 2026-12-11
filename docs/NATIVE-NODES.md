@@ -403,7 +403,7 @@ test "$(losetup -j "$image" -nO NAME)" = "$loop"
 test "$(cat "/sys/class/block/${loop##*/}/queue/discard_max_bytes")" = 0
 losetup -lO NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN,DIO,OFFSET,SIZELIMIT "$loop"
 findmnt -M "$pool"
-df -B1 "$image" "$root/state" "$pool"
+df -B1 "$image" "$root" "$root/state" "$pool"
 old=$(stat -c %s "$image")
 new=$((700 * 1024 * 1024 * 1024))
 test "$new" -gt "$old"

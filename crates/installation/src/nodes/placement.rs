@@ -181,10 +181,11 @@ impl<'a> Request<'a> {
 
     /// Checks that do not depend on the node's current reservations.
     fn eligible(&self, node: &Value, configured: bool) -> bool {
-        if !self.allowed_destination(node, configured) {
-            return false;
-        }
-        let retrying_stale_refusal = self.refused_at(node).is_some_and(|at| {
+        self.available(node, configured) && !self.waits_for_fresh_sample(node)
+    }
+
+    fn waits_for_fresh_sample(&self, node: &Value) -> bool {
+        self.refused_at(node).is_some_and(|at| {
             if crate::native::policy::node_native(node) {
                 super::disk_capacity::observation(node)
                     .is_none_or(|sample| sample.captured_at <= at)
@@ -193,7 +194,13 @@ impl<'a> Request<'a> {
                     .as_i64()
                     .is_none_or(|observed| observed <= at)
             }
-        });
+        })
+    }
+
+    fn available(&self, node: &Value, configured: bool) -> bool {
+        if !self.allowed_destination(node, configured) {
+            return false;
+        }
         let local_unconfigured = node["local"] == true && !configured;
         let native = crate::native::policy::node_native(node);
         let same_version = local_unconfigured || node["runtimeId"] == super::component_runtime();
@@ -207,7 +214,6 @@ impl<'a> Request<'a> {
                     && super::seen_within(node, FRESH_HEARTBEAT_MS)));
         !node["maintenance"].is_string()
             && !node["exclusiveReservation"].is_object()
-            && !retrying_stale_refusal
             && node["accepting"] == true
             && ready
     }
@@ -824,10 +830,16 @@ impl Snapshot {
         let mut provisional: Option<Candidate> = None;
         let mut full = Vec::new();
         for node in &self.nodes {
-            if !request.eligible(node, configured) {
+            if !request.available(node, configured) {
                 continue;
             }
             let name = node["name"].as_str().unwrap_or_else(|| text(node, "id"));
+            if request.waits_for_fresh_sample(node) {
+                full.push(format!(
+                    "{name} is awaiting a fresh capacity measurement after refusing preparation"
+                ));
+                continue;
+            }
             if self.retiring.iter().any(|id| node["id"] == id.as_str()) {
                 full.push(format!(
                     "{name} is retiring the previous disk in the background"
@@ -2582,6 +2594,15 @@ mod tests {
                 assert!(reason(&snapshot).contains("Titan is retiring the previous disk in the background"));
                 snapshot.retiring.clear();
                 assert!(reason(&snapshot).contains("Titan is measuring disk capacity"));
+                snapshot.checkpoint = json!({
+                    "nativePreparationRefusedNode": id,
+                    "nativePreparationRefusedAt": now(),
+                });
+                assert!(reason(&snapshot).contains("Titan is awaiting a fresh capacity measurement"));
+                snapshot.nodes[0]["accepting"] = false.into();
+                assert!(!reason(&snapshot).contains("Titan"));
+                snapshot.nodes[0]["accepting"] = true.into();
+                snapshot.checkpoint = Value::Null;
                 report(
                     db,
                     &mut node,
