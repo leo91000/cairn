@@ -474,6 +474,10 @@ impl Execution {
             )
             .await;
         timer.abort();
+        let unstopped = environment
+            .as_ref()
+            .and_then(|control| control.unstopped_uid.get().copied())
+            .map(crate::runner::TerminalReason::UnstoppedProcess);
         if let Some(environment) = environment {
             match &result {
                 Ok(_) => {
@@ -497,6 +501,12 @@ impl Execution {
         };
         let outcome = if finalization_failed {
             serde_json::json!({ "StatusCode": code, "FinalizationFailed": true }).to_string()
+        } else if let Some(reason) = unstopped {
+            serde_json::json!({
+                "StatusCode": code,
+                "TerminalReason": reason,
+            })
+            .to_string()
         } else {
             code.to_string()
         };

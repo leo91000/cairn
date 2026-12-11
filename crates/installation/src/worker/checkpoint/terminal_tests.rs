@@ -187,6 +187,22 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
     };
     for (name, prior, cancelled, result, expected_error, records_reason) in [
         (
+            "guest-supervision",
+            json!({
+                "completed": true,
+                "prepared": { "backend": "firecracker", "isolated": true },
+            }),
+            false,
+            ControllerResult {
+                code: crate::runner::CONTROLLER_INTERRUPTED,
+                terminal_reason: Some(crate::runner::TerminalReason::UnstoppedProcess(113)),
+                physical_finalized: false,
+                ..reported.clone()
+            },
+            "Cairn could not confirm termination of a command or descendant associated with UID 113. Stop the service explicitly before ending the turn or job, then retry.",
+            true,
+        ),
+        (
             "provider",
             json!({ "providerFailed": true, "lastError": "Provider unavailable" }),
             false,
@@ -207,7 +223,7 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
             json!({ "completed": true }),
             false,
             reported.clone(),
-            NativeOutputLimit.message(),
+            &NativeOutputLimit.message(),
             true,
         ),
         (
@@ -215,7 +231,7 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
             json!({}),
             true,
             reported.clone(),
-            NativeOutputLimit.message(),
+            &NativeOutputLimit.message(),
             true,
         ),
         (

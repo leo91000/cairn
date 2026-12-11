@@ -3163,6 +3163,73 @@ async fn failed_flush_recovery_is_terminal_only_for_its_attempt() {
 }
 
 #[tokio::test]
+async fn vm_fence_reports_an_unstopped_process_before_turn_settlement() {
+    use axum::{Json, Router, routing::delete};
+
+    let app = Router::new().route(
+        "/runs/attempt",
+        delete(|| async {
+            Json(json!({
+                "StatusCode": 75,
+                "TerminalReason": { "unstopped_process": 113 },
+            }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_root, service, _chat, run, _workspace) =
+        fixture_with_runner(format!("http://{address}")).await;
+    for (completed, pending) in [(false, false), (true, false), (false, true)] {
+        let id = run.clone();
+        let checkpoint = service
+            .store
+            .transaction(move |db| {
+                db.change_run(
+                    &id,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        recovery_pending: Some(true),
+                        error: Some(None),
+                        ..Default::default()
+                    },
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt",
+                    "completed": completed,
+                    "turnPending": pending,
+                    "prepared": { "backend": "firecracker", "isolated": true },
+                }))?;
+                saved.store_in(db, &id)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let current = service.store.run(&run).await.unwrap();
+        recovery::fence_attempt(&service, &current, Some(&checkpoint))
+            .await
+            .unwrap();
+        let id = run.clone();
+        service
+            .store
+            .transaction(move |db| {
+                let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                assert_eq!(finish_recovery(db, &id, Some(&saved))?, pending);
+                if !pending {
+                    let state = db.run_state(&id)?.unwrap();
+                    assert_eq!(state.status, RunStatus::Failed);
+                    assert!(state.error.unwrap().contains("UID 113"));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+    server.abort();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn a_queued_fresh_turn_cannot_hide_the_old_controller_flush_failure() {
     use axum::{Json, Router, routing::delete};
 

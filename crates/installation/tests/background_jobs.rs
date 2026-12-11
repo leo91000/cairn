@@ -821,3 +821,153 @@ async fn controller_disconnect_interrupts_preparation() {
         .unwrap_err();
     assert!(error.message.contains("disconnected"));
 }
+
+/// The sleep is self-limiting even if an old helper loses ownership during this test.
+const DETACH_ROOT: &str =
+    r#"/usr/bin/sudo -n /bin/sh -c 'setsid /bin/sleep 8 </dev/null >/dev/null 2>&1 & echo $!'"#;
+
+#[tokio::test]
+#[ignore = "requires a delegated cgroup and an ordinary workload user with passwordless sudo"]
+async fn privileged_daemon_is_reaped_before_job_receipt() {
+    assert_ne!(unsafe { libc::geteuid() }, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let mut jobs = Registry::new(
+        Path::new(env!("CARGO_BIN_EXE_cairn")),
+        directory.path(),
+        Environment::new(),
+        deadline() + 10_000,
+    );
+    let id = jobs.start("call", "daemon", DETACH_ROOT).await.unwrap();
+    let receipt = finished(&jobs, &id).await;
+    assert_eq!(receipt.exit_code, Some(0));
+    let pid = receipt.log_tail.trim().parse::<u32>().unwrap();
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    jobs.close().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an ordinary workload user with passwordless sudo"]
+async fn privileged_daemon_does_not_interrupt_watched_jobs() {
+    use cairn_installation::background_jobs::{
+        channel::Channel,
+        environment,
+        protocol::{Event, Request},
+    };
+    use std::os::unix::fs::MetadataExt;
+    assert_ne!(unsafe { libc::geteuid() }, 0);
+    let directory = tempfile::tempdir().unwrap();
+    let plan = serde_json::json!({
+        "id": "attempt",
+        "runId": "run",
+        "backend": "firecracker",
+        "cwd": directory.path(),
+    });
+    let jobs = Registry::new(
+        Path::new(env!("CARGO_BIN_EXE_cairn")),
+        directory.path(),
+        Environment::new(),
+        deadline() + 10_000,
+    );
+    let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
+    let initial = plan.clone();
+    let serving = tokio::spawn(async move {
+        environment::serve(
+            workload,
+            initial,
+            jobs,
+            tokio_util::sync::CancellationToken::new(),
+            |plan| {
+                let cwd = plan["cwd"].as_str().unwrap().into();
+                Box::pin(async move {
+                    Ok(environment::Launch {
+                        program: "/bin/sh".into(),
+                        args: vec!["-c".into(), format!("{DETACH_ROOT} > daemon && while ! test -f end-turn; do sleep .05; done")],
+                        cwd,
+                        environment: Environment::new(),
+                        prompt: String::new(),
+                    })
+                })
+            },
+        )
+        .await
+    });
+    let (channel, mut events) = Channel::attach(controller);
+    assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+    let reply = channel
+        .request(Request::ResumeTurn {
+            request_id: "resume".into(),
+            turn_id: "one".into(),
+            plan,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(reply, Event::Accepted { .. }));
+    assert!(matches!(
+        events.recv().await,
+        Some(Event::TurnStarted { .. })
+    ));
+
+    let pid = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(directory.path().join("daemon"))
+                && let Ok(pid) = value.trim().parse::<u32>()
+            {
+                break pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let process = format!("/proc/{pid}");
+    assert_eq!(std::fs::metadata(&process).unwrap().uid(), 0);
+
+    let mut watched = std::collections::HashSet::new();
+    for name in ["build", "check"] {
+        let reply = channel
+            .request(Request::StartJob {
+                request_id: name.into(),
+                name: name.into(),
+                command: "while ! test -f finish; do sleep .05; done; printf done".into(),
+            })
+            .await
+            .unwrap();
+        let Event::JobStarted { job_id, .. } = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(watched.insert(job_id));
+    }
+    std::fs::write(directory.path().join("end-turn"), []).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await
+        .unwrap();
+    assert!(
+        matches!(event, Some(Event::TurnFinished { code: 0, .. })),
+        "{event:?}"
+    );
+    assert!(!Path::new(&process).exists());
+
+    std::fs::write(directory.path().join("finish"), []).unwrap();
+    while !watched.is_empty() {
+        let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+            .await
+            .unwrap();
+        let Some(Event::JobChanged {
+            job_id,
+            outcome: Outcome::Finished { receipt, .. },
+        }) = event
+        else {
+            panic!("{event:?}")
+        };
+        assert!(watched.remove(&job_id));
+        assert_eq!(receipt.exit_code, Some(0));
+        assert_eq!(receipt.log_tail, "done");
+    }
+    channel
+        .request(Request::Close {
+            request_id: "close".into(),
+        })
+        .await
+        .unwrap();
+    serving.await.unwrap().unwrap();
+}

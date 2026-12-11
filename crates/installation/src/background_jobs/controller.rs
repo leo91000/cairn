@@ -203,6 +203,7 @@ enum StoppedTurn {
 
 #[derive(Default, Clone)]
 pub struct Control {
+    pub(crate) unstopped_uid: Arc<std::sync::OnceLock<u32>>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     transition: Arc<Mutex<()>>,

@@ -179,6 +179,13 @@ async fn serve_jobs_controller(
                 }
             }
             JobRequest::Activity { request_id } => {
+                if state.root.join("unstopped").exists() {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({ "code": "environment_control_interrupted" })),
+                    )
+                        .into_response();
+                }
                 if state.root.join("readback-pending").exists()
                     && !state.root.join("quota-applied").exists()
                     && !state.root.join("pool-full").exists()
@@ -389,6 +396,13 @@ async fn serve_jobs_controller(
         return Json(json!({})).into_response();
     }
     if path.ends_with("/wait") {
+        if state.deleted.load(Ordering::SeqCst) && state.root.join("unstopped").exists() {
+            return Json(json!({
+                "StatusCode": 75,
+                "TerminalReason": { "unstopped_process": 113 },
+            }))
+            .into_response();
+        }
         let attempt = path.split('/').nth(2);
         let failed_attempt = state
             .turns
@@ -1244,6 +1258,94 @@ async fn claude_without_a_terminal_frame_stops_before_resuming_its_job_wait() {
             .is_some_and(|payload| payload.get().contains("partial-argument-fixture"))
     }));
     fixture.stop(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a delegated cgroup and passwordless sudo"]
+async fn privileged_daemon_cleanup_wakes_the_registered_job_wait() {
+    verify_supervised_wait(false).await;
+}
+
+#[tokio::test]
+async fn registered_job_wait_keeps_the_uid_from_the_final_fence() {
+    verify_supervised_wait(true).await;
+}
+
+async fn verify_supervised_wait(unstopped: bool) {
+    let (mut fixture, state, server) = jobs_fixture(None).await;
+    let chat = fixture
+        .start_chat(message("Wait for a service check"))
+        .await;
+    fixture.start().await;
+    let run = fixture.chat_run(&chat).await;
+    fixture
+        .until(&run, |run| run["sessionId"].is_string())
+        .await;
+    let plan = state.turns.lock().await[0].0.clone();
+    let command = if unstopped {
+        "exec sleep 60"
+    } else {
+        r#"while ! test -f finish-job; do sleep .05; done
+           /usr/bin/sudo -n /bin/sh -c 'setsid /bin/sleep 8 </dev/null >/dev/null 2>&1 & echo $!' > daemon.pid && printf service-checked"#
+    };
+    let job = workspace_call(
+        &plan,
+        "start_job",
+        json!({
+            "name": "service",
+            "command": command,
+        }),
+        71,
+    )
+    .await;
+    let wait = workspace_call(
+        &plan,
+        "wait_for",
+        json!({
+            "conditions": [{ "type": "job_finished", "jobId": job["jobId"] }],
+            "timeoutSeconds": 55,
+            "reason": "Await service check",
+        }),
+        72,
+    )
+    .await;
+    assert_eq!(wait["deferred"], true);
+    std::fs::write(state.root.join("finish-provider"), []).unwrap();
+    fixture
+        .until(&run, |run| run["status"] == "succeeded")
+        .await;
+    tokio::time::timeout(WORKER_FIXTURE_TIMEOUT, state.activity.notified())
+        .await
+        .unwrap();
+    if unstopped {
+        std::fs::write(state.root.join("unstopped"), []).unwrap();
+        let failed = fixture
+            .until(&run, |run| {
+                run["status"] == "failed" && run["recoveryPending"] == false
+            })
+            .await;
+        let error = text(&failed, "error");
+        assert!(
+            error.contains("UID 113") && error.contains("Stop the service"),
+            "{error}"
+        );
+        assert_eq!(state.turns.lock().await.len(), 1);
+    } else {
+        std::fs::write(state.root.join("finish-job"), []).unwrap();
+        fixture
+            .until(&run, |run| {
+                run["summary"] == "Background completion observed"
+            })
+            .await;
+        let pid = std::fs::read_to_string(state.root.join("daemon.pid")).unwrap();
+        assert!(!Path::new(&format!("/proc/{}", pid.trim().parse::<u32>().unwrap())).exists());
+        let turns = state.turns.lock().await;
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1].0["id"], plan["id"]);
+        assert!(turns[1].0["chat"].to_string().contains("service-checked"));
+    }
+    fixture.stop(false).await;
+    server.abort();
 }
 
 #[tokio::test]

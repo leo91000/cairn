@@ -238,7 +238,7 @@ async fn handle(
                 )
                 .await;
             }
-            let (child, events) = spawn_agent(&plan, timing_endpoint.as_deref(), None)?;
+            let (child, events, _) = spawn_agent(&plan, timing_endpoint.as_deref(), None)?;
             let result = tokio::select! {
                 result = stream_agent(&mut write, child, events, &plan) => result,
                 () = stop.cancelled() => Ok(()),
@@ -675,7 +675,11 @@ fn spawn_agent(
     plan: &Plan,
     timing_endpoint: Option<&str>,
     environment_fd: Option<std::os::fd::RawFd>,
-) -> Result<(Child, mpsc::Receiver<Event>)> {
+) -> Result<(
+    Child,
+    mpsc::Receiver<Event>,
+    Option<crate::background_jobs::cgroup::Directory>,
+)> {
     let invocation = if environment_fd.is_some() {
         vec![super::plan::ENTRYPOINT, "environment-entry"]
     } else {
@@ -698,6 +702,11 @@ fn spawn_agent(
     if let Some(endpoint) = timing_endpoint {
         command.env("CAIRN_CODEX_TIMING_ENDPOINT", endpoint);
     }
+    // Install the membership hook before remapping descriptor 3 and
+    // dropping the guest controller's UID. Older kernels can lack v2.
+    let delegation = environment_fd.and_then(|_| {
+        crate::background_jobs::cgroup::delegate_guest(command.as_std_mut(), AGENT_ID).ok()
+    });
     if let Some(fd) = environment_fd {
         command.env("CAIRN_ENVIRONMENT_FD", "3");
         unsafe {
@@ -714,7 +723,7 @@ fn spawn_agent(
     let mut child = command.spawn()?;
     forward_output(child.stdout.take().unwrap(), false, tx.clone());
     forward_output(child.stderr.take().unwrap(), true, tx);
-    Ok((child, events))
+    Ok((child, events, delegation))
 }
 
 fn unprivileged(command: &mut Command) {
@@ -790,7 +799,8 @@ async fn stream_environment(
     use std::os::fd::AsRawFd;
     let (parent, child_control) = std::os::unix::net::UnixStream::pair()?;
     parent.set_nonblocking(true)?;
-    let (mut child, mut output) = spawn_agent(plan, timing, Some(child_control.as_raw_fd()))?;
+    let (mut child, mut output, _delegation) =
+        spawn_agent(plan, timing, Some(child_control.as_raw_fd()))?;
     drop(child_control);
     let (channel, mut events, event_reader) =
         Channel::attach_guest(tokio::net::UnixStream::from_std(parent)?);
@@ -1007,6 +1017,26 @@ async fn read_result(plan: &Plan) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run in a disposable guest with a root-owned cgroup2 mount and the
+    /// background_jobs integration binary at CAIRN_GUEST_JOB_TEST. Stage
+    /// cairn at its build-time CARGO_BIN_EXE_cairn path. Also run with
+    /// procfs hidepid=1 to cover unreadable privileged child identities.
+    #[tokio::test]
+    #[ignore = "requires guest root and the VM workload account with sudo"]
+    async fn guest_delegation_reaps_privileged_daemons_and_preserves_jobs() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        let mut command = Command::new(std::env::var_os("CAIRN_GUEST_JOB_TEST").unwrap());
+        command.args(["--ignored", "privileged_daemon", "--nocapture"]);
+        let _delegation =
+            crate::background_jobs::cgroup::delegate_guest(command.as_std_mut(), AGENT_ID).unwrap();
+        unprivileged(&mut command);
+        let output = command.output().await.unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("2 passed"),
+            "{output:?}"
+        );
+    }
 
     #[tokio::test]
     async fn environment_forwards_startup_stderr_after_child_exit() {

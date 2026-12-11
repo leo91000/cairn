@@ -271,6 +271,25 @@ async fn settle_client(child: &mut tokio::process::Child, attempt: &str) {
     }
 }
 
+// systemd-run can exit before the socket reader delivers its final frame.
+// The supervisor owns the resulting metadata write after the reader stops.
+async fn drain_environment(
+    mut reader: tokio::task::JoinHandle<()>,
+    unstopped_uid: &std::sync::OnceLock<u32>,
+) -> Option<crate::runner::TerminalReason> {
+    if tokio::time::timeout(Duration::from_secs(2), &mut reader)
+        .await
+        .is_err()
+    {
+        reader.abort();
+        let _ = reader.await;
+    }
+    unstopped_uid
+        .get()
+        .copied()
+        .map(crate::runner::TerminalReason::UnstoppedProcess)
+}
+
 async fn settle_output(
     task: &mut tokio::task::JoinHandle<Result<()>>,
     bound: Duration,
@@ -308,8 +327,9 @@ fn exit_record(
     // This function is called for a healthy final write only after the
     // workload, mount ownership and suspension accounting have drained.
     let mut record = json!({ "StatusCode": code, "PhysicalFinalized": true });
-    if code == crate::runner::CONTROLLER_FAILED
-        && let Some(reason) = terminal_reason
+    if let Some(reason) = terminal_reason
+        && (code == crate::runner::CONTROLLER_FAILED
+            || (code != 0 && matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))))
     {
         record["TerminalReason"] = json!(reason);
     }
@@ -500,6 +520,15 @@ impl Controller {
                         self.record_native_no_start(id, &turn_id).await?;
                     }
                     self.turn_finished(id, &control, &turn_id, code).await?;
+                }
+                Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
+                    let _ = control.unstopped_uid.set(uid);
+                    let reason = crate::runner::TerminalReason::UnstoppedProcess(uid);
+                    return Err(Error::coded(
+                        502,
+                        crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+                        reason.message(),
+                    ));
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -2259,6 +2288,7 @@ impl Controller {
             return Err(error);
         }
         drop(launch_fence);
+        let unstopped_uid = control.unstopped_uid.clone();
         let environment_task = {
             let controller = self.clone();
             let id = id.to_owned();
@@ -2410,9 +2440,8 @@ impl Controller {
         };
         self.capacity.lock().await.finish_process(id);
         systemd::stop(id).await?;
+        let unstopped = drain_environment(environment_task, &unstopped_uid).await;
         stop.cancel();
-        environment_task.abort();
-        let _ = environment_task.await;
         let control = self.environments.lock().await.remove(id);
         if let Some(control) = control {
             control.fail("Execution environment stopped.".into()).await;
@@ -2438,6 +2467,9 @@ impl Controller {
         };
         self.diagnose_disk_after_exit(id, text(&plan, "runId"))
             .await;
+        if let Some(reason) = unstopped {
+            self.record_terminal_reason(id, reason).await?;
+        }
         consumer_result?;
         stdout_result?;
         stderr_result?;

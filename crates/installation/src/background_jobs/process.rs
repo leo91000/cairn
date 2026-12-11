@@ -21,6 +21,8 @@ use serde::{Deserialize, Serialize};
 
 pub(super) const MAX_REQUEST: usize = 256 * 1024;
 pub(super) const GRACEFUL_PROVIDER_STOP: &[u8] = b"g";
+pub(super) const SUDO_FALLBACK: &str = "CAIRN_HELPER_SUDO_FALLBACK";
+const FORCE_BUDGET: Duration = Duration::from_millis(1500);
 const LOG_LIMIT: usize = 16 * 1024;
 const MAX_PROCESSES: usize = 4096;
 const INCONCLUSIVE_STARTUP_PRESSURE: u64 = u64::MAX;
@@ -116,6 +118,40 @@ impl Process {
         Err(io::Error::last_os_error())
     }
 
+    /// Only VM and native administrator workloads have passwordless sudo.
+    /// Pass the already verified pidfd as stdin. No PID, command, environment
+    /// or interpreter search path from the job enters the elevated operation.
+    fn privileged_kill(&self, since: Instant) -> io::Result<()> {
+        if since.elapsed() >= FORCE_BUDGET {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
+        }
+        let mut child = Command::new("/usr/bin/sudo")
+            .args([
+                "-n",
+                "--",
+                "/usr/bin/python3",
+                "-IS",
+                "-c",
+                "import signal; signal.pidfd_send_signal(0, signal.SIGKILL)",
+            ])
+            .env_clear()
+            .current_dir("/")
+            .stdin(self.descriptor.try_clone()?)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        while since.elapsed() < FORCE_BUDGET {
+            if let Some(status) = child.try_wait()? {
+                if status.success() {
+                    return Ok(());
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Err(io::Error::other("Privileged termination was not confirmed"))
+    }
+
     fn exit_is_waitable(&self) -> bool {
         let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // A readable pidfd alone is insufficient: a tracer can hold a zombie's
@@ -125,7 +161,7 @@ impl Process {
                 libc::P_PIDFD,
                 self.descriptor.as_raw_fd() as libc::id_t,
                 &raw mut status,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT | libc::__WALL,
             )
         };
         result == 0 && unsafe { status.si_pid() > 0 }
@@ -137,10 +173,13 @@ impl Process {
 /// The helper inherits the workload UID, namespaces, cgroup, cwd and environment.
 /// It does not accept credentials, paths or privileges in the job request.
 pub fn helper() -> io::Result<()> {
-    run_helper(Process::signal)
+    run_helper(true, Process::signal)
 }
 
-fn run_helper(signal_child: impl FnMut(&Process, i32) -> io::Result<()>) -> io::Result<()> {
+fn run_helper(
+    use_cgroup: bool,
+    signal_child: impl FnMut(&Process, i32) -> io::Result<()>,
+) -> io::Result<()> {
     let mut kind = 0;
     let mut length = std::mem::size_of::<i32>() as libc::socklen_t;
     if unsafe {
@@ -173,7 +212,14 @@ fn run_helper(signal_child: impl FnMut(&Process, i32) -> io::Result<()>) -> io::
     let request = read_request(&mut control)?;
     control.set_read_timeout(None)?;
     control.set_nonblocking(true)?;
-    let receipt = supervise(&mut control, &request, signal_child)?;
+    let result = supervise(&mut control, &request, use_cgroup, signal_child);
+    if let Err(error) = &result
+        && let Some(failure) = error.get_ref().and_then(|e| e.downcast_ref::<Unstopped>())
+    {
+        // A separate failure frame can never deserialize as a receipt.
+        let _ = serde_json::to_writer(&mut control, failure);
+    }
+    let receipt = result?;
     control.set_nonblocking(false)?;
     control.set_write_timeout(Some(Duration::from_secs(2)))?;
     if request.program.is_some() {
@@ -371,6 +417,7 @@ fn stopped_startup(timed_out: bool) -> ProcessReceipt {
 fn supervise(
     control: &mut UnixStream,
     request: &Request,
+    use_cgroup: bool,
     mut signal_child: impl FnMut(&Process, i32) -> io::Result<()>,
 ) -> io::Result<ProcessReceipt> {
     let start = Instant::now();
@@ -407,6 +454,10 @@ fn supervise(
             .iter()
             .filter(|(key, _)| !crate::process::storage_key(key)),
     );
+    let mut group = use_cgroup
+        .then(|| super::cgroup::CommandGroup::attach(&mut command).ok())
+        .flatten();
+    let allow_sudo = std::env::var(SUDO_FALLBACK).as_deref() == Ok("1");
     let launch_cutoff = Arc::new(AtomicU64::new(startup_deadline));
     let (quota_observation, report_quota) = if request.startup_project.is_some() {
         let (receipt, report) = UnixDatagram::pair()?;
@@ -527,6 +578,8 @@ fn supervise(
     let mut graceful_provider_stop = false;
     let mut wrapper_signalled = false;
     let mut timed_out = false;
+    let mut group_signalled = false;
+    let mut force_started = None;
     loop {
         for (stream, scan) in &mut output {
             drain(stream.as_raw_fd(), &mut tail, scan)?;
@@ -551,10 +604,10 @@ fn supervise(
         let mut has_children = true;
         loop {
             let mut status = 0;
-            let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) };
+            let pid = unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG | libc::__WALL) };
             if pid > 0 {
                 known.remove(&(pid as u32));
-                if pid as u32 == root {
+                if pid as u32 == root && root_status.is_none() {
                     root_status = Some(status);
                 }
                 continue;
@@ -569,6 +622,9 @@ fn supervise(
             break;
         }
         if !has_children {
+            if let Some(group) = &group {
+                group.confirm_empty()?;
+            }
             // No living descendant can inherit the pipes now. Drain once more;
             // never wait for EOF from a descriptor passed to a foreign process.
             for (stream, scan) in &mut output {
@@ -605,6 +661,22 @@ fn supervise(
                 && !timed_out
                 && root_status.is_none()
                 && since.elapsed() < PROVIDER_STOP_GRACE;
+            // cgroup.kill reaches every UID and nested group atomically.
+            // Neither its success nor a successful signal proves exit. Always
+            // inventory again, including adopted children outside this leaf.
+            if !within_grace && !group_signalled {
+                group_signalled = true;
+                if group.as_mut().is_some_and(|group| group.kill().is_ok()) {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+            }
+            // A native volume freeze can span the whole grace period. Start
+            // this budget only once the forced pidfd pass can actually run.
+            if !within_grace {
+                let started = force_started.get_or_insert_with(Instant::now);
+                check_force_deadline(started.elapsed(), &known)?;
+            }
             for (pid, process) in &known {
                 if wrapper_only {
                     if *pid != root || wrapper_signalled {
@@ -613,19 +685,20 @@ fn supervise(
                     wrapper_signalled = true;
                 }
                 if let Err(error) = signal_child(process, signal) {
-                    // A child with a different UID can deny signals even just after
-                    // exiting. Give it the normal grace period and let waitpid reap
-                    // exits that raced the forced signal. A live child that still
-                    // denies the forced signal requires the outer fence.
-                    if error.raw_os_error() == Some(libc::EPERM)
-                        && (within_grace || process.exit_is_waitable())
-                    {
-                        continue;
+                    if error.raw_os_error() == Some(libc::EPERM) {
+                        if within_grace || process.exit_is_waitable() {
+                            continue;
+                        }
+                        if allow_sudo
+                            && force_started
+                                .is_some_and(|start| process.privileged_kill(start).is_ok())
+                        {
+                            continue;
+                        }
                     }
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("Could not send signal {signal} to a job child: {error}"),
-                    ));
+                    if !process.exit_is_waitable() {
+                        return Err(unstopped(*pid));
+                    }
                 }
             }
         }
@@ -642,6 +715,66 @@ fn supervise(
         };
         // Bounded cadence also discovers children that detach and close output.
         unsafe { libc::poll(&raw mut poll, 1, 20) };
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Unstopped {
+    pub uid: u32,
+}
+
+impl std::fmt::Display for Unstopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::runner::TerminalReason::UnstoppedProcess(self.uid).message())
+    }
+}
+
+impl std::error::Error for Unstopped {}
+
+fn check_force_deadline(elapsed: Duration, known: &HashMap<u32, Process>) -> io::Result<()> {
+    if elapsed < FORCE_BUDGET {
+        return Ok(());
+    }
+    // waitpid still reports children. A restricted /proc may hide all their
+    // identities. Never wait forever or follow an unverified numeric PID.
+    if known.is_empty() {
+        return Err(unidentified_child());
+    }
+    for (pid, process) in known {
+        if !process.exit_is_waitable() {
+            return Err(unstopped(*pid));
+        }
+    }
+    Ok(())
+}
+
+fn unidentified_child() -> io::Error {
+    // When the child UID is invisible, identify the account running the tree.
+    io::Error::other(Unstopped {
+        uid: unsafe { libc::geteuid() },
+    })
+}
+
+fn unstopped(pid: u32) -> io::Error {
+    // The child is pinned and has not been reaped. Avoid command lines and
+    // process names, both of which may contain secrets or terminal controls.
+    let uid = fs::read(format!("/proc/{pid}/status"))
+        .ok()
+        .and_then(|status| {
+            status.split(|byte| *byte == b'\n').find_map(|line| {
+                let fields = line.strip_prefix(b"Uid:")?;
+                std::str::from_utf8(fields)
+                    .ok()?
+                    .split_ascii_whitespace()
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
+        });
+    match uid {
+        Some(uid) => io::Error::other(Unstopped { uid }),
+        None => unidentified_child(),
     }
 }
 
@@ -697,12 +830,16 @@ fn drain(fd: RawFd, tail: &mut Tail, scan: &mut DiskErrorScan) -> io::Result<()>
 }
 
 fn identity(pid: u32) -> io::Result<u64> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    let (_, fields) = stat
-        .rsplit_once(')')
+    // Linux may truncate comm in the middle of a UTF-8 character.
+    // It may also contain parentheses. Only the numeric suffix is text.
+    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let end = stat
+        .iter()
+        .rposition(|byte| *byte == b')')
         .ok_or_else(|| io::Error::other("Invalid process identity"))?;
-    fields
-        .split_whitespace()
+    std::str::from_utf8(&stat[end + 1..])
+        .map_err(io::Error::other)?
+        .split_ascii_whitespace()
         .nth(19)
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| io::Error::other("Missing process start time"))
@@ -731,12 +868,27 @@ fn collect_owned(root: u32, known: &mut HashMap<u32, Process>) -> io::Result<()>
             }
             let before = match identity(pid) {
                 Ok(before) => before,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                // hidepid can make a privileged child invisible even though
+                // waitpid still accounts for it. Keep the group kill path
+                // available without granting any authority over this PID.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             let process = match Process::open(pid) {
                 Ok(process) => process,
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(error)
+                    if error.raw_os_error() == Some(libc::ESRCH)
+                        || error.kind() == io::ErrorKind::PermissionDenied =>
+                {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             // Re-read the ownership edge and start time around pidfd_open. Direct
@@ -774,7 +926,7 @@ mod tests {
             .parse()
             .unwrap();
         let mut released = false;
-        run_helper(|process, signal| {
+        run_helper(false, |process, signal| {
             if signal == release_signal && !released {
                 fs::write(&release, []).unwrap();
                 released = true;
@@ -791,6 +943,93 @@ mod tests {
         })
         .unwrap();
         assert!(released);
+    }
+
+    #[test]
+    #[ignore = "isolated helper process without delegated cgroups"]
+    fn pidfd_helper() {
+        run_helper(false, Process::signal).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires passwordless sudo and system Python with pidfd support"]
+    fn privileged_daemon_is_killed_by_pidfd_without_cgroups() {
+        assert_ne!(unsafe { libc::geteuid() }, 0);
+        let (child, control) = launch_with_helper(
+            "pidfd_helper",
+            "/usr/bin/sudo -n /bin/sh -c 'setsid /bin/sleep 8 </dev/null >/dev/null 2>&1 & echo $!'",
+            10_000,
+            [(SUDO_FALLBACK.into(), "1".into())].into(),
+        );
+        let result = receipt(child, control);
+        assert_eq!(result.exit_code, Some(0));
+        let pid = result.log_tail.trim().parse::<u32>().unwrap();
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[test]
+    #[ignore = "isolated helper process suspended during grace"]
+    fn helper_frozen_during_grace() {
+        let mut suspended = false;
+        run_helper(false, |process, signal| {
+            if signal == libc::SIGTERM && !suspended {
+                suspended = true;
+                std::thread::sleep(TERMINATION_GRACE + FORCE_BUDGET);
+                return Ok(());
+            }
+            process.signal(signal)
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn thaw_after_grace_still_attempts_forced_termination() {
+        let (child, control) = launch_with_helper(
+            "helper_frozen_during_grace",
+            "exec sleep 8",
+            200,
+            HashMap::new(),
+        );
+        let result = receipt(child, control);
+        assert!(result.timed_out);
+        assert_eq!(result.signal, Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn hidden_live_children_cannot_extend_forced_shutdown() {
+        let missing = HashMap::new();
+        assert!(check_force_deadline(Duration::ZERO, &missing).is_ok());
+        let error = check_force_deadline(FORCE_BUDGET, &missing).unwrap_err();
+        assert!(error.to_string().contains("UID"));
+    }
+
+    #[test]
+    fn denied_forced_signal_reports_the_uid_without_issuing_a_receipt() {
+        let (child, mut control) = launch_with_helper(
+            "helper_with_live_denial",
+            "sleep 3 >/dev/null 2>&1 & exit 0",
+            8000,
+            HashMap::new(),
+        );
+        let mut bytes = Vec::new();
+        control.read_to_end(&mut bytes).unwrap();
+        assert!(!child.wait_with_output().unwrap().status.success());
+        assert!(serde_json::from_slice::<ProcessReceipt>(&bytes).is_err());
+        let failure = serde_json::from_slice::<Unstopped>(&bytes).unwrap();
+        assert_eq!(failure.uid, unsafe { libc::geteuid() });
+        assert!(failure.to_string().contains("Stop the service"));
+    }
+
+    #[test]
+    #[ignore = "isolated helper process with a persistent signal denial"]
+    fn helper_with_live_denial() {
+        let error =
+            run_helper(false, |_, _| Err(io::Error::from_raw_os_error(libc::EPERM))).unwrap_err();
+        // Keep ownership of the short-lived fixture through its natural exit.
+        unsafe {
+            libc::waitpid(-1, std::ptr::null_mut(), 0);
+        }
+        panic!("{error}");
     }
 
     fn launch(command: &str, remaining_ms: u64) -> (std::process::Child, UnixStream) {
@@ -894,7 +1133,7 @@ mod tests {
             native_startup_space: None,
             deadline_boot_ms: now + 60_000,
         };
-        let result = supervise(&mut control, &request, |_, _| unreachable!()).unwrap();
+        let result = supervise(&mut control, &request, false, |_, _| unreachable!()).unwrap();
         assert!(result.receipt.timed_out);
         assert!(result.receipt.exit_code.is_none());
     }
@@ -1046,6 +1285,15 @@ mod tests {
         assert_eq!(result.log_tail.len(), LOG_LIMIT);
         assert!(!result.stopped);
         assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn truncated_multibyte_process_names_do_not_break_inventory() {
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("é".repeat(8));
+        std::os::unix::fs::symlink("/bin/sleep", &executable).unwrap();
+        let (child, control) = launch(&format!("exec '{}' 0.3", executable.display()), 5000);
+        assert_eq!(receipt(child, control).exit_code, Some(0));
     }
 
     #[test]

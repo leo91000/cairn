@@ -1297,6 +1297,19 @@ impl RunCheckpoint {
         Ok(finishing.unwrap_or_default())
     }
 
+    pub(super) fn supervision_error(&self) -> Option<&str> {
+        let failure = self.controller_failure.as_ref()?;
+        (self.runner_id() == Some(failure.attempt.as_str())
+            && matches!(
+                failure.reason,
+                crate::runner::TerminalReason::UnstoppedProcess(_)
+            )
+            && self.turn_pending != Some(true)
+            && !self.provider_failed()
+            && !self.last_error().is_empty())
+        .then(|| self.last_error())
+    }
+
     pub fn finalization_error(&self) -> Option<&str> {
         if self.runner_id().is_some()
             && self.runner_id() == self.finalization_failure_attempt.as_deref()
@@ -1304,6 +1317,9 @@ impl RunCheckpoint {
             return Some(self.last_error().strip_prefix("Native cleanup: ").unwrap_or(
                 "The filesystem could not be flushed. Working files were preserved; automatic replay was stopped.",
             ));
+        }
+        if let Some(message) = self.supervision_error() {
+            return Some(message);
         }
         if !self.managed()
             || !self.completed()
@@ -1530,13 +1546,15 @@ impl RunCheckpoint {
             }
         }
         if let Some(result) = result
-            && result.code == crate::runner::CONTROLLER_FAILED
-            && result.physical_finalized
+            && result.code != 0
             && !result.finalization_failed
-            && self
-                .prepared()
-                .is_some_and(|prepared| prepared["backend"] == "native")
             && let Some(reason) = result.terminal_reason
+            && (matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+                || (result.code == crate::runner::CONTROLLER_FAILED
+                    && result.physical_finalized
+                    && self
+                        .prepared()
+                        .is_some_and(|prepared| prepared["backend"] == "native")))
             && !self
                 .controller_failure
                 .as_ref()
@@ -1550,7 +1568,7 @@ impl RunCheckpoint {
             db.event(
                 id,
                 &cairn_contracts::EventKind::RunnerFailed,
-                message,
+                &message,
                 Some(&payload),
             )?;
             self.controller_failure = Some(ControllerFailure {
@@ -1558,10 +1576,13 @@ impl RunCheckpoint {
                 reason,
                 consumed: false,
             });
-            // The provider's earlier error remains authoritative. This adds
-            // diagnostics without changing cancellation or controller retries.
-            if !self.provider_failed() && self.last_error().is_empty() {
-                self.last_error = Some(Some(message.to_owned()));
+            // A confirmed process failure supersedes a generic relay error.
+            // Keep the provider's own failure authoritative.
+            if !self.provider_failed()
+                && (self.last_error().is_empty()
+                    || matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_)))
+            {
+                self.last_error = Some(Some(message));
             }
         }
         Ok(())

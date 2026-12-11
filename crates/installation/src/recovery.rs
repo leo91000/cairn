@@ -484,14 +484,23 @@ async fn fence_attempt_authorized(
                             pending.failure()
                         }
                     };
+                    let supervision_failed = matches!(
+                        cleanup.terminal_reason,
+                        Some(crate::runner::TerminalReason::UnstoppedProcess(_))
+                    );
+                    if supervision_failed && saved.turn_pending == Some(true) {
+                        // This fence belongs to the previous input.
+                        return Ok(None);
+                    }
                     if !(cleanup.finalization_failed
                         && cleanup.native_cleanup.is_none()
                         && saved.acknowledged_finalization_failure_attempt.as_deref()
                             == Some(attempt.as_str()))
                         && (settled_status.is_some()
                             || (saved.managed()
-                                && cleanup.finalization_failed
-                                && cleanup.native_cleanup.is_none())
+                                && (supervision_failed
+                                    || (cleanup.finalization_failed
+                                        && cleanup.native_cleanup.is_none())))
                             || saved
                                 .prepared()
                                 .is_some_and(|plan| plan["backend"] == "native"))
@@ -752,7 +761,7 @@ async fn fence_runner(
                 cleanup = crate::runner::native_cleanup_failure(&value, attempt)
                     .or_else(|| crate::runner::native_start_refusal(&value, attempt));
                 if cleanup.is_none() {
-                    cleanup = crate::runner::plain_finalization_failure(&value);
+                    cleanup = crate::runner::fence_failure(&value);
                 }
             }
             if let Some(message) = cleanup

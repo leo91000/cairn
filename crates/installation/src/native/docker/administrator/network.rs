@@ -87,6 +87,7 @@ pub fn daemon(args: &[String]) -> Result<()> {
     super::parent(
         &std::fs::read_to_string("/proc/self/cgroup")?,
         text(&plan, "id"),
+        false,
     )?;
     checked(
         unsafe { libc::unshare(libc::CLONE_NEWNS | libc::CLONE_NEWNET) },

@@ -139,6 +139,34 @@ async fn terminal_metadata_write_failure_preserves_the_original_guard_error() {
     assert!(controller.terminal_reason(&id).await.is_none());
 }
 
+#[tokio::test]
+async fn native_exit_drains_the_last_process_failure_before_writing_the_receipt() {
+    let control = crate::background_jobs::controller::Control::default();
+    let uid = control.unstopped_uid.clone();
+    let reader = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        control.unstopped_uid.set(113).unwrap();
+    });
+    let reason = drain_environment(reader, &uid).await.unwrap();
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    controller
+        .record_terminal_reason(&id, reason)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&exit_record(
+        143,
+        false,
+        controller.terminal_reason(&id).await,
+    ))
+    .unwrap();
+    let observed = crate::runner::fence_failure(&receipt).unwrap();
+    assert_eq!(
+        observed.terminal_reason,
+        Some(crate::runner::TerminalReason::UnstoppedProcess(113))
+    );
+}
+
 #[test]
 fn finalization_and_other_exit_codes_cannot_carry_a_budget_reason() {
     use crate::runner::TerminalReason::NativeOutputLimit;
