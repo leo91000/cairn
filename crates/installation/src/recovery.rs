@@ -381,7 +381,7 @@ async fn fence_attempt_authorized(
                 {
                     deferred.state = DeferredCleanupState::Unconfirmed;
                 }
-                FencedCleanup::Deferred(deferred)
+                FencedCleanup::Deferred(deferred, None)
             }
             None => {
                 fence_runner(
@@ -413,7 +413,7 @@ async fn fence_attempt_authorized(
         };
         confirmed_native_flush = may_defer && matches!(cleanup, FencedCleanup::FlushedNative);
         if !matches!(cleanup, FencedCleanup::Clear | FencedCleanup::FlushedNative) {
-            if matches!(cleanup, FencedCleanup::Deferred(_)) {
+            if matches!(cleanup, FencedCleanup::Deferred(..)) {
                 authorize.recheck().await?;
             }
             let id = run_id.to_owned();
@@ -442,7 +442,7 @@ async fn fence_attempt_authorized(
                     let cleanup = match cleanup {
                         FencedCleanup::Clear | FencedCleanup::FlushedNative => return Ok(None),
                         FencedCleanup::Failed(result) => result,
-                        FencedCleanup::Deferred(pending) => {
+                        FencedCleanup::Deferred(pending, reason) => {
                             let state = db.run_state(&id)?;
                             let settles_completed_turn = state.as_ref().is_some_and(|state| {
                                 state.status == RunStatus::Succeeded && state.recovery_pending
@@ -468,6 +468,9 @@ async fn fence_attempt_authorized(
                                     });
                                     db.update_run_boundary(&id, &boundary)?;
                                 }
+                                if settles_completed_turn && let Some(reason) = reason {
+                                    saved.record_terminal_reason(db, &id, &attempt, reason)?;
+                                }
                                 saved.pending_native_cleanup = Some(pending);
                                 saved.process = None;
                                 saved.store_in(db, &id)?;
@@ -488,8 +491,12 @@ async fn fence_attempt_authorized(
                         cleanup.terminal_reason,
                         Some(crate::runner::TerminalReason::UnstoppedProcess(_))
                     );
-                    if supervision_failed && saved.turn_pending == Some(true) {
-                        // This fence belongs to the previous input.
+                    if supervision_failed
+                        && !cleanup.finalization_failed
+                        && saved.turn_pending == Some(true)
+                    {
+                        // A previous input's process failure is stale for this
+                        // turn. A pending disk fence still gates its workspace.
                         return Ok(None);
                     }
                     if !(cleanup.finalization_failed
@@ -647,7 +654,7 @@ enum FencedCleanup {
     Clear,
     FlushedNative,
     Failed(crate::runner::ControllerResult),
-    Deferred(PendingNativeCleanup),
+    Deferred(PendingNativeCleanup, Option<crate::runner::TerminalReason>),
 }
 
 /// Poll a durably fenced attempt without holding the run's preparation lock.
@@ -769,14 +776,20 @@ async fn fence_runner(
                 .and_then(|result| result.native_cleanup.as_ref())
             {
                 if may_defer {
-                    return Ok(FencedCleanup::Deferred(PendingNativeCleanup {
-                        attempt: attempt.to_owned(),
-                        state: DeferredCleanupState::Observing,
-                        until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
-                        message: message.clone(),
-                    }));
+                    return Ok(FencedCleanup::Deferred(
+                        PendingNativeCleanup {
+                            attempt: attempt.to_owned(),
+                            state: DeferredCleanupState::Observing,
+                            until: now() + NATIVE_CLEANUP_FOLLOW_UP_MS,
+                            message: message.clone(),
+                        },
+                        cleanup.as_ref().and_then(|result| result.terminal_reason),
+                    ));
                 }
                 if settled_status == Some(RunStatus::Succeeded)
+                    && cleanup
+                        .as_ref()
+                        .is_some_and(|result| result.terminal_reason.is_none())
                     && confirm_late_native_cleanup(s, &url, attempt, &credential, authorize).await
                 {
                     return Ok(FencedCleanup::FlushedNative);

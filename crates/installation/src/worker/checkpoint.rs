@@ -1548,6 +1548,7 @@ impl RunCheckpoint {
         if let Some(result) = result
             && result.code != 0
             && !result.finalization_failed
+            && result.native_cleanup.is_none()
             && let Some(reason) = result.terminal_reason
             && (matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
                 || (result.code == crate::runner::CONTROLLER_FAILED
@@ -1555,10 +1556,25 @@ impl RunCheckpoint {
                     && self
                         .prepared()
                         .is_some_and(|prepared| prepared["backend"] == "native")))
-            && !self
-                .controller_failure
-                .as_ref()
-                .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
+        {
+            self.record_terminal_reason(db, id, attempt, reason)?;
+        }
+        Ok(())
+    }
+
+    /// The caller has verified the attempt. A pending disk close can carry
+    /// a process failure before its physical retirement is known.
+    pub(crate) fn record_terminal_reason(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        reason: crate::runner::TerminalReason,
+    ) -> Result<()> {
+        if !self
+            .controller_failure
+            .as_ref()
+            .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
         {
             let message = reason.message();
             let payload = serde_json::json!({

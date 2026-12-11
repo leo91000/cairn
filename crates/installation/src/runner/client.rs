@@ -801,11 +801,18 @@ pub(crate) fn native_cleanup_failure(value: &Value, attempt: &str) -> Option<Con
     let message = value["NativeCleanup"]["message"]
         .as_str()
         .filter(|text| text.len() <= 8192)?;
+    let terminal_reason = serde_json::from_value(value["TerminalReason"].clone())
+        .ok()
+        .filter(|reason| matches!(reason, TerminalReason::UnstoppedProcess(_)));
+    let message = terminal_reason.map_or_else(
+        || message.to_owned(),
+        |reason| format!("{} {message}", reason.message()),
+    );
     Some(ControllerResult {
         code: super::CONTROLLER_FAILED,
         finalization_failed: true,
         physical_finalized: false,
-        terminal_reason: None,
+        terminal_reason,
         native_cleanup: Some(
             message
                 .chars()
@@ -955,7 +962,10 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
         if value["NativeCleanup"]["retired"] == true {
             cleanup.finalization_failed = false;
             cleanup.physical_finalized = true;
-            cleanup.native_cleanup = Some("Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into());
+            cleanup.native_cleanup = Some(cleanup.terminal_reason.map_or_else(
+                || "Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into(),
+                |reason| format!("Native disk cleanup completed. {}", reason.message()),
+            ));
         }
         return Ok(cleanup);
     }

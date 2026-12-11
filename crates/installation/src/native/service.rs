@@ -1365,10 +1365,14 @@ impl Controller {
     /// This file belongs to the root-private controller state, outside the
     /// child's log and filesystem. Never decode an arbitrary error or payload.
     async fn terminal_reason(&self, id: &str) -> Option<crate::runner::TerminalReason> {
+        Self::read_terminal_reason(&self.state, id).await
+    }
+
+    async fn read_terminal_reason(state: &Path, id: &str) -> Option<crate::runner::TerminalReason> {
         let file = tokio::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.file(id, "terminal"))
+            .open(state.join(format!("{id}.terminal")))
             .await
             .ok()?;
         let metadata = file.metadata().await.ok()?;

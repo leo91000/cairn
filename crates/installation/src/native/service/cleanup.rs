@@ -131,9 +131,14 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
         .filter(|c| !c.is_control())
         .take(2048)
         .collect();
-    let result = json!({
+    let mut result = json!({
         "NativeCleanup": { "attemptId": id, "workloadFenced": true, "message": diagnostic },
     });
+    if let Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) =
+        Controller::read_terminal_reason(state, id).await
+    {
+        result["TerminalReason"] = json!(reason);
+    }
     let path = state.join(format!("{id}.exit"));
     let bytes = serde_json::to_vec(&result).unwrap();
     tokio::time::timeout(Duration::from_secs(2), atomic_write(&path, &bytes))
@@ -179,9 +184,17 @@ impl Controller {
         let Ok(result) = serde_json::from_slice::<Value>(&bytes) else {
             return json!({});
         };
-        if crate::runner::native_cleanup_failure(&result, id).is_some()
+        if let Some(cleanup) = crate::runner::native_cleanup_failure(&result, id)
             && self.cleanup_receipt_superseded(id, None).await
         {
+            // Successful disk retirement cannot repair failed supervision.
+            if let Some(reason) = cleanup.terminal_reason {
+                return json!({
+                    "StatusCode": crate::runner::CONTROLLER_FAILED,
+                    "PhysicalFinalized": true,
+                    "TerminalReason": reason,
+                });
+            }
             // A new fence must not report that the verified close is still pending.
             tracing::debug!(attempt = id, "Ignoring superseded native cleanup receipt");
             return json!({});
@@ -795,6 +808,47 @@ mod tests {
             controller.cleanup_status(&attempt).await.unwrap(),
             status(false, false)
         );
+    }
+
+    #[tokio::test]
+    async fn late_flush_preserves_the_unstopped_process_on_wait_and_delete() {
+        let (_root, controller) = super::super::tests::fixture().await;
+        private_dir(&controller.state.join("native-cleanup"))
+            .await
+            .unwrap();
+        let attempt = crate::config::id();
+        let run = crate::config::id();
+        atomic_write(&controller.file(&attempt, "run"), run.as_bytes())
+            .await
+            .unwrap();
+        let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+        controller
+            .record_terminal_reason(&attempt, reason)
+            .await
+            .unwrap();
+        controller
+            .record_cleanup_pending(&attempt, "disk pending")
+            .await
+            .unwrap();
+        let pending = controller.stopped_result(&attempt).await;
+        let failure = crate::runner::native_cleanup_failure(&pending, &attempt).unwrap();
+        assert_eq!(failure.terminal_reason, Some(reason));
+        assert!(!failure.physical_finalized);
+        assert!(failure.native_cleanup.unwrap().contains("UID 113"));
+
+        atomic_write(
+            &controller.file(&attempt, "cleanup-result"),
+            br#"{"completion":"Flushed"}"#,
+        )
+        .await
+        .unwrap();
+        let retired = controller.reconcile_wait_result(&attempt, pending).await;
+        assert_eq!(retired["NativeCleanup"]["retired"], true);
+        assert_eq!(retired["TerminalReason"], json!(reason));
+        let stopped = controller.stopped_result(&attempt).await;
+        let observed = crate::runner::fence_failure(&stopped).unwrap();
+        assert!(observed.physical_finalized);
+        assert_eq!(observed.terminal_reason, Some(reason));
     }
 
     #[tokio::test]
