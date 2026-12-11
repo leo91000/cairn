@@ -1,5 +1,26 @@
 # Android 0.6.0 / web parity
 
+## Réglages natifs Material 3 Expressive (2026-12-10)
+
+Sur Android, l’écran **Réglages** adopte une présentation native Material 3 Expressive :
+barre supérieure rétractable avec recherche dédiée dans les réglages, carte d’en-tête
+**Compte Cairn** et installation active (ouvrant la fiche de connexion et le sélecteur
+d’installation), groupes segmentés avec badges d’icônes tonals (**Espace de travail**,
+**Intégrations et infrastructure**, **Installation** ou **Activité** selon le rôle, et
+**Cet appareil**), et retrait du doublon **Règles** (déjà accessible depuis le dock).
+**Connexions IA** résume l’état et les quotas par fournisseur sous forme de cartes
+compactes à barres de progression en ne soulignant en corail que les comptes requis ou
+bas ; **Plugins** affiche une pastille d’état calme et met en avant les demandes ou
+alertes ; **Notifications** propose un interrupteur natif direct tout en conservant son
+écran complet ; **Apparence** s’ouvre dans une feuille modale native avec aperçus
+**Système**, **Clair** et **Sombre**. L’ancien écran monolithique « Paramètres et accès »
+est scindé en **Configuration** (agents de code par défaut, Mode Plan, stockage par
+tâche, nettoyage automatique et infos serveur), **Accès et assistants** (autorisation
+OAuth, adresse MCP, jetons et journal d’audit) et **Mises à jour et diagnostic**
+(versions APK et performances de l’appareil). Toutes les capacités et restrictions de rôle
+(propriétaire vs membre) restent alignées avec le web, le MCP public et
+`cairn_installation` ; le web conserve sa barre latérale de réglages et ses pages dédiées.
+
 ## Runs without triggers or recovery points (2026-12-07)
 
 Every run is a conversation turn, so neither app shows a trigger: the web run

@@ -256,22 +256,26 @@ abstract class CairnAccountCases {
             assertFalse(homeFile.exists())
             compose.onNodeWithText("Agent selection-home").assertDoesNotExist()
             compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Connexions").assertDoesNotExist()
+            compose.onNodeWithText("Connexions IA").assertDoesNotExist()
             compose.onNodeWithText("Plugins").assertDoesNotExist()
             compose.onNodeWithText("Nœuds").assertDoesNotExist()
             compose.onNodeWithText("Serveurs MCP").assertDoesNotExist()
-            compose.onNodeWithText("Paramètres et accès").performScrollTo().performClick()
-            compose.waitUntil(30000) { compose.onNodeWithText("Apparence").isDisplayed() }
+            compose.onNodeWithText("Configuration").assertDoesNotExist()
+            compose.onNodeWithText("Accès et assistants").assertDoesNotExist()
             compose.onNodeWithText("Apparence").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("Mises à jour").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Notifications").performScrollTo().assertIsDisplayed()
-            compose.onNodeWithText("Notifications push").assertExists()
+            compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().performClick()
+            compose.waitUntil(30000) { compose.onNodeWithText("Mises à jour").isDisplayed() }
+            compose.onNodeWithText("Mises à jour").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Connecter un assistant").assertDoesNotExist()
             compose.onNodeWithText("Clients et jetons d’accès").assertDoesNotExist()
             compose.onNodeWithText("Journal d’audit").assertDoesNotExist()
             compose.onNodeWithContentDescription("Retour").performClick()
+            compose.onNodeWithText("Notifications").performScrollTo().performClick()
+            compose.waitUntil(30000) { compose.onNodeWithText("Notifications push").isDisplayed() }
+            compose.onNodeWithContentDescription("Retour").performClick()
             compose.onNodeWithText("Autoriser un assistant").assertDoesNotExist()
-            compose.onNodeWithText("Agents").performClick()
+            compose.onNodeWithText("Agents").performScrollTo().performClick()
             compose.onNodeWithText("Agent selection-work").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").assertDoesNotExist()
             compose.onNodeWithContentDescription("Modifier").assertDoesNotExist()
@@ -326,7 +330,7 @@ abstract class CairnAccountCases {
             compose.onNode(installationHeader("Maison", "En ligne")).assertIsDisplayed()
             compose.onNodeWithText("Agent selection-work").assertDoesNotExist()
             compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Paramètres et accès").assertExists()
+            compose.onNodeWithText("Configuration").performScrollTo().assertExists()
 
             accessibleInstallations.set(
                 """[{"id":"selection-home","name":"Maison","role":"member","online":true}]"""
@@ -341,8 +345,9 @@ abstract class CairnAccountCases {
                     !model.value.state.value.busy
             }
             compose.onNodeWithContentDescription("Réglages").performClick()
-            compose.onNodeWithText("Paramètres et accès").assertExists()
-            compose.onNodeWithText("Connexions").assertDoesNotExist()
+            compose.onNodeWithText("Mises à jour et diagnostic").performScrollTo().assertExists()
+            compose.onNodeWithText("Configuration").assertDoesNotExist()
+            compose.onNodeWithText("Connexions IA").assertDoesNotExist()
             compose.onNodeWithText("Plugins").assertDoesNotExist()
             compose.onNodeWithText("Nœuds").assertDoesNotExist()
 

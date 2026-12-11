@@ -51,6 +51,7 @@ private fun focusedRoute(route: String) =
         route.startsWith("mcps/") ||
         route.startsWith("coding-agent-configuration/") ||
         route == "search" ||
+        route == "settings/search" ||
         route.startsWith("rules/edit/")
 
 internal fun dockSelection(route: String): String {
@@ -524,7 +525,10 @@ private fun WorkspaceApp(
                                     openChat = { nav.navigate("chat/$it") },
                                     openConnections = ::openConnections,
                                     search = { nav.navigate("search") },
-                                    openAccount = ::openSettings,
+                                    openAccount = {
+                                        nav.navigate("settings/account") { launchSingleTop = true }
+                                    },
+                                    openSettings = ::openSettings,
                                 )
                             }
                             composable("search") {
@@ -762,6 +766,24 @@ private fun WorkspaceApp(
                                 }
                             composable("settings") {
                                 SettingsScreen(vm, state) { nav.navigate(it) }
+                            }
+                            if (state.isOwner)
+                                composable("settings/access") {
+                                    AccessSettingsScreen(vm, state) { nav.navigate(it) }
+                                }
+                            composable("settings/app") { AppDiagnosticsScreen(vm) }
+                            composable("settings/search") {
+                                SettingsSearchScreen(
+                                    vm = vm,
+                                    state = state,
+                                    open = { target ->
+                                        nav.navigate(target) {
+                                            popUpTo("settings/search") { inclusive = true }
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    back = { nav.popBackStack() },
+                                )
                             }
                             composable("settings/notifications") {
                                 Page { NotificationSettings(vm) }

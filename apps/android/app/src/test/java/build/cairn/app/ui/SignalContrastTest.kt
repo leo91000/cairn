@@ -20,9 +20,18 @@ class SignalContrastTest {
 
     private fun assertSettingsAndFilContrast(scheme: ColorScheme, signal: CairnSignal) {
         assertContrast("Connexions warning", signal.attention, scheme.surface)
+        assertContrast("Connexions attention pill", signal.attention, signal.attentionSoft)
+        assertContrast("Connexions quota status", scheme.onSurface, scheme.surfaceVariant)
+        assertContrast("Connexions quota high", signal.success, scheme.surfaceVariant)
+        assertContrast("Neutral settings pill", scheme.onSurface, scheme.surfaceVariant)
         assertContrast("Plugins ready", signal.success, scheme.surface)
+        assertContrast("Plugins ready pill", signal.success, signal.successSoft)
         assertContrast("Plugins warning", signal.warning, scheme.surface)
+        assertContrast("Plugins warning pill", signal.warning, signal.warningSoft)
+        assertContrast("Activity pill", signal.answer, signal.answerSoft)
+        assertContrast("Réglages section label", scheme.primary, scheme.background)
         assertContrast("Réglages summary", scheme.onSurfaceVariant, scheme.surface)
+        assertContrast("Réglages search placeholder", scheme.onSurfaceVariant, scheme.surface)
         assertContrast("Fil failed status", signal.attention, scheme.background)
         assertContrast("Fil review status", signal.warning, scheme.background)
         assertContrast("Fil answer status", signal.answer, scheme.background)
