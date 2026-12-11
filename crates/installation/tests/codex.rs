@@ -729,7 +729,7 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
         std::fs::write(&file, history.to_string()).unwrap();
 
         let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-        let plan = json!({
+        let mut plan = json!({
             "args": [],
             "cwd": root.path(),
             "model": "fixture",
@@ -772,17 +772,27 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
             }
             assert!(historical);
             std::fs::write(&file, history.to_string()).unwrap();
+            plan["backend"] = "native".into();
+            plan["planning"] = true.into();
+            plan["execution"]["text"] = "fixture:plan-item Pending request".into();
         }
 
         chat_process::run(&config, &home, plan, events, CancellationToken::new())
             .await
             .unwrap();
 
+        let mut proposal = None;
         let mut receipts = Vec::new();
         while let Some(event) = receiver.recv().await {
+            if event["item"]["type"] == "proposed_plan" && event["type"] == "item.completed" {
+                proposal = Some(event["item"]["request_id"].clone());
+            }
             if event["type"] == "chat.delivered" {
                 receipts.push(event["messageId"].as_str().unwrap().to_owned());
             }
+        }
+        if listed_status == "inProgress" && recovery {
+            assert_eq!(proposal, Some(json!("steered")));
         }
         for id in ["original", "steered", message_id] {
             assert_eq!(receipts.iter().filter(|receipt| *receipt == id).count(), 1);

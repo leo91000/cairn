@@ -98,7 +98,16 @@ impl Execution<'_> {
         if native {
             // ResumeTurn starts the remote provider before the local relay
             // exists. Retain any maintenance signal across that entire gap.
-            launch.native = Some(NativeTurn::register(self.s, &held.attempt).await);
+            if launch.native.is_none() {
+                launch.native = Some(NativeTurn::register(self.s, &held.attempt).await);
+            }
+            if launch.native.as_ref().is_some_and(NativeTurn::draining) {
+                return Err(Error::coded(
+                    409,
+                    super::super::held::PAUSE_DURING_ADMISSION,
+                    "Node maintenance interrupted native admission.",
+                ));
+            }
             let mut context = crate::plugins::agents::with_instructions(self.s, self.run).await;
             context["nativeMode"] = plan["nativeMode"].clone();
             let mut native_chat = chat;
@@ -298,6 +307,19 @@ impl Execution<'_> {
                                     .decide(move |c, db| {
                                         owner.authorize_current(db, Some(&revision))?;
                                         authorization.authorize_in(db)?;
+                                        if native
+                                            && let Some(node) =
+                                                c.node_id.as_ref().and_then(Option::as_deref)
+                                            && db
+                                                .node_boundary(node)?
+                                                .is_some_and(|node| !node["maintenance"].is_null())
+                                        {
+                                            return Err(Error::coded(
+                                                409,
+                                                super::super::held::PAUSE_DURING_ADMISSION,
+                                                "Node maintenance interrupted native admission.",
+                                            ));
+                                        }
                                         if let Some(wait_input) = wait_input {
                                             let run = crate::error::required(
                                                 db.run(&run_id)?,
@@ -1722,7 +1744,7 @@ impl Execution<'_> {
             db.event(&id, &EventKind::Status, "Usage exhausted. Saving this session and restoring capacity or switching accounts.", None)
         }).await?;
         s.accounts.refresh(s, &previous.account_id).await?;
-        self.wait_for_account(&model).await?;
+        self.wait_for_account(&model, None).await?;
         let Some(account) = self.account.as_mut() else {
             return Ok(());
         };
@@ -1752,9 +1774,17 @@ impl Execution<'_> {
             .await
     }
 
-    pub(super) async fn wait_for_account(&mut self, model: &str) -> Result<()> {
+    pub(super) async fn wait_for_account(
+        &mut self,
+        model: &str,
+        slot: Option<&NativeTurn>,
+    ) -> Result<()> {
         let s = self.s;
-        while self.account.is_none() && !self.stopping() && !self.checkpoint.expired() {
+        while self.account.is_none()
+            && !self.stopping()
+            && !self.checkpoint.expired()
+            && !slot.is_some_and(NativeTurn::draining)
+        {
             if self
                 .checkpoint
                 .snapshot()

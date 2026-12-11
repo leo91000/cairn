@@ -1468,7 +1468,7 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
         };
         assert!(
             !execution
-                .wait_for_next_turn(&mut workspace, None)
+                .wait_for_next_turn(&mut workspace, &mut None)
                 .await
                 .unwrap()
         );
@@ -1767,7 +1767,7 @@ async fn held_deadline_failure_survives_successful_physical_close() {
         };
         assert!(
             !execution
-                .wait_for_next_turn(&mut workspace, None)
+                .wait_for_next_turn(&mut workspace, &mut None)
                 .await
                 .unwrap()
         );
@@ -2361,7 +2361,7 @@ async fn unmanaged_account_selection_completes_without_a_lease() {
         turn: String::new(),
         output_probe: None,
     };
-    tokio::time::timeout(Duration::from_secs(2), execution.wait_for_account(""))
+    tokio::time::timeout(Duration::from_secs(2), execution.wait_for_account("", None))
         .await
         .unwrap()
         .unwrap();
@@ -2378,7 +2378,12 @@ async fn unmanaged_account_selection_completes_without_a_lease() {
         })
         .await
         .unwrap();
-    let error = execution.wait_for_account("").await.unwrap_err();
+    let slot = NativeTurn::register(&service, "attempt").await;
+    let pause = service.worker.pause_native_turn("attempt").await.unwrap();
+    execution.wait_for_account("", Some(&slot)).await.unwrap();
+    assert!(slot.draining());
+    assert!(!pause.is_closed());
+    let error = execution.wait_for_account("", None).await.unwrap_err();
     assert_eq!(error.code.as_deref(), Some(HELD_DEADLINE_CODE));
     assert!(error.message.contains("time limit"));
 }

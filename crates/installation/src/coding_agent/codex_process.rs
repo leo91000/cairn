@@ -1100,9 +1100,14 @@ impl Chat<'_> {
             for item in turn["items"].as_array().into_iter().flatten() {
                 if item["type"] == "userMessage"
                     && let Some(id) = item["clientId"].as_str()
-                    && !(native_recovery && message_id == id)
                 {
-                    self.acknowledge(id).await?;
+                    if native_recovery && message_id == id {
+                        if !id.starts_with(OPERATIONAL_ID) {
+                            self.proposal_request = Some(id.to_owned());
+                        }
+                    } else {
+                        self.acknowledge(id).await?;
+                    }
                 }
             }
         }
@@ -1226,8 +1231,14 @@ impl Chat<'_> {
         let started = self.request("turn/start", params).await?;
         self.turn = text(&started["turn"], "id").to_owned();
         let starting = self.starting_items.take();
+        // Admission of a continuation is not another user request. A
+        // clarification later in the saved history still owns the proposal.
+        let prior_request = self.proposal_request.clone();
         self.acknowledge(text(&plan["execution"], "messageId"))
             .await?;
+        if continuing && plan["backend"] == "native" && prior_request.is_some() {
+            self.proposal_request = prior_request;
+        }
         // The durable initial request must precede proposals that the server sent
         // before its acceptance reply. Rejected starts never flush these items.
         if let Some(starting) = starting {

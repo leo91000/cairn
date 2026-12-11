@@ -115,19 +115,26 @@ async fn execute_inner(
         timing.finish();
         let mut log_total = 0;
         let mut replacing_account = false;
+        let mut native_owner = None;
         loop {
             let next = Box::pin(execution.attempt(
                 &mut workspace,
                 resume.as_deref(),
                 &mut log_total,
                 replacing_account,
+                native_owner.take(),
             ))
             .await?;
             replacing_account = matches!(next, Attempt::Resume(_));
             match next {
                 Attempt::Finished => return Ok(()),
                 Attempt::Held(native) => {
-                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, native)).await? {
+                    // One receiver follows the environment through idle,
+                    // account selection, preparation and the next admission.
+                    native_owner = native;
+                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, &mut native_owner))
+                        .await?
+                    {
                         return Ok(());
                     }
                     resume = execution.resume_session(&workspace).await?;
@@ -995,6 +1002,7 @@ impl Execution<'_> {
         resume: Option<&str>,
         log_total: &mut usize,
         replacing_account: bool,
+        native: Option<NativeTurn>,
     ) -> Result<Attempt> {
         let s = self.s;
         self.attempt_id = crate::config::id();
@@ -1035,7 +1043,7 @@ impl Execution<'_> {
             home,
         );
         let mut launch = Launch {
-            native: None,
+            native,
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),
             prompt: self.prompt(resume).await?,
@@ -1421,7 +1429,7 @@ impl Execution<'_> {
     async fn wait_for_next_turn(
         &mut self,
         workspace: &mut Workspace,
-        mut owner: Option<NativeTurn>,
+        slot: &mut Option<NativeTurn>,
     ) -> Result<bool> {
         let s = self.s;
         let saved = self.checkpoint.snapshot().await;
@@ -1451,7 +1459,7 @@ impl Execution<'_> {
                 tokio::select! {
                     () = self.cancel.cancelled() => return Ok(HeldTurn::Close),
                     () = super::held::wait_for_pause(
-                        s, owner.as_mut().map(|turn| &mut turn.maintenance),
+                        s, slot.as_mut().map(|turn| &mut turn.maintenance),
                     ) => return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close }),
                     _ = timer.tick() => {}
                 }
@@ -1553,7 +1561,7 @@ impl Execution<'_> {
                             })
                             .await?;
                     }
-                    match self.wait_for_account(&model).await {
+                    match self.wait_for_account(&model, slot.as_ref()).await {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
                         }
@@ -1562,7 +1570,7 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
-                    if self.stopping() {
+                    if self.stopping() || slot.as_ref().is_some_and(NativeTurn::draining) {
                         return Ok(HeldTurn::Close);
                     }
                     match self.prepare_retained_turn(workspace).await {
