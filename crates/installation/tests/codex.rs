@@ -757,10 +757,11 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
             let error = chat_process::run(&config, &home, refused, tx, CancellationToken::new())
                 .await
                 .unwrap_err();
-            assert!(
-                error.message.contains("Initial turn rejected"),
-                "{}",
-                error.message
+            assert_eq!(error.status, 502);
+            let rejected: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(
+                rejected["turns"].as_array().unwrap().last().unwrap()["status"],
+                "failed"
             );
             let mut historical = false;
             while let Some(event) = rx.recv().await {
