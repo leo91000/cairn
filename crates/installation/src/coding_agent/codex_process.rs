@@ -872,7 +872,7 @@ impl Chat<'_> {
         loop {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
+                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
                 result = &mut request => return result,
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
@@ -1440,7 +1440,7 @@ impl Chat<'_> {
             crate::models::TierCheck::Unconfirmed
         } else {
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
+                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
                 check = crate::models::check_tier(self.session, &model, &tier) => check,
             }
         };
@@ -1500,7 +1500,26 @@ impl Chat<'_> {
         while self.completed.is_none() {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(crate::coding_agent::stopped(409, STOPPED)),
+                () = self.cancel.cancelled() => {
+                    // A queued terminal notification wins over interruption.
+                    // Never certify a closed or still backlogged RPC stream.
+                    for _ in 0..self.session.incoming.len() {
+                        let Ok(incoming) = self.session.incoming.try_recv() else { break };
+                        self.incoming(incoming).await?;
+                        if self.completed.is_some() {
+                            break;
+                        }
+                    }
+                    if self.completed.is_some() {
+                        break;
+                    }
+                    if self.session.incoming.is_closed() || !self.session.incoming.is_empty()
+                        || self.session.rpc.is_closed()
+                    {
+                        return Err(Error::conflict(STOPPED));
+                    }
+                    return Err(crate::coding_agent::stopped(409, STOPPED));
+                }
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
                 }

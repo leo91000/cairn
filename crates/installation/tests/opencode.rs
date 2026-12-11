@@ -624,7 +624,8 @@ async fn cancellation_stops_a_busy_native_turn() {
     config.home = lease.home.parent().unwrap().to_owned();
     let cancel = CancellationToken::new();
     let (tx, mut rx) = mpsc::channel(128);
-    let input = plan(&root, "fixture:opencode-hang");
+    let mut input = plan(&root, "fixture:opencode-hang");
+    input["backend"] = "native".into();
     let stopping = cancel.clone();
     let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -637,12 +638,14 @@ async fn cancellation_stops_a_busy_native_turn() {
     .await
     .unwrap();
     cancel.cancel();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(2), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_err()
+    let stopped = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        stopped.code.as_deref(),
+        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
     );
 }
 

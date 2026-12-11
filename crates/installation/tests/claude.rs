@@ -1050,6 +1050,37 @@ async fn native_questions_are_denied_with_the_common_tool_instructions() {
 }
 
 #[tokio::test]
+async fn planned_native_pause_drains_a_buffered_claude_result() {
+    let root = TempDir::new().unwrap();
+    let config = setup(&root);
+    let mut input = plan(&root, "fixture:queued-result");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    // Backpressure keeps the adapter behind its terminal frame until Stop.
+    let (tx, mut rx) = mpsc::channel(1);
+    let task = tokio::spawn(async move { claude_process::run(&config, input, tx, stop).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !root.path().join("queued-result").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    let mut completed = false;
+    while let Some(event) = rx.recv().await {
+        completed |= event["type"] == "turn.completed";
+    }
+    task.await.unwrap().unwrap();
+    assert!(completed);
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        "Already finished"
+    );
+}
+
+#[tokio::test]
 async fn cancellation_and_provider_errors_do_not_complete_the_turn() {
     for prompt in ["fixture:hang", "fixture:fail", "fixture:background"] {
         let root = TempDir::new().unwrap();

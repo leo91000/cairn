@@ -712,9 +712,14 @@ pub async fn run(
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let running = execute(config, plan, events, cancel.clone());
+    tokio::pin!(running);
     tokio::select! {
-        result = execute(config, plan, events, cancel.clone()) => result,
-        () = cancel.cancelled() => Err(crate::coding_agent::stopped(502, "OpenCode execution stopped.")),
+        result = &mut running => result,
+        () = cancel.cancelled() => {
+            tokio::time::timeout(Duration::from_millis(1200), &mut running).await
+                .unwrap_or_else(|_| Err(Error::bad_gateway("OpenCode execution stopped.")))
+        }
     }
 }
 
@@ -775,7 +780,7 @@ async fn execute(
             "opencode_startup",
             Server::start(config, &home, Path::new(text(&plan, "cwd")), &native, Some(&credentials), plan["backend"] == "native"),
         ) => result?,
-        () = cancel.cancelled() => return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped.")),
+        () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
     let session = if let Some(id) = plan["sessionId"].as_str() {
         if !id.starts_with("ses_") || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -868,7 +873,19 @@ async fn execute(
     loop {
         tokio::select! {
             () = cancel.cancelled() => {
-                let _ = tokio::time::timeout(Duration::from_secs(1), turn.server.post(&format!("/session/{}/abort", turn.session), &json!({}))).await;
+                // Do not turn a pending refusal or disconnect into proof
+                // of a successful abort. Drain the events already received.
+                for _ in 0..stream.len() {
+                    let Ok(event) = stream.try_recv() else { break };
+                    if turn.on_event(&event?).await? && turn.pending.is_empty() {
+                        return turn.complete().await;
+                    }
+                }
+                let abort = turn.server.abort(&turn.session);
+                let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
+                if !matches!(confirmed, Ok(Ok(true))) || stream.is_closed() || !stream.is_empty() {
+                    return Err(Error::bad_gateway("OpenCode execution stopped."));
+                }
                 return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
             }
             _ = timer.tick() => turn.poll_inbox().await?,

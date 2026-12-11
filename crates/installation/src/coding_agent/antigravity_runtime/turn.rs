@@ -2219,7 +2219,7 @@ async fn drive(
                     turn.group.exited();
                     return Err(Error::bad_gateway(STOPPED));
                 }
-                if lines.is_closed() || !stdout_complete {
+                if lines.is_closed() || !lines.is_empty() || !errors.is_empty() || !stdout_complete {
                     return Err(Error::bad_gateway(STOPPED));
                 }
                 return Err(crate::coding_agent::stopped(502, STOPPED));

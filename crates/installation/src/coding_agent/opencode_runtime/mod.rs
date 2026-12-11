@@ -350,6 +350,18 @@ impl Server {
         Ok(())
     }
 
+    pub(super) async fn abort(&self, session: &str) -> Result<bool> {
+        let path = format!("/session/{session}/abort");
+        let response = self
+            .response(Method::POST, &path, Some(&serde_json::json!({})))
+            .await?;
+        let stream = response
+            .bytes_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other));
+        let body = read_bounded(tokio_util::io::StreamReader::new(stream), 32).await?;
+        Ok(serde_json::from_slice::<bool>(&body).unwrap_or(false))
+    }
+
     pub(super) async fn create(&self) -> Result<Value> {
         let started_at = Instant::now();
         let response = self
