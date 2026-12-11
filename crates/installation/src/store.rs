@@ -1309,8 +1309,9 @@ pub struct SummarizedWindow {
 }
 
 /// The read of opened activity. A subagent's steps are found one parent at a time by the
-/// `events_steps` index, which SQLite does not use for an `IN` over the parents; only their
-/// IDs are merged, so a page reads no more rows than it returns.
+/// `events_steps` index, which SQLite does not use for an `IN` over the parents and might not
+/// choose with table statistics; only their IDs are merged, so a page reads no more rows than
+/// it returns.
 pub(crate) fn activity_sql(parents: usize) -> String {
     const COLUMNS: &str = "id,run_id,created_at,type,text,payload,NULL,NULL,NULL";
     if parents == 0 {
@@ -1323,7 +1324,7 @@ pub(crate) fn activity_sql(parents: usize) -> String {
     let branches: Vec<String> = (0..parents)
         .map(|index| {
             format!(
-                "SELECT * FROM (SELECT id FROM events WHERE run_id=?1
+                "SELECT * FROM (SELECT id FROM events INDEXED BY events_steps WHERE run_id=?1
                    AND json_extract(payload,'$.item.parent_id')=?{} AND id>?2 AND id<?3
                  ORDER BY id LIMIT ?4)",
                 index + 5

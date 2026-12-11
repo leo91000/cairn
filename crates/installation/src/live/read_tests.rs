@@ -1085,16 +1085,29 @@ fn measure_summarized_activity_storage() {
             if reference {
                 let mut statement =
                     db.0.prepare(
-                        "SELECT id,text,payload FROM events WHERE run_id=?1
+                        "SELECT id,created_at,type,text,payload FROM events WHERE run_id=?1
                            AND json_extract(payload,'$.item.parent_id')='agent-10' ORDER BY id",
                     )
                     .unwrap();
-                let rows: Vec<(i64, String, Option<String>)> = statement
-                    .query_map([RUN], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                let rows: Vec<crate::store::Event> = statement
+                    .query_map([RUN], |row| {
+                        Ok(crate::store::Event {
+                            id: row.get(0)?,
+                            created_at: row.get(1)?,
+                            kind: EventKind::from_adapter(&row.get::<_, String>(2)?),
+                            text: row.get(3)?,
+                            payload: row.get::<_, Option<String>>(4)?.map(|payload| {
+                                serde_json::value::RawValue::from_string(payload).unwrap()
+                            }),
+                            display_id: None,
+                            run_id: RUN.to_owned(),
+                            timeline: false,
+                        })
+                    })
                     .unwrap()
                     .collect::<rusqlite::Result<_>>()
                     .unwrap();
-                return serde_json::to_vec(&rows).unwrap();
+                return serde_json::to_vec(&previous_wire(rows)).unwrap();
             }
             let mut after = 0;
             let mut pages = Vec::new();
