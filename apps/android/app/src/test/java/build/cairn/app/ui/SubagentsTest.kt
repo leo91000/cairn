@@ -104,12 +104,20 @@ class SubagentsTest {
                 put("status", "in_progress")
                 put("detail_omitted", true)
             }
+        // A working subagent's updates repeat its shortened prompt: the first event still holds it.
+        val update =
+            agent("item.updated") {
+                put("prompt", "Review…")
+                put("status", "in_progress")
+                put("activity", "Reading")
+                put("detail_omitted", true)
+            }
         val done =
             agent("item.completed") {
                 put("result", "Short report")
                 put("status", "completed")
             }
-        val reviewer = teams(listOf(started, done)).single().single()
+        val reviewer = teams(listOf(started, update, done)).single().single()
         assertEquals(started.id, reviewer.promptEvent)
         assertEquals(0L, reviewer.resultEvent)
     }

@@ -128,14 +128,18 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         type = item.string("agent_type").ifBlank { type }
         taskId = item.string("task_id").ifBlank { taskId }
         val omitted = (item?.get("detail_omitted") as? JsonPrimitive)?.booleanOrNull == true
+        // The event holding the whole text changes only with the text, so an open sheet reads
+        // it once rather than at every update of a working subagent.
         if (item.string("prompt").isNotBlank()) {
+            if (item.string("prompt") != prompt || promptEvent == 0L)
+                promptEvent = if (omitted) event.id else 0
             prompt = item.string("prompt")
-            promptEvent = if (omitted) event.id else 0
         }
         val report = item?.get("result") as? JsonPrimitive
         if (report?.isString == true) {
+            if (report.content != result || resultEvent == 0L)
+                resultEvent = if (omitted) event.id else 0
             result = report.content
-            resultEvent = if (omitted) event.id else 0
         }
         // A follow-up starts over: the previous message belongs to the previous task.
         if (state == SubagentState.RUNNING && (!running || !updated)) message = ""

@@ -126,7 +126,7 @@ byte budget.
   loads once the browser is idle. « Loading history… » appears only for a reader waiting at
   the start.
 - Resting the pointer on a Fil row for 150 ms, or focusing it, reads the conversation ahead
-  when it has no current saved copy: `GET /api/chats/{id}/opening` returns the batches the
+  when it has no saved copy: `GET /api/chats/{id}/opening` returns the batches the
   stream would send first and its cursor. The reader saves them as the conversation's copy,
   so opening paints at once and the stream resumes from that cursor. A saved copy, even an
   outdated one, is kept: it resumes from its own cursor with its loaded pages and position.

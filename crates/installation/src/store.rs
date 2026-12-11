@@ -1172,6 +1172,20 @@ impl Db<'_> {
         )
     }
 
+    /// The opening window before summarized activity: the newest 100 events whole.
+    #[cfg(test)]
+    pub(crate) fn raw_live_window(&self, run: &str) -> Result<(Vec<Event>, bool)> {
+        let window = self.history_events(
+            run,
+            0,
+            i64::MAX,
+            100,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            Reader::RAW,
+        )?;
+        Ok((window.events, window.more))
+    }
+
     /// The window a conversation opens on: its latest user turns, within the
     /// uncompressed SSE budget. Summarized calls let it reach further back.
     pub fn live_window(&self, run: &str) -> Result<SummarizedWindow> {

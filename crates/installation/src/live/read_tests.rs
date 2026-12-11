@@ -870,3 +870,196 @@ async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
         r#"{"_cairnEventContent":true}"#
     );
 }
+
+/// Storage qualification for summarized activity (AGENTS.md): the reference reads the
+/// previous wire (raw events, no step index); the candidate reads summarized pages with the
+/// schema-44 step index. Run alone: `--ignored --nocapture --test-threads=1`.
+#[test]
+#[ignore = "local storage measurement for summarized activity"]
+fn measure_summarized_activity_storage() {
+    use cairn_contracts::EventKind;
+    use serde_json::json;
+    use std::io::Write;
+    use std::time::Instant;
+
+    const RUN: &str = "measured-run";
+    fn cpu_micros() -> u128 {
+        let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        // SAFETY: a successful clock_gettime initializes the supplied timespec.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, time.as_mut_ptr()) },
+            0
+        );
+        // SAFETY: the successful call above initialized every field.
+        let time = unsafe { time.assume_init() };
+        time.tv_sec as u128 * 1_000_000 + time.tv_nsec as u128 / 1_000
+    }
+    fn gzip(bytes: &[u8]) -> usize {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap().len()
+    }
+    fn median(mut samples: Vec<u128>) -> (u128, u128) {
+        samples.sort_unstable();
+        (
+            samples[samples.len() / 2],
+            samples[samples.len() * 95 / 100],
+        )
+    }
+    // One turn: a request, 40 commands (start and completion, 8 KiB output each), a
+    // subagent with 60 steps of 8 KiB output, a reply and the turn's end.
+    fn turn(db: &Db<'_>, turn: usize) -> crate::error::Result<()> {
+        let output = "compiling crate v0.1.0\n".repeat(360);
+        let item = |kind: EventKind, item: Value| {
+            let event = json!({ "type": kind.as_str(), "item": item });
+            db.event(RUN, &kind, "", Some(&event))
+        };
+        db.event(RUN, &EventKind::ChatUser, &format!("Request {turn}"), None)?;
+        db.event(
+            RUN,
+            &EventKind::TurnStarted,
+            "",
+            Some(&json!({"type": "turn.started"})),
+        )?;
+        for call in 0..40 {
+            let id = format!("cmd-{turn}-{call}");
+            item(
+                EventKind::ItemStarted,
+                json!({"id": id, "type": "command_execution", "command": "cargo build", "status": "in_progress"}),
+            )?;
+            item(
+                EventKind::ItemCompleted,
+                json!({"id": id, "type": "command_execution", "command": "cargo build", "aggregated_output": output, "exit_code": 0, "status": "completed"}),
+            )?;
+        }
+        let agent = format!("agent-{turn}");
+        item(
+            EventKind::ItemStarted,
+            json!({"id": agent, "type": "subagent", "name": "Reviewer", "prompt": "Review the change.", "status": "in_progress"}),
+        )?;
+        for step in 0..60 {
+            item(
+                EventKind::ItemCompleted,
+                json!({"id": format!("{agent}-{step}"), "parent_id": agent, "type": "command_execution", "command": "rg todo", "aggregated_output": output, "exit_code": 0, "status": "completed"}),
+            )?;
+        }
+        item(
+            EventKind::ItemCompleted,
+            json!({"id": agent, "type": "subagent", "name": "Reviewer", "result": "Looks good.", "status": "completed"}),
+        )?;
+        item(
+            EventKind::ItemCompleted,
+            json!({"id": format!("reply-{turn}"), "type": "agent_message", "text": "Done."}),
+        )?;
+        db.event(
+            RUN,
+            &EventKind::TurnCompleted,
+            "",
+            Some(&json!({"type": "turn.completed"})),
+        )
+    }
+
+    for reference in [true, false, true, false] {
+        let root = tempfile::tempdir().unwrap();
+        drop(crate::store::Store::open(root.path()).unwrap());
+        let path = root.path().join("manager.db");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        if reference {
+            connection
+                .execute_batch("DROP INDEX events_steps;")
+                .unwrap();
+        }
+        let db = Db(&connection);
+        let state =
+            serde_json::from_value(json!({"id": RUN, "taskId": "chat", "status": "running"}))
+                .unwrap();
+        db.admit_run(&state, None, &json!({})).unwrap();
+
+        // Writes: one transaction per event, as the writer actor commits them.
+        let mut writes = Vec::new();
+        let cpu_before = cpu_micros();
+        for n in 0..20 {
+            let tx = connection.unchecked_transaction().unwrap();
+            let started = Instant::now();
+            turn(&Db(&tx), n).unwrap();
+            tx.commit().unwrap();
+            writes.push(started.elapsed().as_micros());
+        }
+        let write_cpu = cpu_micros() - cpu_before;
+        let events: i64 = connection
+            .query_row("SELECT count(*) FROM events WHERE run_id=?", [RUN], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let file_bytes = std::fs::metadata(&path).unwrap().len()
+            + std::fs::metadata(root.path().join("manager.db-wal")).map_or(0, |m| m.len());
+
+        let opening = |db: &Db<'_>| -> Vec<u8> {
+            let events = if reference {
+                ui_events(db.raw_live_window(RUN).unwrap().0, wire::Shape::Live)
+            } else {
+                ui_events(db.live_window(RUN).unwrap().events, wire::Shape::Window)
+            };
+            serde_json::to_vec(&events).unwrap()
+        };
+        let live = |db: &Db<'_>, after: i64| -> Vec<u8> {
+            let events = if reference {
+                db.event_batch(RUN, after, 100, 256 * 1024).unwrap()
+            } else {
+                ui_events(
+                    db.ui_event_batch(RUN, after, 100, 256 * 1024).unwrap(),
+                    wire::Shape::Live,
+                )
+            };
+            serde_json::to_vec(&events).unwrap()
+        };
+        let older = |db: &Db<'_>, before: i64| -> Vec<u8> {
+            let events = if reference {
+                db.events_before(RUN, before).unwrap().0
+            } else {
+                ui_events(
+                    db.ui_events_before(RUN, before).unwrap().events,
+                    wire::Shape::Window,
+                )
+            };
+            serde_json::to_vec(&events).unwrap()
+        };
+        let sample = |name: &str, read: &dyn Fn(&Db<'_>) -> Vec<u8>| {
+            let bytes = read(&Db(&connection));
+            let mut warm = Vec::new();
+            let cpu_before = cpu_micros();
+            for _ in 0..30 {
+                let started = Instant::now();
+                std::hint::black_box(read(&Db(&connection)));
+                warm.push(started.elapsed().as_micros());
+            }
+            let warm_cpu = (cpu_micros() - cpu_before) / 30;
+            let mut cold = Vec::new();
+            for _ in 0..10 {
+                let fresh = rusqlite::Connection::open(&path).unwrap();
+                let started = Instant::now();
+                std::hint::black_box(read(&Db(&fresh)));
+                cold.push(started.elapsed().as_micros());
+            }
+            let (warm_p50, warm_p95) = median(warm);
+            let (cold_p50, cold_p95) = median(cold);
+            eprintln!(
+                "{} {name}: {} B ({} B gzip), warm p50 {warm_p50} µs p95 {warm_p95} µs, \
+                 cold p50 {cold_p50} µs p95 {cold_p95} µs, CPU {warm_cpu} µs/read",
+                if reference { "reference" } else { "candidate" },
+                bytes.len(),
+                gzip(&bytes),
+            );
+        };
+        sample("opening window", &opening);
+        sample("live batch", &|db| live(db, events / 2));
+        sample("older page", &|db| older(db, events / 2));
+        let (write_p50, write_p95) = median(writes);
+        eprintln!(
+            "{} writes: {events} events in 20 turns, {file_bytes} B on disk, turn p50 {write_p50} µs \
+             p95 {write_p95} µs ({} µs/event), CPU {write_cpu} µs",
+            if reference { "reference" } else { "candidate" },
+            write_p50 / (events as u128 / 20),
+        );
+    }
+}

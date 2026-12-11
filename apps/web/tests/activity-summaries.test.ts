@@ -42,6 +42,20 @@ function folded(id: number, from: number, kinds: Record<string, number>): RunEve
 const artifacts = (events: RunEvent[]) => activityEntries(events).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])
 
 describe('summarized calls', () => {
+  it('keeps the event holding a working subagent\'s prompt while its updates repeat it', () => {
+    const agent = (id: number, extra: Record<string, unknown>) => event(id, {
+      id: 'agent',
+      type: 'subagent',
+      name: 'Reviewer',
+      prompt: 'Review…',
+      detail_omitted: true,
+      ...extra,
+    }, id === 1 ? 'item.started' : 'item.updated')
+    const team = activityEntries([agent(1, { status: 'in_progress' }), agent(2, { status: 'in_progress', activity: 'Reading' })])
+    const reviewer = team[0]!.kind === 'team' ? team[0]!.agents[0]! : undefined
+    expect(reviewer?.detail?.eventId).toBe(1)
+  })
+
   it('leaves the steps of a subagent outside the history to that subagent, keeping its message', () => {
     const rows = activityEntries([
       event(1, {

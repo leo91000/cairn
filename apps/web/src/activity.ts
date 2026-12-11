@@ -992,8 +992,14 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       const replaced = [...aliases].filter(([key, value]) => value === resolved && key.startsWith(`${event.runId}:`)).map(([key]) => key.slice(event.runId.length + 1))
       artifact.subagent.runId = event.runId
       artifact.subagent.itemIds = [resolved, ...replaced].slice(0, 16)
-      // A later update without details keeps the event that holds its prompt.
-      artifact.detail ??= artifacts.get(id)?.detail
+      // A later update keeps the event that holds its prompt and report while they read the
+      // same: an open panel reads them once, not at every update of a working subagent.
+      const previous = artifacts.get(id)
+      const same = previous?.subagent
+        && previous.subagent.prompt === artifact.subagent.prompt
+        && previous.subagent.result === artifact.subagent.result
+      if (!artifact.detail || (same && previous.detail))
+        artifact.detail = previous?.detail ?? artifact.detail
     }
 
     if (type === 'mcp_tool_call' && isDelegateTool(item) && artifact.status !== 'error')
