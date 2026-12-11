@@ -71,7 +71,7 @@ import {
   isUnread,
   shortAge,
 } from '../signal'
-import { warmHistory } from '../use-live-run'
+import { readAhead, warmHistory } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import HarnessMark from './HarnessMark.vue'
@@ -327,19 +327,32 @@ function label(item: FilItem) {
 }
 
 // A conversation about to open is read from storage first, so it shows with the click. A
-// pointer resting on a row reads it; one sweeping across the Fil does not.
+// pointer resting on a row, or focus, also reads its opening from the server when it has no
+// current saved copy; one sweeping across the Fil reads nothing. A press is already opening it.
 let warmTimer: ReturnType<typeof setTimeout> | undefined
+// The row a press focuses is opening: its focus reads nothing ahead.
+let pressed: string | undefined
 
-function warm(item: FilItem, delay = 0) {
+function press(item: FilItem) {
+  pressed = item.key
+  warm(item, 0, false)
+}
+
+function warm(item: FilItem, delay = 0, ahead = pressed !== item.key) {
   clearTimeout(warmTimer)
   if (!item.chatId || !item.to.startsWith('/chats/'))
     return
   const path = `${decodeURIComponent(item.to)}/stream`
-  warmTimer = setTimeout(() => void warmHistory(path).catch(() => {}), delay)
+  const chatId = item.chatId
+  warmTimer = setTimeout(() => void warmHistory(path).then(() => {
+    if (ahead && !opened(item))
+      return readAhead(path, chatId)
+  }).catch(() => {}), delay)
 }
 
 function unwarm() {
   clearTimeout(warmTimer)
+  pressed = undefined
 }
 
 onBeforeUnmount(unwarm)
@@ -1061,9 +1074,9 @@ onBeforeUnmount(() => {
               @click="open(item, $event.detail === 0)"
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
-              @pointerenter="warm(item, 120)"
+              @pointerenter="warm(item, 150)"
               @pointerleave="unwarm"
-              @pointerdown="warm(item)"
+              @pointerdown="press(item)"
               @focus="cursor = item.key; peek(item, $event); warm(item)"
               @blur="leavePeek"
             >

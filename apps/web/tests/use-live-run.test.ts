@@ -1,4 +1,5 @@
 import type { EffectScope } from 'vue'
+import type { RunEvent } from '../../../packages/contracts/contracts'
 import type { CachedHistory } from '../src/history-cache'
 import {
   afterEach,
@@ -16,7 +17,7 @@ import {
   writeHistory,
 } from '../src/history-cache'
 import { liveConnection } from '../src/live-connection'
-import { useLiveRun } from '../src/use-live-run'
+import { readAhead, useLiveRun } from '../src/use-live-run'
 
 vi.mock('../src/api', () => ({
   api: vi.fn(),
@@ -321,4 +322,175 @@ it('adopts a first history revision without clearing, and clears on a later chan
   expect(peekHistory(scope, other)).toBeDefined()
   await accept(batch('changed'), 1)
   expect(peekHistory(scope, other)).toBeUndefined()
+})
+
+function call(id: number, itemId = `c${id}`): RunEvent {
+  return {
+    id,
+    runId: 'r',
+    createdAt: id,
+    type: 'item.completed',
+    text: '',
+    payload: {
+      item: {
+        id: itemId,
+        type: 'command_execution',
+        command: 'ls',
+        status: 'completed',
+        exit_code: 0,
+        detail_omitted: true,
+      },
+    },
+  }
+}
+
+function foldedRun(to: number, from: number): RunEvent {
+  return {
+    id: to,
+    runId: 'r',
+    createdAt: to,
+    type: 'activity.folded',
+    text: '',
+    payload: {
+      from,
+      to,
+      count: 3,
+      startedAt: from,
+      kinds: { command_execution: 3 },
+    },
+  }
+}
+
+it('replaces an opened folded run by its calls and saves them with the history', async () => {
+  const cache = await cacheScope('test-session')
+  const scope = effectScope()
+  scopes.push(scope)
+  const live = scope.run(() => useLiveRun(() => '/chats/a/stream'))!
+  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
+  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  const step: RunEvent = {
+    ...call(5, 'step'),
+    payload: {
+      item: {
+        id: 'step',
+        parent_id: 'agent',
+        type: 'command_execution',
+        command: 'pwd',
+      },
+    },
+  }
+  await accept({
+    events: [call(1), step, foldedRun(4, 2), call(6)],
+    reset: true,
+    more: false,
+    history: 'v2:r:1',
+    state: { run: null, chat: null, artifacts: [] },
+  }, 6)
+  expect(live.events.value.map(event => event.id)).toEqual([1, 4, 5, 6])
+
+  vi.mocked(api)
+    .mockResolvedValueOnce({ events: [call(2), call(3)], nextAfter: 3, hasMore: true })
+    .mockResolvedValueOnce({ events: [call(4)], nextAfter: 4, hasMore: false })
+  await live.expandFolded({
+    runId: 'r',
+    eventId: 4,
+    from: 2,
+    first: 2,
+    to: 4,
+    count: 3,
+    kinds: { command_execution: 3 },
+  })
+  expect(vi.mocked(api).mock.calls.map(([path, init]) => [path, JSON.parse(String(init?.body))])).toEqual([
+    ['/chats/a/activity', {
+      runId: 'r',
+      after: 1,
+      before: 5,
+      finishedFrom: 2,
+    }],
+    ['/chats/a/activity', {
+      runId: 'r',
+      after: 3,
+      before: 5,
+      finishedFrom: 2,
+    }],
+  ])
+  expect(live.events.value.map(event => [event.id, event.type])).toEqual([
+    [1, 'item.completed'],
+    [2, 'item.completed'],
+    [3, 'item.completed'],
+    [4, 'item.completed'],
+    [5, 'item.completed'],
+    [6, 'item.completed'],
+  ])
+
+  scope.stop()
+  expect(peekHistory(cache, '/chats/a/stream')?.events.map(event => event.id)).toEqual([1, 2, 3, 4, 5, 6])
+})
+
+it('reads a conversation’s opening ahead and saves it, so opening resumes from its cursor', async () => {
+  const cache = await cacheScope('test-session')
+  vi.mocked(api).mockResolvedValueOnce({
+    batches: [
+      {
+        events: [call(1), call(2)],
+        entries: [],
+        reset: true,
+        more: true,
+        history: 'v2:r:1',
+        oldest: 1,
+        hasOlder: true,
+        state: { run: null, chat: null, artifacts: [] },
+      },
+      {
+        events: [foldedRun(9, 3)],
+        entries: [],
+        reset: false,
+        more: false,
+        history: 'v2:r:1',
+      },
+    ],
+    cursor: 12,
+  })
+  await readAhead('/chats/a/stream', 'chat-a')
+  expect(api).toHaveBeenCalledWith('/chats/chat-a/opening', expect.objectContaining({ signal: expect.any(AbortSignal) }))
+  expect(peekHistory(cache, '/chats/a/stream')).toMatchObject({
+    cursor: 12,
+    history: 'v2:r:1',
+    oldest: 1,
+    hasOlder: true,
+    events: [{ id: 1 }, { id: 2 }, { id: 9, type: 'activity.folded' }],
+  })
+
+  // A saved copy, even an outdated one, resumes from its own cursor and keeps its pages.
+  await readAhead('/chats/a/stream', 'chat-a')
+  expect(api).toHaveBeenCalledTimes(1)
+
+  // The opening shows at once and the stream resumes from the saved cursor.
+  const scope = effectScope()
+  scopes.push(scope)
+  const live = scope.run(() => useLiveRun(() => '/chats/a/stream'))!
+  expect(live.events.value.map(event => event.id)).toEqual([1, 2, 9])
+  expect(vi.mocked(liveConnection).mock.calls.at(-1)![3]).toEqual({ cursor: 12, history: 'v2:r:1' })
+})
+
+it('reads nothing ahead offline, nor from an incomplete opening', async () => {
+  const cache = await cacheScope('test-session')
+  vi.stubGlobal('navigator', { onLine: false })
+  await readAhead('/chats/a/stream', 'chat-a')
+  expect(api).not.toHaveBeenCalled()
+
+  vi.stubGlobal('navigator', { onLine: true })
+  vi.mocked(api).mockResolvedValueOnce({
+    batches: [{
+      events: [call(1)],
+      entries: [],
+      reset: true,
+      more: true,
+      history: 'v2:r:1',
+      state: { run: null, chat: null, artifacts: [] },
+    }],
+    cursor: 1,
+  })
+  await readAhead('/chats/a/stream', 'chat-a')
+  expect(peekHistory(cache, '/chats/a/stream')).toBeUndefined()
 })

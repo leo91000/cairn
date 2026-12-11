@@ -1,6 +1,7 @@
 import type { RunEvent } from '../../../packages/contracts/contracts'
 import type { ActivityEntry } from '../src/activity'
 import { describe, expect, it } from 'vitest'
+import { stepArtifacts } from '../src/activity'
 import {
   continuesPlan,
   currentPlan,
@@ -177,7 +178,7 @@ describe('agent plan', () => {
     expect(kinds(entries)).toEqual(['plan', 'plan', 'plan'])
   })
 
-  it('leaves empty and failed updates out, and keeps a subagent plan among its steps', () => {
+  it('leaves empty and failed updates out, and keeps a subagent plan as its step', () => {
     const spawn = event('item.started', {
       item: {
         id: 'agent',
@@ -195,22 +196,21 @@ describe('agent plan', () => {
 
     expect(kinds(entries)).toEqual(['team'])
     const team = entries[0] as Extract<ActivityEntry, { kind: 'team' }>
-    expect(team.agents[0]!.subagent!.steps.map(step => [step.kind, step.tasks])).toEqual([
-      ['plan', [{ text: 'Review the keyboard', completed: false }]],
-    ])
+    expect(team.agents[0]!.subagent!.latestStep).toMatchObject({ kind: 'plan', tasks: [{ text: 'Review the keyboard', completed: false }] })
   })
 
-  it('keeps a child plan among tools when its parent is outside the loaded history', () => {
+  it('leaves a child plan to its subagent when the parent is outside the loaded history', () => {
     const child = plan('child', [['Review', 'in_progress']], { parent_id: 'older-parent' })
     const childOnly = fixtureEntries([child], true)
 
-    expect(kinds(childOnly)).toEqual(['group'])
-    const group = childOnly[0] as Extract<ActivityEntry, { kind: 'group' }>
-    expect(group.artifacts[0]!.tasks).toEqual([{ text: 'Review', completed: false }])
+    // It shows among the subagent's steps when the subagent opens.
+    expect(kinds(childOnly)).toEqual([])
     expect(currentPlan(childOnly)).toBeUndefined()
+    const [step] = stepArtifacts([child])
+    expect(step!.tasks).toEqual([{ text: 'Review', completed: false }])
 
     const entries = fixtureEntries([plan('root', [['Implement', 'in_progress']]), child], true)
-    expect(kinds(entries)).toEqual(['plan', 'group'])
+    expect(kinds(entries)).toEqual(['plan'])
     expect(currentPlan(entries)?.steps.map(step => step.text)).toEqual(['Implement'])
   })
 

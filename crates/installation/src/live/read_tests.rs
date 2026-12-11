@@ -562,3 +562,311 @@ async fn oversized_plan_user_reference_restores_provenance_from_source() {
         .await
         .unwrap();
 }
+
+/// Opening a long, tool-heavy conversation transfers summaries, not tool output.
+/// Fails when the opening window or an older page outgrows its byte budget.
+#[tokio::test]
+async fn opening_a_tool_heavy_conversation_stays_within_its_byte_budget() {
+    use cairn_contracts::EventKind;
+    use serde_json::json;
+    use std::io::Write;
+
+    const RUN: &str = "heavy-run";
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let state = serde_json::from_value(json!({
+                "id": RUN, "taskId": "heavy-chat", "status": "running",
+            }))?;
+            db.admit_run(&state, None, &json!({}))?;
+            let item = |db: &Db<'_>, kind: EventKind, item: Value| {
+                let event = json!({ "type": kind.as_str(), "item": item });
+                db.event(RUN, &kind, "", Some(&event))
+            };
+            let output = "compiling crate\n".repeat(1_000);
+            for turn in 0..6 {
+                db.event(RUN, &EventKind::ChatUser, &format!("Request {turn}"), None)?;
+                db.event(RUN, &EventKind::TurnStarted, "", Some(&json!({"type": "turn.started"})))?;
+                for call in 0..60 {
+                    let id = format!("cmd-{turn}-{call}");
+                    item(db, EventKind::ItemStarted, json!({"id": id, "type": "command_execution", "command": "cargo build", "status": "in_progress"}))?;
+                    item(db, EventKind::ItemCompleted, json!({"id": id, "type": "command_execution", "command": "cargo build", "aggregated_output": output, "exit_code": 0, "status": "completed"}))?;
+                }
+                let agent = format!("agent-{turn}");
+                item(db, EventKind::ItemStarted, json!({"id": agent, "type": "subagent", "name": "Reviewer", "prompt": "Review ".repeat(500), "status": "in_progress"}))?;
+                for step in 0..100 {
+                    item(db, EventKind::ItemCompleted, json!({"id": format!("{agent}-{step}"), "parent_id": agent, "type": "command_execution", "command": "rg todo", "aggregated_output": output, "exit_code": 0, "status": "completed"}))?;
+                }
+                item(db, EventKind::ItemCompleted, json!({"id": agent, "type": "subagent", "name": "Reviewer", "result": "Looks good. ".repeat(500), "status": "completed"}))?;
+                item(db, EventKind::ItemCompleted, json!({"id": format!("reply-{turn}"), "type": "agent_message", "text": "Done."}))?;
+                db.event(RUN, &EventKind::TurnCompleted, "", Some(&json!({"type": "turn.completed"})))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let gzip = |bytes: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap().len()
+    };
+    let (window, older, raw) = store
+        .read(|db| {
+            let window = db.live_window(RUN)?;
+            let oldest = window.oldest;
+            let window = ui_events(window.events, wire::Shape::Window);
+            let older = db.ui_events_before(RUN, oldest)?.events;
+            let older = ui_events(older, wire::Shape::Window);
+            // The previous opening window: the newest 100 events, whole.
+            let (raw, _) = db.events_before(RUN, i64::MAX)?;
+            let raw = raw[raw.len().saturating_sub(100)..].to_vec();
+            Ok((window, older, raw))
+        })
+        .await
+        .unwrap();
+    let window_json = serde_json::to_vec(&window).unwrap();
+    let older_json = serde_json::to_vec(&older).unwrap();
+    let raw_json = serde_json::to_vec(&raw).unwrap();
+    eprintln!(
+        "opening window: {} events, {} B ({} B gzip); older page: {} events, {} B ({} B gzip); \
+         previous 100-event window: {} B ({} B gzip)",
+        window.len(),
+        window_json.len(),
+        gzip(&window_json),
+        older.len(),
+        older_json.len(),
+        gzip(&older_json),
+        raw_json.len(),
+        gzip(&raw_json),
+    );
+
+    let text = String::from_utf8(window_json.clone()).unwrap();
+    assert!(!text.contains("aggregated_output"));
+    assert!(
+        window
+            .iter()
+            .any(|event| event.kind.as_str() == wire::FOLDED)
+    );
+    // Each subagent's steps arrive as its latest step only.
+    assert!(
+        window
+            .iter()
+            .filter(|event| event
+                .payload
+                .as_ref()
+                .is_some_and(|payload| payload.get().contains("\"parent_id\"")))
+            .count()
+            <= 6
+    );
+    // The window reaches back several requests.
+    assert!(
+        window
+            .iter()
+            .filter(|event| event.kind == EventKind::ChatUser)
+            .count()
+            >= 2
+    );
+    assert!(window_json.len() <= 64 * 1024, "{} B", window_json.len());
+    assert!(gzip(&window_json) <= 8 * 1024);
+    assert!(older_json.len() <= 64 * 1024, "{} B", older_json.len());
+}
+
+/// Older pages continue below the subagent steps they skip, however many there are.
+#[tokio::test]
+async fn older_pages_skip_long_runs_of_subagent_steps_in_few_reads() {
+    use cairn_contracts::EventKind;
+    use serde_json::json;
+
+    const RUN: &str = "steps-run";
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let state = serde_json::from_value(json!({
+                "id": RUN, "taskId": "steps-chat", "status": "running",
+            }))?;
+            db.admit_run(&state, None, &json!({}))?;
+            db.event(RUN, &EventKind::ChatUser, "Review everything", None)?;
+            for step in 0..10_000 {
+                let event = json!({"type": "item.completed", "item": {
+                    "id": format!("step-{step}"), "parent_id": "agent",
+                    "type": "command_execution", "command": "rg todo", "status": "completed",
+                }});
+                db.event(RUN, &EventKind::ItemCompleted, "", Some(&event))?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let pages = store
+        .read(|db| {
+            let (first, _) = event_bounds(db, RUN)?;
+            let history = format!("v2:{RUN}:{first}");
+            let mut before = i64::MAX;
+            let mut pages = 0;
+            loop {
+                pages += 1;
+                let page = history_page(db, RUN, before, &history, true)?;
+                if page
+                    .events
+                    .iter()
+                    .any(|event| event.kind == EventKind::ChatUser)
+                {
+                    return Ok(pages);
+                }
+                assert!(page.has_older && page.oldest < before);
+                before = page.oldest;
+            }
+        })
+        .await
+        .unwrap();
+    assert!(pages <= 4, "{pages} pages");
+}
+
+/// Older pages cut to their byte budget continue at their oldest delivered event.
+#[tokio::test]
+async fn older_pages_cut_to_their_budget_leave_no_gap() {
+    use cairn_contracts::EventKind;
+    use serde_json::json;
+
+    const RUN: &str = "large-run";
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    let ids = store
+        .transaction(|db| {
+            let state = serde_json::from_value(json!({
+                "id": RUN, "taskId": "large-chat", "status": "running",
+            }))?;
+            db.admit_run(&state, None, &json!({}))?;
+            // Replies arrive whole: incompressible ones fill the budget in a few events.
+            let mut seed = 7_u64;
+            for reply in 0..120 {
+                let text: String = (0..30_000)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        char::from(b'a' + (seed >> 59) as u8)
+                    })
+                    .collect();
+                let event = json!({"type": "item.completed", "item": {
+                    "id": format!("reply-{reply}"), "type": "agent_message", "text": text,
+                }});
+                db.event(RUN, &EventKind::ItemCompleted, "", Some(&event))?;
+            }
+            Ok(db
+                .event_page(RUN, 0, 1000)?
+                .into_iter()
+                .map(|event| event.id)
+                .collect::<Vec<_>>())
+        })
+        .await
+        .unwrap();
+    let delivered = store
+        .read(|db| {
+            let (first, _) = event_bounds(db, RUN)?;
+            let history = format!("v2:{RUN}:{first}");
+            let mut before = i64::MAX;
+            let mut delivered = Vec::new();
+            loop {
+                let page = history_page(db, RUN, before, &history, true)?;
+                assert_eq!(page.oldest, page.events.first().unwrap().id);
+                delivered.splice(0..0, page.events.iter().map(|event| event.id));
+                if !page.has_older {
+                    return Ok(delivered);
+                }
+                before = page.oldest;
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(delivered, ids);
+}
+
+/// An opened folded run read over several pages keeps each call's start, and large
+/// events arrive as references within the page size.
+#[tokio::test]
+async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
+    use cairn_contracts::{EventKind, ReadRunActivityInput};
+    use serde_json::json;
+
+    const RUN: &str = "00000000-0000-4000-8000-00000000f01d";
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let state = serde_json::from_value(json!({
+                "id": RUN, "taskId": "fold-chat", "status": "running",
+            }))?;
+            db.admit_run(&state, None, &json!({}))?;
+            db.event(
+                RUN,
+                &EventKind::TurnStarted,
+                "",
+                Some(&json!({"type": "turn.started"})),
+            )?;
+            let call = |db: &Db<'_>, kind: EventKind, id: &str, status: &str| {
+                let event = json!({"type": kind.as_str(), "item": {
+                    "id": id, "type": "reasoning", "text": "x".repeat(200), "status": status,
+                }});
+                db.event(RUN, &kind, "", Some(&event))
+            };
+            call(db, EventKind::ItemStarted, "long", "in_progress")?;
+            for _ in 0..600 {
+                call(db, EventKind::ItemUpdated, "long", "in_progress")?;
+            }
+            call(db, EventKind::ItemCompleted, "long", "completed")?;
+            let plan = json!({"type": "item.completed", "item": {
+                "id": "plan", "type": "proposed_plan", "text": "p".repeat(200_000),
+            }});
+            db.event(RUN, &EventKind::ItemCompleted, "", Some(&plan))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let pages = store
+        .read(|db| {
+            let events = db.event_page(RUN, 0, 1000)?;
+            let started = events[1].created_at;
+            let first = events[events.len() - 2].id;
+            let mut after = events[1].id - 1;
+            let mut pages = Vec::new();
+            loop {
+                let input: ReadRunActivityInput = serde_json::from_value(json!({
+                    "runId": RUN, "after": after, "finishedFrom": first,
+                }))?;
+                let page = activity_page(db, &input)?;
+                assert!(crate::validation::encoded_size(&page)? <= PAGE_BYTES + 1024);
+                after = page.next_after;
+                let more = page.has_more;
+                pages.push((page, started));
+                if !more {
+                    return Ok(pages);
+                }
+            }
+        })
+        .await
+        .unwrap();
+    assert!(pages.len() > 1);
+    let events: Vec<_> = pages
+        .iter()
+        .flat_map(|(page, _)| page.events.clone())
+        .collect();
+    let started = pages[0].1;
+    let call = events
+        .iter()
+        .find(|event| {
+            event
+                .payload
+                .as_ref()
+                .is_some_and(|p| p.get().contains("\"long\""))
+        })
+        .unwrap();
+    let item: Value = serde_json::from_str(call.payload.as_ref().unwrap().get()).unwrap();
+    assert_eq!(item["item"]["started_at"], started);
+    let plan = events.last().unwrap();
+    assert_eq!(
+        plan.payload.as_ref().unwrap().get(),
+        r#"{"_cairnEventContent":true}"#
+    );
+}

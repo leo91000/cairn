@@ -1,5 +1,13 @@
 import type { RunEvent } from '../../../packages/contracts/contracts'
-import type { HistoryPage, LiveState, TimelineEntry } from '../../../packages/contracts/live'
+import type { ReadRunActivityInput } from '../../../packages/contracts/generated/typescript/ReadRunActivityInput'
+import type { RunActivityPage } from '../../../packages/contracts/generated/typescript/RunActivityPage'
+import type {
+  HistoryPage,
+  LiveBatch,
+  LiveState,
+  TimelineEntry,
+} from '../../../packages/contracts/live'
+import type { FoldedActivity } from './activity'
 import type { CachedHistory, ReadingPosition } from './history-cache'
 import type { LiveStatus } from './live-connection'
 import {
@@ -10,6 +18,7 @@ import {
   watch,
 } from 'vue'
 import { readRunHistory } from '../../../packages/contracts/generated/readRunHistory'
+import { clearDetails } from './activity-details'
 import { api, ApiError, state } from './api'
 import {
   cacheScope,
@@ -24,7 +33,8 @@ import {
 import { readLargeEvents, readLargeTimeline } from './large-timeline'
 import { liveConnection } from './live-connection'
 import { nextLiveState } from './live-state'
-import { LiveTimeline } from './live-timeline'
+import { LiveTimeline, unfoldEvents } from './live-timeline'
+import { clearSubagentSteps } from './subagent-steps'
 
 /** A revalidation that takes longer than this says so; a quick one stays silent. */
 const SLOW_UPDATE = 1000
@@ -44,6 +54,136 @@ export async function warmHistory(path: string) {
   const scope = knownScope(session) ?? await cacheScope(session).catch(() => undefined)
   if (scope && !inMemory(scope, path))
     await readHistory(scope, path)
+}
+
+/** What a conversation's stream would send first, read ahead of opening it. */
+export interface OpeningBatches { batches: LiveBatch[], cursor: number }
+
+/**
+ * The saved copy a fresh reader would hold after the opening batches, as the stream applies
+ * them; nothing when they do not complete the window.
+ */
+export async function openingHistory(path: string, opening: OpeningBatches, signal?: AbortSignal): Promise<CachedHistory | undefined> {
+  let accumulator = new LiveTimeline()
+  let detail: LiveState | undefined
+  let history: string | undefined
+  let oldest = 0
+  let older = false
+  let complete = false
+  for (const batch of opening.batches) {
+    const [large, events] = await Promise.all([
+      readLargeTimeline(path, batch.largeEntries ?? [], signal),
+      readLargeEvents(path, batch.events, signal),
+    ])
+    if (batch.reset) {
+      accumulator = new LiveTimeline()
+      oldest = 0
+      older = false
+    }
+
+    accumulator.apply(events, [...(batch.entries ?? []), ...large.map(entry => ({ kind: 'upsert' as const, entry }))])
+    detail = nextLiveState(detail, batch.state, batch.chatChanges)
+    history = batch.history
+    if (batch.oldest !== undefined && (batch.reset || !oldest || batch.oldest <= oldest)) {
+      oldest = batch.oldest
+      older = batch.hasOlder ?? false
+    }
+
+    complete = !batch.more
+  }
+
+  if (!complete || !detail || !history || opening.cursor < accumulator.cursor)
+    return undefined
+  return {
+    version: 2,
+    cursor: opening.cursor,
+    history,
+    state: detail,
+    events: accumulator.events,
+    entries: accumulator.entries(),
+    oldest,
+    hasOlder: older,
+    savedAt: Date.now(),
+  }
+}
+
+// One read-ahead at a time: a newer one replaces it.
+let ahead: { path: string, controller: AbortController } | undefined
+let aheadTurn = 0
+
+/**
+ * Reads a conversation's opening ahead of opening it, as a pointer resting on its Fil row
+ * does, and saves it: opening then shows it at once and the stream resumes from its cursor.
+ * A saved copy, even an outdated one, resumes from its own cursor and keeps its loaded pages
+ * and position: only a conversation without one is read, and never offline or signed out.
+ */
+export async function readAhead(path: string, chatId: string) {
+  if (ahead?.path === path)
+    return
+  cancelReadAhead()
+  const turn = aheadTurn
+  if (!state.authenticated || state.signingOut || !state.csrf || (typeof navigator !== 'undefined' && navigator.onLine === false))
+    return
+  const session = cacheSession()
+  const scope = knownScope(session) ?? await cacheScope(session).catch(() => undefined)
+  if (!scope || turn !== aheadTurn)
+    return
+  const saved = peekHistory(scope, path) ?? await readHistory(scope, path)
+  if (saved || turn !== aheadTurn)
+    return
+
+  const controller = new AbortController()
+  ahead = { path, controller }
+  try {
+    const opening = await api<OpeningBatches>(`/chats/${encodeURIComponent(chatId)}/opening`, { signal: controller.signal })
+    const record = await openingHistory(path, opening, controller.signal)
+    if (!record || controller.signal.aborted || session !== cacheSession() || state.signingOut)
+      return
+    // A reader that saved the conversation meanwhile keeps its own copy.
+    if (peekHistory(scope, path))
+      return
+    await writeHistory(scope, path, { ...record, position: undefined })
+  }
+  catch { /* Opening reads the stream as before. */ }
+  finally {
+    if (ahead?.controller === controller)
+      ahead = undefined
+  }
+}
+
+/** Stops a read-ahead in progress, as when the reader opens the conversation itself. */
+export function cancelReadAhead() {
+  aheadTurn++
+  ahead?.controller.abort()
+  ahead = undefined
+}
+
+/** The end of the history: activity reads never stop before it. */
+const HISTORY_END = 9_007_199_254_740_991
+
+/** The calls a folded run stands for, read in pages. */
+export async function readFolded(path: string, folded: FoldedActivity, signal?: AbortSignal): Promise<RunEvent[]> {
+  const events: RunEvent[] = []
+  let after = folded.from - 1
+  for (;;) {
+    const input: ReadRunActivityInput = {
+      runId: folded.runId,
+      after,
+      before: Math.min(folded.to + 1, HISTORY_END),
+      finishedFrom: folded.first,
+    }
+    const page = await api<RunActivityPage>(`${path.replace(/\/stream$/, '')}/activity`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+      signal,
+    })
+    events.push(...await readLargeEvents(path, page.events, signal))
+    if (!page.hasMore || page.nextAfter <= after)
+      break
+    after = page.nextAfter
+  }
+
+  return events
 }
 
 export interface LiveRunOptions {
@@ -87,6 +227,14 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
   const olderError = ref('')
   let fetchOlder: (() => Promise<void>) | undefined
   const loadOlder = () => fetchOlder?.()
+  let unfold: ((folded: FoldedActivity) => Promise<void>) | undefined
+  /** Replaces a folded run of calls by the calls it stands for, saved with the history. */
+  const expandFolded = async (folded: FoldedActivity) => {
+    if (!unfold)
+      throw new Error('The conversation is not open')
+    await unfold(folded)
+  }
+
   let connection: ReturnType<typeof liveConnection> | undefined
   let disposed = false
   let generation = 0
@@ -222,9 +370,28 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       }
     }
 
+    unfold = async (folded) => {
+      const baseline = replacements
+      const calls = await readFolded(value, folded)
+      if (disposed || current !== generation || replacements !== baseline)
+        return
+      const candidate = accumulator.copy()
+      candidate.expand(folded.eventId, calls)
+      accumulator = candidate
+      // A copy shown while the stream completes it opens as well; the stream shows the rest.
+      if (complete)
+        show()
+      else
+        events.value = unfoldEvents(events.value, folded.eventId, calls)
+      scheduleSave()
+    }
+
     // The connection delivered server state: a complete snapshot is no longer the saved one.
     let served = false
     let checking = false
+    // The stream reads the same opening: a read ahead of it has nothing left to do.
+    if (ahead?.path === value)
+      cancelReadAhead()
     connection = liveConnection(value, (batch, accepted, signal) => {
       const apply = (large: TimelineEntry[], events = batch.events) => {
         if (signal?.aborted || disposed || current !== generation)
@@ -336,6 +503,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     saveTimer = undefined
     persist = undefined
     fetchOlder = undefined
+    unfold = undefined
     loadingOlder.value = false
     olderError.value = ''
     position.value = undefined
@@ -352,6 +520,10 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     carriesList.value = !!value && enabled && !!options.list
     if (!enabled) {
       void clearHistoryCache()
+      // Details and steps read for the previous session stay with it.
+      clearDetails()
+      clearSubagentSteps()
+      cancelReadAhead()
       return
     }
 
@@ -380,6 +552,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     loadingOlder,
     olderError,
     loadOlder,
+    expandFolded,
     events,
     timeline,
     catchingUp,

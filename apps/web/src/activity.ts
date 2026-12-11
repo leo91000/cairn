@@ -16,15 +16,23 @@ import { noticeArtifact } from './notices'
 import { questionAnswerText } from './question-answer'
 
 export const MAX_ACTIVITY_GROUP_SIZE = 30
+/** The event standing for a run of finished calls in an opening window or an older page. */
+export const FOLDED_ACTIVITY = 'activity.folded'
 
 export interface ActivityCode {
   label: string
   code: string
   language: string
 }
-/** A subagent the agent delegated work to, with the steps it took on its own. */
+/**
+ * A subagent the agent delegated work to. Its steps are not part of the conversation's
+ * history: they load when the reader opens it (see `subagent-steps.ts`).
+ */
 export interface ActivitySubagent {
   taskId?: string
+  /** Its run, its item ID and the IDs it replaced, under which its steps are read. */
+  runId?: string
+  itemIds?: string[]
   type: string
   prompt: string
   /** Its final report, once it finished. */
@@ -40,12 +48,32 @@ export interface ActivitySubagent {
   state: 'running' | 'done' | 'failed' | 'stopped'
   tokens?: number
   toolUses?: number
-  steps: ActivityArtifact[]
+  /** The step it took last, as the conversation delivers it: steps load when it is opened. */
+  latestStep?: ActivityArtifact
   /** A task Cairn delegated to another conversation, followed through that conversation. */
   delegation?: { chatId: string, agentName: string, provider: string }
 }
+/** A run of finished calls the server folded into one event, read again when opened. */
+export interface FoldedActivity {
+  runId: string
+  /** The folded event's ID, which is also the last call's. */
+  eventId: number
+  /** Where its calls started, and its first finished call: opening it reads only its own. */
+  from: number
+  first: number
+  to: number
+  count: number
+  kinds: Record<string, number>
+}
+/** The event whose summary a call shows; opening the call reads it whole. */
+export interface ActivityDetail {
+  runId: string
+  eventId: number
+  type: string
+  createdAt: number
+}
 export interface ActivityArtifact {
-  kind: 'command' | 'read' | 'browse' | 'output' | 'files' | 'search' | 'tool' | 'plan' | 'thinking' | 'notice' | 'subagent'
+  kind: 'command' | 'read' | 'browse' | 'output' | 'files' | 'search' | 'tool' | 'plan' | 'thinking' | 'notice' | 'subagent' | 'folded'
   id: string
   /** Persisted events folded into this activity, independent of loaded turn boundaries. */
   sourceIds?: string[]
@@ -54,7 +82,13 @@ export interface ActivityArtifact {
   subtitle: string
   status: 'running' | 'done' | 'error' | 'info'
   blocks: ActivityCode[]
-  files: { path: string, kind: string }[]
+  /** A summarized change says how many lines it adds and removes; its diff loads when opened. */
+  files: {
+    path: string
+    kind: string
+    added?: number
+    removed?: number
+  }[]
   tasks: { text: string, completed: boolean }[]
   raw: string
   command?: string
@@ -66,6 +100,12 @@ export interface ActivityArtifact {
   /** Process output must be displayed as written, without interpreting embedded data. */
   verbatim?: boolean
   subagent?: ActivitySubagent
+  /** The summary left details out: its blocks come from this event, read when opened. */
+  detail?: ActivityDetail
+  /** A process's last line of output, and the size of all of it, while its details are not read. */
+  outputTail?: string
+  outputBytes?: number
+  folded?: FoldedActivity
 }
 export type ActivityEntry
   = | {
@@ -204,6 +244,224 @@ const collaborationTitles: Record<string, string> = {
   closeAgent: 'Closed a subagent',
 }
 
+/**
+ * What one event of an item shows: its kind, title, status and detail blocks. A summary
+ * builds what a collapsed row needs; the event read whole when the row opens builds its blocks.
+ */
+function describeItem(event: RunEvent, previous?: ActivitySubagent): ActivityArtifact {
+  const data = activityPayload(event)
+  const item = record(data.item)
+  const type = text(item.type)
+  const status = text(item.status)
+  const failed = status === 'failed' || event.type.includes('failed') || (typeof item.exit_code === 'number' && item.exit_code !== 0)
+  const running = !failed && (status === 'in_progress' || event.type.endsWith('.started')) && event.type.startsWith('item.')
+  const artifact: ActivityArtifact = {
+    id: `event:${event.id}`,
+    sourceIds: [`${event.runId}:${event.id}`],
+    time: event.createdAt,
+    kind: 'notice',
+    title: 'Worker update',
+    subtitle: '',
+    status: failed ? 'error' : running ? 'running' : 'done',
+    blocks: [],
+    files: [],
+    tasks: [],
+    raw: Object.keys(data).length ? pretty(data) : event.text,
+    attention: failed,
+    ...(item.detail_omitted === true
+      ? {
+          detail: {
+            runId: event.runId,
+            eventId: event.id,
+            type: event.type,
+            createdAt: event.createdAt,
+          },
+        }
+      : {}),
+  }
+  const block = (label: string, value: unknown, language = 'plaintext') => {
+    if (value !== undefined && value !== null && value !== '')
+      artifact.blocks.push({ label, code: pretty(value), language })
+  }
+
+  if (type === 'command_execution') {
+    const command = describeCommand(text(item.command))
+    artifact.kind = command.kind
+    artifact.title = command.title
+    artifact.subtitle = command.subtitle
+    artifact.command = command.command
+    artifact.cwd = text(item.cwd) || text(item.working_directory)
+    artifact.files = command.paths.map(path => ({ path, kind: 'read' }))
+    block('Command', command.command, 'bash')
+    block(command.kind === 'read' ? 'File content' : command.kind === 'search' ? 'Matches' : command.kind === 'browse' ? 'Files found' : 'Output', item.aggregated_output, command.language)
+    if (text(item.output_tail))
+      artifact.outputTail = text(item.output_tail)
+    if (typeof item.output_bytes === 'number')
+      artifact.outputBytes = item.output_bytes
+    if (typeof item.exit_code === 'number')
+      artifact.exitCode = item.exit_code
+    const outcome = expectedCommandOutcome(text(item.command), artifact.exitCode)
+    if (outcome && !item.error && event.type === 'item.completed') {
+      artifact.status = 'info'
+      artifact.statusLabel = outcome
+    }
+  }
+  else if (type === 'file_change') {
+    artifact.kind = 'files'
+    artifact.title = 'File changes'
+    for (const change of Array.isArray(item.changes) ? item.changes : []) {
+      const file = record(change)
+      const counts = typeof file.added === 'number' && typeof file.removed === 'number' ? { added: file.added, removed: file.removed } : {}
+      artifact.files.push({ path: text(file.path), kind: text(file.kind) || 'update', ...counts })
+      block(text(file.path) || 'Changes', file.diff ?? file.patch, 'diff')
+    }
+
+    artifact.subtitle = artifact.files.map(file => file.path).join(' · ')
+  }
+  else if (type === 'mcp_tool_call' || type === 'web_search') {
+    artifact.kind = type === 'web_search' ? 'search' : 'tool'
+    artifact.title = type === 'web_search' ? 'Searched the web' : readable(text(item.tool) || 'Tool call')
+    artifact.subtitle = text(item.query) || text(record(item.action).query) || text(item.server)
+    block('Arguments', item.arguments, 'json')
+    const result = record(item.result)
+    for (const content of Array.isArray(result.content) ? result.content : []) {
+      const part = record(content)
+      block('Result', part.text)
+    }
+
+    if (!artifact.blocks.some(entry => entry.label === 'Result'))
+      block('Result', item.result, 'json')
+    block('Error', item.error, 'json')
+    if (item.error || result.isError)
+      artifact.status = 'error'
+  }
+  else if (type === 'todo_list') {
+    artifact.kind = 'plan'
+    artifact.title = 'Updated the plan'
+    artifact.tasks = planSteps(item).map(step => ({ text: step.text, completed: step.state === 'done' }))
+    artifact.subtitle = `${artifact.tasks.filter(task => task.completed).length} of ${artifact.tasks.length} complete`
+  }
+  else if (type === 'reasoning') {
+    artifact.kind = 'thinking'
+    artifact.title = 'Thinking'
+    block('Reasoning summary', item.text)
+  }
+  else if (type === 'subagent') {
+    const state = subagentStates[status] ?? 'running'
+    artifact.kind = 'subagent'
+    artifact.title = text(item.name) || 'Subagent'
+    artifact.subtitle = text(item.agent_type) || previous?.type || ''
+    artifact.status = state === 'failed' ? 'error' : state === 'running' ? 'running' : 'done'
+    if (state === 'stopped')
+      artifact.statusLabel = 'Stopped'
+    if (typeof item.duration_ms === 'number')
+      artifact.durationMs = item.duration_ms
+    artifact.subagent = {
+      taskId: text(item.task_id) || previous?.taskId,
+      type: artifact.subtitle,
+      prompt: text(item.prompt) || previous?.prompt || '',
+      result: typeof item.result === 'string' ? item.result : previous?.result || '',
+      message: state === 'running' && previous?.state !== 'running' ? '' : previous?.message ?? '',
+      activity: text(item.activity),
+      model: text(item.model) || previous?.model || '',
+      background: item.background === true,
+      resumed: item.resumed === true || previous?.resumed === true,
+      state,
+      tokens: typeof item.tokens === 'number' ? item.tokens : undefined,
+      toolUses: typeof item.tool_uses === 'number' ? item.tool_uses : undefined,
+      latestStep: previous?.latestStep,
+    }
+    block('Prompt', item.prompt)
+    block('Report', item.result)
+  }
+  else if (type === 'collab_tool_call') {
+    artifact.kind = 'tool'
+    artifact.title = collaborationTitles[text(item.tool)] ?? 'Worked with a subagent'
+    artifact.subtitle = text(item.prompt).split('\n')[0] ?? ''
+    block('Prompt', item.prompt)
+  }
+  else if (type === 'proposed_plan') {
+    // A child proposal is its activity, never the conversation's approval target.
+    artifact.kind = 'tool'
+    artifact.title = 'Subagent proposed plan'
+    block('Plan', item.text, 'markdown')
+  }
+  else if (type === 'subagent_message') {
+    // Its subagent is outside the loaded history.
+    artifact.kind = 'tool'
+    artifact.title = 'Subagent message'
+    block('Message', item.text)
+  }
+  else {
+    const labels: Record<string, string> = {
+      'output': 'Worker output',
+      'item.started': 'Tool activity',
+      'item.completed': 'Work completed',
+    }
+    artifact.title = type ? readable(type) : labels[event.type] || readable(event.type)
+    const message = text(item.message) || text(data.message) || text(record(data.error).message)
+    if (message)
+      block('Details', message)
+    else
+      block('Output', event.text, Object.keys(data).length ? 'json' : 'plaintext')
+  }
+
+  return artifact
+}
+
+/** A call with the details its summary left out, from its latest event read whole. */
+export function withDetails(artifact: ActivityArtifact, event: RunEvent): ActivityArtifact {
+  const full = describeItem(event, artifact.subagent)
+  const subagent = artifact.subagent && full.subagent
+    ? {
+        ...artifact.subagent,
+        prompt: full.subagent.prompt || artifact.subagent.prompt,
+        result: full.subagent.result || artifact.subagent.result,
+      }
+    : artifact.subagent
+  return {
+    ...artifact,
+    blocks: full.blocks,
+    files: full.files.length ? full.files : artifact.files,
+    raw: full.raw,
+    ...(subagent ? { subagent } : {}),
+  }
+}
+
+/**
+ * A subagent's steps, as the activity endpoint returns them, built like the conversation's
+ * own activity. Its messages are not steps: the conversation shows its latest one.
+ */
+export function stepArtifacts(events: RunEvent[]): ActivityArtifact[] {
+  const steps = events.filter(event => record(activityPayload(event).item).type !== 'subagent_message')
+  return activityEntries(steps, false, new ActivityGroups(), undefined, [], true).flatMap(entry => entry.kind === 'group'
+    ? entry.artifacts
+    : entry.kind === 'team'
+      ? entry.agents
+      : entry.kind === 'notice' ? [entry.artifact] : [])
+}
+
+const foldedNouns: Record<string, [string, string]> = {
+  command_execution: ['command', 'commands'],
+  file_change: ['file change', 'file changes'],
+  mcp_tool_call: ['tool call', 'tool calls'],
+  web_search: ['web search', 'web searches'],
+  reasoning: ['thought', 'thoughts'],
+  collab_tool_call: ['subagent call', 'subagent calls'],
+}
+
+/** "3 commands · 1 file change", most frequent first. */
+export function foldedKinds(kinds: Record<string, number>) {
+  return Object.entries(kinds)
+    .filter(([, count]) => count > 0)
+    .sort(([, a], [, b]) => b - a)
+    .map(([kind, count]) => {
+      const [one, many] = foldedNouns[kind] ?? [readable(kind).toLowerCase(), `${readable(kind).toLowerCase()}s`]
+      return `${count.toLocaleString()} ${count === 1 ? one : many}`
+    })
+    .join(' · ')
+}
+
 /** Approval identity is distinct from the row anchored for reading. */
 export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] = []): string | undefined {
   let latest: RunEvent | undefined
@@ -248,7 +506,7 @@ export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] 
  * cards (messages, the run cycle, errors and retries) arrive interpreted by the server; they
  * take their place among the activity, and the events they present only mark boundaries.
  */
-export function activityEntries(events: RunEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = []): ActivityEntry[] {
+export function activityEntries(events: RunEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = [], steps = false): ActivityEntry[] {
   const entries: ActivityEntry[] = []
   const artifacts = new Map<string, ActivityArtifact>()
   const proposals = new Map<string, Extract<ActivityEntry, { kind: 'proposal' }>>()
@@ -348,6 +606,43 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     // Context usage is a measurement the conversation header shows, not an activity.
     if (event.type === 'artifact' || event.type === 'context.usage')
       continue
+    // A finished run of calls the server folded: one row until the reader opens it.
+    if (event.type === FOLDED_ACTIVITY) {
+      const data = record(event.payload)
+      const count = typeof data.count === 'number' ? data.count : 0
+      const startedAt = typeof data.startedAt === 'number' ? data.startedAt : event.createdAt
+      const kinds = Object.fromEntries(Object.entries(record(data.kinds)).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
+      const artifact: ActivityArtifact = {
+        id: `folded:${event.runId}:${event.id}`,
+        sourceIds: [`${event.runId}:${event.id}`],
+        time: startedAt,
+        kind: 'folded',
+        title: count === 1 ? '1 action' : `${count.toLocaleString()} actions`,
+        subtitle: foldedKinds(kinds),
+        status: 'done',
+        blocks: [],
+        files: [],
+        tasks: [],
+        raw: pretty(data),
+        durationMs: Math.max(0, event.createdAt - startedAt),
+        folded: {
+          runId: event.runId,
+          eventId: event.id,
+          from: typeof data.from === 'number' ? data.from : event.id,
+          first: typeof data.first === 'number' ? data.first : typeof data.from === 'number' ? data.from : event.id,
+          to: typeof data.to === 'number' ? data.to : event.id,
+          count,
+          kinds,
+        },
+      }
+      const last = entries.at(-1)
+      if (last?.kind === 'group')
+        last.artifacts.push(artifact)
+      else
+        entries.push({ kind: 'group', id: `group:${artifact.id}`, artifacts: [artifact] })
+      continue
+    }
+
     // A delegated task works like a subagent, in a conversation of its own.
     if (event.type === 'chat.delegated') {
       const data = record(event.payload)
@@ -377,7 +672,6 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
           model: text(data.model),
           background: true,
           state: 'running',
-          steps: [],
           delegation: { chatId, agentName, provider: text(data.provider) },
         },
       }
@@ -552,12 +846,11 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
           agent.status = 'done'
           agent.statusLabel = 'Stopped'
           agent.durationMs = Math.max(0, event.createdAt - agent.time)
-          for (const step of agent.subagent.steps) {
-            if (step.status === 'running' && !step.subagent) {
-              step.status = 'info'
-              step.statusLabel = 'Stopped'
-              step.durationMs = Math.max(0, event.createdAt - step.time)
-            }
+          const step = agent.subagent.latestStep
+          if (step?.status === 'running' && !step.subagent) {
+            step.status = 'info'
+            step.statusLabel = 'Stopped'
+            step.durationMs = Math.max(0, event.createdAt - step.time)
           }
         }
       }
@@ -579,6 +872,11 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       parent.message = text(item.text)
       continue
     }
+
+    // A step of a subagent the history does not hold, such as a nested one, shows when its
+    // subagent opens; its message stays readable. Opened steps are their subagent's own.
+    if (text(item.parent_id) && !parent && type !== 'subagent_message' && !steps)
+      continue
 
     // The agent's own plan shows apart from its tools. A call that failed did not change it.
     if (type === 'todo_list' && !text(item.parent_id)) {
@@ -682,141 +980,20 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const status = text(item.status)
     const failed = status === 'failed' || event.type.includes('failed') || (typeof item.exit_code === 'number' && item.exit_code !== 0)
     const running = !failed && (status === 'in_progress' || event.type.endsWith('.started')) && event.type.startsWith('item.')
-    const artifact: ActivityArtifact = {
-      id,
-      sourceIds: [`${event.runId}:${event.id}`],
-      time: event.createdAt,
-      kind: 'notice',
-      title: 'Worker update',
-      subtitle: '',
-      status: failed ? 'error' : running ? 'running' : 'done',
-      blocks: [],
-      files: [],
-      tasks: [],
-      raw: Object.keys(data).length ? pretty(data) : event.text,
-      attention: failed,
-    }
-    const block = (label: string, value: unknown, language = 'plaintext') => {
-      if (value !== undefined && value !== null && value !== '')
-        artifact.blocks.push({ label, code: pretty(value), language })
-    }
-
-    if (type === 'command_execution') {
-      const command = describeCommand(text(item.command))
-      artifact.kind = command.kind
-      artifact.title = command.title
-      artifact.subtitle = command.subtitle
-      artifact.command = command.command
-      artifact.cwd = text(item.cwd) || text(item.working_directory)
-      artifact.files = command.paths.map(path => ({ path, kind: 'read' }))
-      block('Command', command.command, 'bash')
-      block(command.kind === 'read' ? 'File content' : command.kind === 'search' ? 'Matches' : command.kind === 'browse' ? 'Files found' : 'Output', item.aggregated_output, command.language)
-      if (typeof item.exit_code === 'number')
-        artifact.exitCode = item.exit_code
-      const outcome = expectedCommandOutcome(text(item.command), artifact.exitCode)
-      if (outcome && !item.error && event.type === 'item.completed') {
-        artifact.status = 'info'
-        artifact.statusLabel = outcome
-      }
-    }
-    else if (type === 'file_change') {
-      artifact.kind = 'files'
-      artifact.title = 'File changes'
-      for (const change of Array.isArray(item.changes) ? item.changes : []) {
-        const file = record(change)
-        artifact.files.push({ path: text(file.path), kind: text(file.kind) || 'update' })
-        block(text(file.path) || 'Changes', file.diff ?? file.patch, 'diff')
-      }
-
-      artifact.subtitle = artifact.files.map(file => file.path).join(' · ')
-    }
-    else if (type === 'mcp_tool_call' || type === 'web_search') {
-      artifact.kind = type === 'web_search' ? 'search' : 'tool'
-      artifact.title = type === 'web_search' ? 'Searched the web' : readable(text(item.tool) || 'Tool call')
-      artifact.subtitle = text(item.query) || text(record(item.action).query) || text(item.server)
-      block('Arguments', item.arguments, 'json')
-      const result = record(item.result)
-      for (const content of Array.isArray(result.content) ? result.content : []) {
-        const part = record(content)
-        block('Result', part.text)
-      }
-
-      if (!artifact.blocks.some(entry => entry.label === 'Result'))
-        block('Result', item.result, 'json')
-      block('Error', item.error, 'json')
-      if (item.error || result.isError)
-        artifact.status = 'error'
-    }
-    else if (type === 'todo_list') {
-      artifact.kind = 'plan'
-      artifact.title = 'Updated the plan'
-      artifact.tasks = planSteps(item).map(step => ({ text: step.text, completed: step.state === 'done' }))
-      artifact.subtitle = `${artifact.tasks.filter(task => task.completed).length} of ${artifact.tasks.length} complete`
-    }
-    else if (type === 'reasoning') {
-      artifact.kind = 'thinking'
-      artifact.title = 'Thinking'
-      block('Reasoning summary', item.text)
-    }
-    else if (type === 'subagent') {
-      const previous = artifacts.get(id)?.subagent
-      const state = subagentStates[status] ?? 'running'
-      artifact.kind = 'subagent'
-      artifact.title = text(item.name) || 'Subagent'
-      artifact.subtitle = text(item.agent_type) || previous?.type || ''
-      artifact.status = state === 'failed' ? 'error' : state === 'running' ? 'running' : 'done'
-      if (state === 'stopped')
-        artifact.statusLabel = 'Stopped'
-      if (typeof item.duration_ms === 'number')
-        artifact.durationMs = item.duration_ms
-      artifact.subagent = {
-        taskId: text(item.task_id) || previous?.taskId,
-        type: artifact.subtitle,
-        prompt: text(item.prompt) || previous?.prompt || '',
-        result: typeof item.result === 'string' ? item.result : previous?.result || '',
-        message: state === 'running' && previous?.state !== 'running' ? '' : previous?.message ?? '',
-        activity: text(item.activity),
-        model: text(item.model) || previous?.model || '',
-        background: item.background === true,
-        resumed: item.resumed === true || previous?.resumed === true,
-        state,
-        tokens: typeof item.tokens === 'number' ? item.tokens : undefined,
-        toolUses: typeof item.tool_uses === 'number' ? item.tool_uses : undefined,
-        steps: previous?.steps ?? [],
-      }
-      block('Prompt', item.prompt)
-      block('Report', item.result)
-    }
-    else if (type === 'collab_tool_call') {
-      artifact.kind = 'tool'
-      artifact.title = collaborationTitles[text(item.tool)] ?? 'Worked with a subagent'
-      artifact.subtitle = text(item.prompt).split('\n')[0] ?? ''
-      block('Prompt', item.prompt)
-    }
-    else if (type === 'proposed_plan') {
-      // A child proposal is its activity, never the conversation's approval target.
-      artifact.kind = 'tool'
-      artifact.title = 'Subagent proposed plan'
-      block('Plan', item.text, 'markdown')
-    }
-    else if (type === 'subagent_message') {
-      // Its subagent is outside the loaded history.
-      artifact.kind = 'tool'
-      artifact.title = 'Subagent message'
-      block('Message', item.text)
-    }
-    else {
-      const labels: Record<string, string> = {
-        'output': 'Worker output',
-        'item.started': 'Tool activity',
-        'item.completed': 'Work completed',
-      }
-      artifact.title = type ? readable(type) : labels[event.type] || readable(event.type)
-      const message = text(item.message) || text(data.message) || text(record(data.error).message)
-      if (message)
-        block('Details', message)
-      else
-        block('Output', event.text, Object.keys(data).length ? 'json' : 'plaintext')
+    // A call whose earlier snapshots the page superseded carries the time it started.
+    const startedAt = typeof item.started_at === 'number' ? item.started_at : undefined
+    const artifact = describeItem(event, artifacts.get(id)?.subagent)
+    artifact.id = id
+    artifact.time = startedAt ?? event.createdAt
+    if (startedAt !== undefined && !running && artifact.kind !== 'subagent')
+      artifact.durationMs = Math.max(0, event.createdAt - startedAt)
+    if (artifact.subagent) {
+      const resolved = aliases.get(`${event.runId}:${itemId}`) ?? itemId
+      const replaced = [...aliases].filter(([key, value]) => value === resolved && key.startsWith(`${event.runId}:`)).map(([key]) => key.slice(event.runId.length + 1))
+      artifact.subagent.runId = event.runId
+      artifact.subagent.itemIds = [resolved, ...replaced].slice(0, 16)
+      // A later update without details keeps the event that holds its prompt.
+      artifact.detail ??= artifacts.get(id)?.detail
     }
 
     if (type === 'mcp_tool_call' && isDelegateTool(item) && artifact.status !== 'error')
@@ -827,11 +1004,21 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       continue
     }
 
+    // A subagent's steps load when it is opened: the conversation shows its latest one only.
     const previous = artifacts.get(id)
     if (previous) {
       const durationMs = artifact.kind === 'subagent' ? artifact.durationMs : undefined
       const sourceIds = [...previous.sourceIds ?? [], ...artifact.sourceIds ?? []]
-      Object.assign(previous, artifact, { sourceIds, time: previous.time, durationMs: running ? undefined : durationMs ?? Math.max(0, event.createdAt - previous.time) })
+      const time = Math.min(previous.time, artifact.time)
+      // The latest snapshot decides whether details still need reading.
+      Object.assign(previous, artifact, {
+        sourceIds,
+        time,
+        detail: artifact.detail,
+        durationMs: running ? undefined : durationMs ?? Math.max(0, event.createdAt - time),
+      })
+      if (parent)
+        parent.latestStep = previous
       continue
     }
 
@@ -839,7 +1026,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     if (artifact.kind === 'subagent' && itemId)
       subagents.set(agentKey(event, itemId), artifact)
     if (parent) {
-      parent.steps.push(artifact)
+      parent.latestStep = artifact
       continue
     }
 

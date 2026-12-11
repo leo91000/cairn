@@ -1,5 +1,44 @@
 # Android 0.6.0 / web parity
 
+## Summarized activity and read-ahead opening (2026-12-10)
+
+Conversations and run logs receive tool calls as summaries: a command keeps its
+command line, status, exit code and last line of output; a file change its paths and
+the lines it adds and removes; a tool call its name and outcome. Both apps render a collapsed step from the summary
+alone. Opening a step reads its whole event through the chunked event-content read
+and shows the output, diff, arguments or result, after a short loading state, with
+**Réessayer** when the read fails. Details read once are kept for the open
+conversation. While an opened call still runs, its details are read again as newer
+snapshots arrive (at most every 500 ms, letting a read under way finish); the web shows a collapsed call's last output line and size; Android shows them once the step opens, its working indicator naming the running step. A call's start time is its first snapshot (`started_at`), which a summary
+may have replaced.
+
+A subagent's steps are no longer part of the conversation history: the history
+carries its latest step, which names what it does, and its latest message. Its
+steps load when its activity opens (web panel, Android sheet), from
+`POST …/activity` with the subagent's item IDs, and follow it every 2 seconds while
+it works, every 10 seconds after a failed read, which shows under the steps already read. Nested subagents appear among these steps and open the same way. Before
+its steps load, the engine's tool-use count stands for their number. A step of a
+subagent outside the loaded history stays out of the agent's own timeline; an
+orphaned subagent message remains readable.
+
+Older pages and the opening window fold each run of at least three finished calls
+of an ended turn into one row: **N actions** with what they did
+(« 3 commandes · 1 modification de fichier »), counting as one row of its activity
+group. Opening it reads the calls and puts them in its place; they are saved with
+the conversation like a loaded page. Expanded and collapsed details stay
+unrendered until opened on both platforms (Android lists lazily; the web skips
+off-screen layout).
+
+Conversations open on a copy read ahead from `GET /api/chats/{id}/opening` when
+they have no saved copy: the stream then resumes from its cursor. A saved copy,
+even an outdated one, is kept with its loaded pages and reading position. The web reads ahead when the pointer rests on a Fil row or it takes the
+focus. Android has no hover: it reads ahead as a finger lands on a Fil or
+conversation-list row, and for the pager's neighbouring conversations that have
+no saved copy, instead of opening a stream for them. Reads ahead run one at a
+time, a later press abandons an earlier one, and none run offline. Saved copies
+from before summarized activity are dropped: the web moves to `cairn-history-v5`,
+Android to its snapshot format 4.
+
 ## Réglages natifs Material 3 Expressive (2026-12-10)
 
 Sur Android, l’écran **Réglages** adopte une présentation native Material 3 Expressive :

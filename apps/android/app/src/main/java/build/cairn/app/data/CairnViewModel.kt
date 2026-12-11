@@ -138,6 +138,37 @@ internal constructor(
         }
     }
 
+    private val readsAhead = ReadAhead(historyCache, viewModelScope)
+
+    /**
+     * Reads a conversation ahead of opening it, as a pressed Fil row or a pager neighbour does,
+     * when online and it has no saved copy. Returns the read, which opening the conversation can
+     * wait for.
+     */
+    fun readAhead(
+        chatId: String,
+        press: Boolean = false,
+    ): kotlinx.coroutines.Deferred<CachedHistory?>? {
+        val api = connection ?: return null
+        val workspace = state.value
+        if (
+            !workspace.session.authenticated ||
+                workspace.signingOut ||
+                workspace.installation?.online != true
+        )
+            return null
+        val key = historyCache.key(api.cacheScope, api.csrf, savedChatPath(chatId))
+        return readsAhead.start(key, press) {
+            if (connection === api) api.readOpening(chatId) else null
+        }
+    }
+
+    /** The read ahead in progress for a saved stream path, if any. */
+    fun pendingReadAhead(path: String): kotlinx.coroutines.Deferred<CachedHistory?>? =
+        connection?.let {
+            readsAhead.pending(historyCache.key(it.cacheScope, it.csrf, path))
+        }
+
     val files = Files(application)
     val chatDrafts = mutableMapOf<String, ChatDraft>()
     // Retained pages may still try to save on disposal after deletion.
