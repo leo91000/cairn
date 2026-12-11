@@ -908,6 +908,11 @@ and `accountRequired` in HTTP, public MCP and `cairn_installation`; existing gra
 are unchanged. Validation: Signal presentation tests, browser Fil quota journey,
 and Android Signal journey.
 
+On a saved Codex quota failure, the web and Android cards explain that Resume
+can use another available Codex account. Both keep the same session and route
+the request through normal account selection, as does `resume_run` in public MCP
+and `cairn_installation`. Switching coding agents remains a separate action.
+
 For a manual stopped-chat resume, both clients keep an untouched blank model as
 inherited, including when only speed changes. `preserveModel` distinguishes that
 request from the existing empty-model request that resolves to the catalog

@@ -792,9 +792,13 @@ pub(super) async fn recover_completed_environments(s: &Arc<Service>) -> Result<(
     Ok(())
 }
 
-// A provider retry is paid by Retry::next, not by the controller recovery
-// budget. Bind that authorization to the attempt and its confirmed cause.
-pub(super) fn provider_retry_paid(saved: &RunCheckpoint, state: &RunState) -> bool {
+// Neither account rotation nor a paid provider retry consumes controller
+// recoveries. Both require evidence bound to this exact execution.
+fn provider_recovery_authorized(saved: &RunCheckpoint, state: &RunState) -> bool {
+    if state.session_id.is_some() && saved.confirmed_codex_quota() {
+        return true;
+    }
+
     state.retry.as_ref().is_some_and(|retry| {
         retry.next_attempt_at.is_some()
             && (saved.turn_pending != Some(true) || (!saved.managed() && retry.cause.startup))
@@ -808,7 +812,10 @@ fn controller_budget_exhausted(
     state: &RunState,
     native_mode_interruption: bool,
 ) -> bool {
-    if !saved.managed() || saved.terminal_code() == Some(0) || provider_retry_paid(saved, state) {
+    if !saved.managed()
+        || saved.terminal_code() == Some(0)
+        || provider_recovery_authorized(saved, state)
+    {
         return false;
     }
     // A confirmed provider ending has its own retry budget. This only permits
@@ -882,7 +889,7 @@ fn recovery_cannot_replay(
             || saved.finalization_error().is_some()
             || saved.output_error().is_some()
             || (saved.provider_failed()
-                && !provider_retry_paid(saved, state)
+                && !provider_recovery_authorized(saved, state)
                 && saved.confirmed_provider_failure().is_none())
             || (saved.managed() && saved.completed() && saved.terminal_code() == Some(0))
             || saved.settled().is_some()
@@ -891,7 +898,7 @@ fn recovery_cannot_replay(
                 .and_then(super::checkpoint::NativeResume::failure)
                 .is_some()
                 && saved.confirmed_provider_failure().is_none()
-                && !provider_retry_paid(saved, state))
+                && !provider_recovery_authorized(saved, state))
             || controller_budget_exhausted(saved, state, run["nativeModeInterruption"].is_string())
     })
 }
@@ -1692,12 +1699,12 @@ fn finish_recovery_in(
         {
             return Ok(false);
         }
-        let provider_paid = provider_retry_paid(checkpoint, current)
+        let provider_paid = provider_recovery_authorized(checkpoint, current)
             || RunCheckpoint::load_in(db, id)?
                 .as_ref()
                 .is_some_and(|persisted| {
                     recovery::same_execution(Some(persisted), Some(checkpoint))
-                        && provider_retry_paid(persisted, current)
+                        && provider_recovery_authorized(persisted, current)
                 });
         if let Some(cause) = checkpoint.confirmed_provider_failure()
             && !provider_paid
@@ -1832,12 +1839,12 @@ fn finish_recovery_in(
         && saved.runner_id().is_some()
         && saved.turn_pending != Some(true)
         && !saved.has_controller_recovery_reservation()
-        && !provider_retry_paid(saved, current)
+        && !provider_recovery_authorized(saved, current)
         && !RunCheckpoint::load_in(db, id)?
             .as_ref()
             .is_some_and(|persisted| {
                 recovery::same_execution(Some(persisted), Some(saved))
-                    && provider_retry_paid(persisted, current)
+                    && provider_recovery_authorized(persisted, current)
             })
     {
         let mut paid = saved.clone();

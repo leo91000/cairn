@@ -3542,6 +3542,7 @@ async fn intact_provider_failure_is_paid_after_restart_without_controller_charge
                 super::super::checkpoint::EventChanges {
                     run: None,
                     failure: Some(("Provider busy".into(), Some(cause), true)),
+                    quota_failure: false,
                     antigravity_quota_refusal: false,
                     antigravity_retry: None,
                     antigravity_requires_fresh_input: false,

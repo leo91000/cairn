@@ -161,10 +161,15 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
         .run_record(id)?
         .ok_or_else(|| Error::not_found("Run not found"))?;
     let run = record.state;
-    if run.status != RunStatus::Queued
-        || run.cancel_requested_at.is_some()
-        || !Retry::expired(run.retry.as_ref(), now())
-    {
+    if run.status != RunStatus::Queued || run.cancel_requested_at.is_some() {
+        return Ok(false);
+    }
+    let saved = RunCheckpoint::load_in(db, id)?;
+    let quota_expired = saved
+        .as_ref()
+        .and_then(RunCheckpoint::account_wait_deadline)
+        .is_some_and(|deadline| now() >= deadline);
+    if !quota_expired && !Retry::expired(run.retry.as_ref(), now()) {
         return Ok(false);
     }
     match crate::conversation_lifecycle::require_active_run(db, id) {
@@ -173,9 +178,10 @@ pub(super) fn expire_in(db: &Db<'_>, id: &str) -> Result<bool> {
         Err(error) => return Err(error),
     }
     let turn = super::checkpoint::antigravity_execution_id(&record.boundary).or(Some(id));
-    let needs_input = super::checkpoint::RunCheckpoint::load_in(db, id)?
-        .is_some_and(|saved| saved.antigravity_replay_refused(turn));
-    let message = if needs_input {
+    let needs_input = saved.is_some_and(|saved| saved.antigravity_replay_refused(turn));
+    let message = if quota_expired {
+        "Run exceeded its time limit."
+    } else if needs_input {
         crate::antigravity::RETRY_UNCONFIRMED_MESSAGE
     } else {
         crate::run_retry::CHAT_RECOVERY_EXPIRED
