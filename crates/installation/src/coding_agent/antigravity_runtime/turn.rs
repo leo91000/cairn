@@ -688,6 +688,9 @@ struct Turn<'a> {
 
 #[derive(Default)]
 struct StopEvidence {
+    // Stream-json accepts several inputs before the first user step. Keep
+    // each one pending even if cancellation drops a write or the turn future.
+    pending_headless: HashSet<String>,
     submitted: bool,
     unconfirmed: bool,
     saving_acp_admission: bool,
@@ -696,6 +699,7 @@ struct StopEvidence {
 impl StopEvidence {
     fn requires_fresh_input(&self, recovering_previous_input: bool) -> bool {
         self.unconfirmed
+            || !self.pending_headless.is_empty()
             || (self.saving_acp_admission && (self.submitted || recovering_previous_input))
     }
 }
@@ -766,6 +770,7 @@ impl Turn<'_> {
         if acp_admitted || chat_delivered {
             self.receipt.save(&self.receipt_path).await?;
         }
+        self.stop.pending_headless.remove(id);
         if acp_admitted {
             self.stop.unconfirmed = false;
         }
@@ -844,6 +849,11 @@ impl Turn<'_> {
         self.stop.unconfirmed = std::mem::take(&mut self.stop.saving_acp_admission);
         match &mut self.transport {
             Transport::Headless(stdin) => {
+                if self.plan["backend"] == "native"
+                    && !self.receipt.operational_notices.contains(id)
+                {
+                    self.stop.pending_headless.insert(id.to_owned());
+                }
                 let mut line = serde_json::to_vec(&json!({
                     "event": "user",
                     "message": { "content": input(body, attachments, inbox) },
@@ -1395,7 +1405,10 @@ async fn execute(
     let headless_receipt = saved.as_ref().is_some_and(|receipt| {
         !receipt.last_submission_acp.unwrap_or(receipt.acp) && !receipt.submissions.is_empty()
     });
-    let restricted_headless = requires_headless(&plan)
+    // Native recovery needs the manager's exact stop proof even when
+    // restrictions keep this conversation on the same headless transport.
+    let restricted_headless = plan["backend"] != "native"
+        && requires_headless(&plan)
         && headless_receipt
         && saved.as_ref().is_some_and(|receipt| !receipt.acp);
     if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {

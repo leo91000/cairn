@@ -504,6 +504,54 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
 }
 
 #[tokio::test]
+async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
+    for steer in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s, "gemini", KEY).await;
+        let pending = "fixture:agy-hold-user-step";
+        let initial = if steer {
+            "fixture:agy-slow=1000"
+        } else {
+            pending
+        };
+        let mut input = plan(&root, "gemini-4-neon-high", initial);
+        input["backend"] = "native".into();
+        input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+        let cancel = CancellationToken::new();
+        let stop = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !root.path().join("agy-before-user-step").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.cancel();
+        };
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+                if steer && event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+                    write_inbox(&root, &json!([{ "id": "steer", "text": pending }]));
+                }
+            }),
+            stop
+        );
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        assert_eq!(delivered(&events, "initial"), steer);
+        assert!(events.iter().any(
+            |e| e["type"] == "antigravity.stop_disposition" && e["requiresFreshInput"] == true
+        ));
+        input["sessionId"] = thread(&events).into();
+        input["execution"]["recovery"] = true.into();
+        let sent = records(&native_home(&s), "message").len();
+        let (result, _) = run(&s, input).await;
+        assert!(result.is_err());
+        assert_eq!(records(&native_home(&s), "message").len(), sent);
+    }
+}
+
+#[tokio::test]
 async fn steering_messages_join_the_running_process_in_order() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;

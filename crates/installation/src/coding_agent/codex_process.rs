@@ -1092,16 +1092,20 @@ impl Chat<'_> {
         if paginated {
             chronological.reverse();
         }
+        // Open native steering only when this replacement accepts the input.
+        // Old history proves prior delivery but cannot establish admission.
+        let message_id = &plan["execution"]["messageId"];
+        let native_recovery = plan["backend"] == "native" && plan["execution"]["recovery"] == true;
         for turn in chronological {
             for item in turn["items"].as_array().into_iter().flatten() {
                 if item["type"] == "userMessage"
                     && let Some(id) = item["clientId"].as_str()
+                    && !(native_recovery && message_id == id)
                 {
                     self.acknowledge(id).await?;
                 }
             }
         }
-        let message_id = &plan["execution"]["messageId"];
         let accepted = turns.iter().rev().find(|t| {
             t["items"]
                 .as_array()
@@ -1117,8 +1121,10 @@ impl Chat<'_> {
             accepted
         };
         if let Some(previous) = previous {
-            self.acknowledge(text(&plan["execution"], "messageId"))
-                .await?;
+            if !native_recovery || previous["status"] == "completed" {
+                self.acknowledge(text(&plan["execution"], "messageId"))
+                    .await?;
+            }
             if previous["status"] == "completed" {
                 // Native history can place the initial request block after its first
                 // output. Subsequent user blocks change only the items that follow them.

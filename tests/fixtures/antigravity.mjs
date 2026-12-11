@@ -480,6 +480,11 @@ async function print() {
     const earlier = count()
     const userIndex = step++
     insert.run(userIndex, 'user', content)
+    if (content.includes('fixture:agy-hold-user-step')) {
+      writeFileSync(path.join(process.cwd(), 'agy-before-user-step'), 'received')
+      await new Promise(resolve => setTimeout(resolve, 30000))
+    }
+
     write({
       event: 'step_update',
       step_update: {

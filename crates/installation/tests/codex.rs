@@ -746,6 +746,33 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
                 "recovery": recovery,
             },
         });
+        if listed_status == "inProgress" && recovery {
+            // A rejected replacement must not open the native steering gate
+            // merely because the previous turn acknowledged the same input.
+            let mut refused = plan.clone();
+            refused["backend"] = "native".into();
+            refused["execution"]["text"] = "fixture:early-plan-rejected".into();
+            std::fs::write(home.join("fixture-early-plan-release"), "release").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let error = chat_process::run(&config, &home, refused, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(
+                error.message.contains("Initial turn rejected"),
+                "{}",
+                error.message
+            );
+            let mut historical = false;
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "chat.delivered" {
+                    assert_ne!(event["messageId"], message_id);
+                    historical |= event["messageId"] == "steered";
+                }
+            }
+            assert!(historical);
+            std::fs::write(&file, history.to_string()).unwrap();
+        }
+
         chat_process::run(&config, &home, plan, events, CancellationToken::new())
             .await
             .unwrap();
