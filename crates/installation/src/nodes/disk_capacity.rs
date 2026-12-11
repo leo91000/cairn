@@ -205,7 +205,8 @@ impl StagingCommitment {
     }
 }
 
-/// Distinct ext4 project usage, reconciled against the same pool observation.
+/// Space outside the matched active projects. XFS charges all other
+/// projects in full, even where they share physical blocks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct ExclusivePoolUsage {
@@ -213,6 +214,18 @@ pub(crate) struct ExclusivePoolUsage {
     pub outside_pool_bytes: u64,
     pub usable_pool_bytes: u64,
     pub matched_attempts: HashSet<String>,
+}
+
+impl ExclusivePoolUsage {
+    /// A quota sample alone does not establish physical ownership. Independently
+    /// bound the credit on both sides of the non-atomic statvfs reads.
+    pub(crate) fn backed_bytes(&self, used: u64, free: u64) -> u64 {
+        let pool_used = used.saturating_sub(self.outside_pool_bytes);
+        let unavailable = self.usable_pool_bytes.saturating_sub(free);
+        pool_used
+            .min(unavailable)
+            .saturating_sub(self.unowned_pool_bytes)
+    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -540,6 +553,7 @@ pub(super) enum Model {
     Reflink {
         preparations: PreparationCharges,
         reusable_bytes: u64,
+        backed_bytes: Option<u64>,
         observed_free_bytes: Option<u64>,
     },
 }
@@ -600,10 +614,12 @@ impl Model {
             Self::Reflink {
                 preparations,
                 reusable_bytes,
+                backed_bytes,
                 observed_free_bytes,
             } => Self::Reflink {
                 preparations: charge(preparations),
                 reusable_bytes,
+                backed_bytes,
                 observed_free_bytes,
             },
         }
@@ -620,14 +636,22 @@ impl Model {
 
     /// Honor durable reservations on a reflink pool, where a rewrite within
     /// quota may allocate new blocks. Use observed free space and let the
-    /// caller add just the incoming run's mandatory staging.
+    /// caller add just the incoming run's mandatory staging. A reconciled
+    /// XFS inventory includes conservative costs for shared extents and
+    /// metadata. Those costs cannot justify deleting a retained environment.
     pub(super) fn reflink_pressure_floor(self, free_bytes: u64) -> Option<Self> {
-        let Self::Reflink { reusable_bytes, .. } = self else {
+        let Self::Reflink {
+            reusable_bytes,
+            backed_bytes: None,
+            ..
+        } = self
+        else {
             return None;
         };
         Some(Self::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes,
+            backed_bytes: None,
             observed_free_bytes: Some(free_bytes),
         })
     }
@@ -661,7 +685,7 @@ impl Model {
         node: &Value,
         attempts: &[super::attempts::Attempt],
     ) -> Self {
-        let (Self::Exclusive(preparations), Some(basis)) = (self, basis) else {
+        let Some(basis) = basis else {
             return self;
         };
         let active = attempts
@@ -674,6 +698,26 @@ impl Model {
             // stay charged. Wait for the controller's next reconciled sample.
             return self;
         }
+        if let Self::Reflink {
+            preparations,
+            reusable_bytes,
+            observed_free_bytes,
+            ..
+        } = self
+        {
+            let Some(sample) = observation(node) else {
+                return self;
+            };
+            return Self::Reflink {
+                preparations,
+                reusable_bytes,
+                observed_free_bytes,
+                backed_bytes: Some(basis.backed_bytes(sample.used_bytes, sample.free_bytes)),
+            };
+        }
+        let Self::Exclusive(preparations) = self else {
+            return self;
+        };
         Self::Partitioned {
             preparations,
             unowned: basis.unowned_pool_bytes,
@@ -688,10 +732,12 @@ impl Model {
             Self::Reflink {
                 preparations,
                 observed_free_bytes,
+                backed_bytes,
                 ..
             } => Self::Reflink {
                 preparations,
                 reusable_bytes,
+                backed_bytes,
                 observed_free_bytes,
             },
             _ => self,
@@ -787,7 +833,13 @@ impl PressureSample {
             node,
             attempts,
         )
-        .with_distinct_usage(self.exclusive_pool_usage.as_ref(), node, attempts)
+        .with_distinct_usage(
+            self.exclusive_pool_usage
+                .as_ref()
+                .filter(|_| !self.reflink_pool || self.reflink_pool_verified),
+            node,
+            attempts,
+        )
     }
 
     pub(super) fn waiting_for_retained_inventory(&self) -> bool {
@@ -890,6 +942,7 @@ fn model(
         Model::Reflink {
             preparations: charges,
             reusable_bytes: 0,
+            backed_bytes: None,
             observed_free_bytes: None,
         }
     } else {
@@ -1434,11 +1487,19 @@ pub(super) fn accounting(
     }))
 }
 
-/// Attribution includes only exclusively owned payloads, on the same accounting
-/// basis as total usage, capped by live consumption and allocated backing.
-/// Shared prepared-base inodes receive no double credit.
+/// Logical quota usage, capped per active grant and in aggregate. For
+/// admission the caller must also supply an independent physical bound.
 fn unused(attempts: &[super::attempts::Attempt], node: &Value, sample: &Observation) -> (u64, u64) {
-    let mut credit_left = sample.used_bytes;
+    unused_with_credit(attempts, node, sample, sample.used_bytes)
+}
+
+fn unused_with_credit(
+    attempts: &[super::attempts::Attempt],
+    node: &Value,
+    sample: &Observation,
+    credit: u64,
+) -> (u64, u64) {
+    let mut credit_left = credit.min(sample.used_bytes);
     let mut promised = 0u64;
     for attempt in attempts
         .iter()
@@ -1465,7 +1526,7 @@ fn fits(
     model: Model,
 ) -> bool {
     observation(node).is_some_and(|sample| {
-        shortfall(node, attempts, &sample, additional, additional, model) == 0
+        shortfall(node, attempts, &sample, additional, additional, model).bytes() == 0
     })
 }
 
@@ -1476,6 +1537,17 @@ fn limit_bytes(node: &Value) -> u64 {
         .saturating_mul(MIB)
 }
 
+pub(super) struct DiskDeficit {
+    pub budget: u64,
+    pub physical: u64,
+}
+
+impl DiskDeficit {
+    pub(super) fn bytes(&self) -> u64 {
+        self.budget.max(self.physical)
+    }
+}
+
 fn shortfall(
     node: &Value,
     attempts: &[super::attempts::Attempt],
@@ -1483,7 +1555,7 @@ fn shortfall(
     additional: u64,
     allowance: u64,
     model: Model,
-) -> u64 {
+) -> DiskDeficit {
     let limit = limit_bytes(node);
     let active = || {
         attempts
@@ -1503,20 +1575,27 @@ fn shortfall(
         let staging = preparations.pool.saturating_add(preparations.pending_pool);
         let incoming = additional.saturating_add(staging);
         let work = unowned.saturating_add(active()).saturating_add(incoming);
-        return work
-            .saturating_add(outside)
-            .saturating_add(preparations.other)
-            .saturating_add(preparations.pending_other)
-            .saturating_sub(limit)
-            .max(work.saturating_sub(usable))
-            .max(incoming.saturating_sub(observed_free_bytes.unwrap_or(sample.free_bytes)));
+        return DiskDeficit {
+            budget: work
+                .saturating_add(outside)
+                .saturating_add(preparations.other)
+                .saturating_add(preparations.pending_other)
+                .saturating_sub(limit),
+            physical: work
+                .saturating_sub(usable)
+                .max(incoming.saturating_sub(observed_free_bytes.unwrap_or(sample.free_bytes))),
+        };
     }
     let (used, physical) = match model {
         // A quota counter and the aggregate pool usage are independent reads.
         // If a workload frees and reallocates between reads, subtracting its
         // sampled ownership can also subtract unrelated retained data.
         Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
-        Model::Reflink { .. } => (sample.used_bytes, active().saturating_add(allowance)),
+        Model::Reflink { backed_bytes, .. } => {
+            let (remaining, _) =
+                unused_with_credit(attempts, node, sample, backed_bytes.unwrap_or(0));
+            (sample.used_bytes, remaining.saturating_add(allowance))
+        }
         Model::VerifiedPressure { .. } => (sample.used_bytes.max(active()), additional),
         Model::Partitioned { .. } => unreachable!(),
     };
@@ -1532,16 +1611,20 @@ fn shortfall(
     let physical = physical
         .saturating_add(preparations.pool)
         .saturating_add(preparations.pending_pool);
-    used.saturating_add(physical)
-        .saturating_add(preparations.other)
-        .saturating_add(preparations.pending_other)
-        .saturating_sub(limit)
-        .max(physical.saturating_sub(free_bytes))
+    DiskDeficit {
+        budget: used
+            .saturating_add(physical)
+            .saturating_add(preparations.other)
+            .saturating_add(preparations.pending_other)
+            .saturating_sub(limit),
+        physical: physical.saturating_sub(free_bytes),
+    }
 }
 
 /// A stopped conversation can reuse its exclusively owned, currently measured
 /// backing. Credit shares the same total-usage cap as active promises.
-pub(super) fn admission_fits(
+#[cfg(test)]
+fn admission_fits(
     node: &Value,
     attempts: &[super::attempts::Attempt],
     run: &str,
@@ -1563,6 +1646,18 @@ pub(super) fn admission_shortfall(
     reuse: bool,
     model: Model,
 ) -> u64 {
+    admission_deficit(node, attempts, sample, run, allowance, reuse, model).bytes()
+}
+
+pub(super) fn admission_deficit(
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+    sample: &Observation,
+    run: &str,
+    allowance: u64,
+    reuse: bool,
+    model: Model,
+) -> DiskDeficit {
     let additional = admission_bytes(node, attempts, sample, run, allowance, reuse);
     let physical = match model {
         Model::Reflink { reusable_bytes, .. } if reuse => allowance.saturating_sub(reusable_bytes),
@@ -2462,6 +2557,125 @@ mod tests {
     }
 
     #[test]
+    fn titan_reflink_admits_32_gib_with_75_gb_still_promised() {
+        let mut node = node();
+        node["limits"]["diskMiB"] = (512 * 1024).into();
+        node["capabilities"]["diskTotalMiB"] = (512 * 1024).into();
+        let mut sample = Observation {
+            captured_at: now(),
+            used_bytes: 293_000_000_000,
+            free_bytes: 258_000_000_000,
+            observed_free_bytes: Some(258_000_000_000),
+            reflink_pool: true,
+            reflink_pool_verified: true,
+            ..Observation::default()
+        };
+        let attempts = [
+            ("493ea39b", 32768, 25),
+            ("49ad17e7", 81920, 66),
+            ("553b5ce2", 40960, 30),
+            ("6cc1f58e", 40960, 30),
+            ("acb4601c", 57344, 40),
+        ]
+        .map(|(id, grant, gb)| {
+            sample.owned_bytes.insert(id.into(), gb * 1_000_000_000u64);
+            crate::attempt_fixture::attempt(&json!({
+                "id": id, "nodeId": "node", "resources": { "diskMiB": grant }
+            }))
+            .unwrap()
+        });
+        node["diskCapacity"] = serde_json::to_value(&sample).unwrap();
+        let fallback = model(
+            true,
+            &HashMap::new(),
+            PreparationCharges::default(),
+            &node,
+            &attempts,
+        );
+        let deficit = |model| {
+            admission_shortfall(
+                &node,
+                &attempts,
+                &sample,
+                "waiting",
+                32768 * MIB,
+                false,
+                model,
+            )
+        };
+        assert_eq!(unused(&attempts, &node, &sample).0, 75_287_972_352);
+        // The original report alone cannot distinguish a fully shared clone.
+        assert_eq!(deficit(fallback), 43_891_896_832);
+        let mut basis = ExclusivePoolUsage {
+            matched_attempts: sample.owned_bytes.keys().cloned().collect(),
+            unowned_pool_bytes: 100_000_000_000,
+            outside_pool_bytes: 2_000_000_000,
+            usable_pool_bytes: 512 * 1024 * MIB,
+        };
+        let measured = |basis: &ExclusivePoolUsage| {
+            fallback.with_distinct_usage(Some(basis), &node, &attempts)
+        };
+        assert_eq!(deficit(measured(&basis)), 0);
+        // Non-active projects and metadata can consume nearly all the
+        // physical blocks while quotas still report 191 GB.
+        basis.unowned_pool_bytes = 270_000_000_000;
+        assert!(deficit(measured(&basis)) > 0);
+        basis.unowned_pool_bytes = 100_000_000_000;
+        basis.matched_attempts.insert("released".into());
+        assert!(measured(&basis) == fallback);
+    }
+
+    #[test]
+    fn reflink_credit_survives_neither_a_free_between_reads_nor_independent_staging() {
+        let gib = 1024 * MIB;
+        let mut node = node();
+        node["limits"]["diskMiB"] = (100 * 1024).into();
+        let attempts = [crate::attempt_fixture::attempt(&json!({
+            "id": "one", "nodeId": "node", "resources": { "diskMiB": 40 * 1024 }
+        }))
+        .unwrap()];
+        let basis = ExclusivePoolUsage {
+            matched_attempts: HashSet::from(["one".into()]),
+            unowned_pool_bytes: 30 * gib,
+            outside_pool_bytes: 0,
+            usable_pool_bytes: 100 * gib,
+        };
+        let conservative = model(
+            true,
+            &HashMap::new(),
+            PreparationCharges::default(),
+            &node,
+            &attempts,
+        );
+        node["diskCapacity"]["ownedBytes"] = json!({"one": 40 * gib});
+        for (used, free) in [(70, 70), (30, 30)] {
+            node["diskCapacity"]["usedBytes"] = (used * gib).into();
+            node["diskCapacity"]["freeBytes"] = (free * gib).into();
+            let measured = conservative.with_distinct_usage(Some(&basis), &node, &attempts);
+            assert!(!fits(&node, &attempts, 30 * gib, measured));
+        }
+        node["diskCapacity"]["usedBytes"] = (60 * gib).into();
+        node["diskCapacity"]["freeBytes"] = (40 * gib).into();
+        let measured = conservative.with_distinct_usage(Some(&basis), &node, &attempts);
+        assert!(fits(&node, &attempts, 30 * gib, measured));
+        assert!(!fits(&node, &attempts, 30 * gib + 1, measured));
+        for shared in [true, false] {
+            assert!(!fits(
+                &node,
+                &attempts,
+                30 * gib,
+                measured.with_initial_staging(1, shared)
+            ));
+        }
+        assert!(fits(
+            &node,
+            &attempts,
+            31 * gib,
+            measured.reserve_pressure_floor(40 * gib, true)
+        ));
+    }
+
+    #[test]
     fn active_quota_samples_cannot_subtract_unrelated_retained_bytes() {
         let mut node = node();
         let gib = 1024 * MIB;
@@ -2739,6 +2953,7 @@ mod tests {
             Model::Reflink {
                 preparations: PreparationCharges::default(),
                 reusable_bytes: 0,
+                backed_bytes: None,
                 observed_free_bytes: None,
             }
         ));
@@ -2793,6 +3008,7 @@ mod tests {
         let reflink = Model::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes: credit,
+            backed_bytes: None,
             observed_free_bytes: None,
         };
         assert!(admission_fits(

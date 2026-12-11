@@ -765,7 +765,7 @@ impl Capacity {
             // Sample its commitment first so materialized bytes are never omitted.
             let usage = measure_usage()?;
             let used_bytes = usage.total;
-            let exclusive_pool_usage = if active_only && !reflink_pool && !attempts.is_empty() {
+            let exclusive_pool_usage = if active_only && reflink.is_some() && !attempts.is_empty() {
                 usage.dedicated_pool.and_then(|pool_used| {
                     let owners = attempts
                         .iter()

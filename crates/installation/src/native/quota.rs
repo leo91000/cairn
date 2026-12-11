@@ -205,21 +205,34 @@ fn xfs_geometry(file: &File) -> Result<XfsGeometry> {
 }
 
 #[repr(C)]
+#[derive(Default)]
+struct QuotaFile {
+    inode: u64,
+    blocks_512: u64,
+    extents: u32,
+    pad: u32,
+}
+
+#[repr(C)]
 struct QuotaState {
     version: i8,
     padding: u8,
     flags: u16,
-    remainder: [u8; 156],
+    cached: u32,
+    files: [QuotaFile; 3],
+    remainder: [u8; 80],
 }
 
 /// Accounting alone is not enough: XFS can account project usage without
 /// enforcing it (`pqnoenforce`), which ext4 mounts never report as enforced.
-fn project_enforced(file: &File) -> bool {
+fn quota_state(file: &File) -> Option<QuotaState> {
     let mut state = QuotaState {
         version: 1,
         padding: 0,
         flags: 0,
-        remainder: [0; 156],
+        cached: 0,
+        files: Default::default(),
+        remainder: [0; 80],
     };
     let queried = unsafe {
         libc::syscall(
@@ -230,9 +243,14 @@ fn project_enforced(file: &File) -> bool {
             &mut state,
         )
     } == 0;
-    queried
+    (queried
         && state.flags & (PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT)
-            == PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT
+            == PROJECT_ACCOUNTING | PROJECT_ENFORCEMENT)
+        .then_some(state)
+}
+
+fn project_enforced(file: &File) -> bool {
+    quota_state(file).is_some()
 }
 
 /// XFS reports its block device number as `f_fsid`, which a loop or device
@@ -589,9 +607,45 @@ fn current(file: &File, project: u32) -> Result<Quota> {
     }
 }
 
-/// Collect ext4 project usage without subtracting mutable active backing
-/// from an independent inventory of retained work. Charge the physical
-/// bytes used by filesystem bookkeeping to the shared pool.
+/// Project quotas omit the inode chunks, allocation group indexes and
+/// internal quota files. Never infer those costs by subtracting quota totals
+/// from statvfs on XFS: shared extents can hide the entire difference.
+fn xfs_overhead(pool: &File, quotas: &QuotaState, attributed: u64) -> Result<Option<u64>> {
+    const XFS_IOC_FSCOUNTS: libc::c_ulong = 0x8020_5871;
+    let geometry = xfs_geometry(pool)?;
+    let block = u64::from(geometry.block_size);
+    let mut counts = [0u64; 4];
+    if block < 4096
+        || geometry.realtime_blocks != 0
+        || unsafe { libc::ioctl(pool.as_raw_fd(), XFS_IOC_FSCOUNTS, &mut counts) } != 0
+    {
+        return Ok(None);
+    }
+
+    // allocino includes free inodes in allocated chunks. Reserve index space
+    // even for single-block extents: two free-space records (8 bytes each)
+    // and a refcount record (12) per physical block, a reverse mapping (24)
+    // per charged block, plus room for splits, internal nodes and AG roots.
+    let inodes = counts[3].saturating_mul(u64::from(geometry.inode_size));
+    let quota_files = quotas.files.iter().fold(0u64, |total, file| {
+        total.saturating_add(file.blocks_512.saturating_mul(512))
+    });
+    let groups = u64::from(geometry.group_count).saturating_mul(super::disk::MIB);
+    let indexes = geometry
+        .data_blocks
+        .saturating_mul(128)
+        .saturating_add(attributed.div_ceil(block).saturating_mul(128));
+    Ok(Some(
+        inodes
+            .saturating_add(quota_files)
+            .saturating_add(groups)
+            .saturating_add(indexes),
+    ))
+}
+
+/// Inventory every other project, including project zero, independently of
+/// mutable active counters. XFS charges shared blocks to each referencing
+/// project, so this bounds the cost even after every active clone diverges.
 pub(super) fn exclusive_usage(
     state: &Path,
     active: impl Iterator<Item = (String, String)>,
@@ -617,9 +671,9 @@ pub(super) fn exclusive_usage_with_storage(
 
     let path = super::workspace::data_root(state);
     let pool = open(&path)?;
-    if Pool::of(&pool)? != Some(Pool::Ext4) || !project_enforced(&pool) {
+    let (Some(kind), Some(quotas)) = (Pool::of(&pool)?, quota_state(&pool)) else {
         return Ok(None);
-    }
+    };
     let pool_device = pool.metadata()?.dev();
     let mut owners = HashMap::new();
     for (attempt, run) in active {
@@ -667,11 +721,25 @@ pub(super) fn exclusive_usage_with_storage(
         };
         requested = next;
     }
-    let Some(unattributed) = sampled_pool_bytes
-        .checked_sub(attributed)
-        .filter(|bytes| *bytes <= super::disk::METADATA_RESERVE)
-    else {
-        return Ok(None);
+    let unattributed = match kind {
+        Pool::Ext4 => {
+            let Some(extra) = sampled_pool_bytes
+                .checked_sub(attributed)
+                .filter(|bytes| *bytes <= super::disk::METADATA_RESERVE)
+            else {
+                return Ok(None);
+            };
+            extra
+        }
+        Pool::Xfs => {
+            if !reflink(&pool)? {
+                return Ok(None);
+            }
+            let Some(overhead) = xfs_overhead(&pool, &quotas, attributed)? else {
+                return Ok(None);
+            };
+            overhead.max(sampled_pool_bytes.saturating_sub(attributed))
+        }
     };
     if matched.is_empty() || !owners.is_empty() {
         return Ok(None);
@@ -1702,25 +1770,22 @@ mod tests {
             file.sync_all().unwrap();
             peak = peak.max(usage(&workload).unwrap());
             if cycle == 0 {
-                let pool = super::super::workspace::data_root(&state);
-                if Pool::of(&open(&pool).unwrap()).unwrap() == Some(Pool::Ext4) {
-                    let attempt = crate::config::id();
-                    super::super::atomic_write(&root.join("attempt"), attempt.as_bytes())
-                        .await
-                        .unwrap();
-                    let data = state.join("unused-manager");
-                    let usage = super::super::disk::actual_usage_parts(&data, &state).unwrap();
-                    let run = root.file_name().unwrap().to_str().unwrap().to_owned();
-                    let basis = exclusive_usage(
-                        &state,
-                        std::iter::once((attempt.clone(), run)),
-                        usage.dedicated_pool.unwrap(),
-                    )
-                    .unwrap()
-                    .expect("exclusive project quota accounts for this quiescent pool");
-                    assert!(basis.matched_attempts.contains(&attempt));
-                    assert!(basis.unowned_pool_bytes >= self::usage(&foreign_data).unwrap());
-                }
+                let attempt = crate::config::id();
+                super::super::atomic_write(&root.join("attempt"), attempt.as_bytes())
+                    .await
+                    .unwrap();
+                let data = state.join("unused-manager");
+                let usage = super::super::disk::actual_usage_parts(&data, &state).unwrap();
+                let run = root.file_name().unwrap().to_str().unwrap().to_owned();
+                let basis = exclusive_usage(
+                    &state,
+                    std::iter::once((attempt.clone(), run)),
+                    usage.dedicated_pool.unwrap(),
+                )
+                .unwrap()
+                .expect("exclusive project quota accounts for this quiescent pool");
+                assert!(basis.matched_attempts.contains(&attempt));
+                assert!(basis.unowned_pool_bytes >= self::usage(&foreign_data).unwrap());
             }
             // An unlinked but open file retains quota. Persisted retirement
             // cannot acknowledge success until that last consumer is gone.

@@ -478,13 +478,14 @@ impl Controller {
                 disk::committed_usage(&data, &state, Some(&capacity))?
             };
             let pending_pool = usage.uncovered_pool_preparations;
-            let raw_headroom = disk::physical_headroom_after_preparations(
+            let free = disk::physical_headroom_after_preparations(
                 &state,
                 &filesystem,
                 &storage::policy::Policy::default(),
-                pending_pool,
+                0,
             )?
             .saturating_sub(disk::METADATA_RESERVE);
+            let raw_headroom = free.saturating_sub(pending_pool);
             let charged = usage.used_with_uncovered_preparations();
             let basis = usage.dedicated_pool.and_then(|pool_used| {
                 let owners = capacity
@@ -497,22 +498,39 @@ impl Controller {
                     .map(|basis| (basis, charged.saturating_sub(pool_used)))
             });
             let promised = capacity.promised_bytes();
-            let partitioned = basis.is_some();
-            let (logical, physical) = if let Some((basis, outside)) = basis {
-                let work = basis.unowned_pool_bytes.saturating_add(promised);
-                (
-                    limit.saturating_sub(work.saturating_add(outside)),
-                    raw_headroom.min(
-                        basis
-                            .usable_pool_bytes
-                            .saturating_sub(work.saturating_add(pending_pool)),
-                    ),
-                )
-            } else {
-                (
+            let reflink = basis.is_some()
+                && std::fs::File::open(&filesystem)
+                    .ok()
+                    .and_then(|pool| super::super::quota::reflink(&pool).ok())
+                    .unwrap_or(true);
+            let partitioned = basis.is_some() && !reflink;
+            let (logical, physical) = match basis {
+                Some((mut basis, outside)) if reflink => {
+                    // Both observations exclude pending preparations. Charging those
+                    // before bounding the credit would let staging back a live grant.
+                    basis.outside_pool_bytes = outside;
+                    let backed = basis.backed_bytes(charged, free);
+                    let remaining = promised.saturating_sub(backed);
+                    (
+                        limit.saturating_sub(charged.saturating_add(remaining)),
+                        raw_headroom.saturating_sub(remaining),
+                    )
+                }
+                Some((basis, outside)) => {
+                    let work = basis.unowned_pool_bytes.saturating_add(promised);
+                    (
+                        limit.saturating_sub(work.saturating_add(outside)),
+                        raw_headroom.min(
+                            basis
+                                .usable_pool_bytes
+                                .saturating_sub(work.saturating_add(pending_pool)),
+                        ),
+                    )
+                }
+                None => (
                     limit.saturating_sub(charged.saturating_add(promised)),
                     raw_headroom.saturating_sub(promised),
-                )
+                ),
             };
             let mut headroom = AllowanceHeadroom {
                 logical,

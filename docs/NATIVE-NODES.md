@@ -168,12 +168,46 @@ Missing retained data fails explicitly rather than recreating the original seed.
 
 CPU/RAM/process limits and read/write IO rates use per-execution and shared cgroups.
 Project quotas count allocated storage, including managed tmp and Docker data, and
-bound zero-length files with inode limits. Native work volumes reserve disk
-allowances for active executions and their in-flight setup. Admission uses a
-conservative bound when active ownership and total usage are sampled separately.
-Virtual machine nodes and controller staging keep the configured free-space reserve. The native controller
-pauses workloads when physical work-volume space is exhausted. Administrator
-limits remain cooperative.
+bound zero-length files with inode limits. The native controller pauses workloads
+when physical work-volume space is exhausted. Administrator limits remain cooperative.
+
+### Capacity and admission
+
+The manager checks both the configured disk budget and the work volume's
+available blocks. The controller checks again under the storage lock for
+starts, growth and independent copies. A live grant can still be spent after
+the sample. For each grant, reserve its unwritten part and add the new
+allowance. A resume can reuse verified backing for the same retained generation.
+Charge work inside a live grant once. Charge staging and uncovered preparation
+separately, including pending manager reservations until the controller accounts
+for them. Off-pool staging consumes the shared budget and its own filesystem's
+operating reserve. Check inode limits independently.
+
+`unusedGrantedBytes` describes logical quota usage. A project can free and
+rewrite data between quota and pool reads. On XFS, overwriting a shared extent
+can consume another physical block without increasing the quota. Admission
+therefore bounds quota credit by an independent project inventory.
+
+- On XFS with reflink, the controller counts every other project in full,
+  including project zero, and allows for filesystem metadata. Only the space
+  left attributable to active grants in **both** the used and free space
+  observations can reduce their outstanding promises. For example, 266 GB of
+  grants with 191 GB of verified backing still need 75 GB. A 32 GiB start
+  adds about 34 GB before staging. Shared blocks and metadata can reduce the
+  credit below 191 GB.
+- A reconciled ext4 inventory partitions the pool into other usage and active
+  grants. Each grant counts once against usable capacity. The incoming bytes
+  must also fit in the currently free blocks.
+- Without a complete inventory, including older reports or a mismatched
+  attempt, keep the full grants. A standalone quota reading cannot establish
+  physical ownership. The optimistic physical pressure check is only used to
+  decide whether reclaiming an inactive environment can help. It never grants
+  capacity.
+
+The web and Android apps show the manager's waiting reason. Byte deficits are
+reported in decimal GB, rounded up to 0.01 GB. A pending measurement or disk
+retirement has no reliable byte deficit yet. Slot and memory waits do not
+imply a disk shortage.
 
 Generated runtime configuration, account credentials and frozen skills are bound
 from per-attempt staging instead of being copied into persisted blocks. Provider
@@ -338,6 +372,83 @@ Le runtime peut être distribué sur ext4 par un superviseur utilisant le
 protocole de distribution 2. Avant le formatage et avant l’autorisation
 d’activation, l’outil vérifie que `/opt/cairn-native/host.py` correspond à la
 version de l’outil exécuté.
+
+### Agrandir une image XFS déjà migrée
+
+Utilisez cette procédure uniquement après activation et fin de migration
+(`phase` vaut `complete`). Désactivez les admissions, attendez la fin des
+exécutions et des copies, vérifiez la sauvegarde et arrêtez
+`cairn-native-node.service` depuis une session d’administration indépendante.
+Gardez le service `cairn-native-data-loop.service` actif et XFS monté en
+lecture-écriture. L’agrandissement XFS est irréversible.
+
+Dans un shell root, adaptez la **taille finale** et vérifiez le reçu, le
+montage et le stockage hôte avant toute écriture. L’exemple vise 700 Gio.
+Arrêtez-vous à la première erreur.
+
+```sh
+set -eu
+root=/var/lib/cairn-native
+pool=$root/state/native-data
+receipt=$root/native-pool-migration/state.json
+image=$(jq -er 'select(.phase == "complete") | .target.image' "$receipt")
+uuid=$(jq -er '.uuid' "$receipt")
+loop=$(readlink -e "/run/cairn-native-pool-$uuid/device")
+test "$(findmnt -rn -M "$pool" -o FSTYPE)" = xfs
+test "$(findmnt -rn -M "$pool" -o UUID)" = "$uuid"
+test "$(findmnt -rn -M "$pool" -o MAJ:MIN)" = "$(lsblk -dnro MAJ:MIN "$loop")"
+test "$(stat -c %i "$image")" = "$(jq -er '.imageLoop.inode' "$receipt")"
+test "$(losetup -j "$image" -nO NAME)" = "$loop"
+test "$(cat "/sys/class/block/${loop##*/}/queue/discard_max_bytes")" = 0
+losetup -lO NAME,BACK-FILE,BACK-INO,BACK-MAJ:MIN,DIO,OFFSET,SIZELIMIT "$loop"
+findmnt -M "$pool"
+df -B1 "$image" "$root/state" "$pool"
+old=$(stat -c %s "$image")
+new=$((700 * 1024 * 1024 * 1024))
+test "$new" -gt "$old"
+test "$(blockdev --getsize64 "$loop")" = "$old"
+```
+
+Vérifiez que le loop unique correspond au fichier du reçu sur le même système
+hôte, avec DIO actif, offset et limite à zéro, et que les quotas de projet
+sont appliqués. L’hôte doit pouvoir allouer entièrement la différence tout en
+gardant la réserve d’exploitation et `receiptReserveBytes` pour le contrôleur.
+Ne poursuivez pas si le chemin, le montage ou les droits ont changé.
+
+```sh
+fallocate -o "$old" -l "$((new - old))" "$image"
+sync "$image"
+test "$(stat -c %s "$image")" = "$new"
+test "$(stat -c %i "$image")" = "$(jq -er '.imageLoop.inode' "$receipt")"
+filefrag -v "$image"
+```
+
+Confirmez que toute la plage est allouée avec des blocs privés, sans trou ni
+extent partagé. Les nouveaux blocs préalloués peuvent être marqués `unwritten`.
+Conservez le fichier et son inode. Ne copiez ni ne tronquez l’image.
+
+```sh
+losetup -c "$loop"
+test "$(blockdev --getsize64 "$loop")" = "$new"
+test "$(cat "/sys/class/block/${loop##*/}/queue/discard_max_bytes")" = 0
+xfs_growfs -d "$pool"
+xfs_info "$pool"
+df -h "$pool"
+xfs_quota -x -c 'state -p' "$pool"
+```
+
+Vérifiez la capacité et les quotas avant de redémarrer le service du nœud.
+Contrôlez ensuite le rapport du manager et la limite disque configurée avant
+de rouvrir les admissions. Après interruption, vérifiez les trois tailles
+(fichier, loop, XFS) et reprenez à l’étape manquante sans réduire le fichier.
+
+Conservez le reçu et les unités systemd intacts. Dans
+`deploy/nodes/native-host.py`, `boot_image_loop` contrôle le chemin enregistré,
+l’identité du système hôte et de l’inode dans `imageLoop`, puis l’UUID XFS.
+Il rattache l’image entière et rétablit le direct I/O et la désactivation du
+discard. La taille `target.size` décrit la migration initiale. La vérification
+de taille de `check_migration_image` concerne la préparation de la migration.
+Ne relancez pas `migrate-pool` pour agrandir une image.
 
 Une reprise rouvre l’arbre existant. Une source manquante ou inconnue est refusée,
 sans recréation silencieuse.
