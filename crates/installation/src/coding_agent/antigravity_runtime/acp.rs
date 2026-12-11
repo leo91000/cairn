@@ -68,6 +68,7 @@ pub(super) enum NativeWarning {
 #[derive(Default)]
 pub(super) struct CancellationDrain {
     pub admitted: bool,
+    pub cancelled: bool,
     pub steps: Vec<Value>,
     pub overflow_steps: HashMap<i64, OverflowStep>,
     pub overflow_files: VecDeque<(i64, Value, usize)>,
@@ -470,6 +471,9 @@ impl Session {
                         && let Ok((_, _, acknowledged)) = prompt_stop(&result)
                     {
                         drain.admitted |= acknowledged;
+                        // A terminal result can overtake session/cancel. It
+                        // proves admission but never authorizes another prompt.
+                        drain.cancelled = result["stopReason"] == "cancelled";
                     }
                     return;
                 }

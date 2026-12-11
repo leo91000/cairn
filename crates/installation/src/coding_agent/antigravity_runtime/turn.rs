@@ -691,6 +691,7 @@ struct StopEvidence {
     // Stream-json accepts several inputs before the first user step. Keep
     // each one pending even if cancellation drops a write or the turn future.
     pending_headless: HashSet<String>,
+    awaiting_acp_cancellation: bool,
     submitted: bool,
     unconfirmed: bool,
     saving_acp_admission: bool,
@@ -866,6 +867,7 @@ impl Turn<'_> {
                 stdin.flush().await?;
             }
             Transport::Acp(session) => {
+                self.stop.awaiting_acp_cancellation = true;
                 session
                     .dispatch(acp_prompt.expect("prepared ACP prompt"))
                     .await?;
@@ -1298,6 +1300,13 @@ pub async fn run(
         let _ = tokio::time::timeout(Duration::from_millis(100), emit(&events, event)).await;
     }
     result.map_err(|mut error| {
+        // Explicit Stop still reports delivery and permits the same manual
+        // actions. Only an interrupted prompt can certify an automatic pause.
+        if error.code.as_deref() == Some(crate::background_jobs::environment::ADAPTER_STOPPED)
+            && (stop.awaiting_acp_cancellation || !stop.pending_headless.is_empty())
+        {
+            error.code = None;
+        }
         if retry_authorized
             && !stop.submitted
             && !matches!(
@@ -2068,6 +2077,9 @@ async fn drive_acp(
                 )
                 .await;
 
+                if drain.cancelled {
+                    turn.stop.awaiting_acp_cancellation = false;
+                }
                 if drain.admitted
                     && let Some(id) = turn.unconfirmed.pop_front()
                 {

@@ -2601,7 +2601,20 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
             stopped
         );
-        assert!(result.unwrap_err().message.contains("execution stopped"));
+        let stopped = result.unwrap_err();
+        assert!(stopped.message.contains("execution stopped"));
+        let terminal = marker.contains("late-acp-completion") || marker.contains("late-acp-stop=");
+        if terminal || marker.contains("without-reply") {
+            assert_ne!(
+                stopped.code.as_deref(),
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+            );
+        } else if marker == "fixture:late-acp-step" {
+            assert_eq!(
+                stopped.code.as_deref(),
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+            );
+        }
         let notice = events
             .iter()
             .find(|e| e["type"] == "antigravity.stop_disposition")

@@ -816,8 +816,18 @@ impl RunCheckpoint {
         // a previous submission of this same input into a fresh send.
         let unsent = self.start_rejected == Some(true);
         if unsent {
+            // A second pause can stop an already authorized history resume
+            // before submission. Rearm only that exact bound attempt.
+            let unsent_resume = self.launched_turn.as_deref() == Some(message)
+                && self
+                    .antigravity_manual_resume
+                    .as_ref()
+                    .is_some_and(|resume| {
+                        resume.message_id == message
+                            && resume.attempt_id.as_deref() == Some(execution)
+                    });
             if antigravity.is_none()
-                || !self.antigravity_turn_never_started(message)
+                || !(self.antigravity_turn_never_started(message) || unsent_resume)
                 || run["retry"].is_object()
             {
                 return;

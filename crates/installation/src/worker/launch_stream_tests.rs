@@ -653,6 +653,7 @@ enum PauseCase {
     WrongReceipt,
     FirstTurn,
     BeforeSubmission,
+    BeforeResumedSubmission,
 }
 
 #[tokio::test]
@@ -675,6 +676,12 @@ async fn planned_native_maintenance_resumes_antigravity() {
     planned_pause(Provider::Antigravity, true, PauseCase::FirstTurn).await;
     planned_pause(Provider::Antigravity, true, PauseCase::Active).await;
     planned_pause(Provider::Antigravity, true, PauseCase::BeforeSubmission).await;
+    planned_pause(
+        Provider::Antigravity,
+        true,
+        PauseCase::BeforeResumedSubmission,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -689,6 +696,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     let matching = case != PauseCase::WrongReceipt;
     let retained = case != PauseCase::FirstTurn;
     let unsent = case == PauseCase::BeforeSubmission;
+    let repeated = case == PauseCase::BeforeResumedSubmission;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let (root, service) = service_with_runner(
         "unused",
@@ -731,6 +739,14 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
     .unwrap();
     if retained {
         saved.launched_turn_before = Some("previous".into());
+        if repeated {
+            saved.launched_turn_before = Some("message".into());
+            saved.antigravity_manual_resume =
+                Some(crate::worker::checkpoint::AntigravityManualResume {
+                    message_id: "message".into(),
+                    attempt_id: Some("execution".into()),
+                });
+        }
         saved.native_resume = Some(NativeResume::Dispatched { deadline });
         saved.native_recovery_turn = Some(turn.clone());
         saved.native_steering_ready = Some(true);
@@ -813,7 +829,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                         "attemptId": "execution",
                         "messageId": "message",
                         "requiresFreshInput": false,
-                        "inputNeverStarted": unsent,
+                        "inputNeverStarted": unsent || repeated,
                     });
                     output::read_output(format!("{frame}\n").as_bytes(), false, tx, Vec::new())
                         .await;
