@@ -1268,9 +1268,10 @@ impl Pressure {
             Self::Inventory(name) | Self::Measuring(name) => {
                 (name, "measures disk space in inactive environments")
             }
-            Self::Waiting(name) | Self::Reclaim { name, .. } => {
-                (name, "completes background disk retirement")
-            }
+            Self::Waiting(name) | Self::Reclaim { name, .. } => (
+                name,
+                "awaits confirmation of background disk retirement or a fresh capacity report",
+            ),
             Self::InspectPreparation => {
                 return Error::unavailable(format!(
                     "{NO_CAPACITY} can take this work before its preparation is measured."
