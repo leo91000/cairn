@@ -332,6 +332,8 @@ function label(item: FilItem) {
 // ahead. A press is already opening it.
 let warmTimer: ReturnType<typeof setTimeout> | undefined
 let aheadTimer: ReturnType<typeof setTimeout> | undefined
+// The row whose read ahead waits: leaving another row does not cancel it.
+let aheadRow: string | undefined
 const AHEAD_DELAY = 150
 // The row a press focuses is opening: its focus reads nothing ahead.
 let pressed: string | undefined
@@ -349,21 +351,40 @@ function warm(item: FilItem, delay = 0, ahead = pressed !== item.key) {
   const path = `${decodeURIComponent(item.to)}/stream`
   const chatId = item.chatId
   warmTimer = setTimeout(() => void warmHistory(path).catch(() => {}), delay)
+  aheadRow = undefined
   if (ahead) {
+    aheadRow = item.key
     aheadTimer = setTimeout(() => {
+      aheadRow = undefined
       if (!opened(item))
         void readAhead(path, chatId).catch(() => {})
     }, Math.max(delay, AHEAD_DELAY))
   }
 }
 
-function unwarm() {
+/** The pointer or focus left a row before its pause ended: it reads nothing ahead. */
+function leave(item: FilItem) {
+  if (aheadRow !== item.key)
+    return
+  clearTimeout(aheadTimer)
+  aheadRow = undefined
+}
+
+function unwarm(item?: FilItem) {
+  if (item) {
+    clearTimeout(warmTimer)
+    leave(item)
+    pressed = undefined
+    return
+  }
+
   clearTimeout(warmTimer)
   clearTimeout(aheadTimer)
+  aheadRow = undefined
   pressed = undefined
 }
 
-onBeforeUnmount(unwarm)
+onBeforeUnmount(() => unwarm())
 
 function open(item: FilItem, keyboard: boolean) {
   unpeek()
@@ -1083,10 +1104,10 @@ onBeforeUnmount(() => {
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
               @pointerenter="warm(item, 150)"
-              @pointerleave="unwarm"
+              @pointerleave="unwarm(item)"
               @pointerdown="press(item)"
               @focus="cursor = item.key; peek(item, $event); warm(item)"
-              @blur="leavePeek"
+              @blur="leavePeek(); leave(item)"
             >
               <span class="mt-[11px] w-1.5 shrink-0"><span
                 v-if="isUnread(item)"
