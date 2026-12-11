@@ -49,6 +49,19 @@ remain pooled; negotiated native disk admission now protects unused allowances.
 It reduces overcommit in exchange for fewer admitted simultaneous conversations.
 There is no per-conversation sizing control or billing reservation.
 
+## Held background work (2026-12-11)
+
+A turn can end with `wait_for` on a background job while the job keeps writing
+to the retained environment. The run is then no longer `running`, but its attempt
+still owns that work. The manager grants ordinary 80% growth to such an attempt
+as it would during a turn, so the job gets space before the disk fills instead of
+only reactive recovery after a disk failure. The attempt must own a current,
+unexpired held environment that is not closing, without a pending environment
+expiration, and must still have an unfinished job or a recent foreground disk
+failure. Because the turn that authorized the work has ended, the grant also
+rechecks the agent's current run and project access, as reactive recovery does.
+Cancellation, a released attempt and the other admission checks still refuse it.
+
 ## Installation-wide task limit (2026-11-04)
 
 Automatic growth is bounded by an installation setting, initially **150 GiB per

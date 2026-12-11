@@ -1706,6 +1706,9 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             .agent_snapshot(super::run_agent(&run))?
             .unwrap_or_default();
         let reactive_recovery = reactive.contains(&attempt.id);
+        // A turn that ended while its background job keeps writing still needs
+        // ordinary growth before the disk fills, not only recovery afterwards.
+        let held = run["status"] != "running";
         if attempt.node_id != node["id"]
             || !super::is_active_attempt(attempt)
             || attempt.lease_expires_at.is_none_or(|until| until <= now())
@@ -1715,18 +1718,12 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             || !run["cancelRequestedAt"].is_null()
             || !super::agent_allows(&agent, text(node, "id"))
             || !crate::native::policy::allows(db, &run, node)?
-            || (run["status"] != "running"
-                && !(reactive_recovery
-                    && crate::worker::held::owns_held_work_for_growth(
-                        db,
-                        &run,
-                        &attempt.id,
-                        now(),
-                    )?))
+            || (held
+                && !crate::worker::held::owns_held_work_for_growth(db, &run, &attempt.id, now())?)
         {
             continue;
         }
-        if reactive_recovery {
+        if reactive_recovery || held {
             if !crate::service::covers(&agent, &run["snapshot"]["agent"]) {
                 continue;
             }

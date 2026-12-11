@@ -1093,6 +1093,169 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeldGrowthCase {
+    Waiting,
+    Succeeded,
+    NoPendingJob,
+    CancelRequested,
+    Cancelled,
+    HoldExpired,
+    HoldClosing,
+    EnvironmentExpiring,
+    ProjectAccessRevoked,
+    AttemptReleased,
+}
+
+/// A turn that ended with `wait_for` on a background job keeps filling its held
+/// workspace. That job must get ordinary growth at 80% before the disk fails.
+#[tokio::test]
+async fn held_background_job_receives_ordinary_native_disk_growth() {
+    use HeldGrowthCase::*;
+    let gib = 1u64 << 30;
+    for case in [
+        Waiting,
+        Succeeded,
+        NoPendingJob,
+        CancelRequested,
+        Cancelled,
+        HoldExpired,
+        HoldClosing,
+        EnvironmentExpiring,
+        ProjectAccessRevoked,
+        AttemptReleased,
+    ] {
+        let f = Fixture::new().await;
+        let mut node = f.node.clone();
+        node["limits"]["diskMiB"] = (96 * 1024).into();
+        f.service
+            .store
+            .put_node_fixture(node.clone())
+            .await
+            .unwrap();
+        let token = auth::token();
+        f.service
+            .store
+            .set(
+                &format!("node-token:{}", auth::digest(&token)),
+                node["id"].clone(),
+                None,
+            )
+            .await
+            .unwrap();
+        let mut run = f.run();
+        run["status"] = "running".into();
+        run["resources"] = json!({ "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 });
+        add_conversation_run_fixture(&f.service.store, &mut run).await;
+        let run_id = text(&run, "id").to_owned();
+        let attempt = id();
+        placement::reserve(&f.service, &run, &attempt)
+            .await
+            .unwrap();
+        let generation = id();
+        let mut checkpoint = json!({
+            "nodeId": node["id"], "runnerId": attempt,
+            "heldEnvironment": {
+                "attempt": attempt, "generation": generation,
+                "expiresAt": if case == HoldExpired { now() - 1_000 } else { now() + 60_000 },
+            },
+        });
+        if case == HoldClosing {
+            checkpoint["closingHeldGeneration"] = generation.into();
+        }
+        common::set_checkpoint(&f.service.store, &run_id, checkpoint).await;
+        f.service
+            .store
+            .transaction({
+                let run_id = run_id.clone();
+                let attempt = attempt.clone();
+                move |db| {
+                    db.change_run(
+                        &run_id,
+                        cairn_installation::runs::RunChanges {
+                            status: Some(match case {
+                                Succeeded => cairn_contracts::RunStatus::Succeeded,
+                                Cancelled => cairn_contracts::RunStatus::Cancelled,
+                                _ => cairn_contracts::RunStatus::Waiting,
+                            }),
+                            cancel_requested_at: (case == CancelRequested).then_some(Some(now())),
+                            ..Default::default()
+                        },
+                    )?;
+                    if case != NoPendingJob {
+                        db.0.execute(
+                            "INSERT INTO background_jobs VALUES('request',?,?,?,'fixture',NULL)",
+                            [run_id.clone(), attempt, id()],
+                        )?;
+                    }
+                    if case == EnvironmentExpiring {
+                        db.put(
+                            "environment-expirations",
+                            &json!({
+                                "id": run_id, "runId": run_id, "expiredAt": now(),
+                                "cause": "node-change", "continueTurn": true, "cancelled": false,
+                            }),
+                        )?;
+                    }
+                    Ok(())
+                }
+            })
+            .await
+            .unwrap();
+        if case == ProjectAccessRevoked {
+            let mut agent = f.agent.clone();
+            agent["access"]["projects"] = json!([]);
+            f.service.store.put_agent_fixture(agent).await.unwrap();
+        }
+        if case == AttemptReleased {
+            placement::release(&f.service, &attempt).await.unwrap();
+        }
+
+        // The controller's ordinary 80% request carries no reactive marker.
+        let body = json!({
+            "backend": "native", "executionReady": true,
+            "dataRoot": "/fixture", "runtimeId": "development", "capabilities": node["capabilities"],
+            "nativeMode": { "mode": "protected", "generation": null, "status": "applied" },
+            "sharedResources": true, "pool": { "capacity": 1 },
+            "budget": { "slots": 1, "limits": node["limits"] },
+            "diskGrowth": { "capturedAt": now(), "usedBytes": 0,
+                "stamp": { "bootId": node["id"], "bootMs": 1 },
+                "freeBytes": 90 * gib, "ownedBytes": {},
+                "requests": [{ "attemptId": attempt, "currentMiB": 32768 }],
+            },
+        });
+        let request = Request::builder()
+            .method("POST")
+            .uri("/internal/nodes/heartbeat")
+            .header("host", common::HOST)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = common::send(&f.router, request).await;
+        assert_eq!(response.status(), StatusCode::OK, "{case:?}");
+        let reply = read_json(response).await;
+        let granted = matches!(case, Waiting | Succeeded);
+        if granted {
+            assert_eq!(
+                reply["diskGrowth"]["grants"][0]["allowanceMiB"], 40960,
+                "{case:?}: {reply}"
+            );
+        } else {
+            assert_eq!(
+                reply["diskGrowth"]["grants"],
+                json!([]),
+                "{case:?}: {reply}"
+            );
+        }
+        assert_eq!(
+            f.service.store.run(&run_id).await.unwrap()["resources"]["diskMiB"],
+            if granted { 40960 } else { 32768 },
+            "{case:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowances() {
     let gib = 1024 * 1024 * 1024u64;
