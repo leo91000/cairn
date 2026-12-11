@@ -195,6 +195,8 @@ internal fun ChatQuotaCard(
                             quota.refusalTitle != null -> null
                             quota.automatic ->
                                 "Reprise automatique dès qu’un compte est disponible."
+                            !readOnly && quota.provider == "Codex" ->
+                                "Reprenez avec un autre compte Codex si disponible."
                             else -> "Reprenez la conversation quand un compte est disponible."
                         }
                     if (guidance != null)

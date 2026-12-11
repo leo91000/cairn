@@ -24,6 +24,10 @@ import { enableChatPlan } from './chat-plan-setup'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
+test('the owner changes the installation address and old links keep their query and fragment', async ({ page, browser }, testInfo) => {
+  await runInstallationSubdomainJourney(page, browser, testInfo, 'custom-subdomain')
+})
+
 test('installation subdomains preserve browser drafts and canonical account access', async ({ page, browser }, testInfo) => {
   await runInstallationSubdomainJourney(page, browser, testInfo, 'account-access')
 })
@@ -94,7 +98,7 @@ async function runInstallationSubdomainJourney(
   initialPage: Page,
   browser: Browser,
   testInfo: TestInfo,
-  scenario: 'account-access' | 'account-reauth' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'session-quota' | 'transfer-deletion' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
+  scenario: 'custom-subdomain' | 'account-access' | 'account-reauth' | 'account-shortcuts' | 'account-palette' | 'plan-draft' | 'second-tab-session' | 'second-tab-quota' | 'concurrent-drafts' | 'provisional-session' | 'provisional-quota' | 'cleared-draft' | 'session-quota' | 'transfer-deletion' | 'newer-slug-transfer' | 'isolated-send' | 'edited-send' | 'plan-setup-error',
 ) {
   let page = initialPage
   const browserName = browser.browserType().name()
@@ -254,6 +258,57 @@ async function runInstallationSubdomainJourney(
       })
       expect(response.status, `${method ?? 'GET'} ${path}`).toBe(200)
       return JSON.parse(response.text)
+    }
+
+    if (scenario === 'custom-subdomain') {
+      const path = '/settings/installation?section=general#address'
+      await page.goto(hostedOrigin + path)
+      const field = page.getByRole('textbox', { name: 'Installation subdomain' })
+      const save = page.getByRole('button', { name: 'Save subdomain' })
+      await expect(field).toHaveValue(installation.slug)
+      await field.fill('admin')
+      await save.click()
+      await expect(page.getByText('This subdomain is reserved.')).toBeVisible()
+      const accountTab = await page.context().newPage()
+      await accountTab.goto(`${origin}/installations/${installation.slug}/settings/account`)
+      await expect(accountTab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      const previousTab = await page.context().newPage()
+      await previousTab.goto(`${hostedOrigin}/chats#open`)
+      await expect(previousTab.getByLabel('Message', { exact: true })).toBeVisible()
+      await page.bringToFront()
+      await field.fill('leo')
+      await save.click()
+      const current = `http://leo.cairn.localhost:${frontPort}`
+      await expect(page).toHaveURL(current + path)
+      await expect(field).toHaveValue('leo')
+      await expect(save).toBeDisabled()
+
+      await previousTab.bringToFront()
+      await previousTab.getByRole('button', { name: 'Open current address' }).click()
+      await expect(previousTab).toHaveURL(`${current}/chats#open`)
+      await previousTab.close()
+      await accountTab.bringToFront()
+      await accountTab.getByRole('button', { name: 'Open current address' }).click()
+      await expect(accountTab).toHaveURL(`${origin}/installations/leo/settings/account`)
+      await expect(accountTab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await accountTab.close()
+
+      for (const base of [hostedOrigin, `${origin}/installations/${installation.slug}`, `${origin}/installations/${installation.id}`]) {
+        const deepLink = '/chats?project=one&agent=two#shared'
+        await page.goto(base + deepLink)
+        await expect(page).toHaveURL(current + deepLink)
+        await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
+      }
+
+      await page.goto(current + path)
+      await field.fill('expired')
+      // Keep the poll successful so only the failed save can trigger sign-out.
+      await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
+      await page.context().clearCookies({ name: 'cairn_session' })
+      await save.click()
+      await expect(page.getByLabel('Email address')).toBeVisible()
+      expect(new URL(page.url()).origin).toBe(origin)
+      return
     }
 
     if (scenario === 'plan-setup-error') {
@@ -934,7 +989,15 @@ async function runInstallationSubdomainJourney(
       const secondOwner = crypto.randomUUID()
       executeBeaconSql(isolated, `INSERT INTO cairn_accounts (id,email) VALUES ('${secondOwner}','second-owner@example.test'); UPDATE installations SET owner_id='${secondOwner}' WHERE id='${shared.id}'; INSERT INTO installation_members (installation_id,account_id) VALUES ('${shared.id}','${session.account.id}')`)
       const detachedOrigin = origin.replace('cairn.localhost', `${detached.slug}.cairn.localhost`)
-      const sharedOrigin = origin.replace('cairn.localhost', `${shared.slug}.cairn.localhost`)
+      // The ownership change retires the original host. Resolve the member's
+      // address from the same authorized list used by the app.
+      const currentShared = await page.evaluate(async (id) => {
+        const listed = await (await fetch('/api/installations')).json()
+        return listed.find((item: { id: string }) => item.id === id)
+      }, shared.id)
+      expect(currentShared.role).toBe('member')
+      expect(currentShared.slug).not.toBe(shared.slug)
+      const sharedOrigin = origin.replace('cairn.localhost', `${currentShared.slug}.cairn.localhost`)
       await page.goto(`${sharedOrigin}/settings/sensitive`)
       await page.getByRole('button', { name: 'Leave installation', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm leaving', exact: true }).click()

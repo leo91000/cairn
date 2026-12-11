@@ -62,6 +62,7 @@ These are existing requirements, not proposed delegated rights.
 | POST installations/device-claim/preview | installations::preview_device | A: inspect supplied device claim code |
 | POST installations/device-claim | installations::approve_device | A: approve pending device claim |
 | PATCH installations/{installation} | installations::rename | A + O |
+| PUT installations/{installation}/subdomain | installations::set_subdomain | A + O + CSRF, with installation subdomains enabled |
 | DELETE installations/{installation} | installations::forget | A + O + P: irreversible revoke/forget |
 | POST installations/{installation}/detach | installations::detach | A + O + P: detach |
 | GET account/invitations | sharing::pending | A: invitations for own email |

@@ -908,6 +908,11 @@ and `accountRequired` in HTTP, public MCP and `cairn_installation`; existing gra
 are unchanged. Validation: Signal presentation tests, browser Fil quota journey,
 and Android Signal journey.
 
+On a saved Codex quota failure, the web and Android cards explain that Resume
+can use another available Codex account. Both keep the same session and route
+the request through normal account selection, as does `resume_run` in public MCP
+and `cairn_installation`. Switching coding agents remains a separate action.
+
 For a manual stopped-chat resume, both clients keep an untouched blank model as
 inherited, including when only speed changes. `preserveModel` distinguishes that
 request from the existing empty-model request that resolves to the catalog
@@ -934,6 +939,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 
 | Area | Native Android implementation | Validation |
 | --- | --- | --- |
+| Installation subdomain | When enabled, Settings → Installation → Web address and Android’s Réglages → Configuration → Adresse web de l’installation let only the owner change the Beacon slug. Both explain redirects and browser draft storage. Web opens the new origin. Android also offers the editor on its offline and update-required screen, updates its selection in place and keeps using the canonical Beacon origin and UUID for requests. Like renaming the installation, this requires a Beacon account session outside public MCP and `cairn_installation` grants. | Beacon `installation_hosts`, web `beacon-location`, Chromium/WebKit `installation-subdomains`, shared JVM and device `CairnAccountCases` |
 | Beacon account actions | Sessions, sign-in methods, invitations, members, MCP authorizations and notification devices stay in web and Android with their existing account proofs and native presentation. Per the owner arbitration (#395), they are outside public MCP / `cairn_installation` parity. Both apps retain generated account method calls and models; the response now contains only `methods`. Account reads stay at Beacon independently of installation transport. See `docs/BEACON-CAPABILITIES.md`. | Shared Rust/TS/Kotlin contract corpus, Beacon account/security tests, both tool catalogue exclusion tests, browser account/provider journeys, `NativeAccountCases` on JVM/device |
 | Typed project lifecycle (#402) | Web and Android use the Rust-generated project model, settings and clients for listing, creating, replacing with the expected revision and deleting. Both keep the editor open on a conflict, preserve creation identities across uncertain responses and retain plugin import as a separate operation. HTTP owner writes, public MCP read/manage scopes and live installation grants remain unchanged. Platform difference: web dialog in English; native Material editor in French. | Backend projects, project_workspaces, creation_retries, http, agent_grants and installation_mcp; generated Rust/TS/Kotlin corpus; workspace/UI project browser flows and ResourceSaveCases on JVM/device. |
 | Relational agent permissions (#404) | Both apps retain the generated permission/settings/preview contracts from A2 and the same owner review, expected-revision conflict and native presentation. Null means all resources; empty lists mean none. Nodes and plugin screens show read-only lists projected from the authoritative relations. Resource technical settings cannot overwrite exclusivity. Public MCP and `cairn_installation` use the same profile commands and retain explicit refusals for permission expansion and sensitive owner approvals. No agent confirmation flow is added. | `agent_grants`, `plugin_agents`, `native_nodes`, `exclusive`, `discord`, `installation_mcp`; shared contract corpus, agent access browser journeys and AgentPage/AgentEditing JVM/device cases. |

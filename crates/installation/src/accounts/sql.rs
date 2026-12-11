@@ -263,11 +263,11 @@ impl Db<'_> {
     }
 
     pub fn save_coding_account(&self, a: &Account) -> Result<()> {
-        // A managed Antigravity turn can record exhaustion while a refresh
+        // A managed turn can record exhaustion while a refresh
         // holds an account snapshot across provider I/O. The refresh still
         // saves current usage, but can only replace the exhaustion it observed.
         let mut write_exhaustion = true;
-        if a.provider == Provider::Antigravity
+        if matches!(a.provider, Provider::Antigravity | Provider::Codex)
             && let Some(observed) = a.loaded_exhaustion_at
         {
             let stored = self
@@ -352,28 +352,29 @@ impl Db<'_> {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Record the quota refusal against its Antigravity lease in the
+    /// Record the quota refusal against the matching account lease in the
     /// transaction publishing the adapter's authenticated output.
-    pub(crate) fn record_antigravity_exhaustion(&self, run_id: &str) -> Result<()> {
+    pub(crate) fn record_lease_exhaustion(&self, run_id: &str, provider: Provider) -> Result<bool> {
         let lease = self
             .0
             .prepare_cached(
-                "SELECT account_id,model FROM account_leases WHERE run_id=? AND provider='antigravity'",
+                "SELECT account_id,model FROM account_leases WHERE run_id=? AND provider=?",
             )?
-            .query_row([run_id], |row| {
+            .query_row([run_id, provider.as_str()], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .optional()?;
         if let Some((account_id, model)) = lease {
             self.exhaust_coding_account(&account_id, &model)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(crate) fn exhaust_coding_account(&self, id: &str, model: &str) -> Result<()> {
         let mut account = crate::error::required(self.coding_account(id)?, "Account not found.")?;
         let mut at = now();
-        if account.provider == Provider::Antigravity
+        if matches!(account.provider, Provider::Antigravity | Provider::Codex)
             && let Some(prior) = &account.exhausted
         {
             // Concurrent snapshots must distinguish even same-millisecond refusals.

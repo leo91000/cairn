@@ -707,6 +707,7 @@ pub(super) fn continue_run(
     checkpoint.native_recovery_turn = None;
     checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;
+    checkpoint.codex_quota = None;
     checkpoint.turn_pending = Some(true);
     checkpoint.recovery_deadline_ms = None;
     checkpoint.terminal_code = Some(None);
