@@ -1508,7 +1508,12 @@ abstract class McpJourneyCases {
             )
             waitForText("Réponse de création perdue.")
             paste.performTextReplacement("printf discarded-request")
-            compose.onNodeWithText("Ajouter et tester").performClick()
+            waitForText("printf discarded-request")
+            compose
+                .onNodeWithText("Ajouter et tester")
+                .assertIsDisplayed()
+                .assertIsEnabled()
+                .performSemanticsAction(SemanticsActions.OnClick)
             waitForText("PATH ne peut pas être remplacé.")
             compose
                 .onNodeWithText("Vérifier la liste et abandonner la demande")
@@ -1742,11 +1747,16 @@ abstract class McpJourneyCases {
                     .onNodeWithText("Nom")
                     .performScrollTo()
                     .performTextReplacement("Nom modifié après l’échec")
+                waitForText("Nom modifié après l’échec")
                 waitForText(
                     "La reprise utilise les réglages de la première demande.",
                     substring = true,
                 )
-                compose.onNodeWithText("Ajouter et tester").performClick()
+                compose
+                    .onNodeWithText("Ajouter et tester")
+                    .assertIsDisplayed()
+                    .assertIsEnabled()
+                    .performSemanticsAction(SemanticsActions.OnClick)
                 waitForTag("mcp-page")
                 val attempts = fixture.bodies("POST /mcps")
                 assertEquals(2, attempts.size)
@@ -2390,14 +2400,28 @@ abstract class McpJourneyCases {
             val original =
                 """{"mcpServers":{"playwright":{"command":"npx","args":["-y","@playwright/mcp@latest"]},"time":{"command":"uvx","args":["mcp-server-time"]}}}"""
             paste.performTextInput(original)
-            compose.onNodeWithText("Ajouter 2 MCP").performClick()
-            waitForText("Le serveur ne répond pas.")
+            waitForText("Ajouter 2 MCP")
+            // Editing the paste can open the keyboard and move the sheet during a touch click.
+            compose
+                .onNodeWithText("Ajouter 2 MCP")
+                .assertIsDisplayed()
+                .assertIsEnabled()
+                .performSemanticsAction(SemanticsActions.OnClick)
+            // A background list failure can replace the creation error before it is rendered.
+            waitForModel {
+                "Time" !in fixture.failCreate && !model.state.value.busy
+            }
             paste.performTextReplacement(
                 original.replace("mcp-server-time\"", "mcp-server-time\",\"--fixed\"")
             )
+            waitForText("uvx mcp-server-time --fixed")
             waitForText("Déjà ajouté")
             compose.onNodeWithContentDescription("Ajouter Playwright").assertIsNotEnabled()
-            compose.onNodeWithText("Ajouter le MCP").performClick()
+            compose
+                .onNodeWithText("Ajouter le MCP")
+                .assertIsDisplayed()
+                .assertIsEnabled()
+                .performSemanticsAction(SemanticsActions.OnClick)
             compose.waitUntil(15000) {
                 compose.onAllNodesWithTag("mcp-add-sheet").fetchSemanticsNodes().isEmpty()
             }
