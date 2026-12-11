@@ -848,11 +848,13 @@ internal constructor(
     }
 
     suspend fun setInstallationSubdomain(id: String, slug: String) {
-        val target = api
-        check(target.installationId == id && state.value.isOwner)
-        target.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
+        val selectedConnection = api
+        val account = checkNotNull(accountConnection)
+        check(selectedConnection.installationId == id && state.value.isOwner)
+        // Beacon remains available even when the installation protocol needs an update.
+        account.request("PUT", "/installations/${segment(id)}/subdomain", body("slug" to slug))
 
-        if (connection !== target) return
+        if (connection !== selectedConnection || accountConnection !== account) return
         mutable.update { current ->
             val selected = current.installation ?: return@update current
             if (selected.id != id || !current.isOwner) return@update current

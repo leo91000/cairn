@@ -99,6 +99,8 @@ abstract class CairnAccountCases {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                compose.runOnIdle { vm.api.transport.rejectProtocol() }
+                compose.onNodeWithText("Mise à jour requise").assertExists()
                 holdPoll.set(true)
                 compose.onNodeWithText("Actualiser").performScrollTo().performClick()
                 compose.waitUntil(10000) { polling.count == 0L }
