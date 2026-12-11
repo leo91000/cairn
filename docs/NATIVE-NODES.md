@@ -189,7 +189,8 @@ can consume another physical block without increasing the quota. Admission
 therefore bounds quota credit by an independent project inventory.
 
 - On XFS with reflink, the controller counts every other project in full,
-  including project zero, and allows for filesystem metadata. Only the space
+  including project zero, and reserves space for indexes, existing and future
+  inode chunks, and higher migrated inode limits. Only the space
   left attributable to active grants in **both** the used and free space
   observations can reduce their outstanding promises. For example, 266 GB of
   grants with 191 GB of verified backing still need 75 GB. A 32 GiB start

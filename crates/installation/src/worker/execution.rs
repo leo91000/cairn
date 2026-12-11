@@ -576,7 +576,13 @@ async fn record_failure_for_revision(
                         ..Default::default()
                     },
                 )?;
-                let detail = if selection_replaced { "The destination or backend changed during preparation. Retrying its first admission.".to_owned() } else { capacity_detail };
+                let detail = if selection_replaced {
+                    "The destination or backend changed during preparation. Retrying its first admission.".to_owned()
+                } else if saved.start_rejected == Some(true) {
+                    super::schedule::controller_wait_detail(db, saved, &capacity_detail)?
+                } else {
+                    capacity_detail
+                };
                 return Ok(Some(detail));
             }
             let switch_account = !cancelled

@@ -607,10 +607,37 @@ fn current(file: &File, project: u32) -> Result<Quota> {
     }
 }
 
+/// Even empty files require inode chunks outside the project block quota.
+/// Bound all possible grants together, including starts not in the sample.
+/// For G bytes of grants and r inode bytes per granted byte, the pool must
+/// fit G + r*G as well as existing chunks and exceptional migrated limits.
+/// Thus at most r/(1+r) of the remaining pool can be spent on new chunks.
+/// Do not assume that currently allocated chunks can be reused.
+fn inode_reserve(
+    work: WorkQuotaGeometry,
+    inode_size: u64,
+    allocated: u64,
+    exceptional: u64,
+) -> u64 {
+    let fixed = allocated
+        .saturating_add(exceptional)
+        .saturating_mul(inode_size);
+    let remaining = work.total_bytes.saturating_sub(fixed);
+    let maximum = u128::from(work.workload_inodes.saturating_mul(inode_size));
+    let growth = (u128::from(remaining) * maximum).div_ceil(u128::from(work.total_bytes) + maximum);
+    fixed.saturating_add(growth as u64)
+}
+
 /// Project quotas omit the inode chunks, allocation group indexes and
 /// internal quota files. Never infer those costs by subtracting quota totals
 /// from statvfs on XFS: shared extents can hide the entire difference.
-fn xfs_overhead(pool: &File, quotas: &QuotaState, attributed: u64) -> Result<Option<u64>> {
+fn xfs_overhead(
+    pool: &File,
+    quotas: &QuotaState,
+    attributed: u64,
+    work: WorkQuotaGeometry,
+    exceptional: u64,
+) -> Result<Option<u64>> {
     const XFS_IOC_FSCOUNTS: libc::c_ulong = 0x8020_5871;
     let geometry = xfs_geometry(pool)?;
     let block = u64::from(geometry.block_size);
@@ -626,7 +653,7 @@ fn xfs_overhead(pool: &File, quotas: &QuotaState, attributed: u64) -> Result<Opt
     // even for single-block extents: two free-space records (8 bytes each)
     // and a refcount record (12) per physical block, a reverse mapping (24)
     // per charged block, plus room for splits, internal nodes and AG roots.
-    let inodes = counts[3].saturating_mul(u64::from(geometry.inode_size));
+    let inodes = inode_reserve(work, u64::from(geometry.inode_size), counts[3], exceptional);
     let quota_files = quotas.files.iter().fold(0u64, |total, file| {
         total.saturating_add(file.blocks_512.saturating_mul(512))
     });
@@ -650,6 +677,7 @@ pub(super) fn exclusive_usage(
     state: &Path,
     active: impl Iterator<Item = (String, String)>,
     sampled_pool_bytes: u64,
+    observe_active: impl FnMut(&str, u64),
 ) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
     let _guard = super::disk::try_storage_lock(
         state,
@@ -657,7 +685,7 @@ pub(super) fn exclusive_usage(
         "",
         "Native storage is busy.",
     )?;
-    exclusive_usage_with_storage(state, active, sampled_pool_bytes)
+    exclusive_usage_with_storage(state, active, sampled_pool_bytes, observe_active)
 }
 
 /// The caller holds the storage gate throughout this sample.
@@ -665,6 +693,7 @@ pub(super) fn exclusive_usage_with_storage(
     state: &Path,
     active: impl Iterator<Item = (String, String)>,
     sampled_pool_bytes: u64,
+    mut observe_active: impl FnMut(&str, u64),
 ) -> Result<Option<crate::nodes::disk_capacity::ExclusivePoolUsage>> {
     use crate::nodes::disk_capacity::ExclusivePoolUsage;
     use std::collections::{HashMap, HashSet};
@@ -698,6 +727,10 @@ pub(super) fn exclusive_usage_with_storage(
     if owners.is_empty() {
         return Ok(None);
     }
+    let work = (kind == Pool::Xfs)
+        .then(|| project_quota_geometry(&path))
+        .transpose()?;
+    let mut exceptional = 0u64;
     let mut requested = 0;
     let mut attributed = 0u64;
     let mut unowned = 0u64;
@@ -711,7 +744,14 @@ pub(super) fn exclusive_usage_with_storage(
             Ok(()) => {}
         }
         attributed = attributed.saturating_add(quota.space);
+        if let Some(work) = work {
+            // Migrated projects can retain a higher inode limit at the same
+            // byte grant, including projects not yet resumed in this sample.
+            let ordinary = work.inode_limit(quota.block_hard.saturating_mul(1024));
+            exceptional = exceptional.saturating_add(quota.inode_hard.saturating_sub(ordinary));
+        }
         if let Some(attempt) = owners.remove(&quota.id) {
+            observe_active(&attempt, quota.space);
             matched.insert(attempt);
         } else {
             unowned = unowned.saturating_add(quota.space);
@@ -735,7 +775,11 @@ pub(super) fn exclusive_usage_with_storage(
             if !reflink(&pool)? {
                 return Ok(None);
             }
-            let Some(overhead) = xfs_overhead(&pool, &quotas, attributed)? else {
+            let Some(work) = work else {
+                return Ok(None);
+            };
+            let Some(overhead) = xfs_overhead(&pool, &quotas, attributed, work, exceptional)?
+            else {
                 return Ok(None);
             };
             overhead.max(sampled_pool_bytes.saturating_sub(attributed))
@@ -1277,6 +1321,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xfs_reserves_future_inode_chunks_even_at_zero_current_usage() {
+        let gib = 1024 * super::super::disk::MIB;
+        let work = WorkQuotaGeometry {
+            total_bytes: 128 * gib,
+            workload_inodes: 32 * gib / 512,
+            allocation_unit: 4096,
+        };
+        let reserve = inode_reserve(work, 512, 0, 0);
+        // Two 32 GiB projects can each allocate 8 GiB of inode chunks.
+        assert!(reserve >= 16 * gib);
+        assert!(reserve >= work.inode_limit(work.total_bytes - reserve) * 512);
+        let migrated = inode_reserve(work, 512, gib / 512, 2 * gib / 512);
+        assert!(migrated >= 3 * gib + work.inode_limit(work.total_bytes - migrated) * 512);
+    }
+
+    #[test]
     fn expired_soft_grace_can_exhaust_a_migrated_project_below_the_hard_limit() {
         let mut quota = Quota {
             block_hard: 4096,
@@ -1781,6 +1841,10 @@ mod tests {
                     &state,
                     std::iter::once((attempt.clone(), run)),
                     usage.dedicated_pool.unwrap(),
+                    |id, bytes| {
+                        assert_eq!(id, attempt);
+                        assert!(bytes >= buffer.len() as u64);
+                    },
                 )
                 .unwrap()
                 .expect("exclusive project quota accounts for this quiescent pool");

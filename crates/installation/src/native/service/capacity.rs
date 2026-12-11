@@ -492,10 +492,15 @@ impl Controller {
                     .attempts
                     .iter()
                     .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                super::super::quota::exclusive_usage_with_storage(&state, owners, pool_used)
-                    .ok()
-                    .flatten()
-                    .map(|basis| (basis, charged.saturating_sub(pool_used)))
+                super::super::quota::exclusive_usage_with_storage(
+                    &state,
+                    owners,
+                    pool_used,
+                    |_, _| {},
+                )
+                .ok()
+                .flatten()
+                .map(|basis| (basis, charged.saturating_sub(pool_used)))
             });
             let promised = capacity.promised_bytes();
             let reflink = basis.is_some()

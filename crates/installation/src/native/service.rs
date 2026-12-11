@@ -92,7 +92,7 @@ fn disk_retirement_busy() -> Error {
     Error::coded(
         503,
         crate::nodes::disk_capacity::NATIVE_DISK_RETIRING,
-        "Shared node resources are under pressure.",
+        crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE,
     )
 }
 

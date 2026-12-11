@@ -120,6 +120,13 @@ impl Controller {
             let reason = error["error"].as_str().ok_or_else(unconfirmed)?;
             let code = error["code"].as_str();
             let native_refusal = native_preparation_refused(status, Some(reason), code);
+            let reason = if native_refusal
+                && code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+            {
+                crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE
+            } else {
+                reason
+            };
             let (message, capacity_rejection) =
                 startup_rejection(status, Some(reason), native_refusal);
             let input_not_dispatched = capacity_rejection
@@ -1383,6 +1390,9 @@ mod tests {
                 (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(pieces)).into_response()
             }))
             .route("/workspace", post(move || async move { busy() }))
+            .route("/retiring", post(|| async {
+                Error::coded(503, crate::nodes::disk_capacity::NATIVE_DISK_RETIRING, "Shared node resources are under pressure.")
+            }))
             .route("/lease", post(|| async {
                 Error::coded(409, crate::runner::START_LEASE_EXPIRED, "Native execution lease is missing or expired.")
             }))
@@ -1399,6 +1409,7 @@ mod tests {
             ("malformed", None),
             ("interrupted", None),
             ("workspace", Some(true)),
+            ("retiring", Some(true)),
             ("vm-capacity", Some(true)),
             ("lease", Some(false)),
             ("revoked", Some(false)),
@@ -1422,6 +1433,14 @@ mod tests {
                 assert_eq!(event["type"], "runner.start_rejected");
                 assert_eq!(event["capacityRejection"], capacity);
                 assert_eq!(event["nativeWorkspaceRefusal"], path == "workspace");
+                if path == "retiring" {
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
+                    );
+                }
                 assert_eq!(event["inputNotDispatched"], path != "conflict");
             } else {
                 assert!(events.is_empty(), "{path} produced startup evidence");

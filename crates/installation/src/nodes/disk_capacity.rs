@@ -12,6 +12,10 @@ pub(crate) const RECLAIMABLE_FRESH_MS: u32 = 15_000;
 pub(crate) const STAGING_PRESSURE: &str = "controller staging filesystem capacity";
 pub(crate) const NATIVE_SLOT_OCCUPIED: &str = "The native execution slot is occupied.";
 pub(crate) const NATIVE_DISK_RETIRING: &str = "native_disk_retiring";
+
+pub(crate) const NATIVE_DISK_RETIRING_MESSAGE: &str =
+    "Disk retirement is in progress in the background.";
+
 pub(crate) const NATIVE_WORKSPACE_BUSY: &str = "native_workspace_busy";
 pub(crate) const NATIVE_WORKSPACE_BUSY_MESSAGE: &str = "Native workspace is still active.";
 pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks preparation headroom.";
@@ -251,8 +255,8 @@ pub(crate) struct Observation {
     pub can_measure_reclaimable: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reflink_pool: bool,
-    /// Admission uses reflink accounting if the probe fails. Only a positive
-    /// probe can support expiration based on the reflink reservation model.
+    /// Admission uses reflink accounting if the probe fails. Reservation-based
+    /// expiration requires a positive probe and stable active quota readings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reflink_pool_verified: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -834,13 +838,9 @@ impl PressureSample {
             node,
             attempts,
         )
-        .with_distinct_usage(
-            self.exclusive_pool_usage
-                .as_ref()
-                .filter(|_| !self.reflink_pool || self.reflink_pool_verified),
-            node,
-            attempts,
-        )
+        // A successful inventory independently verifies quota enforcement
+        // and pool type. Counter drift only invalidates destructive pressure.
+        .with_distinct_usage(self.exclusive_pool_usage.as_ref(), node, attempts)
     }
 
     pub(super) fn waiting_for_retained_inventory(&self) -> bool {
@@ -1597,13 +1597,16 @@ fn shortfall(
             observed_free_bytes: Some(_),
             ..
         } => {
-            // Destructive pressure requires a lower bound. If a project wrote
-            // after its quota was read, the later inventory can prove more
-            // backing. If it freed space, retain the earlier quota credit.
-            let optimistic = unused(attempts, node, sample)
-                .0
-                .min(active().saturating_sub(backed));
-            (sample.used_bytes, optimistic.saturating_add(allowance))
+            // If even the lower bound (after metadata and CoW costs) exceeds
+            // the earlier quota reading, a writer raced the inventory. No
+            // reservation-based deletion is justified until a fresh sample.
+            let remaining = unused(attempts, node, sample).0;
+            let grants = active();
+            if backed > grants.saturating_sub(remaining) {
+                (sample.used_bytes.max(grants), additional)
+            } else {
+                (sample.used_bytes, remaining.saturating_add(allowance))
+            }
         }
         Model::Reflink { backed_bytes, .. } => {
             let (remaining, _) =
@@ -2737,7 +2740,7 @@ mod tests {
         .unwrap()];
         let basis = ExclusivePoolUsage {
             matched_attempts: HashSet::from(["one".into()]),
-            unowned_pool_bytes: 60 * gib,
+            unowned_pool_bytes: 67 * gib, // Includes 7 GiB of conservative overhead.
             outside_pool_bytes: 0,
             usable_pool_bytes: 128 * gib,
         };
