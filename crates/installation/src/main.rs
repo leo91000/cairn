@@ -494,7 +494,7 @@ fn drain_transport(path: &str) -> bool {
                 !attempt.is_empty()
                     && matches!(
                         operation,
-                        "lease" | "plan" | "seed" | "archive" | "inbox" | "result"
+                        "lease" | "plan" | "seed" | "archive" | "inbox" | "auth" | "result"
                     )
             })
 }
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn planned_native_drain_keeps_in_flight_workspace_callbacks() {
-        for operation in ["seed", "plan", "lease", "result"] {
+        for operation in ["seed", "plan", "lease", "auth", "result"] {
             let path = format!("/internal/node-workspace/attempt/{operation}");
             assert!(drain_transport(&path));
             assert!(!restart_receipt_transport(&path));

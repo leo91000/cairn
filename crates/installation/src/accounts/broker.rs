@@ -73,6 +73,7 @@ pub(crate) async fn serve_observed(s: &Service, lease: &Lease, scope: Handle) ->
     serve_inner(
         s,
         lease,
+        s.shutdown.child_token(),
         Some(scope),
         #[cfg(test)]
         None,
@@ -98,7 +99,7 @@ pub(crate) async fn serve_observed_fixture(
     scope: Handle,
     probe: std::sync::Arc<DeliveryProbe>,
 ) -> Result<Broker> {
-    serve_inner(s, lease, Some(scope), Some(probe)).await
+    serve_inner(s, lease, s.shutdown.child_token(), Some(scope), Some(probe)).await
 }
 
 /// Serves the lease's account in its run home until the broker is dropped.
@@ -106,6 +107,7 @@ pub async fn serve(s: &Service, lease: &Lease) -> Result<Broker> {
     serve_inner(
         s,
         lease,
+        s.shutdown.child_token(),
         None,
         #[cfg(test)]
         None,
@@ -113,9 +115,41 @@ pub async fn serve(s: &Service, lease: &Lease) -> Result<Broker> {
     .await
 }
 
+/// A retained remote turn may be fetching its first credentials when the
+/// manager starts draining. Keep the same lease and observation checks until
+/// the relay closes, bounded even if the native owner stalls.
+pub(crate) async fn serve_retained_native(
+    s: &Service,
+    lease: &Lease,
+    scope: Option<Handle>,
+) -> Result<Broker> {
+    let stop = CancellationToken::new();
+    let broker = serve_inner(
+        s,
+        lease,
+        stop.clone(),
+        scope,
+        #[cfg(test)]
+        None,
+    )
+    .await?;
+    let shutdown = s.shutdown.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stop.cancelled() => {},
+            () = async {
+                shutdown.cancelled().await;
+                tokio::time::sleep(Duration::from_secs(7)).await;
+            } => stop.cancel(),
+        }
+    });
+    Ok(broker)
+}
+
 async fn serve_inner(
     s: &Service,
     lease: &Lease,
+    stop: CancellationToken,
     scope: Option<Handle>,
     #[cfg(test)] probe: Option<std::sync::Arc<DeliveryProbe>>,
 ) -> Result<Broker> {
@@ -127,7 +161,6 @@ async fn serve_inner(
     }
     let listener = UnixListener::bind(&path)?;
     tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).await?;
-    let stop = CancellationToken::new();
     let stopping = stop.clone();
     let service = s.clone();
     let lease = lease.clone();
@@ -136,7 +169,6 @@ async fn serve_inner(
             tokio::select! {
                 biased;
                 () = stopping.cancelled() => break,
-                () = service.shutdown.cancelled() => break,
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     // The independent broker owner completes admitted provider
@@ -166,12 +198,11 @@ async fn respond(
     let request = tokio::select! {
         biased;
         () = stop.cancelled() => return Err(Error::conflict("Account broker stopped.")),
-        () = s.shutdown.cancelled() => return Err(Error::conflict("Account broker stopped.")),
         request = tokio::time::timeout(Duration::from_secs(2), line(&mut stream)) => {
             request.map_err(|_| Error::bad("Account request timed out."))??
         }
     };
-    if stop.is_cancelled() || s.shutdown.is_cancelled() {
+    if stop.is_cancelled() {
         return Err(Error::conflict("Account broker stopped."));
     }
     if let Some(scope) = scope {
@@ -222,7 +253,6 @@ async fn respond(
         let count = tokio::select! {
             biased;
             () = stop.cancelled() => return Err(Error::conflict("Account broker stopped.")),
-            () = s.shutdown.cancelled() => return Err(Error::conflict("Account broker stopped.")),
             count = stream.get_mut().write(&bytes[written..]) => count?,
         };
         if count == 0 {

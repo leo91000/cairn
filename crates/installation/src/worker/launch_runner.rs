@@ -46,6 +46,35 @@ async fn pause_native_turn(
     Ok((code, receipt))
 }
 
+/// The supervisor is still waiting for its start command. A placement
+/// retired during remote preparation proves this replacement is unsent.
+pub(super) fn replacement_ready(
+    db: &crate::store::Db<'_>,
+    run_id: &str,
+    saved: &mut RunCheckpoint,
+    runner: &str,
+) -> Result<bool> {
+    let placement = db
+        .attempt(runner)?
+        .ok_or_else(|| Error::conflict("Missing native placement."))?;
+    if saved.runner_id() != Some(runner)
+        || placement.run_id != run_id
+        || saved.node_id.as_ref().and_then(Option::as_deref) != Some(placement.node_id.as_str())
+    {
+        return Err(Error::conflict("Native placement changed before dispatch."));
+    }
+    let draining = db
+        .node_boundary(&placement.node_id)?
+        .is_some_and(|node| !node["maintenance"].is_null());
+    if placement.released || draining {
+        saved.turn_pending = Some(true);
+        saved.start_rejected = Some(true);
+        saved.restore_rejected_manual_antigravity_resume();
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
     if response.status() != reqwest::StatusCode::INSUFFICIENT_STORAGE {
         return false;
@@ -674,6 +703,10 @@ impl Execution<'_> {
             }
         };
         self.reservation = Some((runner.clone(), placement.clone()));
+        // Publish the maintenance receiver before the attempt becomes visible.
+        if workspace.prepared["backend"] == "native" {
+            launch.native = Some(NativeTurn::register(s, &runner).await);
+        }
         timing.next("materialize");
         workspace.authorization.recheck().await?;
         let node_id = placement["nodeId"].as_str().map(str::to_owned);
@@ -1079,14 +1112,7 @@ impl Execution<'_> {
             None
         };
         let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
-        let native = if !self.retained
-            && workspace.prepared["backend"] == "native"
-            && let Some(runner) = launch.args.get(1)
-        {
-            Some(NativeTurn::register(self.s, runner).await)
-        } else {
-            launch.native
-        };
+        let native = launch.native;
         let observe_retained_native = self.retained && native.is_some();
         let (codex_turn, antigravity_turn) = match self.provider {
             Provider::Codex if workspace.prepared["backend"] == "firecracker" => {
@@ -1271,7 +1297,8 @@ impl Execution<'_> {
                 let authorization = workspace.authorization.clone();
                 let turn = self.turn.clone();
                 let wait_input = launch.wait_input;
-                self.checkpoint.decide(move |saved, db| {
+                let runner = native.as_ref().map(|turn| turn.runner.clone());
+                let ready = self.checkpoint.decide(move |saved, db| {
                     let current = crate::error::required(db.run(&id)?, "Run not found")?;
                     crate::environment_expiration::require_admission_revision(&current, &revision)?;
                     authorization.authorize_in(db)?;
@@ -1287,6 +1314,10 @@ impl Execution<'_> {
                         {
                             return Err(Error::conflict("Recovered native continuation is no longer available for launch."));
                         }
+                        let runner = runner.as_deref().ok_or_else(|| Error::conflict("Missing native runner."))?;
+                        if !replacement_ready(db, &id, saved, runner)? {
+                            return Ok(false);
+                        }
                         saved.record_launch(launched_turn);
                         saved.native_resume = Some(NativeResume::Dispatched { deadline });
                         saved.native_recovery_turn = Some(turn);
@@ -1295,8 +1326,15 @@ impl Execution<'_> {
                         // before publication can still retain the accepted wait.
                         saved.record_launch(launched_turn);
                     }
-                    Ok(())
+                    Ok(true)
                 }).await?;
+                if !ready {
+                    return Err(Error::coded(
+                        409,
+                        super::super::held::PAUSE_DURING_ADMISSION,
+                        "Node maintenance interrupted native admission.",
+                    ));
+                }
                 wait_start_claimed = wait_at_start;
             }
             if wait_start_claimed {

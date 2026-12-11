@@ -2786,6 +2786,50 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
 }
 
 #[tokio::test]
+async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    for (maintenance, released, ready) in [
+        (None, false, true),
+        (Some("draining"), false, false),
+        (Some("ready-to-update"), false, false),
+        (None, true, false),
+    ] {
+        let run = id.clone();
+        let node = crate::config::id();
+        let runner = crate::config::id();
+        let deadline = now() + 60_000;
+        service.store.transaction(move |db| {
+            db.put_node_fixture(&json!({
+                "id": node, "capabilities": { "backend": "native" },
+                "maintenance": maintenance,
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": runner, "runId": run, "nodeId": node, "released": released,
+            }))?;
+            let preparing = Some(NativeResume::Preparing { deadline });
+            let mut saved = RunCheckpoint::from_value(json!({
+                "runnerId": runner, "nodeId": node, "nativeResume": preparing,
+                "launchedTurn": "original", "nativeResumeQuotaRequired": true,
+                "antigravityManualResume": { "messageId": "original", "attemptId": "candidate" },
+            }))?;
+            saved.progress = Some(crate::worker::progress::Progress::launched(
+                "candidate".into(), Some(runner.clone()), None, Some("original".into()), now(),
+            ));
+            assert_eq!(replacement_ready(db, &run, &mut saved, &runner)?, ready);
+            assert_eq!(saved.native_resume, preparing);
+            assert_eq!(saved.native_resume_quota_required, Some(true));
+            assert_eq!(saved.turn_pending == Some(true), !ready);
+            assert_eq!(saved.manual_antigravity_resume_pending("original"), !ready);
+            Ok(())
+        }).await.unwrap();
+    }
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline() {
     use axum::{Router, routing::post};
     use tokio::sync::Notify;

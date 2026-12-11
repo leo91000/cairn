@@ -1063,6 +1063,15 @@ impl Execution<'_> {
             None => None,
         };
         let broker_result = match self.account.as_ref() {
+            Some(account) if self.retained && workspace.prepared["backend"] == "native" => {
+                broker::serve_retained_native(
+                    s,
+                    account,
+                    self.observation.as_ref().map(Observation::handle),
+                )
+                .await
+                .map(Some)
+            }
             Some(account) => match &self.observation {
                 Some(observation) => broker::serve_observed(s, account, observation.handle())
                     .await
