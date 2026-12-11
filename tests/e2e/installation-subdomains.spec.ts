@@ -981,7 +981,15 @@ async function runInstallationSubdomainJourney(
       const secondOwner = crypto.randomUUID()
       executeBeaconSql(isolated, `INSERT INTO cairn_accounts (id,email) VALUES ('${secondOwner}','second-owner@example.test'); UPDATE installations SET owner_id='${secondOwner}' WHERE id='${shared.id}'; INSERT INTO installation_members (installation_id,account_id) VALUES ('${shared.id}','${session.account.id}')`)
       const detachedOrigin = origin.replace('cairn.localhost', `${detached.slug}.cairn.localhost`)
-      const sharedOrigin = origin.replace('cairn.localhost', `${shared.slug}.cairn.localhost`)
+      // The ownership change retires the original host. Resolve the member's
+      // address from the same authorized list used by the app.
+      const currentShared = await page.evaluate(async (id) => {
+        const listed = await (await fetch('/api/installations')).json()
+        return listed.find((item: { id: string }) => item.id === id)
+      }, shared.id)
+      expect(currentShared.role).toBe('member')
+      expect(currentShared.slug).not.toBe(shared.slug)
+      const sharedOrigin = origin.replace('cairn.localhost', `${currentShared.slug}.cairn.localhost`)
       await page.goto(`${sharedOrigin}/settings/sensitive`)
       await page.getByRole('button', { name: 'Leave installation', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm leaving', exact: true }).click()
