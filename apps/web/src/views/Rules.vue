@@ -19,17 +19,17 @@ import { getHookRule } from '../../../../packages/contracts/generated/getHookRul
 import { getHookRuleCatalog } from '../../../../packages/contracts/generated/getHookRuleCatalog'
 import { listHookRules } from '../../../../packages/contracts/generated/listHookRules'
 import { listHookRuleVersions } from '../../../../packages/contracts/generated/listHookRuleVersions'
-import { api, state } from '../api'
-import AgentAvatar from '../components/AgentAvatar.vue'
+import { setHookRuleEnabled } from '../../../../packages/contracts/generated/setHookRuleEnabled'
+import { api, notify, state } from '../api'
 import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import RuleAgenda from '../components/RuleAgenda.vue'
 import RuleDetail from '../components/RuleDetail.vue'
 import ScheduleAgent from '../components/ScheduleAgent.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
-import { blockTitles, describeTrigger, relativeTime } from '../hook-rules'
-import { Plus, Search, Zap } from '../icons'
+import { CalendarClock, Plus, Search } from '../icons'
 import { focusAndReveal } from '../navigation-focus'
 import { captureRuleDetailFocus, findRuleDetailFocus } from '../rule-detail-focus'
 
@@ -102,16 +102,15 @@ async function scheduled(rule: HookRule) {
 }
 
 const chosenId = computed(() => typeof route.query.rule === 'string' ? route.query.rule : null)
-const selectedId = computed(() => chosenId.value ?? visible.value[0]?.id)
+// Clock rules open on the full agenda. Keep automatic detail for event-only lists.
+const hasAgenda = computed(() => scoped.value.some(rule => rule.trigger.type === 'clock'))
+const overview = computed(() => hasAgenda.value && !chosenId.value)
+const selectedId = computed(() => chosenId.value ?? (hasAgenda.value ? undefined : visible.value[0]?.id))
 const shownId = computed(() => wide.value || chosenId.value || autoSheetId.value === selectedId.value ? selectedId.value : undefined)
 // Keep the same detail while the narrow layout shows only the list.
 const detailId = computed<string | undefined>(previous => shownId.value ?? (previous === selectedId.value ? previous : undefined))
 // Let an open confirmation keep the top layer when a sheet would open below it.
 const sheetOpen = computed<boolean>(previous => !wide.value && !!shownRule.value && shownRule.value.id === shownId.value && (!deleting.value || previous === true))
-const summary = computed(() => {
-  const active = scoped.value.filter(rule => !rule.blocks.length).length
-  return `${active} active · ${scoped.value.length - active} stopped`
-})
 const agentName = (id: string) => state.agents.find(agent => agent.id === id)?.name ?? catalog.value?.agents.find(agent => agent.agentId === id)?.name ?? 'Agent'
 const detailScroller = () => wide.value ? inlineDetail.value : sheetDetail.value?.parentElement
 
@@ -216,6 +215,30 @@ function closeSheet() {
   void router.replace({ query: rest })
 }
 
+const toggling = ref(false)
+
+async function toggle(rule: HookRuleSummary) {
+  if (toggling.value)
+    return
+  const scope = listScope.value
+  const enabled = !!rule.blocks.length
+  toggling.value = true
+  try {
+    const saved = await setHookRuleEnabled(api, { ruleId: rule.id, enabled })
+    if (!disposed && scope === listScope.value) {
+      await changed(saved)
+      notify(enabled ? 'Rule enabled' : 'Rule disabled')
+    }
+  }
+  catch (e) {
+    if (!disposed && scope === listScope.value)
+      notify((e as Error).message)
+  }
+  finally {
+    toggling.value = false
+  }
+}
+
 async function changed(rule: HookRule | null) {
   // Responses started before a confirmed mutation must never restore its old state.
   listRequest++
@@ -226,7 +249,8 @@ async function changed(rule: HookRule | null) {
     closeSheet()
   }
   else {
-    shownRule.value = rule
+    if (detailId.value === rule.id)
+      shownRule.value = rule
     rules.value = rules.value.map(entry => entry.id === rule.id
       ? {
           ...entry,
@@ -360,29 +384,41 @@ onBeforeUnmount(() => {
   <div class="rules flex min-h-0 flex-1">
     <section
       class="flex min-h-0 shrink-0 flex-col"
-      :class="wide ? 'w-111 pr-6' : 'w-full pr-0'"
+      :class="wide && !overview ? 'w-111 pr-6' : 'w-full'"
       aria-label="Rule list"
     >
-      <header class="flex items-start gap-2 pr-1">
-        <div class="min-w-0 flex-1">
-          <h1 ref="rulesHeading" tabindex="-1" class="m-0! font-heading text-[32px] leading-9 font-bold tracking-[-0.8px]">
-            Rules
-          </h1>
-          <p class="m-0! mt-0.5! truncate text-base text-muted">
-            {{ loading ? 'When this happens, do that' : summary }}
-          </p>
+      <header class="@container flex flex-wrap items-center gap-2">
+        <h1 ref="rulesHeading" tabindex="-1" class="m-0! mr-auto! font-heading text-[32px] leading-10 font-bold tracking-[-0.8px]">
+          Rules
+        </h1>
+        <div class="order-1 flex items-center gap-1.5">
+          <button
+            v-if="!route.query.instance"
+            class="flex h-11 items-center gap-2 rounded-xl bg-accent px-3 font-semibold text-on-brand disabled:opacity-50"
+            aria-label="Schedule an agent"
+            :disabled="!catalog?.agents.length"
+            @click="schedule(true)"
+          >
+            <Icon :name="CalendarClock" :size="17" /> Schedule
+          </button>
+          <button
+            class="grid size-11 shrink-0 place-items-center rounded-xl border border-line bg-surface hover:bg-hover disabled:opacity-50"
+            aria-label="New rule"
+            title="New rule"
+            :disabled="!catalog?.agents.length"
+            @click="router.push(newRuleLocation)"
+          >
+            <Icon :name="Plus" :size="20" />
+          </button>
         </div>
-        <UiButton v-if="!route.query.instance" :disabled="!catalog?.agents.length" @click="schedule(true)">
-          Schedule an agent
-        </UiButton>
-        <button
-          class="grid size-11 shrink-0 place-items-center rounded-full bg-ink text-canvas hover:opacity-90"
-          aria-label="New rule"
-          :disabled="!catalog?.agents.length"
-          @click="router.push(newRuleLocation)"
-        >
-          <Icon :name="Plus" :size="20" />
-        </button>
+        <label class="search-field order-last flex w-full flex-row! min-h-11 items-center gap-2 rounded-xl @[650px]:order-none @[650px]:w-64 border border-line bg-surface px-4">
+          <Icon :name="Search" :size="16" class="text-muted" /><input
+            v-model="query"
+            class="w-full! min-w-0 flex-1 outline-none"
+            placeholder="Search rules"
+            aria-label="Search rules"
+          >
+        </label>
       </header>
       <div v-if="catalogError" class="mt-3 rounded-xl bg-coral/8 p-3 text-sm" role="alert">
         <p class="m-0!">
@@ -404,69 +440,41 @@ onBeforeUnmount(() => {
           Show all rules
         </button>
       </div>
-      <label class="search-field mt-3 flex flex-row! min-h-11 items-center gap-2 rounded-full border border-line bg-surface px-4">
-        <Icon :name="Search" :size="16" class="text-muted" /><input
-          v-model="query"
-          class="w-full! min-w-0 flex-1 outline-none"
-          placeholder="Search rules"
-          aria-label="Search rules"
-        >
-      </label>
-      <div class="mt-2 flex shrink-0 gap-2 py-1.5" role="group" aria-label="Filter rules">
+      <div class="mt-3 flex shrink-0 gap-5 border-b border-line" role="group" aria-label="Filter rules">
         <button
           v-for="option in filters"
           :key="option.value"
-          class="flex h-9 shrink-0 items-center gap-1.75 rounded-full border px-3.5 text-sm font-semibold"
-          :class="filter === option.value ? 'border-ink bg-ink text-canvas' : 'border-line text-ink hover:bg-hover'"
+          class="flex min-h-11 items-center gap-2 border-b-2 font-semibold"
+          :class="filter === option.value ? 'border-accent text-accent' : 'border-transparent text-muted hover:text-ink'"
           :aria-pressed="filter === option.value"
           @click="filter = option.value"
         >
-          {{ option.label }}<span :class="filter === option.value ? 'text-canvas/60' : 'text-muted'">{{ option.count }}</span>
+          {{ option.label }}<span class="rounded-md bg-hover px-1.5 py-0.5 text-xs">{{ option.count }}</span>
         </button>
       </div>
-      <ul ref="ruleList" class="m-0! mt-2! flex min-h-0 flex-1 list-none flex-col gap-2.5 overflow-y-auto overscroll-contain p-0! pb-6! [scrollbar-width:thin]" data-testid="rules">
-        <li v-for="rule in visible" :key="rule.id">
-          <article class="relative rounded-[22px] border py-3.5 pr-3.5 pl-4" :class="shownId === rule.id && wide ? 'border-accent/30 bg-soft' : rule.blocks.length ? 'border-line bg-transparent' : 'border-line bg-surface'">
-            <button
-              class="absolute inset-0 rounded-[22px] focus-visible:outline-2 focus-visible:outline-accent"
-              :aria-label="`Open ${rule.name}`"
-              :data-rule-row="rule.id"
-              @click="select(rule)"
-            />
-            <div class="pointer-events-none">
-              <div class="flex items-center gap-2">
-                <span class="inline-flex min-w-0 items-center gap-1.5 rounded-full bg-hover py-0.5 pr-2.5 pl-1.5 text-xs font-semibold text-muted">
-                  <span class="grid size-5 place-items-center rounded-full bg-ink text-canvas"><Icon :name="Zap" :size="11" /></span>
-                  <span class="truncate">{{ describeTrigger(rule.trigger, catalog).source }} · {{ describeTrigger(rule.trigger, catalog).title }}</span>
-                </span>
-                <span class="flex-1" />
-                <AgentAvatar :name="agentName(rule.executionAgentId)" :identity="rule.executionAgentId" :size="22" />
-              </div>
-              <p class="m-0! mt-2! line-clamp-2 font-heading text-base font-semibold" :class="rule.blocks.length ? 'text-muted' : 'text-ink'">
-                {{ rule.name }}
-              </p>
-              <p class="m-0! mt-1! flex items-center gap-1.5 text-xs text-muted">
-                <span class="size-1.5 rounded-full" :class="rule.blocks.length ? 'bg-coral' : 'bg-success'" />
-                <span :class="rule.blocks.length ? 'font-semibold text-danger' : ''">{{ rule.blocks.length ? blockTitles[rule.blocks[0].kind] : 'Active' }}</span>
-                <span>· v{{ rule.version }} · {{ creatorName(rule.creatorAccountId) }} · {{ relativeTime(rule.updatedAt) }}</span>
-              </p>
-              <p v-if="rule.nextRun != null" class="m-0! mt-1! text-xs text-muted">
-                Next run <time :datetime="new Date(rule.nextRun).toISOString()">{{ new Date(rule.nextRun).toLocaleString() }}</time>
-              </p>
-            </div>
-          </article>
-        </li>
-        <li v-if="!loading && !visible.length">
+      <div ref="ruleList" class="min-h-0 flex-1 overflow-y-auto overscroll-contain pt-5 pb-6 [scrollbar-width:thin]" data-testid="rules">
+        <RuleAgenda
+          v-if="visible.length"
+          :key="listScope + filter + query"
+          :rules="visible"
+          :catalog="catalog"
+          :selected="wide ? shownId : undefined"
+          :overview="overview"
+          :busy="toggling"
+          @select="select"
+          @toggle="toggle"
+        />
+        <template v-else-if="!loading">
           <Empty :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : 'A rule answers an event without code: when a message arrives, call a tool or start an agent.'">
             <UiButton v-if="!rules.length" :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
               <Icon :name="Plus" :size="16" />Create a rule
             </UiButton>
           </Empty>
-        </li>
-      </ul>
+        </template>
+      </div>
     </section>
     <section
-      v-show="wide"
+      v-show="wide && !overview"
       ref="inlineDetail"
       class="min-h-0 min-w-0 flex-1 overflow-y-auto border-l border-line pl-6 [scrollbar-width:thin]"
       aria-label="Selected rule"
@@ -483,7 +491,7 @@ onBeforeUnmount(() => {
             :versions-error="versionsError"
             :catalog="catalog"
             :creator-name="creatorName(shownRule.creatorAccountId)"
-            :sheet="!wide"
+            :sheet="!wide || hasAgenda"
             @changed="changed"
             @close="closeSheet"
           />

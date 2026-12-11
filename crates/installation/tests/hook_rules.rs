@@ -672,6 +672,16 @@ async fn clock_rules_run_now_through_public_and_eligible_installation_tools() {
     let rule_id = text(rule, "id");
     let command = json!({ "ruleId": rule_id });
 
+    for (endpoint, bearer) in [("/mcp", &manager), ("/mcp-installation", &f.bearer)] {
+        let response = f.mcp(endpoint, bearer, "list_hook_rules", json!({})).await;
+        let summary = &mcp_result(&response)["rules"][0];
+        assert_eq!(summary["id"], rule_id);
+        assert_eq!(summary["trigger"], rule["definition"]["trigger"]);
+        assert_eq!(summary["blocks"], json!([]));
+        assert!(summary["nextRun"].is_number());
+        assert_eq!(summary["nextRun"], rule["nextRun"]);
+    }
+
     let missing_scope = f
         .mcp("/mcp", &manager, "run_hook_rule", command.clone())
         .await;

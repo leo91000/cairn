@@ -8,6 +8,7 @@ import {
   workspacePath,
 } from './fixtures'
 import { rulesFixture } from './rules-fixture'
+import { scheduleDefinition } from './schedule-fixture'
 
 for (const selection of ['manual', 'automatic'] as const) {
   test(`the ${selection} rule selection preserves an expanded version and its disclosure focus across layouts`, async ({ page, workspace }) => {
@@ -779,4 +780,49 @@ test('removing a selected resource clears the actual tool input', async ({ page,
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
   const saved = await workspace.api(`/api/hook-rules/${rule.id}`)
   expect(saved.definition.steps[0].then[0].action.input.channel).toEqual({ type: 'literal', value: 'general' })
+})
+
+test('agenda separates upcoming, event and stopped rules, filters dates and toggles an event', async ({ page, workspace }, testInfo) => {
+  const fixture = await rulesFixture(workspace)
+  const create = (name: string, trigger: object, enabled = true) => workspace.api('/api/hook-rules', 'POST', {
+    definition: { ...scheduleDefinition(name, fixture.agent.id, 'Review work.'), trigger },
+    enabled,
+  })
+  // Local noon keeps the two runs a calendar week apart across DST changes.
+  const next = new Date()
+  next.setHours(12, 0, 0, 0)
+  next.setDate(next.getDate() + 2)
+  const clock = { type: 'clock', at: next.getTime(), timezone: 'UTC' }
+  const first = await create('Next review', clock)
+  await create('Later review', { ...clock, at: next.setDate(next.getDate() + 7) })
+  await create('Paused review', clock, false)
+  const active = await workspace.api('/api/hook-rules', 'POST', { definition: fixture.definition, enabled: true })
+  await page.setViewportSize({ width: 1440, height: 900 })
+  await page.goto(workspacePath('/rules'))
+  await signIn(page)
+
+  const agenda = page.getByRole('region', { name: 'Upcoming', exact: true })
+  const events = page.getByRole('region', { name: 'On event' })
+  const stopped = page.getByRole('region', { name: 'Stopped', exact: true })
+  await expect(agenda.locator('time')).toHaveCount(2)
+  await expect(agenda.locator('time').first()).toHaveAttribute('datetime', new Date(first.nextRun).toISOString())
+  await expect(stopped.getByText('Paused review')).toBeVisible()
+  await expect(events.getByText(active.definition.name)).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('agenda.png') })
+  await agenda.locator('button[aria-pressed=false]:enabled').first().click()
+  await expect(agenda.getByText('Later review')).toHaveCount(0)
+  await agenda.getByRole('button', { name: 'Next week' }).click()
+  await expect(agenda.getByText('Later review')).toBeVisible()
+  await expect(agenda.getByText('Next review')).toHaveCount(0)
+  await agenda.getByRole('button', { name: 'All dates' }).click()
+  await expect(agenda.locator('time')).toHaveCount(2)
+
+  await events.getByRole('switch').click()
+  await expect(stopped.getByText(active.definition.name)).toBeVisible()
+  await stopped.getByRole('switch', { name: `Enable ${active.definition.name}` }).click()
+  await expect(events.getByText(active.definition.name)).toBeVisible()
+  await page.setViewportSize({ width: 360, height: 780 })
+  await expectSingleScroll(page)
+  await agenda.getByRole('button', { name: 'Open Next review' }).click()
+  await expect(page.getByRole('dialog', { name: 'Next review' })).toBeVisible()
 })
