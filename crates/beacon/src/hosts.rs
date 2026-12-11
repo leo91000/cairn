@@ -630,12 +630,15 @@ mod tests {
         hosts.reserve_endpoint("https://operator-contact.cairn.build/help");
         hosts.reserve_endpoint("mailto:ops@notify-admin.cairn.build");
         hosts.reserve_endpoint("mailto:ops@remote.example");
+        // The local bind address and advertised STUN URL can differ.
+        hosts.reserve_endpoint("stun:ice-bind.cairn.build:3478");
         hosts.reserve_endpoint("stun:Ice-West.cairn.build:3478");
         hosts.reserve_endpoint("https://send-eu.cairn.build./emails");
         hosts.reserve_endpoint("https://oauth.identity.cairn.build/login");
         hosts.reserve_endpoint("stun:west.other.test:3478");
         hosts.reserve_endpoint("https://other.cairn.build.example/");
         for name in [
+            "ice-bind",
             "ice-west",
             "send-eu",
             "identity",

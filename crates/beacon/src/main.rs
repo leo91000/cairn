@@ -323,6 +323,7 @@ async fn run() -> Result<(), String> {
             "0.0.0.0:3478".into()
         }
     });
+    hosts.reserve_endpoint(&format!("stun:{stun_address}"));
     let stun_socket = tokio::net::UdpSocket::bind(&stun_address)
         .await
         .map_err(|_| "Could not bind beacon STUN listener")?;
