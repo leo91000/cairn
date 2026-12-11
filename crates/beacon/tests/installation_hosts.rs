@@ -479,3 +479,64 @@ async fn path_only_beacon_keeps_the_generated_slug() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     app.close().await;
 }
+
+#[tokio::test]
+async fn previous_hosts_preserve_logout_and_expiry_without_serving_installation_data() {
+    let app = Fixture::with_subdomains().await;
+    let (cookie, session) = login(&app, "tab@example.test").await;
+    let (id, original) = claim(&app, &cookie, &session).await;
+    let endpoint = format!("/api/installations/{id}/subdomain");
+    let save = |slug: &str| {
+        app.authenticated(&cookie, &session, Method::PUT, &endpoint)
+            .json(&json!({ "slug": slug }))
+            .send()
+    };
+
+    assert_eq!(
+        save("little-star-93663586").await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(save("new-address").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(save(&original).await.unwrap().status(), StatusCode::OK);
+    let central = reqwest::Url::parse(&app.browser_origin).unwrap();
+    let host = format!("new-address.{}", central.authority());
+    let origin = format!("http://{host}");
+    let status = || {
+        app.client
+            .get(format!("{}/api/installations", app.url))
+            .header("host", &host)
+            .header("cookie", &cookie)
+            .send()
+    };
+    let logout = |source: &str, csrf: &str| {
+        app.client
+            .post(format!("{}/api/account/logout", app.url))
+            .header("host", &host)
+            .header("cookie", &cookie)
+            .header("origin", source)
+            .header("x-csrf-token", csrf)
+            .send()
+    };
+
+    let moved = status().await.unwrap();
+    assert_eq!(moved.status(), StatusCode::GONE);
+    assert_eq!(
+        moved.json::<Value>().await.unwrap(),
+        json!({ "error": "Installation address changed" })
+    );
+    let csrf = session["csrf"].as_str().unwrap();
+    assert_eq!(
+        logout(&app.browser_origin, csrf).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        logout(&origin, "wrong").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        logout(&origin, csrf).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(status().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    app.close().await;
+}

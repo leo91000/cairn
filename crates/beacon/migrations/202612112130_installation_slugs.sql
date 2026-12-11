@@ -28,6 +28,14 @@ BEGIN
         ELSIF NEW.slug = OLD.slug THEN
             RETURN NEW;
         ELSE
+            -- Forgotten installations left no record before this migration.
+            -- Never allow a manual claim in the historical generator namespace.
+            IF NEW.slug ~ '^[a-z]+-[a-z]+-[0-9a-f]{8}$' AND NOT EXISTS (
+                SELECT 1 FROM installation_slugs WHERE slug = NEW.slug AND installation_id = NEW.id
+            ) THEN
+                RAISE unique_violation USING CONSTRAINT = 'installation_slugs_pkey';
+            END IF;
+
             -- Only this installation may return to one of its redirects.
             INSERT INTO installation_slugs AS names (slug, installation_id)
             VALUES (NEW.slug, NEW.id)

@@ -50,9 +50,20 @@ pub(super) async fn list<'e>(
 
 pub(super) async fn status(
     State(service): State<Service>,
+    host: Option<axum::Extension<super::hosts::BrowserHost>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let account = account(&service, &headers, &Method::GET).await?;
+    if matches!(
+        host,
+        Some(axum::Extension(super::hosts::BrowserHost::PreviousAddress))
+    ) {
+        return Err(ApiError::Http(
+            StatusCode::GONE,
+            "Installation address changed",
+        ));
+    }
+
     Ok(Json(list(&service.pool, &account, &service.relay).await?))
 }
 

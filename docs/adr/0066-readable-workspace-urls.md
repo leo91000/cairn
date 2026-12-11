@@ -39,7 +39,9 @@ changements. La redirection HTTP temporaire conserve chemin et requête et laiss
 le navigateur reporter le fragment. Seules les navigations en lecture sont
 redirigées. Une API ne rejoue jamais une écriture sur un autre hôte.
 
-Un nom n’est jamais remis en circulation. Tant que le rattachement reste
+À compter de la migration, un nom n’est jamais remis en circulation. Les noms
+supprimés auparavant sont inconnus. Le format historique reste donc réservé à
+la génération aléatoire et au rétablissement des adresses enregistrées. Tant que le rattachement reste
 ininterrompu, le propriétaire peut rétablir une ancienne adresse. Au détachement,
 à la suppression du compte ou à la révocation définitive, toutes ces adresses
 cessent de répondre et restent réservées, sans référence au compte. Toute

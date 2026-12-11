@@ -22,6 +22,7 @@ pub struct InstallationHosts {
 #[derive(Clone)]
 pub(crate) enum BrowserHost {
     Central,
+    PreviousAddress,
     Installation { id: String },
 }
 
@@ -217,15 +218,17 @@ impl InstallationHosts {
         }
     }
 
-    pub(crate) fn reserve_endpoint(&mut self, endpoint: &str) {
+    pub fn reserve_endpoint(&mut self, endpoint: &str) {
         let url = match endpoint.strip_prefix("stun:") {
             Some(address) => Url::parse(&format!("https://{}", address.trim_start_matches('/'))),
             None => Url::parse(endpoint),
         };
-        if let Ok(url) = url
-            && let Some(domain) = url.domain()
-        {
-            self.reserve_service_host(domain);
+        if let Ok(url) = url {
+            if url.scheme() == "mailto" {
+                self.reserve_sender(url.path());
+            } else if let Some(domain) = url.domain() {
+                self.reserve_service_host(domain);
+            }
         }
     }
 
@@ -513,25 +516,25 @@ async fn guard(
             }
             Err(error) => return error.into_response(),
         };
-        if !hosts.enabled || slug != current {
-            // An already open tab can offer navigation without losing unsent text.
-            if hosts.enabled
-                && path == "/api/installations"
-                && request.method() == axum::http::Method::GET
-            {
-                return ApiError::Http(StatusCode::GONE, "Installation address changed")
-                    .into_response();
-            }
-            if !navigation {
-                return ApiError::Http(StatusCode::NOT_FOUND, "Installation not found")
-                    .into_response();
-            }
-            if !hosts.enabled {
-                return redirect(&format!(
-                    "{}/installations/{current}{resource}",
-                    hosts.origin
-                ));
-            }
+        let session_action = matches!(
+            (request.method(), path),
+            (&axum::http::Method::GET, "/api/installations")
+                | (&axum::http::Method::POST, "/api/account/logout")
+        );
+        if hosts.enabled && slug == current {
+            BrowserHost::Installation { id }
+        } else if hosts.enabled && session_action {
+            // Open tabs can still detect expiry and sign out. Both routes run
+            // the normal cookie, origin and session checks on the original host.
+            BrowserHost::PreviousAddress
+        } else if !navigation {
+            return ApiError::Http(StatusCode::NOT_FOUND, "Installation not found").into_response();
+        } else if !hosts.enabled {
+            return redirect(&format!(
+                "{}/installations/{current}{resource}",
+                hosts.origin
+            ));
+        } else {
             let root = hosts.root.as_ref().expect("configured origin");
             return redirect(&format!(
                 "{}://{current}.{}{resource}",
@@ -539,7 +542,6 @@ async fn guard(
                 root.authority()
             ));
         }
-        BrowserHost::Installation { id }
     };
     if let BrowserHost::Installation { id, .. } = &context {
         if let Some(rest) = path.strip_prefix("/api/installations/") {
@@ -625,6 +627,9 @@ mod tests {
         hosts.reserve_sender("Cairn <login@transactional.cairn.build>");
         hosts.reserve_sender("login@outbound.cairn.build");
         hosts.reserve_sender("login@outside.test");
+        hosts.reserve_endpoint("https://operator-contact.cairn.build/help");
+        hosts.reserve_endpoint("mailto:ops@notify-admin.cairn.build");
+        hosts.reserve_endpoint("mailto:ops@remote.example");
         hosts.reserve_endpoint("stun:Ice-West.cairn.build:3478");
         hosts.reserve_endpoint("https://send-eu.cairn.build./emails");
         hosts.reserve_endpoint("https://oauth.identity.cairn.build/login");
@@ -636,10 +641,12 @@ mod tests {
             "identity",
             "transactional",
             "outbound",
+            "operator-contact",
+            "notify-admin",
         ] {
             assert!(hosts.validate_subdomain(name).is_err());
         }
-        for name in ["west", "other", "outside"] {
+        for name in ["west", "other", "outside", "remote"] {
             assert!(hosts.validate_subdomain(name).is_ok());
         }
     }

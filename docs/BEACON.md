@@ -822,21 +822,26 @@ With the flag enabled, the owner can change the address in **Settings → Instal
 session, exact Origin and CSRF token. Use a single 1–63 character ASCII label
 with lowercase letters, digits and internal hyphens. Service names, UUIDs and
 the `xn--` prefix are reserved. Beacon also reserves labels used by configured
-STUN, email delivery, verified sender, database and OAuth hosts in its own zone.
+STUN, email delivery, verified sender, VAPID contact, database and OAuth hosts in its own zone.
 Check the reserved list in
 [`hosts.rs`](../crates/beacon/src/hosts.rs) and the existing registry before
 provisioning any new service hostname.
 
 The additive SQLx migration registers existing slugs. Generated names and
-owner choices contend for the same unique key. A previous name redirects
+owner choices contend for the same unique key. Beacon cannot reconstruct names
+forgotten before the migration. It reserves the historical generator pattern
+(two lowercase words and eight hex digits separated by hyphens) against new
+manual claims. Random generation retains its existing format. A previous name redirects
 to the latest address and may be restored during continuous ownership.
 After detach, account deletion or permanent revocation the registry retains
 the names without an installation reference. They cannot be reused, even by
 a later claimant. Disabling the flag stops edits and redirects registered
 hosts to the current canonical path. API clients must keep using the UUID.
 Browser drafts on an old subdomain remain in that origin’s storage. The
-availability read on an old host returns HTTP 410 so open tabs can warn the
-user to copy unsent drafts before following the new address.
+availability read on an old host returns HTTP 410 for a valid session so open
+tabs can warn the user to copy unsent drafts before following the new address.
+Expired sessions still return 401 and the original tab can still sign out
+with the usual Origin and CSRF checks. Other private APIs reject old hosts.
 
 For local testing, use the bundled Beacon web build, set the origin to
 `http://cairn.localhost:<port>`, and enable the flag. Plain `localhost` and IP
