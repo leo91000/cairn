@@ -4,7 +4,7 @@ import process from 'node:process'
 import {
   expect,
   signIn,
-  test,
+  isolatedWorkspaceTest as test,
   workspacePath,
 } from './fixtures'
 import { createNativeAndroidDevice } from './native-android-device'
