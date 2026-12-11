@@ -959,6 +959,33 @@ fn measure_summarized_activity_storage() {
         )
     }
 
+    // The wire before summarized activity: every event whole, reply snapshots replaced
+    // by their timeline card and very large proposals read apart.
+    fn previous_wire(events: Vec<crate::store::Event>) -> Vec<crate::store::Event> {
+        events
+            .into_iter()
+            .filter_map(|mut event| {
+                let (reply, covered) = crate::timeline::presentation(&event);
+                event.timeline = covered;
+                if !reply
+                    && crate::validation::encoded_size(&event)
+                        .is_ok_and(|size| size > PAGE_BYTES - 1024)
+                    && event
+                        .payload
+                        .as_ref()
+                        .is_some_and(|payload| payload.get().contains("\"proposed_plan\""))
+                {
+                    event.text.clear();
+                    event.payload = Some(
+                        serde_json::value::to_raw_value(&json!({"_cairnEventContent": true}))
+                            .expect("static event reference"),
+                    );
+                }
+                (!reply).then_some(event)
+            })
+            .collect()
+    }
+
     for reference in [true, false, true, false] {
         let root = tempfile::tempdir().unwrap();
         drop(crate::store::Store::open(root.path()).unwrap());
@@ -996,7 +1023,7 @@ fn measure_summarized_activity_storage() {
 
         let opening = |db: &Db<'_>| -> Vec<u8> {
             let events = if reference {
-                ui_events(db.raw_live_window(RUN).unwrap().0, wire::Shape::Live)
+                previous_wire(db.raw_live_window(RUN).unwrap().0)
             } else {
                 ui_events(db.live_window(RUN).unwrap().events, wire::Shape::Window)
             };
@@ -1004,7 +1031,7 @@ fn measure_summarized_activity_storage() {
         };
         let live = |db: &Db<'_>, after: i64| -> Vec<u8> {
             let events = if reference {
-                db.event_batch(RUN, after, 100, 256 * 1024).unwrap()
+                previous_wire(db.event_batch(RUN, after, 100, 256 * 1024).unwrap())
             } else {
                 ui_events(
                     db.ui_event_batch(RUN, after, 100, 256 * 1024).unwrap(),
@@ -1015,7 +1042,7 @@ fn measure_summarized_activity_storage() {
         };
         let older = |db: &Db<'_>, before: i64| -> Vec<u8> {
             let events = if reference {
-                db.events_before(RUN, before).unwrap().0
+                previous_wire(db.events_before(RUN, before).unwrap().0)
             } else {
                 ui_events(
                     db.ui_events_before(RUN, before).unwrap().events,

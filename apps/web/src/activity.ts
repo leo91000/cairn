@@ -998,8 +998,8 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       const same = previous?.subagent
         && previous.subagent.prompt === artifact.subagent.prompt
         && previous.subagent.result === artifact.subagent.result
-      if (!artifact.detail || (same && previous.detail))
-        artifact.detail = previous?.detail ?? artifact.detail
+      if (same && previous.detail)
+        artifact.detail = previous.detail
     }
 
     if (type === 'mcp_tool_call' && isDelegateTool(item) && artifact.status !== 'error')

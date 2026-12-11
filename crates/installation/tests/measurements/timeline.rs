@@ -105,8 +105,9 @@ fn read(db: &Connection, reference: bool, after: i64, window: bool) -> Vec<u8> {
         // A 100-event window, like the reference's page; the stream now opens on `live_window`.
         let window = store.live_events_between(RUN, 0, after).unwrap();
         let (events, more) = (window.events, window.more);
+        // The window's boundary lies below any subagent steps it skipped.
         let oldest = if more {
-            events.first().map_or(0, |e| e.id)
+            events.first().map_or(0, |e| window.oldest.min(e.id))
         } else {
             0
         };
