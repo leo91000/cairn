@@ -1488,7 +1488,7 @@ impl Execution<'_> {
                                 () = &mut stop => break,
                                 event = events.recv(), if open => match event {
                                     Some(output) => {
-                                        exit.exhausted |= self.record_relay_output(
+                                        exit.exhausted |= self.drain_relay_output(
                                             &output, attempt, log_total, &mut activity,
                                         ).await?;
                                     }
@@ -1524,7 +1524,7 @@ impl Execution<'_> {
                                 }
                                 event = events.recv(), if open => match event {
                                     Some(output) => {
-                                        exit.exhausted |= self.record_relay_output(
+                                        exit.exhausted |= self.drain_relay_output(
                                             &output, attempt, log_total, &mut activity,
                                         ).await?;
                                     }
@@ -1553,7 +1553,7 @@ impl Execution<'_> {
                             };
                             match next {
                                 Ok(Some(output)) => {
-                                    exit.exhausted |= self.record_relay_output(
+                                    exit.exhausted |= self.drain_relay_output(
                                         &output, attempt, log_total, &mut activity,
                                     ).await?;
                                 }
@@ -1567,7 +1567,7 @@ impl Execution<'_> {
                         // A frame can reach the queue just as the timeout fires.
                         for _ in 0..events.len() {
                             let Ok(output) = events.try_recv() else { break };
-                            exit.exhausted |= self.record_relay_output(
+                            exit.exhausted |= self.drain_relay_output(
                                 &output, attempt, log_total, &mut activity,
                             ).await?;
                         }
@@ -1647,6 +1647,19 @@ impl Execution<'_> {
             s.worker.native_turns.lock().await.remove(&turn.runner);
         }
         Ok(exit)
+    }
+
+    // Each await site in wait contributes to its debug-build stack frame,
+    // even while another branch is running. Keep the four shutdown drains
+    // small without allocating for ordinary streaming output.
+    fn drain_relay_output<'a>(
+        &'a mut self,
+        output: &'a output::Output,
+        attempt: output::Attempt,
+        log_total: &'a mut usize,
+        activity: &'a mut Activity,
+    ) -> std::pin::Pin<Box<impl Future<Output = Result<bool>> + 'a>> {
+        Box::pin(self.record_relay_output(output, attempt, log_total, activity))
     }
 
     async fn record_relay_output(
