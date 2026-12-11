@@ -24,6 +24,8 @@ const guidance = computed(() => {
     return 'Your conversation and files stay here.'
   if (props.quota.requiresFollowUp)
     return 'Send a new message to continue.'
+  if (!props.quota.automatic && !props.quota.refusalTitle && !props.readOnly && props.quota.provider === 'Codex')
+    return 'Resume with another Codex account if one is available.'
   if (!props.quota.refusalTitle)
     return props.quota.automatic ? 'Work resumes automatically when an account is available.' : 'Resume the conversation when an account is available.'
   if (props.quota.canResumeRefusal)

@@ -629,7 +629,7 @@ pub(super) async fn record(
         // Even an exhausted log budget cannot certify an unsupported protocol.
         checkpoint.mark_progress_incomplete().await?;
     }
-    let exhausted = event["runtimeDiskFailure"] != true && run_output::exhausted(&event);
+    let exhausted = run_output::exhausted(&event);
     // Every activity item has its own detail limit, regardless of earlier output.
     let conversation = run_output::conversation_item(&event)
         || CONVERSATION_EVENTS.contains(&text(&event, "type"))
@@ -881,9 +881,10 @@ async fn store_event(
         changes.resume_available = Some(false);
     }
     let antigravity_retry = failure.as_ref().and_then(|(_, _, retry)| *retry);
+    let quota_failure = retryable_provider_failure && run_output::exhausted(event);
     let antigravity_quota_refusal = antigravity_adapter
         && retryable_provider_failure
-        && (event["error"]["accountQuotaExhausted"] == true || run_output::exhausted(event));
+        && (event["error"]["accountQuotaExhausted"] == true || quota_failure);
     checkpoint
         .record_event(
             kind,
@@ -892,6 +893,7 @@ async fn store_event(
             EventChanges {
                 run: changed.then_some(changes),
                 failure: failure.map(|(message, cause, _)| (message, cause, provider_failure)),
+                quota_failure,
                 antigravity_quota_refusal,
                 antigravity_retry,
                 antigravity_requires_fresh_input,
