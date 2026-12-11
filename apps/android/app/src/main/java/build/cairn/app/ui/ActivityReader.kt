@@ -42,10 +42,10 @@ internal fun CairnApi.activitySource(path: String) =
         ) = readActivity(path, runId, after, before, parentIds, finishedFrom)
     }
 
-/** Something the reader opened: still loading, read, or failed with a message to retry from. */
 /** Details read for the open conversation that stay cached, as on the web. */
 internal const val MAX_DETAILS = 100
 
+/** Something the reader opened: still loading, read, or failed with a message to retry from. */
 internal sealed interface Opened<out T> {
     data object Loading : Opened<Nothing>
 

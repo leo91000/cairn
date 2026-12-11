@@ -23,8 +23,8 @@ type Input = 'pointer' | 'focus'
  * When the Fil reads a conversation ahead. A conversation about to open is read from storage
  * at once. A pointer or focus resting on its row for a moment also reads its opening from the
  * server; one sweeping across the Fil, or keys moving through it, read nothing ahead. A press
- * opens the conversation itself: its row reads nothing ahead until another row is entered,
- * whatever order the touch events of the tap arrive in.
+ * opens the conversation itself: its row reads nothing ahead until another row is entered or
+ * the row loses focus, whatever order the touch events of the tap arrive in.
  */
 export function filReadAhead(actions: ReadAheadActions) {
   let warmTimer: ReturnType<typeof setTimeout> | undefined
@@ -68,8 +68,10 @@ export function filReadAhead(actions: ReadAheadActions) {
 
   return {
     enter(row: ReadAheadRow) {
-      if (pressed !== row.key)
-        pressed = undefined
+      // The pressed row is opening and was read from storage already.
+      if (pressed === row.key)
+        return
+      pressed = undefined
       warm(row, AHEAD_DELAY)
       rest(row, 'pointer')
     },
@@ -86,6 +88,9 @@ export function filReadAhead(actions: ReadAheadActions) {
     blur(row: ReadAheadRow) {
       if (resting.focus?.key === row.key)
         stop('focus')
+      // Focus leaving the pressed row ends its press, as entering another row does.
+      if (pressed === row.key)
+        pressed = undefined
     },
     press(row: ReadAheadRow) {
       pressed = row.key

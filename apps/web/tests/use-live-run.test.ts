@@ -427,6 +427,45 @@ it('replaces an opened folded run by its calls and saves them with the history',
   expect(peekHistory(cache, '/chats/a/stream')?.events.map(event => event.id)).toEqual([1, 2, 3, 4, 5, 6])
 })
 
+it('says so when the history is replaced while a folded run is read and no longer holds it', async () => {
+  const scope = effectScope()
+  scopes.push(scope)
+  const live = scope.run(() => useLiveRun(() => '/chats/a/stream'))!
+  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
+  const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  await accept({
+    events: [call(1), foldedRun(4, 2)],
+    reset: true,
+    more: false,
+    history: 'v2:r:1',
+    state: { run: null, chat: null, artifacts: [] },
+  }, 4)
+  let answer!: (page: unknown) => void
+  vi.mocked(api).mockReturnValueOnce(new Promise((resolve) => {
+    answer = resolve
+  }))
+  const expanding = live.expandFolded({
+    runId: 'r',
+    eventId: 4,
+    from: 2,
+    first: 2,
+    to: 4,
+    count: 3,
+    kinds: { command_execution: 3 },
+  })
+  // The stream replaces the history with one that no longer holds the folded run.
+  await accept({
+    events: [call(7)],
+    reset: true,
+    more: false,
+    history: 'v2:r:1',
+    state: { run: null, chat: null, artifacts: [] },
+  }, 7)
+  answer({ events: [call(2), call(3), call(4)], nextAfter: 4, hasMore: false })
+  await expect(expanding).rejects.toThrow('The history changed')
+  expect(live.events.value.map(event => event.id)).toEqual([7])
+})
+
 it('reads a conversation’s opening ahead and saves it, so opening resumes from its cursor', async () => {
   const cache = await cacheScope('test-session')
   vi.mocked(api).mockResolvedValueOnce({

@@ -373,8 +373,13 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     unfold = async (folded) => {
       const baseline = replacements
       const calls = await readFolded(value, folded)
-      if (disposed || current !== generation || replacements !== baseline)
+      if (disposed || current !== generation)
         return
+      // The history was replaced meanwhile: expand the run if it is still folded there, as
+      // Android does, or say so.
+      const stillFolded = accumulator.events.some(event => event.id === folded.eventId && event.type === 'activity.folded')
+      if (replacements !== baseline && !stillFolded)
+        throw new Error('The history changed. Try again.')
       const candidate = accumulator.copy()
       candidate.expand(folded.eventId, calls)
       accumulator = candidate

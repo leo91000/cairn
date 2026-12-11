@@ -98,3 +98,13 @@ it('reads nothing ahead for the open conversation, a row without one, or after d
   vi.advanceTimersByTime(AHEAD_DELAY)
   expect(actions.ahead).not.toHaveBeenCalled()
 })
+
+it('ends a press when focus leaves its row', () => {
+  const { actions, reads } = setup()
+  reads.press(row('a'))
+  reads.focus(row('a'))
+  reads.blur(row('a'))
+  reads.focus(row('a'))
+  vi.advanceTimersByTime(AHEAD_DELAY)
+  expect(actions.ahead).toHaveBeenCalledWith('/chats/a/stream', 'a')
+})
