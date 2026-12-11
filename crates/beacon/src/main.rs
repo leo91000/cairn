@@ -208,6 +208,8 @@ async fn run() -> Result<(), String> {
     if let Some(domain) = email_url.domain() {
         hosts.reserve_service_host(domain);
     }
+    let from = required("CAIRN_BEACON_EMAIL_FROM")?;
+    hosts.reserve_sender(&from);
     let sender = HttpEmailSender {
         client: Client::builder()
             .timeout(Duration::from_secs(10))
@@ -216,7 +218,7 @@ async fn run() -> Result<(), String> {
             .map_err(|_| "Could not configure email delivery")?,
         endpoint,
         key: required("CAIRN_BEACON_EMAIL_KEY")?,
-        from: required("CAIRN_BEACON_EMAIL_FROM")?,
+        from,
         origin: origin.clone(),
     };
 

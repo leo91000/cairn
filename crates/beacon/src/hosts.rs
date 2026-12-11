@@ -210,6 +210,13 @@ impl InstallationHosts {
         }
     }
 
+    /// The delivery API and verified sender can use different domains.
+    pub fn reserve_sender(&mut self, from: &str) {
+        if let Some((_, domain)) = from.rsplit_once('@') {
+            self.reserve_service_host(domain.trim().trim_end_matches('>').trim());
+        }
+    }
+
     pub(crate) fn reserve_endpoint(&mut self, endpoint: &str) {
         let url = match endpoint.strip_prefix("stun:") {
             Some(address) => Url::parse(&format!("https://{}", address.trim_start_matches('/'))),
@@ -615,15 +622,24 @@ mod tests {
     #[test]
     fn deployed_endpoints_reserve_only_our_own_dns_namespace() {
         let mut hosts = InstallationHosts::new("https://cairn.build", true).unwrap();
+        hosts.reserve_sender("Cairn <login@transactional.cairn.build>");
+        hosts.reserve_sender("login@outbound.cairn.build");
+        hosts.reserve_sender("login@outside.test");
         hosts.reserve_endpoint("stun:Ice-West.cairn.build:3478");
         hosts.reserve_endpoint("https://send-eu.cairn.build./emails");
         hosts.reserve_endpoint("https://oauth.identity.cairn.build/login");
         hosts.reserve_endpoint("stun:west.other.test:3478");
         hosts.reserve_endpoint("https://other.cairn.build.example/");
-        for name in ["ice-west", "send-eu", "identity"] {
+        for name in [
+            "ice-west",
+            "send-eu",
+            "identity",
+            "transactional",
+            "outbound",
+        ] {
             assert!(hosts.validate_subdomain(name).is_err());
         }
-        for name in ["west", "other"] {
+        for name in ["west", "other", "outside"] {
             assert!(hosts.validate_subdomain(name).is_ok());
         }
     }

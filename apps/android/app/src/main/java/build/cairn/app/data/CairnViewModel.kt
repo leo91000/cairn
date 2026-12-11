@@ -871,15 +871,17 @@ internal constructor(
         if (!state.value.session.authenticated) return
         val currentConnection = connection
         val wasBusy = state.value.busy
+        val previous = state.value.installation
         val installations = account.get<List<Installation>>("/installations")
         if (
             accountConnection !== account ||
                 connection !== currentConnection ||
                 state.value.busy != wasBusy ||
+                // A successful address change supersedes a poll already in flight.
+                state.value.installation?.slug != previous?.slug ||
                 !state.value.session.authenticated
         )
             return
-        val previous = state.value.installation
         val selected = installations.find { it.id == previous?.id }
         mutable.update { it.copy(session = it.session.copy(installations = installations)) }
 

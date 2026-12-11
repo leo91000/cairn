@@ -27,6 +27,9 @@ abstract class CairnAccountCases {
     fun ownerChangesTheWebAddressThroughBeacon() {
         MockWebServer().use { server ->
             val saves = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
+            val holdPoll = java.util.concurrent.atomic.AtomicBoolean(false)
+            val polling = java.util.concurrent.CountDownLatch(1)
+            val releasePoll = java.util.concurrent.CountDownLatch(1)
             val installations =
                 java.util.concurrent.atomic.AtomicReference(
                     """[{"id":"home","slug":"original","name":"Maison","role":"owner"}]"""
@@ -40,7 +43,16 @@ abstract class CairnAccountCases {
                                     .setBody(
                                         """{"authenticated":true,"csrf":"address-csrf","installationSubdomains":true,"account":{"id":"person","email":"owner@example.test"},"installations":${installations.get()}}"""
                                     )
-                            "/api/installations" -> MockResponse().setBody(installations.get())
+                            "/api/installations" -> {
+                                val snapshot = installations.get()
+                                if (holdPoll.get()) {
+                                    polling.countDown()
+                                    check(
+                                        releasePoll.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                                    )
+                                }
+                                MockResponse().setBody(snapshot)
+                            }
                             "/api/installations/home/subdomain" -> {
                                 saves += request
                                 if (saves.size == 1)
@@ -87,6 +99,9 @@ abstract class CairnAccountCases {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                holdPoll.set(true)
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) { polling.count == 0L }
                 input.performScrollTo().assertTextContains("taken").performTextReplacement("leo")
                 save.performScrollTo().performClick()
                 compose.waitUntil(10000) {
@@ -94,6 +109,11 @@ abstract class CairnAccountCases {
                         .onAllNodesWithText(origin.replace("://", "://leo."))
                         .fetchSemanticsNodes()
                         .isNotEmpty()
+                }
+                releasePoll.countDown()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
                 }
                 assertEquals("leo", vm.state.value.session.installations.single().slug)
                 save.assertIsNotEnabled()
@@ -109,6 +129,7 @@ abstract class CairnAccountCases {
                 }
                 input.assertDoesNotExist()
             } finally {
+                releasePoll.countDown()
                 compose.runOnIdle {
                     mounted.value = false
                     models.clear()

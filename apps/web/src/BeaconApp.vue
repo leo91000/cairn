@@ -786,12 +786,20 @@ async function refreshAvailability() {
 
     if (!response.ok)
       throw new Error('Installation status unavailable')
-    addressChanged.value = false
     const statuses = await response.json() as AccountSession['installations']
     if (session.value !== current || availabilityStopped)
       return
+    addressChanged.value = false
     for (const item of current.installations) {
       const status = statuses.find(status => status.id === item.id)
+      if (status?.slug && status.slug !== item.slug) {
+        // Account pages stay on Beacon and still have the old slug in their route.
+        if (item.id === state.installationId)
+          addressChanged.value = true
+        else
+          item.slug = status.slug
+      }
+
       item.online = status?.online ?? false
       item.updateRequired = status?.updateRequired ?? false
     }

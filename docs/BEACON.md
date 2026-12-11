@@ -822,7 +822,7 @@ With the flag enabled, the owner can change the address in **Settings → Instal
 session, exact Origin and CSRF token. Use a single 1–63 character ASCII label
 with lowercase letters, digits and internal hyphens. Service names, UUIDs and
 the `xn--` prefix are reserved. Beacon also reserves labels used by configured
-STUN, email delivery, database and OAuth endpoints in its own zone.
+STUN, email delivery, verified sender, database and OAuth hosts in its own zone.
 Check the reserved list in
 [`hosts.rs`](../crates/beacon/src/hosts.rs) and the existing registry before
 provisioning any new service hostname.

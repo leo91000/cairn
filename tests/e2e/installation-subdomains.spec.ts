@@ -269,6 +269,9 @@ async function runInstallationSubdomainJourney(
       await field.fill('admin')
       await save.click()
       await expect(page.getByText('This subdomain is reserved.')).toBeVisible()
+      const accountTab = await page.context().newPage()
+      await accountTab.goto(`${origin}/installations/${installation.slug}/settings/account`)
+      await expect(accountTab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
       const previousTab = await page.context().newPage()
       await previousTab.goto(`${hostedOrigin}/chats#open`)
       await expect(previousTab.getByLabel('Message', { exact: true })).toBeVisible()
@@ -284,6 +287,11 @@ async function runInstallationSubdomainJourney(
       await previousTab.getByRole('button', { name: 'Open current address' }).click()
       await expect(previousTab).toHaveURL(`${current}/chats#open`)
       await previousTab.close()
+      await accountTab.bringToFront()
+      await accountTab.getByRole('button', { name: 'Open current address' }).click()
+      await expect(accountTab).toHaveURL(`${origin}/installations/leo/settings/account`)
+      await expect(accountTab.getByRole('heading', { name: 'Profile', exact: true })).toBeVisible()
+      await accountTab.close()
 
       for (const base of [hostedOrigin, `${origin}/installations/${installation.slug}`, `${origin}/installations/${installation.id}`]) {
         const deepLink = '/chats?project=one&agent=two#shared'
