@@ -1,4 +1,6 @@
 use super::*;
+use crate::store::columns;
+use cairn_contracts::HookRuleTriggering;
 
 /// This path is only for preparation failures, before invocation can have effects.
 pub(super) fn pre_call_failure(error: Error) -> Result<Json> {
@@ -1128,111 +1130,113 @@ fn details_visible_for_agent(
     .uses_agent(db, agent)
 }
 
-pub(super) fn view(
-    db: &Db<'_>,
-    id: &str,
-    visible: bool,
-    detail: bool,
-) -> Result<cairn_contracts::HookRuleTriggering> {
-    let (t, status, updated_at, finished_at, next_at, error): (Triggering, String, i64, Option<i64>, Option<i64>, Option<String>) =
-        db.0.prepare_cached(&format!("SELECT {COLUMNS},status,updated_at,finished_at,next_at,error FROM hook_rule_triggerings WHERE id=?"))?
-            .query_row([id], |row| Ok((triggering(row)?, row.get(14)?, row.get(15)?, row.get(16)?, row.get(17)?, row.get(18)?)))?;
-    let status = serde_json::from_value(Json::String(status))?;
-    let event = (visible && detail).then(|| cairn_contracts::HookRuleTriggeringEvent {
-        hook: t.event["hook"].as_str().unwrap_or_default().to_owned(),
-        instance_id: t.event["instanceId"]
-            .as_str()
-            .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            .map(cairn_contracts::PluginInstanceId),
-        payload: t.event["payload"].clone(),
-        received_at: t.event["receivedAt"].as_i64().unwrap_or_default(),
-    });
-    let steps = if visible && detail {
-        let mut statement = db.0.prepare_cached("SELECT node_id,label,kind,status,input,result,error,attempts,started_at,finished_at FROM hook_rule_steps WHERE triggering_id=? ORDER BY position")?;
-        let rows = statement.query_map([id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, u32>(7)?,
-                row.get::<_, i64>(8)?,
-                row.get::<_, Option<i64>>(9)?,
-            ))
-        })?;
-        let mut steps = Vec::new();
-        for row in rows {
-            let (
-                node_id,
-                label,
-                kind,
-                status,
-                input,
-                result,
-                error,
-                attempts,
-                started_at,
-                finished_at,
-            ) = row?;
-            steps.push(cairn_contracts::HookRuleStep {
-                node_id,
-                label,
-                kind,
-                status: serde_json::from_value(Json::String(status))?,
-                input: input
-                    .map(|input| serde_json::from_str(&input))
-                    .transpose()?,
-                result: result
-                    .map(|result| serde_json::from_str(&result))
-                    .transpose()?,
-                error,
-                attempts,
-                started_at,
-                finished_at,
-            });
-        }
-        Some(steps)
-    } else {
-        None
+// History never resumes an execution. Keep checkpoints and pending actions out of
+// both queries, and load the event and step payloads only for authorized details.
+const HISTORY_COLUMNS: &str =
+    "id,rule_id,version,status,actions,created_at,updated_at,finished_at,next_at,error";
+
+fn summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<(HookRuleTriggering, Option<String>)> {
+    let entry = HookRuleTriggering {
+        id: columns::uuid(row, 0)?,
+        rule_id: cairn_contracts::HookRuleId(columns::uuid(row, 1)?),
+        version: row.get(2)?,
+        status: columns::tag(row, 3)?,
+        actions: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        finished_at: row.get(7)?,
+        resumes_at: row.get(8)?,
+        details_visible: false,
+        error: None,
+        event: None,
+        steps: None,
     };
-    Ok(cairn_contracts::HookRuleTriggering {
-        id: uuid::Uuid::parse_str(&t.id)
-            .map_err(|_| Error::bad("Invalid triggering identifier."))?,
-        rule_id: cairn_contracts::HookRuleId(
-            uuid::Uuid::parse_str(&t.rule_id)
-                .map_err(|_| Error::bad("Invalid rule identifier."))?,
-        ),
-        version: t.version,
-        status,
-        actions: t.actions,
-        created_at: t.created_at,
-        updated_at,
-        finished_at,
-        resumes_at: next_at,
-        details_visible: visible,
-        error: if visible { error } else { None },
-        event,
-        steps,
-    })
+    Ok((entry, row.get(9)?))
 }
 
-pub(super) const PAGE: usize = 50;
+// A bad stored field affects just its record. Propagate query and storage failures.
+fn unreadable_field(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+fn load_details(db: &Db<'_>, id: &str, entry: &mut HookRuleTriggering) -> Result<()> {
+    let event =
+        db.0.prepare_cached("SELECT event FROM hook_rule_triggerings WHERE id=?")?
+            .query_row([id], |row| columns::json::<Json>(row, 0));
+    match event {
+        Ok(event) => {
+            entry.event = Some(cairn_contracts::HookRuleTriggeringEvent {
+                hook: event["hook"].as_str().unwrap_or_default().to_owned(),
+                instance_id: event["instanceId"]
+                    .as_str()
+                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    .map(cairn_contracts::PluginInstanceId),
+                payload: event["payload"].clone(),
+                received_at: event["receivedAt"].as_i64().unwrap_or_default(),
+            });
+        }
+        Err(error) if unreadable_field(&error) => {
+            tracing::warn!(triggering = id, "Unreadable rule event");
+        }
+        Err(error) => return Err(error.into()),
+    }
+
+    let mut statement = db.0.prepare_cached(
+        "SELECT node_id,label,kind,status,input,result,error,attempts,started_at,finished_at \
+         FROM hook_rule_steps WHERE triggering_id=? ORDER BY position",
+    )?;
+    let rows = statement.query_map([id], |row| {
+        Ok(cairn_contracts::HookRuleStep {
+            node_id: row.get(0)?,
+            label: row.get(1)?,
+            kind: row.get(2)?,
+            status: columns::tag(row, 3)?,
+            input: columns::optional_json(row, 4)?,
+            result: columns::optional_json(row, 5)?,
+            error: row.get(6)?,
+            attempts: row.get(7)?,
+            started_at: row.get(8)?,
+            finished_at: row.get(9)?,
+        })
+    })?;
+    let mut steps = Vec::new();
+    for step in rows {
+        match step {
+            Ok(step) => steps.push(step),
+            Err(error) if unreadable_field(&error) => {
+                tracing::warn!(triggering = id, "Unreadable rule step");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    entry.steps = Some(steps);
+    Ok(())
+}
+
+const PAGE: usize = 50;
 
 /// Details follow the execution agent of the version a triggering ran with.
-pub(super) fn visible_for(
+fn visible_for(
     db: &Db<'_>,
     row: &RuleRow,
     version: u32,
     viewer: &super::super::Viewer,
 ) -> Result<bool> {
-    let version = required(
-        db.hook_rule_version(&row.id, version)?,
-        "Rule version not found",
-    )?;
-    details_visible(db, row, &version.definition, viewer)
+    match db.hook_rule_version(&row.id, version) {
+        Ok(Some(saved)) => details_visible(db, row, &saved.definition, viewer),
+        Ok(None) => Ok(false),
+        Err(error) if unreadable_field(&error) => {
+            tracing::warn!(rule = %row.id, version, "Cannot verify rule history access");
+            Ok(false)
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn list(
@@ -1255,28 +1259,39 @@ pub(crate) fn list(
         }
         None => (i64::MAX, String::new()),
     };
-    let ids =
-        db.0.prepare_cached(
-            "SELECT id,created_at,version FROM hook_rule_triggerings WHERE rule_id=?1 \
-             AND (created_at,id)<(?2,?3) \
-             ORDER BY created_at DESC,id DESC LIMIT ?4",
-        )?
-        .query_map(params![rule, before, after_id, PAGE as i64 + 1], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, u32>(2)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let next_cursor = (ids.len() > PAGE).then(|| {
-        let (id, at, _) = &ids[PAGE - 1];
-        format!("{at}:{id}")
-    });
+
+    let mut statement = db.0.prepare_cached(&format!(
+        "SELECT {HISTORY_COLUMNS} FROM hook_rule_triggerings WHERE rule_id=?1 \
+         AND (created_at,id)<(?2,?3) ORDER BY created_at DESC,id DESC"
+    ))?;
+    let mut rows = statement.query(params![rule, before, after_id])?;
     let mut visibility = std::collections::BTreeMap::new();
     let mut triggerings = Vec::new();
-    for (id, _, version) in ids.into_iter().take(PAGE) {
-        let visible = match visibility.get(&version) {
+    let mut page_end = None;
+    let mut next_cursor = None;
+
+    while let Some(record) = rows.next()? {
+        let (mut entry, error) = match summary(record) {
+            Ok(entry) => entry,
+            Err(error) if unreadable_field(&error) => {
+                tracing::warn!(%rule, "Skipping unreadable rule history entry");
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+        // Count only readable entries. Keep SQLite's original sort key for the cursor.
+        if page_end.is_some() {
+            next_cursor = page_end;
+            break;
+        }
+        if triggerings.len() + 1 == PAGE {
+            let id: String = record.get(0)?;
+            page_end = Some(format!("{}:{id}", entry.created_at));
+        }
+
+        let version = entry.version;
+        entry.details_visible = match visibility.get(&version) {
             Some(visible) => *visible,
             None => {
                 let visible = visible_for(db, &row, version, viewer)?;
@@ -1284,8 +1299,12 @@ pub(crate) fn list(
                 visible
             }
         };
-        triggerings.push(view(db, &id, visible, false)?);
+        if entry.details_visible {
+            entry.error = error;
+        }
+        triggerings.push(entry);
     }
+
     let without_effect: i64 =
         db.0.prepare_cached(
             "SELECT coalesce(sum(count),0) FROM hook_rule_quiet_hours WHERE rule_id=? AND hour>=?",
@@ -1307,14 +1326,21 @@ pub(crate) fn get(
     id: &str,
     viewer: &super::super::Viewer,
 ) -> Result<cairn_contracts::HookRuleTriggering> {
-    let triggering = required(db.hook_triggering(id)?, "Triggering not found")?;
-    let rule = required(db.hook_rule(&triggering.rule_id)?, "Rule not found")?;
-    view(
-        db,
-        id,
-        visible_for(db, &rule, triggering.version, viewer)?,
-        true,
-    )
+    let (rule_id, (mut entry, error)) = required(
+        db.0.prepare_cached(&format!(
+            "SELECT {HISTORY_COLUMNS} FROM hook_rule_triggerings WHERE id=?"
+        ))?
+        .query_row([id], |row| Ok((row.get::<_, String>(1)?, summary(row)?)))
+        .optional()?,
+        "Triggering not found",
+    )?;
+    let rule = required(db.hook_rule(&rule_id)?, "Rule not found")?;
+    entry.details_visible = visible_for(db, &rule, entry.version, viewer)?;
+    if entry.details_visible {
+        entry.error = error;
+        load_details(db, id, &mut entry)?;
+    }
+    Ok(entry)
 }
 
 #[cfg(test)]

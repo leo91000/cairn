@@ -218,12 +218,16 @@ impl Db<'_> {
         Ok(())
     }
 
-    pub(crate) fn hook_rule_version(&self, id: &str, number: u32) -> Result<Option<VersionRow>> {
-        Ok(self
+    pub(crate) fn hook_rule_version(
+        &self,
+        id: &str,
+        number: u32,
+    ) -> rusqlite::Result<Option<VersionRow>> {
+        self
             .0
             .prepare_cached("SELECT rule_id,version,definition,saved_by,source,conversation_id,native_grant,saved_at FROM hook_rule_versions WHERE rule_id=? AND version=?")?
             .query_row(params![id, number], version)
-            .optional()?)
+            .optional()
     }
 
     pub(crate) fn hook_rule_versions(&self, id: &str) -> Result<Vec<VersionRow>> {

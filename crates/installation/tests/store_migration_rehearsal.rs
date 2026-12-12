@@ -126,7 +126,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 46,
+            "versionAfter": 47,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -187,6 +187,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             r#"{"hook":"clock","ruleName":"Monitor","schedule":true}"#,
         ),
         (
+            "SELECT cursor FROM hook_rule_triggerings WHERE finished_at=125",
+            r#"{"frames":[{"path":[],"next":0}],"count":0}"#,
+        ),
+        (
             "SELECT status FROM hook_rule_triggerings WHERE finished_at=125",
             "completed",
         ),
@@ -220,8 +224,43 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 46);
-    assert_eq!(reopened["versionAfter"], 46);
+    assert_eq!(reopened["versionBefore"], 47);
+    assert_eq!(reopened["versionAfter"], 47);
+}
+
+#[test]
+fn v46_repairs_only_empty_terminal_cursors() {
+    let directory = tempfile::tempdir().unwrap();
+    drop(Store::open(directory.path()).unwrap());
+    let db = Connection::open(directory.path().join("manager.db")).unwrap();
+    db.execute_batch(
+        r#"
+        PRAGMA user_version=46;
+        INSERT INTO hook_rules(id,creator_account_id,creator_owner,revision,version,created_at,updated_at)
+        VALUES ('rule','owner',1,'revision',1,1,1);
+        INSERT INTO hook_rule_triggerings(
+            id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,verify,created_at,updated_at
+        ) VALUES
+            ('a','rule',1,'a','{}','stopped','{}',0,1,0,0,1,2),
+            ('b','rule',1,'b','{}','failed','{}',0,1,0,0,1,2),
+            ('c','rule',1,'c','{}','waiting','{}',0,1,0,0,1,2),
+            ('d','rule',1,'d','{}','completed','{"frames":[],"count":3}',0,1,0,0,1,2);
+        "#,
+    ).unwrap();
+
+    drop(Store::open(directory.path()).unwrap());
+    let cursors = db
+        .prepare("SELECT cursor FROM hook_rule_triggerings ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let default = r#"{"frames":[{"path":[],"next":0}],"count":0}"#;
+    assert_eq!(
+        cursors,
+        [default, default, "{}", r#"{"frames":[],"count":3}"#]
+    );
 }
 
 #[test]
@@ -232,7 +271,7 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
 
         let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
         assert_eq!(upgraded["versionBefore"], version);
-        assert_eq!(upgraded["versionAfter"], 46);
+        assert_eq!(upgraded["versionAfter"], 47);
 
         let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
         assert_eq!(schema(&migrated), fresh, "from v{version}");
@@ -374,7 +413,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 47] {
+    for version in [36, 37, 38, 48] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -418,7 +457,7 @@ fn upgrade_to_v45_retires_legacy_environments_and_rewrites_artifact_urls() {
 
     let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
     assert_eq!(upgraded["versionBefore"], 44);
-    assert_eq!(upgraded["versionAfter"], 46);
+    assert_eq!(upgraded["versionAfter"], 47);
 
     let db = Connection::open(&path).unwrap();
     assert_eq!(schema(&db), fresh_schema());
