@@ -209,7 +209,6 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
             && (checkpoint["prepared"]["preparedBeforePlacement"] == true
                 || (checkpoint["prepared"].is_object()
                     && checkpoint["launched"] != true
-                    && manager_plans.is_empty()
                     && !local_disk_evidence(db, run_id)?));
         let attempt_node = checkpoint_node
             .clone()
@@ -572,7 +571,9 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
         let mut entry: Retirement = serde_json::from_value(raw)?;
         if shipped && synthetic_local_target(db, &entry, &mappings[&entry.run_id])? {
             entry.attempt_node = None;
-            entry.nodes.clear();
+            entry
+                .nodes
+                .retain(|node| node != crate::nodes::LOCAL_NODE_ID);
         }
         group.push((shipped, entry));
     }
@@ -628,15 +629,17 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
 
 // The shipped writer inferred a local disk solely from an isolated
 // preparation. Only discard that fallback when there is no controller,
-// placement, volume or deletion evidence. Purge targets are added separately.
+// placement, volume or deletion evidence on the local node. A remote
+// reservation is independent. Purge targets are added separately.
 fn synthetic_local_target(db: &Db<'_>, entry: &Retirement, chat: &str) -> Result<bool> {
     let local = crate::nodes::LOCAL_NODE_ID;
     if !entry.isolated
         || entry.attempt_node.as_deref() != Some(local)
-        || entry.nodes != [local]
         || entry.attempt.is_some()
-        || !entry.attempts.is_empty()
-        || !entry.manager_plans.is_empty()
+        || entry
+            .attempts
+            .iter()
+            .any(|attempt| attempt.node_id == local)
         || entry.process.is_some()
     {
         return Ok(false);

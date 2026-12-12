@@ -1233,3 +1233,86 @@ async fn v44_fixed_backend_seed_before_placement_has_no_synthetic_local_disk() {
             .exists()
     );
 }
+
+#[tokio::test]
+async fn a_remote_reservation_does_not_imply_a_local_disk_on_either_upgrade_path() {
+    for version in [44, 45] {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::common::config(root.path());
+        let local = crate::nodes::LOCAL_NODE_ID;
+        {
+            let conn = legacy_database(&config);
+            let db = Db(&conn);
+            db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
+                .unwrap();
+            db.save_node(&crate::node_fixture::node(json!({"id": NODE})).unwrap())
+                .unwrap();
+            conn.execute(
+                "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+                 VALUES (?1,?2,?3,1,128,256,'remote',1)",
+                params![ATTEMPT, ACTIVE_RUN, NODE],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+                 VALUES (?1,0,256,0,0)", [ATTEMPT],
+            ).unwrap();
+            db.put(
+                "node-volumes",
+                &json!({
+                    "id":format!("{ACTIVE_RUN}:{NODE}"), "runId":ACTIVE_RUN,
+                    "nodeId":NODE, "materialized":false,"diskMiB":256,
+                }),
+            )
+            .unwrap();
+            if version == 44 {
+                conn.execute(
+                    "INSERT INTO run_checkpoints VALUES (?1,?2)",
+                    params![
+                        ACTIVE_RUN,
+                        json!({"prepared":{"backend":"firecracker","isolated":true}}).to_string(),
+                    ],
+                )
+                .unwrap();
+            } else {
+                let receipt = id();
+                conn.execute(
+                    "UPDATE runs SET status='cancelled', boundary=json_object(
+                     'environmentExpired',json('true'),'environmentRetirementId',?2) WHERE id=?1",
+                    params![ACTIVE_RUN, receipt],
+                )
+                .unwrap();
+                db.put(
+                    "environment-retirements",
+                    &json!({
+                        "id":receipt, "runId":ACTIVE_RUN, "expiredAt":1, "nodes":[NODE,local],
+                        "attemptNode":local, "isolated":true, "workspaces":[], "projects":[],
+                        "managerPlans":[ATTEMPT], "attempts":[{"id":ATTEMPT,"nodeId":NODE}],
+                    }),
+                )
+                .unwrap();
+                conn.execute_batch(include_str!("../schema_v45.sql"))
+                    .unwrap();
+            }
+        }
+        let service = Service::new(config).await.unwrap();
+        service.retire_environments().await.unwrap();
+        assert!(
+            service
+                .store
+                .attempt(ATTEMPT)
+                .await
+                .unwrap()
+                .unwrap()
+                .released
+        );
+        assert!(
+            service
+                .store
+                .list("environment-retirements")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.store.list("node-volumes").await.unwrap().is_empty());
+    }
+}
