@@ -1167,9 +1167,19 @@ async fn preferred_steering_requires_an_open_provider_for_the_current_attempt() 
                 );
                 progress.store_in(db, id)?;
                 assert!(!ready()?);
+
+                let replay = json!({
+                    "type": "item.completed",
+                    "item": { "id": "reply", "type": "agent_message", "text": "Saved reply" },
+                });
+                assert!(progress.observe(&replay, now()));
+                progress.store_in(db, id)?;
+                assert!(!ready()?);
+
                 if provider == Provider::Claude {
                     db.update_run_boundary(id, &json!({ "sideQuestions": false }))?;
                 } else {
+                    db.event(id, &EventKind::TurnStarted, "", None)?;
                     progress.observe(&json!({ "type": "turn.started" }), now());
                     progress.store_in(db, id)?;
                 }

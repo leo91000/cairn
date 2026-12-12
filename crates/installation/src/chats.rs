@@ -954,6 +954,7 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
         || run["providerTurnTerminal"] == true
+        || continuation::suspended(&run)
         || run["sideQuestionsClosed"] == true
         || run["sideQuestionsCompacting"] == true
         || is_compaction(&run)
@@ -981,20 +982,25 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
         if !progress.bound_in(db, &chat.id)? || progress.phase == Phase::Finalizing {
             return Ok(false);
         }
-        // Claude emits no turn.started. It announces either availability or
-        // unavailability of side questions when its session initializes.
-        let claude_started = provider == Provider::Claude && run["sideQuestions"].is_boolean();
-        if progress.phase == Phase::Preparing && !claude_started {
+        // A replayed receipt can produce completed items without starting a
+        // provider. Claude announces side question availability (even false)
+        // at session initialization instead of emitting turn.started.
+        let started = match provider {
+            Provider::Claude => run["sideQuestions"].is_boolean(),
+            Provider::Codex | Provider::Opencode | Provider::Antigravity => {
+                continuation::latest_turn_boundary(db, &chat.id)?.is_some_and(|(_, kind, at)| {
+                    kind == "turn.started" && at >= progress.started_at
+                })
+            }
+        };
+        if !started {
             return Ok(false);
         }
     } else if never_received(db, &run)? {
         return Ok(false);
     }
 
-    Ok(matches!(
-        provider,
-        Provider::Codex | Provider::Claude | Provider::Opencode | Provider::Antigravity
-    ) && can_join_current_turn(db, &run)?
+    Ok(can_join_current_turn(db, &run)?
         && !RunCheckpoint::held_steering_blocked_in(
             db,
             &chat.id,
