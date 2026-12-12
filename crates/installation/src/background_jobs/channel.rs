@@ -493,6 +493,12 @@ mod tests {
             .unwrap();
         }
         wire::write(&mut helper, terminal).await.unwrap();
+
+        // A concurrent fork can keep the helper socket open until exec.
+        // Keep a duplicate alive to require a failed write without event EOF.
+        let helper = helper.into_std().unwrap();
+        let _inherited = helper.try_clone().unwrap();
+        helper.shutdown(std::net::Shutdown::Read).unwrap();
         drop(helper);
 
         let error = channel
