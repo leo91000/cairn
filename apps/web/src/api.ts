@@ -11,6 +11,7 @@ import { listMcps } from '../../../packages/contracts/generated/listMcps'
 import { listProjects } from '../../../packages/contracts/generated/listProjects'
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listUsableAgents } from '../../../packages/contracts/generated/listUsableAgents'
+import { canUseAgent } from './agent-use'
 import { beaconAccountFetch } from './beacon-account-fetch'
 import {
   beaconOrigin,
@@ -110,6 +111,7 @@ function connectionScope() {
   return JSON.stringify([state.installationId, state.accountId, state.csrf])
 }
 
+const workspaceGeneration = ref(0)
 const recovered = ref(0)
 const recoveries = new Map<string, {
   scope: string
@@ -289,6 +291,7 @@ async function requestOnce<T = any>(
   options: RequestInit = {},
   measurement = clientPerformance.capture(),
 ): Promise<T> {
+  const generation = workspaceGeneration.value
   let response: Response
   let text: string
   try {
@@ -318,7 +321,8 @@ async function requestOnce<T = any>(
   }
 
   if (!response.ok) {
-    if (response.status === 401)
+    // A reply from the previous session cannot sign out a renewed one.
+    if (response.status === 401 && generation === workspaceGeneration.value)
       authenticationFailed()
     // A refused change may come from access the owner just removed: show what remains.
     const method = (options.method || 'GET').toUpperCase()
@@ -504,7 +508,6 @@ export function ownerPage(path: string) {
 
 type ListStatus = { phase: 'loading' | 'ready' } | { phase: 'error', message: string }
 
-const workspaceGeneration = ref(0)
 let workspaceRequest = 0
 
 // Each list can succeed independently. A later failed request must not discard
@@ -522,7 +525,8 @@ function workspaceList<T>(read: () => Promise<T>, apply: (items: T) => void) {
       if (request > applied && state.authenticated && !state.signingOut) {
         apply(items)
         applied = request
-        status.value = { phase: 'ready' }
+        if (request === started)
+          status.value = { phase: 'ready' }
       }
     }
     catch (error) {
@@ -682,6 +686,11 @@ watch([connectionScope, () => state.authenticated, () => state.signingOut, () =>
   state.skills = []
   state.mcps = []
 }, { flush: 'sync' })
+
+// The agent list can arrive before a member's permissions.
+export function canStartChatAs(agentId: string) {
+  return state.installationRole === 'owner' || (state.usableAgents !== null && canUseAgent(state.usableAgents, agentId))
+}
 
 /** A member's usable agents change whenever the owner gives or removes access (ADR-0075). */
 export function refreshUsableAgents() {

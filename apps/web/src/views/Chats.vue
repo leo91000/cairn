@@ -46,6 +46,8 @@ import {
   api,
   ApiError,
   apiUpload,
+  canStartChatAs,
+  listStatus,
   refreshSkills,
   state,
 } from '../api'
@@ -417,10 +419,20 @@ const busy = ref(false)
 const submitting = ref(false)
 const editing = ref<string | null>(null)
 
+// Keep the provisional draft key until choosing an agent can also validate
+// the linked project. An incomplete list says nothing about project access.
+const draftAccess = computed(() => {
+  if (!state.agents.length && state.usableAgents?.length)
+    return null
+  if (draftProject.value && !state.projects.length && listStatus.projects.phase === 'loading')
+    return null
+  return state.usableAgents
+})
+
 // A link may name an agent the member cannot use: start on one they can.
 function requestedAgent() {
   const requested = draftAgent.value
-  return requested && canUseAgent(state.usableAgents, requested) ? requested : defaultAgent(state.usableAgents, state.agents)
+  return requested && canUseAgent(draftAccess.value, requested) ? requested : defaultAgent(draftAccess.value, state.agents)
 }
 
 const agentId = ref(requestedAgent())
@@ -623,7 +635,7 @@ const phoneDescription = computed(() => [
   heading.value?.provider ? `Latest harness: ${providers[heading.value.provider].label}` : '',
   connectionDescription.value,
 ].filter(Boolean).join(' · '))
-const agents = computed(() => state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id)))
+const agents = computed(() => state.agents.filter(agent => canStartChatAs(agent.id)))
 const currentProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
@@ -705,7 +717,7 @@ let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
 let draftEdited = false
-let waitingForDraftAgent = state.usableAgents === null
+let waitingForDraftAgent = draftAccess.value === null
 
 function slugDraftKey() {
   const slug = resolvedChatSlug.value
@@ -722,11 +734,16 @@ function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
     persistDraft(key, text, String(plan))
 }
 
+function validateProject() {
+  if (listStatus.projects.phase === 'ready' && !projects.value.some(project => project.value === projectId.value))
+    projectId.value = ''
+}
+
 function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boolean, previousKey?: string } = {}) {
   restoringDraft = true
   try {
-    if (previousKey && !projects.value.some(project => project.value === projectId.value))
-      projectId.value = ''
+    if (previousKey)
+      validateProject()
 
     draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
     if (previousKey)
@@ -754,7 +771,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
 // On a path-based installation, access can finish loading while Account settings is open.
 const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
 const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
-const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(state.usableAgents, MAIN_AGENT_ID)
+const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(draftAccess.value, MAIN_AGENT_ID)
   ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, projectId.value)
   : undefined
 loadDraft({ previousKey: provisionalMainKey })
@@ -767,7 +784,7 @@ const stopDraftCleanup = onDraftCleanup((matches) => {
   }
 })
 onBeforeUnmount(stopDraftCleanup)
-watch([() => state.usableAgents, agents], ([usable]) => {
+watch([draftAccess, agents], ([usable]) => {
   if (route.params.id || usable === null)
     return
 
@@ -798,10 +815,7 @@ watch([draft, planning], () => {
     saveDraft()
   }
 }, { flush: 'sync' })
-watch(agentId, () => {
-  if (!projects.value.some(project => project.value === projectId.value))
-    projectId.value = ''
-}, { flush: 'sync' })
+watch(agentId, validateProject, { flush: 'sync' })
 // A list-only batch reuses the previous chat. Reapplying it would undo a title
 // already saved here while its new conversation snapshot is still in flight.
 watch(() => live.snapshot.value?.chat, (chat) => {

@@ -398,8 +398,9 @@ it('reloads a mounted workspace after reauthentication and ignores the previous 
   expect(client.state.agents).toEqual(agents)
   expect(client.listStatus.agents.phase).toBe('ready')
 
-  previous.resolve(json({ error: 'Old session' }, 500))
+  previous.resolve(json({ error: 'Old session' }, 401))
   await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.authenticated).toBe(true)
   expect(client.listStatus.agents.phase).toBe('ready')
   expect(client.state.workspaceLoaded).toBe(true)
 })
@@ -489,4 +490,21 @@ it('checks a cached empty list on entry and shares the read until it succeeds', 
   await vi.advanceTimersByTimeAsync(0)
   expect(client.state.agents).toEqual(agents)
   expect(request).toHaveBeenCalledTimes(2)
+})
+
+it('still signs out on a current session’s 401', async () => {
+  request.mockResolvedValueOnce(json({ error: 'Expired' }, 401))
+  await expect(client.refreshAgentList()).rejects.toMatchObject({ status: 401 })
+  expect(client.state.authenticated).toBe(false)
+})
+
+it('keeps the retry prompt when a pre-outage empty response arrives after a failed reload', async () => {
+  const previous = Promise.withResolvers<Response>()
+  request.mockReturnValueOnce(previous.promise)
+  request.mockResolvedValueOnce(json({ error: 'Could not load agents' }, 500))
+  const pending = client.refreshAgentList()
+  await expect(client.refreshAgentList()).rejects.toMatchObject({ status: 500 })
+  previous.resolve(json({ agents: [] }))
+  await pending
+  expect(client.listStatus.agents).toEqual({ phase: 'error', message: 'Could not load agents' })
 })

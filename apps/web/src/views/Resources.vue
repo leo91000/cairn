@@ -23,9 +23,9 @@ import { importProject } from '../../../../packages/contracts/generated/importPr
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { replaceProject } from '../../../../packages/contracts/generated/replaceProject'
 import { accessSummary } from '../agent-access'
-import { canUseAgent } from '../agent-use'
 import {
   api,
+  canStartChatAs,
   listStatus,
   notify,
   refresh,
@@ -379,7 +379,7 @@ async function remove() {
           </div>
         </div>
         <div class="flex items-center justify-between gap-4" :class="isAgent ? 'col-span-2 border-t border-line/60 pt-3' : 'col-start-3 row-start-1 @max-[540px]:col-start-2 @max-[540px]:row-start-2'">
-          <NewConversationLink v-if="!isAgent || canUseAgent(state.usableAgents, item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
+          <NewConversationLink v-if="!isAgent || canStartChatAs(item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
             <Icon :name="MessageCircle" :size="15" />Start chat
           </NewConversationLink>
           <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
