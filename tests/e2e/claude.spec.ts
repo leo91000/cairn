@@ -802,6 +802,9 @@ test('a plan turn proposes without changes and Implement continues the same chat
   await expect(proposal).not.toContainText('Partial child approach')
   await page.screenshot({ path: testInfo.outputPath('plan-turn-web.png'), animations: 'disabled' })
 
+  const queue = page.getByTestId('conversation-queue')
+  const implement = proposal.getByRole('button', { name: 'Implement' })
+
   // A queued revision must be reviewed before an ordinary implementation can follow it.
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
   const revision = crypto.randomUUID()
@@ -812,18 +815,19 @@ test('a plan turn proposes without changes and Implement continues the same chat
     plan: true,
   })
   await page.reload()
-  await expect(proposal.getByRole('button', { name: 'Implement' })).toBeDisabled()
+  await expect(queue).toContainText('Revise the approach before implementation')
+  await expect(implement).toBeDisabled()
   await workspace.api(`/api/chats/${chat.id}/messages/${revision}`, 'DELETE')
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: false })
-  await page.reload()
-  await expect(proposal.getByRole('button', { name: 'Implement' })).toBeEnabled()
+  await expect(queue).toBeHidden()
+  await expect(implement).toBeEnabled()
 
   // B reaches the manager after A captured its card, but before A's approval POST.
   await expect(page.getByRole('status', { name: 'Connection route' })).toHaveAttribute('data-transport-route', 'relay')
   // A client refetch cannot close this interleaving: the manager must reject it.
-  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
-  await page.reload()
-  await expect(proposal.getByRole('button', { name: 'Implement' })).toBeEnabled()
+  const paused = await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await expect(queue.getByRole('button', { name: 'Resume' })).toBeVisible()
+  await expect(implement).toBeEnabled()
   const concurrentRevision = crypto.randomUUID()
   let interceptedApproval: { sourceId: string, revision: string } | undefined
   const routePattern = `**/chats/${chat.id}/messages`
@@ -838,26 +842,30 @@ test('a plan turn proposes without changes and Implement continues the same chat
     })
     await route.continue()
   }, { times: 1 })
-  await proposal.getByRole('button', { name: 'Implement' }).click()
+  await implement.click()
   await expect(page.getByText('The proposed plan changed.', { exact: false })).toBeVisible()
   expect(interceptedApproval?.sourceId).toMatch(new RegExp(`^${conversation}:\\d+$`))
-  expect(interceptedApproval?.revision).toBeTruthy()
+  expect(interceptedApproval?.revision).toBe(paused.revision)
   const afterStale = await workspace.api(`/api/chats/${chat.id}`)
   expect(afterStale.messages.filter((m: { text: string }) => m.text === 'Implement the plan you proposed.')).toHaveLength(0)
+
+  // A reload can enable Implement from a saved copy with a stale revision.
+  // Observe the conflicting message, then its removal and the live resumption.
+  await expect(queue).toContainText('Revise before approval')
   await workspace.api(`/api/chats/${chat.id}/messages/${concurrentRevision}`, 'DELETE')
   await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: false })
-  await page.reload()
-  await expect(proposal.getByRole('button', { name: 'Implement' })).toBeEnabled()
+  await expect(queue).toBeHidden()
+  await expect(implement).toBeEnabled()
 
   // Leaving plan mode is an ordinary message in the same chat, with the agent's usual access.
-  await proposal.getByRole('button', { name: 'Implement' }).click()
+  await implement.click()
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.chatExecution?.text, { timeout: 30000 }).toBe('Implement the plan you proposed.')
   const implementation = (await workspace.api(`/api/chats/${chat.id}`)).run
   expect(implementation.id).toBe(conversation)
   expect(implementation.chatExecution.plan).toBeUndefined()
   expect(implementation.chatExecution.afterPlan).toBe(true)
   await expect(toggle).toHaveAttribute('aria-pressed', 'false')
-  await expect(proposal.getByRole('button', { name: 'Implement' })).toHaveCount(0)
+  await expect(implement).toHaveCount(0)
 })
 
 test('the quota card switches to OpenCode with an available model and preserves the sandbox', async ({ page, workspace }) => {
