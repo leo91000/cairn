@@ -413,7 +413,7 @@ impl Controller {
                 "Environment process is outside its attempt cgroup.",
             ));
         }
-        let (channel, mut events) = Channel::attach(stream);
+        let (channel, mut events, _event_reader) = Channel::attach_native(stream);
         let ready = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
             .map_err(|_| Error::timeout("Execution environment did not become ready."))?;

@@ -85,6 +85,51 @@ async fn native_cleanup_cause_survives_checkpoint_roundtrip_without_claiming_phy
 }
 
 #[tokio::test]
+async fn retired_native_fence_keeps_the_process_diagnostic_after_pending_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.add_run_fixture(&json!({
+                "id": "run",
+                "taskId": "task",
+                "status": "running",
+            }))?;
+            let mut saved = RunCheckpoint::from_value(json!({
+                "runnerId": "attempt",
+                "prepared": { "backend": "native", "isolated": true },
+                "completed": true,
+            }))?;
+            let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+            let pending = crate::runner::native_cleanup_failure(
+                &json!({
+                    "NativeCleanup": {
+                        "attemptId": "attempt",
+                        "workloadFenced": true,
+                        "message": "disk pending",
+                    },
+                    "TerminalReason": reason,
+                }),
+                "attempt",
+            );
+            saved.record_controller_result(db, "run", "attempt", pending)?;
+            assert!(saved.finalization_error().unwrap().contains("disk pending"));
+            let retired = crate::runner::fence_failure(&json!({
+                "StatusCode": 70,
+                "PhysicalFinalized": true,
+                "TerminalReason": reason,
+            }));
+            saved.record_controller_result(db, "run", "attempt", retired)?;
+            let message = saved.finalization_error().unwrap();
+            assert!(message.contains("UID 113") && message.contains("Stop the service"));
+            assert!(!message.contains("disk pending"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn accepted_cancellation_blocks_publication_of_deferred_cleanup() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

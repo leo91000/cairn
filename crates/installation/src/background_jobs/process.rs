@@ -598,7 +598,7 @@ fn supervise(
         timed_out |= boot_ms()? >= request.deadline_boot_ms;
         // An incomplete inventory cannot prove termination. Let the trusted
         // environment observe helper failure and fence its owned cgroup.
-        collect_owned(std::process::id(), &mut known)?;
+        collect_owned(std::process::id(), &mut known).map_err(|error| proof_failure(&error))?;
         // Reap only after acquiring descendant identities. A shell may exit
         // while a detached child is being adopted by this subreaper.
         let mut has_children = true;
@@ -614,8 +614,11 @@ fn supervise(
             }
             if pid == -1 {
                 let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
                 if error.raw_os_error() != Some(libc::ECHILD) {
-                    return Err(error);
+                    return Err(proof_failure(&error));
                 }
                 has_children = false;
             }
@@ -623,13 +626,9 @@ fn supervise(
         }
         if !has_children {
             if let Some(group) = &group {
-                group.confirm_empty().map_err(|error| {
-                    if error.kind() == io::ErrorKind::TimedOut {
-                        unidentified_child()
-                    } else {
-                        error
-                    }
-                })?;
+                group
+                    .confirm_empty()
+                    .map_err(|error| proof_failure(&error))?;
             }
             // No living descendant can inherit the pipes now. Drain once more;
             // never wait for EOF from a descriptor passed to a foreign process.
@@ -745,7 +744,7 @@ fn check_force_deadline(elapsed: Duration, known: &HashMap<u32, Process>) -> io:
     // waitpid still reports children. A restricted /proc may hide all their
     // identities. Never wait forever or follow an unverified numeric PID.
     if known.is_empty() {
-        return Err(unidentified_child());
+        return Err(io::Error::other(unidentified_child()));
     }
     for (pid, process) in known {
         if !process.exit_is_waitable() {
@@ -755,11 +754,15 @@ fn check_force_deadline(elapsed: Duration, known: &HashMap<u32, Process>) -> io:
     Ok(())
 }
 
-fn unidentified_child() -> io::Error {
+fn proof_failure(error: &io::Error) -> io::Error {
+    io::Error::new(error.kind(), unidentified_child())
+}
+
+fn unidentified_child() -> Unstopped {
     // When the child UID is invisible, identify the account running the tree.
-    io::Error::other(Unstopped {
+    Unstopped {
         uid: unsafe { libc::geteuid() },
-    })
+    }
 }
 
 fn unstopped(pid: u32) -> io::Error {
@@ -780,7 +783,7 @@ fn unstopped(pid: u32) -> io::Error {
         });
     match uid {
         Some(uid) => io::Error::other(Unstopped { uid }),
-        None => unidentified_child(),
+        None => io::Error::other(unidentified_child()),
     }
 }
 
@@ -1109,8 +1112,15 @@ mod tests {
     #[test]
     fn unreadable_inventory_fails_instead_of_waiting_for_command_exit() {
         let mut known = HashMap::new();
-        let result = collect_owned(u32::MAX, &mut known);
-        assert!(result.is_err());
+        let error = collect_owned(u32::MAX, &mut known)
+            .map_err(|error| proof_failure(&error))
+            .unwrap_err();
+        let failure = error
+            .get_ref()
+            .unwrap()
+            .downcast_ref::<Unstopped>()
+            .unwrap();
+        assert_eq!(failure.uid, unsafe { libc::geteuid() });
         assert!(known.is_empty());
     }
 

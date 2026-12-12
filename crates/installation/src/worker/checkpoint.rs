@@ -1579,6 +1579,17 @@ impl RunCheckpoint {
                         .prepared()
                         .is_some_and(|prepared| prepared["backend"] == "native")))
         {
+            if self.native_cleanup_failure()
+                && result.physical_finalized
+                && matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+            {
+                // A later DELETE can confirm retirement after /wait reported
+                // pending cleanup. Preserve the attempt's no-replay marker.
+                self.last_error = Some(Some(format!(
+                    "Native cleanup: Native disk cleanup completed. {}",
+                    reason.message()
+                )));
+            }
             self.record_terminal_reason(db, id, attempt, reason)?;
         }
         Ok(())
@@ -1617,6 +1628,7 @@ impl RunCheckpoint {
             // A confirmed process failure supersedes a generic relay error.
             // Keep the provider's own failure authoritative.
             if !self.provider_failed()
+                && !self.native_cleanup_failure()
                 && (self.last_error().is_empty()
                     || matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_)))
             {

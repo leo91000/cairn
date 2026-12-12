@@ -137,29 +137,38 @@ impl Drop for TurnCredentials {
     }
 }
 
-/// A diagnostic can follow a completed frame, never a partial one. Dropping
-/// an interrupted send closes the writer instead of returning it to the caller.
-struct ControllerWriter(Option<tokio::net::unix::OwnedWriteHalf>);
+/// Keep the unsent suffix of one bounded frame across cancellation. A
+/// diagnostic can follow only a complete frame, within the same write budget.
+struct ControllerWriter {
+    writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    pending: bytes::Bytes,
+}
 
 impl ControllerWriter {
+    fn new(writer: tokio::net::unix::OwnedWriteHalf) -> Self {
+        Self {
+            writer: Some(writer),
+            pending: bytes::Bytes::new(),
+        }
+    }
+
     async fn send(&mut self, event: &Event) -> Result<()> {
-        let mut writer = self
-            .0
-            .take()
+        let writer = self
+            .writer
+            .as_mut()
             .ok_or_else(|| Error::unavailable("Controller stream closed."))?;
-        wire::write(&mut writer, event).await?;
-        self.0 = Some(writer);
-        Ok(())
+        self.pending = wire::encode(event)?;
+        wire::write_frame(writer, &mut self.pending).await
     }
 
     async fn report_failure(&mut self, poisoned: &super::registry::Poison) {
         if let Some(&uid) = poisoned.uid.get()
-            && let Some(mut writer) = self.0.take()
+            && let Some(mut writer) = self.writer.take()
         {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(1),
-                wire::write(&mut writer, &Event::ProcessUnstopped { uid }),
-            )
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                wire::write_frame(&mut writer, &mut self.pending).await?;
+                wire::write(&mut writer, &Event::ProcessUnstopped { uid }).await
+            })
             .await;
         }
     }
@@ -255,7 +264,7 @@ async fn serve_with_activity<F: Future<Output = Result<bool>>>(
         initial["chat"]["planning"] != true && initial["chat"]["sandbox"] != "read-only";
     let mut turn = None;
     let mut turn_stop = TurnStop::default();
-    let mut controller = ControllerWriter(Some(write));
+    let mut controller = ControllerWriter::new(write);
     let operation = async {
         loop {
             tokio::select! {
@@ -723,6 +732,52 @@ async fn forward(
 #[cfg(test)]
 mod credential_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn backpressure_preserves_the_partial_frame_before_the_uid_diagnostic() {
+        let (receiver, sender) = UnixStream::pair().unwrap();
+        let size: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    sender.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const size).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                )
+            },
+            0
+        );
+
+        let mut controller = ControllerWriter::new(sender.into_split().1);
+        let event = Event::Output {
+            turn_id: "turn".into(),
+            stderr: false,
+            data: "x".repeat(256 * 1024),
+        };
+        // Cancel only once the socket has accepted part of this frame.
+        tokio::select! {
+            result = controller.send(&event) => panic!("expected backpressure, got {result:?}"),
+            result = receiver.readable() => result.unwrap(),
+        }
+        assert!(!controller.pending.is_empty());
+
+        let poison = super::super::registry::Poison::default();
+        poison.report(br#"{"uid":113}"#);
+        let drain = async {
+            let mut reader = BufReader::new(receiver);
+            let output = wire::read(&mut reader).await.unwrap().unwrap();
+            assert!(output == serde_json::to_value(event).unwrap());
+            let diagnostic = wire::read(&mut reader).await.unwrap().unwrap();
+            assert_eq!(
+                diagnostic,
+                serde_json::to_value(Event::ProcessUnstopped { uid: 113 }).unwrap()
+            );
+            assert!(wire::read(&mut reader).await.unwrap().is_none());
+        };
+        tokio::join!(controller.report_failure(&poison), drain);
+    }
 
     #[tokio::test]
     async fn deadline_forwards_a_failure_reported_only_after_shutdown() {
