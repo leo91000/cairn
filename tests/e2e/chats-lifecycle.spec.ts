@@ -850,6 +850,38 @@ test('long words and URLs wrap inside messages without widening the conversation
   await workspace.restart()
 })
 
+test('a list update between saving a title and receiving its live conversation keeps the saved title', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const other = await workspace.api('/api/chats', 'POST', {})
+  await useRelayForHttpMocks(page)
+  // Acknowledge the save without advancing the conversation stream yet.
+  await page.route(`**/chats/${chat.id}`, route => route.request().method() === 'PUT'
+    ? route.fulfill({ json: { ...chat, title: route.request().postDataJSON().title } })
+    : route.continue())
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  await showWholeFil(page)
+  const dialog = page.getByRole('dialog', { name: 'Rename conversation', exact: true })
+  const title = dialog.getByRole('textbox', { name: 'Title', exact: true })
+  const header = page.locator('.chat-header').getByRole('heading')
+
+  await (await openChatDetails(page)).action('Rename conversation').click()
+  await title.fill('Saved title')
+  await title.press('Enter')
+  await expect(dialog).toHaveCount(0)
+  await expect(header).toHaveText('Saved title')
+
+  await workspace.api(`/api/chats/${other.id}`, 'PUT', { revision: other.revision, title: 'Updated in the Fil' })
+  await expect(filList(page).locator(`[data-fil-key="chat:${other.id}"]`)).toContainText('Updated in the Fil')
+  await (await openChatDetails(page)).action('Rename conversation').click()
+  await expect(title).toHaveValue('Saved title')
+  await expect(header).toHaveText('Saved title')
+
+  await workspace.api(`/api/chats/${chat.id}`, 'PUT', { revision: chat.revision, title: 'Renamed elsewhere' })
+  await expect(header).toHaveText('Renamed elsewhere')
+  await expect(title).toHaveValue('Saved title')
+})
+
 test('a renamed conversation keeps its title and Cairn stops naming it', async ({ page, workspace }) => {
   test.setTimeout(60000)
   const chat = await workspace.api('/api/chats', 'POST', {})
@@ -1241,8 +1273,8 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(confirmation).toHaveCount(0)
 
   const divider = page.getByTestId('context-compaction')
-  await expect(divider).toHaveCount(1, { timeout: 15000 })
-  await expect(divider).toContainText('Context compacted', { timeout: 15000 })
+  // The divider arrives with the worker's first compaction event. Check its count and completion together.
+  await expect(divider).toHaveText([/Context compacted/], { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).contextUsage?.contextTokens).toBe(6200)
   ;({ details } = await openChatDetails(page))
   await expect(details.getByTestId('context-usage')).toContainText('≈ 6K / 258K · 2%')

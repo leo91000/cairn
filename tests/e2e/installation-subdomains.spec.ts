@@ -21,6 +21,7 @@ import {
 } from './account-draft-journey'
 import { beaconRelayFixture, executeBeaconSql } from './beacon-relay-fixture'
 import { enableChatPlan } from './chat-plan-setup'
+import { useRelayForHttpMocks } from './fixtures'
 import { signOutFromMenu } from './navigation'
 import { relayProtocolVersion } from './relay-protocol'
 
@@ -300,12 +301,21 @@ async function runInstallationSubdomainJourney(
         await expect(page.getByRole('navigation', { name: 'Workspace navigation', exact: true })).toBeVisible()
       }
 
+      // Keep direct signaling and the availability poll from signing out before the save.
+      await useRelayForHttpMocks(page)
       await page.goto(current + path)
       await field.fill('expired')
-      // Keep the poll successful so only the failed save can trigger sign-out.
       await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
       await page.context().clearCookies({ name: 'cairn_session' })
-      await save.click()
+
+      const [expiredSave] = await Promise.all([
+        page.waitForResponse(`${current}/api/installations/${installation.id}/subdomain`),
+        save.click(),
+      ])
+      expect(expiredSave.request().method()).toBe('PUT')
+      expect(expiredSave.status()).toBe(401)
+
+      // The outgoing installation page can render the sign-in form before navigation commits.
       await expect(page).toHaveURL(url => url.origin === origin)
       await expect(page.getByLabel('Email address')).toBeVisible()
       return
