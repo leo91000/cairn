@@ -12,8 +12,8 @@ pub(crate) use client::{
     ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult,
     MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV, MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV,
     NATIVE_CLEANUP_RETIREMENT_QUERY, NATIVE_START_OBSERVE_UNTIL_ENV, RETAINED_TURN_RELAY_ENV,
-    observe_cleanup_retirement, observe_fence_outcome, plain_finalization_failure,
-    read_codex_close, wait_for_exit,
+    fence_failure, observe_cleanup_retirement, observe_fence_outcome, read_codex_close,
+    wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 pub(crate) use client::{native_cleanup_failure, native_start_refusal};
@@ -46,6 +46,18 @@ pub const CONTROLLER_FAILED: i32 = 70;
 /// Internal guest result outside the valid provider exit-code range.
 pub(crate) const FINALIZATION_FAILED_SENTINEL: i32 = -1;
 
+/// A disk failure still blocks replay when process supervision also failed.
+pub(crate) fn flush_failure(code: i32, reason: Option<TerminalReason>) -> serde_json::Value {
+    let mut record = serde_json::json!({
+        "StatusCode": code,
+        "FinalizationFailed": true,
+    });
+    if let Some(reason @ TerminalReason::UnstoppedProcess(_)) = reason {
+        record["TerminalReason"] = serde_json::json!(reason);
+    }
+    record
+}
+
 /// Publish the final controller result after physical cleanup.
 pub(crate) async fn write_final_result(
     path: &std::path::Path,
@@ -53,9 +65,11 @@ pub(crate) async fn write_final_result(
     failed: bool,
 ) -> Result<()> {
     if failed
-        && serde_json::from_slice::<serde_json::Value>(outcome).ok()
-            == Some(
-                serde_json::json!({ "StatusCode": CONTROLLER_FAILED, "FinalizationFailed": true }),
+        && let Ok(record) = serde_json::from_slice::<serde_json::Value>(outcome)
+        && record
+            == flush_failure(
+                CONTROLLER_FAILED,
+                serde_json::from_value(record["TerminalReason"].clone()).ok(),
             )
         && let Ok(file) = tokio::fs::OpenOptions::new()
             .read(true)
@@ -70,10 +84,7 @@ pub(crate) async fn write_final_result(
             file.take(1025).read_to_end(&mut bytes).await.map(|_| bytes)
         }
         .await
-        && serde_json::from_slice::<serde_json::Value>(&existing).ok()
-            == Some(
-                serde_json::json!({ "StatusCode": CONTROLLER_FAILED, "FinalizationFailed": true }),
-            )
+        && serde_json::from_slice::<serde_json::Value>(&existing).ok() == Some(record)
     {
         return Ok(());
     }

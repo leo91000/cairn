@@ -1105,6 +1105,11 @@ async fn run(
                             .finished(plan.id(), &turn_id, code, logs.metadata().await?.len())
                             .await?;
                     }
+                    EnvironmentEvent::ProcessUnstopped { uid } => {
+                        let _ = control.unstopped_uid.set(uid);
+                        let reason = crate::runner::TerminalReason::UnstoppedProcess(uid);
+                        return Err(Error::coded(502, CONTROL_INTERRUPTED, reason.message()));
+                    }
                     EnvironmentEvent::TurnFailed { message, .. } => {
                         return Err(Error::coded(502, CONTROL_INTERRUPTED, message));
                     }

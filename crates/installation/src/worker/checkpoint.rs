@@ -1511,6 +1511,19 @@ impl RunCheckpoint {
         Ok(finishing.unwrap_or_default())
     }
 
+    pub(super) fn supervision_error(&self) -> Option<&str> {
+        let failure = self.controller_failure.as_ref()?;
+        (self.runner_id() == Some(failure.attempt.as_str())
+            && matches!(
+                failure.reason,
+                crate::runner::TerminalReason::UnstoppedProcess(_)
+            )
+            && self.turn_pending != Some(true)
+            && !self.provider_failed()
+            && !self.last_error().is_empty())
+        .then(|| self.last_error())
+    }
+
     pub fn finalization_error(&self) -> Option<&str> {
         if self.runner_id().is_some()
             && self.runner_id() == self.finalization_failure_attempt.as_deref()
@@ -1518,6 +1531,9 @@ impl RunCheckpoint {
             return Some(self.last_error().strip_prefix("Native cleanup: ").unwrap_or(
                 "The filesystem could not be flushed. Working files were preserved; automatic replay was stopped.",
             ));
+        }
+        if let Some(message) = self.supervision_error() {
+            return Some(message);
         }
         if !self.managed()
             || !self.completed()
@@ -1744,17 +1760,46 @@ impl RunCheckpoint {
             }
         }
         if let Some(result) = result
-            && result.code == crate::runner::CONTROLLER_FAILED
-            && result.physical_finalized
-            && !result.finalization_failed
-            && self
-                .prepared()
-                .is_some_and(|prepared| prepared["backend"] == "native")
+            && result.code != 0
+            && result.native_cleanup.is_none()
             && let Some(reason) = result.terminal_reason
-            && !self
-                .controller_failure
-                .as_ref()
-                .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
+            && (matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+                || (result.code == crate::runner::CONTROLLER_FAILED
+                    && !result.finalization_failed
+                    && result.physical_finalized
+                    && self
+                        .prepared()
+                        .is_some_and(|prepared| prepared["backend"] == "native")))
+        {
+            if self.native_cleanup_failure()
+                && result.physical_finalized
+                && matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+            {
+                // A later DELETE can confirm retirement after /wait reported
+                // pending cleanup. Preserve the attempt's no-replay marker.
+                self.last_error = Some(Some(format!(
+                    "Native cleanup: Native disk cleanup completed. {}",
+                    reason.message()
+                )));
+            }
+            self.record_terminal_reason(db, id, attempt, reason)?;
+        }
+        Ok(())
+    }
+
+    /// The caller has verified the attempt. A pending disk close can carry
+    /// a process failure before its physical retirement is known.
+    pub(crate) fn record_terminal_reason(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        reason: crate::runner::TerminalReason,
+    ) -> Result<()> {
+        if !self
+            .controller_failure
+            .as_ref()
+            .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
         {
             let message = reason.message();
             let payload = serde_json::json!({
@@ -1764,7 +1809,7 @@ impl RunCheckpoint {
             db.event(
                 id,
                 &cairn_contracts::EventKind::RunnerFailed,
-                message,
+                &message,
                 Some(&payload),
             )?;
             self.controller_failure = Some(ControllerFailure {
@@ -1772,10 +1817,14 @@ impl RunCheckpoint {
                 reason,
                 consumed: false,
             });
-            // The provider's earlier error remains authoritative. This adds
-            // diagnostics without changing cancellation or controller retries.
-            if !self.provider_failed() && self.last_error().is_empty() {
-                self.last_error = Some(Some(message.to_owned()));
+            // A confirmed process failure supersedes a generic relay error.
+            // Keep the provider's own failure authoritative.
+            if !self.provider_failed()
+                && self.finalization_failure_attempt.as_deref() != Some(attempt)
+                && (self.last_error().is_empty()
+                    || matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_)))
+            {
+                self.last_error = Some(Some(message));
             }
         }
         Ok(())

@@ -85,6 +85,95 @@ async fn native_cleanup_cause_survives_checkpoint_roundtrip_without_claiming_phy
 }
 
 #[tokio::test]
+async fn flush_failure_keeps_the_process_event_and_blocks_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            for backend in ["native", "firecracker"] {
+                db.add_run_fixture(&json!({
+                    "id": backend,
+                    "taskId": backend,
+                    "status": "running",
+                }))?;
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt",
+                    "prepared": { "backend": backend, "isolated": true },
+                    "completed": true,
+                }))?;
+                let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+                let record =
+                    crate::runner::flush_failure(crate::runner::CONTROLLER_FAILED, Some(reason));
+                let result = crate::runner::fence_failure(&record).unwrap();
+                assert!(result.finalization_failed && !result.physical_finalized);
+                saved.record_controller_result(db, backend, "attempt", Some(result))?;
+                assert!(
+                    saved
+                        .finalization_error()
+                        .unwrap()
+                        .contains("filesystem could not be flushed")
+                );
+                assert!(db.events_fixture(backend, 0, 100)?.iter().any(|event| {
+                    event["type"] == "runner.failed"
+                        && event["payload"]["error"]["message"]
+                            .as_str()
+                            .is_some_and(|message| {
+                                message.contains("UID 113") && message.contains("Stop the service")
+                            })
+                }));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn retired_native_fence_keeps_the_process_diagnostic_after_pending_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.add_run_fixture(&json!({
+                "id": "run",
+                "taskId": "task",
+                "status": "running",
+            }))?;
+            let mut saved = RunCheckpoint::from_value(json!({
+                "runnerId": "attempt",
+                "prepared": { "backend": "native", "isolated": true },
+                "completed": true,
+            }))?;
+            let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+            let pending = crate::runner::native_cleanup_failure(
+                &json!({
+                    "NativeCleanup": {
+                        "attemptId": "attempt",
+                        "workloadFenced": true,
+                        "message": "disk pending",
+                    },
+                    "TerminalReason": reason,
+                }),
+                "attempt",
+            );
+            saved.record_controller_result(db, "run", "attempt", pending)?;
+            assert!(saved.finalization_error().unwrap().contains("disk pending"));
+            let retired = crate::runner::fence_failure(&json!({
+                "StatusCode": 70,
+                "PhysicalFinalized": true,
+                "TerminalReason": reason,
+            }));
+            saved.record_controller_result(db, "run", "attempt", retired)?;
+            let message = saved.finalization_error().unwrap();
+            assert!(message.contains("UID 113") && message.contains("Stop the service"));
+            assert!(!message.contains("disk pending"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn accepted_cancellation_blocks_publication_of_deferred_cleanup() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();
@@ -187,6 +276,22 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
     };
     for (name, prior, cancelled, result, expected_error, records_reason) in [
         (
+            "guest-supervision",
+            json!({
+                "completed": true,
+                "prepared": { "backend": "firecracker", "isolated": true },
+            }),
+            false,
+            ControllerResult {
+                code: crate::runner::CONTROLLER_INTERRUPTED,
+                terminal_reason: Some(crate::runner::TerminalReason::UnstoppedProcess(113)),
+                physical_finalized: false,
+                ..reported.clone()
+            },
+            "Cairn could not confirm termination of a command or descendant associated with UID 113. Stop the service explicitly before ending the turn or job, then retry.",
+            true,
+        ),
+        (
             "provider",
             json!({ "providerFailed": true, "lastError": "Provider unavailable" }),
             false,
@@ -207,7 +312,7 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
             json!({ "completed": true }),
             false,
             reported.clone(),
-            NativeOutputLimit.message(),
+            &NativeOutputLimit.message(),
             true,
         ),
         (
@@ -215,7 +320,7 @@ async fn controller_reason_preserves_provider_finalization_completion_and_cancel
             json!({}),
             true,
             reported.clone(),
-            NativeOutputLimit.message(),
+            &NativeOutputLimit.message(),
             true,
         ),
         (

@@ -108,7 +108,7 @@ async fn serve_activation(listener: UnixListener) -> Result<()> {
 
 /// Accept only this attempt's service (or its delegated runner subgroup), never
 /// an unrelated system service, a reused PID, or an agent-supplied parent.
-fn parent(membership: &str, attempt: &str) -> Result<String> {
+fn parent(membership: &str, attempt: &str, client: bool) -> Result<String> {
     let unit = super::super::systemd::unit(attempt)?;
     let group = membership
         .lines()
@@ -117,7 +117,13 @@ fn parent(membership: &str, attempt: &str) -> Result<String> {
     let (prefix, suffix) = group
         .split_once(&format!("/{unit}"))
         .ok_or_else(|| Error::forbidden("Docker must start in its native attempt's cgroup."))?;
-    if !matches!(suffix, "" | "/runner") || !prefix.starts_with('/') {
+    // Only the readiness client can live in a turn or job leaf. Docker
+    // itself must remain owned by the environment across provider turns.
+    let command_leaf = client
+        && suffix
+            .strip_prefix("/runner/")
+            .is_some_and(crate::background_jobs::cgroup::is_command_leaf);
+    if !prefix.starts_with('/') || !(matches!(suffix, "" | "/runner") || command_leaf) {
         return Err(Error::forbidden(
             "Docker must start in its native attempt's cgroup.",
         ));
@@ -203,6 +209,7 @@ pub async fn ensure(stop: tokio_util::sync::CancellationToken) -> Result<()> {
     let group = parent(
         &tokio::fs::read_to_string("/proc/self/cgroup").await?,
         text(&plan, "id"),
+        false,
     )?;
     let runtime = Path::new(super::RUNTIME);
     // Separate CLI invocations race to start one daemon. Retain the flock until
@@ -351,6 +358,7 @@ pub async fn ready() -> Result<String> {
     let group = parent(
         &tokio::fs::read_to_string("/proc/self/cgroup").await?,
         text(&plan, "id"),
+        true,
     )?;
     drop(UnixStream::connect(activation_socket()).await?);
     let client = crate::native::controller_client(Path::new(super::SOCKET))?;
@@ -482,16 +490,26 @@ mod tests {
         let expected = format!("/workloads.slice/{unit}");
         for suffix in ["", "/runner"] {
             assert_eq!(
-                parent(&format!("0::{expected}{suffix}\n"), &attempt).unwrap(),
+                parent(&format!("0::{expected}{suffix}\n"), &attempt, false).unwrap(),
                 expected
             );
         }
+        let leaf = format!("{expected}/runner/cairn-{}", uuid::Uuid::new_v4());
+        assert_eq!(
+            parent(&format!("0::{leaf}"), &attempt, true).unwrap(),
+            expected
+        );
+        assert!(parent(&format!("0::{leaf}"), &attempt, false).is_err());
         for group in [
+            format!("{leaf}/nested"),
+            format!("{expected}/runner/cairn-not-a-uuid"),
             "/system.slice/docker.service".to_owned(),
             format!("{expected}-other"),
             format!("{expected}/escape"),
         ] {
-            assert!(parent(&format!("0::{group}"), &attempt).is_err());
+            for client in [false, true] {
+                assert!(parent(&format!("0::{group}"), &attempt, client).is_err());
+            }
         }
     }
 

@@ -150,6 +150,9 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         provider_never_started: bool,
     },
+    ProcessUnstopped {
+        uid: u32,
+    },
     TurnFailed {
         turn_id: String,
         message: String,

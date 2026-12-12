@@ -88,12 +88,26 @@ pub async fn write(
     writer: &mut (impl AsyncWrite + Unpin),
     value: &(impl Serialize + ?Sized),
 ) -> Result<()> {
+    let mut frame = encode(value)?;
+    write_frame(writer, &mut frame).await
+}
+
+pub(crate) fn encode(value: &(impl Serialize + ?Sized)) -> Result<bytes::Bytes> {
     let mut bytes = serde_json::to_vec(value)?;
     if bytes.len() >= MAX_MESSAGE {
         return Err(Error::bad("VM message exceeds limit."));
     }
     bytes.push(b'\n');
-    writer.write_all(&bytes).await.map_err(stream_error)?;
+    Ok(bytes.into())
+}
+
+/// Keep progress in the caller's buffer so cancellation can resume the
+/// same frame without repeating any bytes already written to the stream.
+pub(crate) async fn write_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &mut bytes::Bytes,
+) -> Result<()> {
+    writer.write_all_buf(frame).await.map_err(stream_error)?;
     writer.flush().await.map_err(stream_error)?;
     Ok(())
 }

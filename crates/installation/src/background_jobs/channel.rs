@@ -76,6 +76,26 @@ impl Channel {
         (channel, events, event_stop.drop_guard())
     }
 
+    /// A failed native request must stop admission immediately. Let the
+    /// independent reader finish buffered events, even when the last write
+    /// races EOF. A peer keeping the socket open cannot postpone fencing.
+    pub(crate) fn attach_native(stream: UnixStream) -> (Self, mpsc::Receiver<Event>, DropGuard) {
+        let event_stop = CancellationToken::new();
+        let (channel, events) = Self::attach_with_event_stop(stream, Some(event_stop.clone()));
+        let requests = channel.stop.clone();
+        let guard = event_stop.clone().drop_guard();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = event_stop.cancelled() => {}
+                () = async {
+                    requests.cancelled().await;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } => event_stop.cancel(),
+            }
+        });
+        (channel, events, guard)
+    }
+
     fn attach_with_event_stop(
         stream: UnixStream,
         event_stop: Option<CancellationToken>,
@@ -104,7 +124,7 @@ impl Channel {
             drop(requests);
             writing_stop.cancel();
             if let Some(pending) = writing_pending {
-                // Report request disconnection immediately even if the guest
+                // Report request disconnection immediately even if the reader
                 // still has a backlog of control events to forward.
                 pending.replies.lock().unwrap().clear();
             }
@@ -416,10 +436,50 @@ mod tests {
 
     #[tokio::test]
     async fn guest_drains_terminal_events_after_request_stream_disconnects() {
-        let (guest, mut helper) = UnixStream::pair().unwrap();
-        let (channel, mut incoming, _event_reader) = Channel::attach_guest(guest);
+        let terminal = drain_after_failed_write(
+            Channel::attach_guest,
+            &Event::TurnFailed {
+                turn_id: "turn".into(),
+                message: "Synthetic workload termination failure.".into(),
+            },
+        )
+        .await;
+        assert!(matches!(terminal, Some(Event::TurnFailed { .. })));
+    }
 
-        // Fill the guest's event queue, leaving the last frames in the socket.
+    #[tokio::test]
+    async fn native_drains_the_uid_after_a_failed_request() {
+        let terminal = drain_after_failed_write(
+            Channel::attach_native,
+            &Event::ProcessUnstopped { uid: 113 },
+        )
+        .await;
+        assert!(matches!(
+            terminal,
+            Some(Event::ProcessUnstopped { uid: 113 })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_native_requests_bound_the_drain_even_if_the_peer_stalls() {
+        let (host, _peer) = UnixStream::pair().unwrap();
+        let (channel, mut incoming, _guard) = Channel::attach_native(host);
+        channel.stop.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(3), incoming.recv())
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert!(channel.finish_native().is_err());
+    }
+
+    async fn drain_after_failed_write(
+        attach: fn(UnixStream) -> (Channel, mpsc::Receiver<Event>, DropGuard),
+        terminal: &Event,
+    ) -> Option<Event> {
+        let (host, mut helper) = UnixStream::pair().unwrap();
+        let (channel, mut incoming, _event_reader) = attach(host);
+
+        // Fill the event queue, leaving the last frames in the socket.
         for index in 0..40 {
             wire::write(
                 &mut helper,
@@ -432,15 +492,7 @@ mod tests {
             .await
             .unwrap();
         }
-        wire::write(
-            &mut helper,
-            &Event::TurnFailed {
-                turn_id: "turn".into(),
-                message: "Synthetic workload termination failure.".into(),
-            },
-        )
-        .await
-        .unwrap();
+        wire::write(&mut helper, terminal).await.unwrap();
         drop(helper);
 
         let error = channel
@@ -451,7 +503,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.message, "Execution environment disconnected.");
 
-        let terminal = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             for index in 0..40 {
                 assert!(matches!(
                     incoming.recv().await,
@@ -461,8 +513,7 @@ mod tests {
             incoming.recv().await
         })
         .await
-        .unwrap();
-        assert!(matches!(terminal, Some(Event::TurnFailed { .. })));
+        .unwrap()
     }
 
     #[tokio::test]
