@@ -1399,6 +1399,7 @@ impl Execution<'_> {
                         saved.launched = Some(attempt.previously_launched);
                         saved.launched_turn = saved.launched_turn_before.take();
                         if replacement {
+                            saved.restore_paused_native_preparation();
                             saved.start_rejected = Some(true);
                             saved.turn_pending = Some(true);
                             saved.restore_rejected_manual_antigravity_resume();

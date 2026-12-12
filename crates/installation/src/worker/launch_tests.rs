@@ -2814,7 +2814,7 @@ async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": runner, "nodeId": node, "nativeResume": preparing,
                 "launchedTurn": "original", "nativeResumeQuotaRequired": true,
-                "pausedNativeMessage": "original",
+                "pausedNativeInput": { "messageId": "original", "awaitingDispatch": true },
                 "antigravityManualResume": { "messageId": "original", "attemptId": "candidate" },
             }))?;
             saved.progress = Some(crate::worker::progress::Progress::launched(

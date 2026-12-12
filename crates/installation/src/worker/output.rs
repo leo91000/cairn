@@ -155,6 +155,9 @@ fn record_start_rejection(
         || input_refused
         || (canonical_antigravity && saved.launched_turn_before.is_some())
     {
+        if input_refused || canonical_antigravity {
+            saved.restore_paused_native_preparation();
+        }
         // Keep any earlier launch of this same input intact.
         saved.launched_turn = saved.launched_turn_before.take();
     }

@@ -48,6 +48,15 @@ pub(crate) struct AntigravityManualResume {
     pub(crate) attempt_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PausedNativeInput {
+    message_id: String,
+    /// Only preparation is free of controller retries. Keep the input binding
+    /// after dispatch so recovery still requires the provider's saved history.
+    awaiting_dispatch: bool,
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -169,7 +178,7 @@ pub struct RunCheckpoint {
     /// The paused input stays bound across replacement preparation, even
     /// after the old runner's receipt has been consumed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) paused_native_message: Option<String>,
+    pub(crate) paused_native_input: Option<PausedNativeInput>,
     /// The current native adapter acknowledged this continuation's input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_steering_ready: Option<bool>,
@@ -864,19 +873,41 @@ impl RunCheckpoint {
                 attempt_id: None,
             });
         }
-        self.paused_native_message = Some(message.to_owned());
+        self.paused_native_input = Some(PausedNativeInput {
+            message_id: message.to_owned(),
+            awaiting_dispatch: true,
+        });
         self.paused_native_turn = Some(receipt);
     }
 
     pub(super) fn resumes_paused_native_input(&self, run: &Value) -> bool {
-        self.paused_native_message
-            .as_deref()
-            .is_some_and(|id| run["chatExecution"]["messageId"] == id)
+        self.paused_native_input
+            .as_ref()
+            .is_some_and(|input| run["chatExecution"]["messageId"] == input.message_id)
+    }
+
+    pub(super) fn preparing_paused_native_input(&self, run: &Value) -> bool {
+        self.resumes_paused_native_input(run)
+            && self
+                .paused_native_input
+                .as_ref()
+                .is_some_and(|input| input.awaiting_dispatch)
+    }
+
+    /// Called only when the replacement was proved unsent.
+    pub(super) fn restore_paused_native_preparation(&mut self) {
+        if let Some(input) = &mut self.paused_native_input {
+            input.awaiting_dispatch = true;
+        }
     }
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
-        if self.paused_native_message != turn {
-            self.paused_native_message = None;
+        if let Some(input) = &mut self.paused_native_input {
+            if Some(input.message_id.as_str()) == turn.as_deref() {
+                input.awaiting_dispatch = false;
+            } else {
+                self.paused_native_input = None;
+            }
         }
         self.launched_before = Some(self.launched());
         self.terminal_disk_failure_in_budget = None;
@@ -902,6 +933,9 @@ impl RunCheckpoint {
     pub(super) fn native_resume_refused(&mut self, prior: Option<NativeResume>) {
         if matches!(self.native_resume, Some(NativeResume::Dispatched { .. })) {
             self.launched_turn = self.launched_turn_before.take();
+            if matches!(prior, Some(NativeResume::Preparing { .. })) {
+                self.restore_paused_native_preparation();
+            }
         }
         self.native_resume = prior;
         self.native_recovery_turn = None;
@@ -2985,6 +3019,20 @@ mod tests {
         assert!(confirmed.native_turn_paused());
         assert!(confirmed.bind_manual_antigravity_resume("message", "replacement"));
         assert!(!confirmed.bind_manual_antigravity_resume("message", "another"));
+
+        let mut replacement = confirmed.clone();
+        let other = serde_json::json!({ "chatExecution": { "messageId": "other" } });
+        assert!(replacement.preparing_paused_native_input(&run));
+        assert!(!replacement.preparing_paused_native_input(&other));
+        let preparation = replacement.native_resume;
+        replacement.record_launch(Some("message".into()));
+        replacement.native_resume = saved.native_resume;
+        assert!(replacement.resumes_paused_native_input(&run));
+        assert!(!replacement.preparing_paused_native_input(&run));
+        replacement.native_resume_refused(preparation);
+        assert!(replacement.preparing_paused_native_input(&run));
+        replacement.record_launch(Some("other".into()));
+        assert!(!replacement.resumes_paused_native_input(&run));
 
         let mut repeated = saved.clone();
         repeated.start_rejected = Some(true);

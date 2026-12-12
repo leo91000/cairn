@@ -3126,6 +3126,96 @@ async fn paid_native_mode_recovery_can_settle_at_and_above_controller_ceiling() 
 }
 
 #[tokio::test]
+async fn planned_native_replacement_interrupted_before_dispatch_preserves_retry_budget() {
+    use crate::worker::{checkpoint::NativeResume, progress::Progress};
+
+    let (_root, service, _chat, id, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            let run = json!({
+                "sessionId": "session",
+                "chatExecution": { "messageId": "input" },
+            });
+            db.update_run_boundary(&id, &json!({ "chatExecution": run["chatExecution"] }))?;
+            for count in [0, super::super::execution::MAX_CONTROLLER_RECOVERIES] {
+                for maintenance in [false, true] {
+                    db.change_run(
+                        &id,
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Queued),
+                            recovery_pending: Some(true),
+                            session_id: Some(Some("session".into())),
+                            error: Some(None),
+                            ..Default::default()
+                        },
+                    )?;
+                    let mut saved = RunCheckpoint::from_value(json!({
+                        "prepared": { "backend": "native", "isolated": true },
+                        "runnerId": "original", "launchedTurn": "input",
+                        "controllerRecoveries": count, "remainingMs": null,
+                    }))?;
+                    saved.progress = Some(Progress::launched(
+                        "execution".into(),
+                        Some("original".into()),
+                        None,
+                        Some("input".into()),
+                        now(),
+                    ));
+                    saved.record_native_pause(
+                        &run,
+                        "execution",
+                        None,
+                        crate::background_jobs::controller::TurnReceipt {
+                            attempt_id: "original".into(),
+                            generation: "generation".into(),
+                            turn_id: "turn".into(),
+                            code: crate::background_jobs::environment::NATIVE_TURN_PAUSED,
+                            log_start: 0,
+                            log_end: 1,
+                        },
+                    );
+                    assert!(saved.native_turn_paused());
+
+                    // mark_running consumed the old receipt. The supervisor is
+                    // still idle, or maintenance has just refused the placement.
+                    saved.paused_native_turn = None;
+                    saved.runner_id = Some(Some("replacement".into()));
+                    saved.start_rejected = Some(maintenance);
+                    saved.turn_pending = maintenance.then_some(true);
+                    saved.store_in(db, &id)?;
+                    let mut recovered = RunCheckpoint::load_in(db, &id)?.unwrap();
+                    assert!(finish_recovery(db, &id, Some(&recovered))?);
+                    assert_eq!(
+                        RunCheckpoint::load_in(db, &id)?
+                            .unwrap()
+                            .controller_recoveries(),
+                        count
+                    );
+
+                    // A new dispatch without a receipt must still refuse replay.
+                    recovered.record_launch(Some("input".into()));
+                    recovered.start_rejected = Some(false);
+                    recovered.turn_pending = None;
+                    recovered.native_resume = Some(NativeResume::Dispatched {
+                        deadline: now() + 60_000,
+                    });
+                    recovered.store_in(db, &id)?;
+                    assert!(!finish_recovery(db, &id, Some(&recovered))?);
+                    assert_eq!(
+                        db.run_state(&id)?.unwrap().error.as_deref(),
+                        Some(NativeResume::UNCERTAIN_MESSAGE)
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn recovery_reservation_is_paid_once_and_bound_to_attempt() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     for count in 0..=3 {
