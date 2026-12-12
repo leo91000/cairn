@@ -1411,7 +1411,17 @@ async fn has_seen(f: &Fixture, rule: &str) -> bool {
 
 #[tokio::test]
 async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
-    let f = Fixture::new().await;
+    use std::sync::Arc;
+
+    let mut f = Fixture::new().await;
+    // The Luau worker runs in another process with its own wall clock.
+    // Keep its deadline beyond the watchdog for this fixture alone.
+    let mut plugins = cairn_installation::plugins::Plugins::default();
+    plugins.host = plugins.host.with_deadline(Duration::from_secs(120));
+    plugins.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    plugins.route_http_to(Some(f.http_origin.clone()));
+    Arc::make_mut(&mut f.s).plugins = Arc::new(plugins);
+
     f.marker("live-parent").await;
     let other = common::save_plugin(
         &f.s,
@@ -1482,25 +1492,40 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
         json!({ "channel": "support", "thread": "support-thread", "author": "alice" }),
     )
     .await;
+
+    // Keep the resolver's timeout frozen through real SQLite I/O. The blocking
+    // task prevents Tokio from auto-advancing and bounds the hold in wall time.
+    let (release_clock, hold_clock) = std::sync::mpsc::channel::<()>();
+    let mut watchdog = tokio::task::spawn_blocking(move || {
+        let _ = hold_clock.recv_timeout(Duration::from_secs(90));
+    });
+    tokio::time::pause();
+
+    let mut changes = f.s.store.subscribe();
     let service = f.s.clone();
     let worker = tokio::spawn(async move { engine::tick(&service).await });
-    tokio::time::timeout(std::time::Duration::from_secs(10), f.entered.notified())
-        .await
-        .unwrap();
-    emit_on(
-        &f,
-        other_id,
-        "new-instance",
-        json!({ "channel": "support", "author": "alice" }),
-    )
-    .await;
-    let progress = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+
+    let progress = async {
+        f.entered.notified().await;
+        emit_on(
+            &f,
+            other_id,
+            "new-instance",
+            json!({ "channel": "support", "author": "alice" }),
+        )
+        .await;
+
         while !has_seen(&f, &fast).await || !has_seen(&f, other_rule).await {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            changes.changed().await.unwrap();
         }
-    })
-    .await;
-    let later_events = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    };
+    tokio::select! {
+        biased;
+        _ = &mut watchdog => panic!("Timed out waiting for independent listeners during resolution."),
+        () = progress => {}
+    }
+
+    let later_events = async {
         for batch in 0..2 {
             for index in 0..30 {
                 emit(
@@ -1510,6 +1535,7 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
                 )
                 .await;
             }
+
             loop {
                 let queued =
                     f.s.store
@@ -1525,21 +1551,21 @@ async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
                 if queued == 0 {
                     break;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                changes.changed().await.unwrap();
             }
         }
-    })
-    .await;
+    };
+    tokio::select! {
+        biased;
+        _ = &mut watchdog => panic!("Timed out queuing and draining later events during resolution."),
+        () = later_events => {}
+    }
+
     f.release.notify_one();
+    tokio::time::resume();
+    drop(release_clock);
+    watchdog.await.unwrap();
     worker.await.unwrap().unwrap();
-    assert!(
-        later_events.is_ok(),
-        "A resolver held later same-instance events in the shared queue."
-    );
-    assert!(
-        progress.is_ok(),
-        "Resource resolution held up independent rule work."
-    );
 
     // The held resolution admitted its event with the only resolver call, after the
     // release: the resolution timeout never ended the hold while both batches drained.

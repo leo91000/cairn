@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -24,6 +25,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import build.cairn.app.data.*
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
@@ -39,6 +42,7 @@ private fun ActivityKind.icon(): ImageVector =
         ActivityKind.THINKING -> Icons.Default.Star
         ActivityKind.TOOL -> CairnIcons.Tune
         ActivityKind.NOTICE -> Icons.Default.Info
+        ActivityKind.FOLDED -> CairnIcons.Layers
     }
 
 @Composable
@@ -134,12 +138,93 @@ internal fun ActivityCard(
                     Modifier.padding(horizontal = 14.dp).padding(bottom = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    ActivityBody(p)
-                    AdvancedSource(p.raw)
+                    ActivityDetails(p) { AdvancedSource(it.raw) }
                 }
         }
     }
 }
+
+/**
+ * A call's details. A call that arrived as a summary is read whole once opened, from the cache of
+ * the details this reader already read; a running call's details are read again as its newer
+ * snapshots arrive. [after] follows the details shown, with their presentation.
+ */
+@Composable
+internal fun ActivityDetails(
+    p: ActivityPresentation,
+    after: @Composable (ActivityPresentation) -> Unit = {},
+) {
+    val reader = LocalActivityReader.current
+    if (!p.omitted || reader == null || p.eventId <= 0) {
+        ActivityBody(p)
+        after(p)
+        return
+    }
+    val state = reader.details(p.runId, p.eventId)
+    val read = (state as? Opened.Read)?.value
+    val full = remember(read) { read?.let(::presentActivity) }
+    // The details last read stay while a newer snapshot of a running call loads.
+    var shown by
+        remember(p.runId, p.item.string("id")) {
+            mutableStateOf<ActivityPresentation?>(null)
+        }
+    LaunchedEffect(full) { if (full != null) shown = full }
+    val scope = rememberCoroutineScope()
+    val latest by rememberUpdatedState(p.eventId)
+    LaunchedEffect(reader, p.runId, p.item.string("id")) {
+        // Live output on demand: one read at a time, each of the latest snapshot, at most every
+        // half second while newer ones keep arriving.
+        var read = -1L
+        while (true) {
+            val target = latest
+            if (target == read) {
+                snapshotFlow { latest }.first { it != read }
+                continue
+            }
+            reader.loadDetails(p.runId, target)
+            read = target
+            kotlinx.coroutines.delay(LIVE_DETAILS_INTERVAL_MILLIS)
+        }
+    }
+    val visible = full ?: shown
+    // A failed read says so, even beside the details an earlier snapshot showed.
+    val failure: @Composable (Opened.Failed) -> Unit = { failed ->
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                "Détails indisponibles · ${failed.message}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+            TextButton(onClick = { scope.launch { reader.loadDetails(p.runId, p.eventId) } }) {
+                Text("Réessayer")
+            }
+        }
+    }
+    when {
+        visible != null -> {
+            ActivityBody(visible)
+            after(visible)
+            if (state is Opened.Failed) failure(state)
+        }
+        state is Opened.Failed -> failure(state)
+        else ->
+            Row(
+                Modifier.testTag("activity-details-loading"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                Text(
+                    "Chargement des détails…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+    }
+}
+
+/** How long a running call's snapshots settle before its expanded details are read again. */
+internal const val LIVE_DETAILS_INTERVAL_MILLIS = 500L
 
 @Composable
 private fun Outcome(
@@ -188,7 +273,10 @@ internal fun ActivityBody(p: ActivityPresentation) {
                 .ifBlank { item.string("working_directory") }
                 .takeIf { it.isNotEmpty() }
                 ?.let { PathRow(it, "Dossier") }
-            if (p.output.isBlank())
+            // A summary keeps the last line the command wrote.
+            if (p.output.isBlank() && p.outputTail.isNotBlank())
+                CodeBlock("Dernière ligne", p.outputTail)
+            else if (p.output.isBlank())
                 Text(
                     if (p.state == "En cours") "En attente du résultat…"
                     else "Cette commande n’a produit aucune sortie.",
@@ -263,6 +351,12 @@ internal fun ActivityBody(p: ActivityPresentation) {
                         JsonObject(it.filterKeys { key -> key !in listOf("type", "id") })
                     )
                 }
+        ActivityKind.FOLDED ->
+            Text(
+                p.subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         ActivityKind.NOTICE -> {
             if (p.output.isNotBlank() && p.verbatim) CodeBlock("Sortie", p.output)
             else if (p.output.isNotBlank())

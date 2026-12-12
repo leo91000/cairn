@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -153,6 +154,14 @@ data class LiveSnapshot(
     val followLatest: (Boolean) -> Unit = {},
     /** Reopens this stream to fetch the current conversation after a refused action. */
     val reconnect: () -> Unit = {},
+    /**
+     * Replaces a folded run of calls by the calls it stood for, and saves them with the history;
+     * false when the history no longer holds it. [generation] is the saved history's when read.
+     */
+    val expandFolded: (folded: Long, calls: List<RunEvent>, generation: Long) -> Boolean =
+        { _, _, _ ->
+            false
+        },
 )
 
 private fun CairnApi.frames(
@@ -297,55 +306,65 @@ suspend fun CairnApi.readLargeEvents(path: String, events: List<RunEvent>): List
         if (preview.payload?.get("_cairnEventContent")?.jsonPrimitive?.booleanOrNull != true) {
             return@map preview
         }
-        val text = StringBuilder()
-        var offset = 0L
-        var checksum: String? = null
-        var total: Long? = null
-        while (true) {
-            val part =
-                send<build.cairn.contracts.RunContentOutput>(
-                    "POST",
-                    path.removeSuffix("/stream") + "/event-content",
-                    buildJsonObject {
-                        put("runId", preview.runId)
-                        put("eventId", preview.id)
-                        put("offset", offset)
-                        put("sha256", checksum?.let(::JsonPrimitive) ?: JsonNull)
-                    },
-                )
-            require(
-                part.eventId == preview.id &&
-                    part.runId == preview.runId &&
-                    part.offset == offset &&
-                    part.totalBytes in 0L..(256L * 1024 * 1024) &&
-                    (checksum == null || part.sha256 == checksum) &&
-                    (total == null || part.totalBytes == total)
-            ) {
-                "Contenu de l’événement modifié."
-            }
-            checksum = part.sha256
-            total = part.totalBytes
-            text.append(part.data)
-            val end = offset + part.data.toByteArray(Charsets.UTF_8).size
-            require(end <= part.totalBytes && (part.nextOffset ?: part.totalBytes) == end) {
-                "Longueur de l’événement invalide."
-            }
-            val next = part.nextOffset ?: break
-            require(next > offset) { "Curseur d’événement invalide." }
-            offset = next
-        }
-        val event = wireJson.decodeFromString<RunEvent>(text.toString())
-        require(
-            event.id == preview.id &&
-                event.runId == preview.runId &&
-                event.type == preview.type &&
-                event.createdAt == preview.createdAt &&
-                event.payload?.get("_cairnEventContent")?.jsonPrimitive?.booleanOrNull != true
-        ) {
+        val event = readEventContent(path, preview.runId, preview.id)
+        require(event.type == preview.type && event.createdAt == preview.createdAt) {
             "Identité de l’événement modifiée."
         }
         event
     }
+}
+
+/**
+ * A stored event whole, read in chunks: a large event's preview, or the details a summarized call
+ * left out (its output, diff, arguments or result).
+ */
+suspend fun CairnApi.readEventContent(path: String, runId: String, eventId: Long): RunEvent {
+    val text = StringBuilder()
+    var offset = 0L
+    var checksum: String? = null
+    var total: Long? = null
+    while (true) {
+        val part =
+            send<build.cairn.contracts.RunContentOutput>(
+                "POST",
+                path.removeSuffix("/stream") + "/event-content",
+                buildJsonObject {
+                    put("runId", runId)
+                    put("eventId", eventId)
+                    put("offset", offset)
+                    put("sha256", checksum?.let(::JsonPrimitive) ?: JsonNull)
+                },
+            )
+        require(
+            part.eventId == eventId &&
+                part.runId == runId &&
+                part.offset == offset &&
+                part.totalBytes in 0L..(256L * 1024 * 1024) &&
+                (checksum == null || part.sha256 == checksum) &&
+                (total == null || part.totalBytes == total)
+        ) {
+            "Contenu de l’événement modifié."
+        }
+        checksum = part.sha256
+        total = part.totalBytes
+        text.append(part.data)
+        val end = offset + part.data.toByteArray(Charsets.UTF_8).size
+        require(end <= part.totalBytes && (part.nextOffset ?: part.totalBytes) == end) {
+            "Longueur de l’événement invalide."
+        }
+        val next = part.nextOffset ?: break
+        require(next > offset) { "Curseur d’événement invalide." }
+        offset = next
+    }
+    val event = wireJson.decodeFromString<RunEvent>(text.toString())
+    require(
+        event.id == eventId &&
+            event.runId == runId &&
+            event.payload?.get("_cairnEventContent")?.jsonPrimitive?.booleanOrNull != true
+    ) {
+        "Identité de l’événement modifiée."
+    }
+    return event
 }
 
 suspend fun CairnApi.readLargeTimeline(
@@ -407,7 +426,28 @@ suspend fun CairnApi.readLargeTimeline(
     return cards
 }
 
-fun CairnApi.live(path: String, session: LiveSession = LiveSession()): Flow<LiveSnapshot> = flow {
+fun CairnApi.live(
+    path: String,
+    session: LiveSession = LiveSession(),
+    stopAfterPreview: Boolean = false,
+): Flow<LiveSnapshot> {
+    val snapshots = liveSnapshots(path, session)
+
+    // Stop at the first complete preview before flowOn. Otherwise the producer can connect
+    // and replace the retained status before the UI consumes the cached snapshot.
+    val updates =
+        if (stopAfterPreview)
+            snapshots.transformWhile {
+                emit(it)
+                it.catchingUp && it.httpStatus == null
+            }
+        else snapshots
+
+    // Only decoded, complete snapshots can be conflated. Never drop wire deltas.
+    return updates.flowOn(Dispatchers.Default).conflate()
+}
+
+private fun CairnApi.liveSnapshots(path: String, session: LiveSession): Flow<LiveSnapshot> = flow {
     session.mutex.withLock {
         val generation = streamGeneration.get()
         if (session.generation != generation || session.path != path) {
@@ -512,9 +552,6 @@ fun CairnApi.live(path: String, session: LiveSession = LiveSession()): Flow<Live
         }
     }
 }
-    .flowOn(Dispatchers.Default)
-    // Only decoded, complete snapshots can be conflated. Never drop wire deltas.
-    .conflate()
 
 /** Prepending a full page keeps the newer copy of an event already loaded. */
 internal fun mergeHistory(older: List<RunEvent>, recent: List<RunEvent>): List<RunEvent> {

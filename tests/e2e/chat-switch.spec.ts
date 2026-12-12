@@ -11,7 +11,7 @@ import { filList, showWholeFil } from './navigation'
 
 async function expectSavedStream(page: Page, stream: string, savedAfter = 0) {
   await expect.poll(() => page.evaluate(({ stream, savedAfter }) => new Promise<boolean>((resolve) => {
-    const open = indexedDB.open('cairn-history-v4')
+    const open = indexedDB.open('cairn-history-v5')
     open.onsuccess = () => {
       const db = open.result
       const tx = db.transaction('entries')

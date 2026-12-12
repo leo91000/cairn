@@ -1368,7 +1368,12 @@ isolatedWorkspaceTest('a successful Send clears its Account snapshot after switc
     const response = page.waitForResponse(response => response.url().endsWith(messagePath) && response.request().method() === 'POST')
     await page.getByRole('button', { name: 'Send', exact: true }).click()
     expect(await accepted.promise).toBe(true)
-    await secondRow.click()
+
+    // The stream reorders the Fil while the Send response is still held.
+    // Wait for the first conversation to settle back in Recent before clicking.
+    const firstRow = filList(page).locator(`[data-fil-key="chat:${first.id}"][data-fil-kind="recent"]`)
+    await expect(firstRow).toContainText('Finished')
+    await secondRow.locator('[data-fil-control="open"]').click()
     await expect(page).toHaveURL(secondPath)
     await expect(composer).toHaveValue('')
     await composer.fill('Draft in the second conversation')

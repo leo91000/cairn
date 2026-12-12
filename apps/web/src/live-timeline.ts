@@ -1,5 +1,6 @@
 import type { RunEvent } from '../../../packages/contracts/contracts'
 import type { TimelineChange, TimelineEntry } from '../../../packages/contracts/live'
+import { FOLDED_ACTIVITY } from './activity'
 
 /**
  * A stream's events and timeline cards, with its replay cursor. Cards arrive already
@@ -31,8 +32,13 @@ export class LiveTimeline {
   /** Applies a live batch: events after the cursor, then the cards they changed. */
   apply(events: RunEvent[], changes: TimelineChange[] = [], cursor = this.cursor) {
     for (const event of events) {
-      if (event.id <= this.cursor)
+      // A folded run takes its last call's ID, after the steps delivered before it.
+      if (event.id <= this.cursor) {
+        if (event.type === FOLDED_ACTIVITY && !this.events.some(known => known.id === event.id))
+          this.events.splice(this.events.findLastIndex(known => known.id < event.id) + 1, 0, event)
         continue
+      }
+
       this.events.push(event)
       this.cursor = event.id
     }
@@ -73,6 +79,11 @@ export class LiveTimeline {
       this.upsert(card)
   }
 
+  /** Replaces a folded run of calls by the events it stands for, read when the reader opened it. */
+  expand(folded: number, events: RunEvent[]) {
+    this.events = unfoldEvents(this.events, folded, events.filter(event => event.id <= this.cursor))
+  }
+
   upsert(card: TimelineEntry) {
     const current = this.cards.get(card.id)
     if (!current || current.revision <= card.revision)
@@ -83,4 +94,13 @@ export class LiveTimeline {
   entries() {
     return [...this.cards.values()].sort((a, b) => a.position - b.position || a.id.localeCompare(b.id))
   }
+}
+
+/**
+ * History with a folded run replaced by the events it stands for. Events delivered beside
+ * the folded one (steps of subagents, measurements) are not repeated.
+ */
+export function unfoldEvents(history: RunEvent[], folded: number, events: RunEvent[]) {
+  const kept = history.filter(event => event.id !== folded || event.type !== FOLDED_ACTIVITY)
+  return [...new Map([...kept, ...events].map(event => [event.id, event])).values()].sort((a, b) => a.id - b.id)
 }
