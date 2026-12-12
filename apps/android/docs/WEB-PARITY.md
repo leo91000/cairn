@@ -25,9 +25,9 @@ Older pages and the opening window fold each run of at least three finished call
 of an ended turn into one row: **N actions** with what they did
 (« 3 commandes · 1 modification de fichier »), counting as one row of its activity
 group. Opening it reads the calls and puts them in its place; they are saved with
-the conversation like a loaded page. Expanded and collapsed details stay
-unrendered until opened on both platforms (Android lists lazily; the web skips
-off-screen layout).
+the conversation like a loaded page. Both platforms defer rendering details until
+opened. Android uses a lazy list. The web lays out loaded rows at their actual
+heights so the same saved scroll offset returns to the same text.
 
 Conversations open on a copy read ahead from `GET /api/chats/{id}/opening` when
 they have no saved copy: the stream then resumes from its cursor. A saved copy,

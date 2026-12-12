@@ -195,14 +195,6 @@
   padding-bottom: max(32px, env(safe-area-inset-bottom));
 }
 
-/* The reader keeps every loaded entry; those out of sight skip layout and paint. An entry
-   keeps the size it last rendered at, so anchoring and following stay where they were. The
-   end of the conversation, where output arrives and the reader follows, always renders. */
-.activity-conversation > :not(:nth-last-child(-n + 8)) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
-}
-
 @keyframes activity-spin {
   to {
     transform: rotate(360deg);
