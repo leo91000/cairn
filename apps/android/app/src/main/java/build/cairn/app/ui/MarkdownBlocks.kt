@@ -35,6 +35,7 @@ import org.commonmark.node.BlockQuote
 import org.commonmark.node.CustomBlock
 import org.commonmark.node.Document
 import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.Image
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.ListBlock
 import org.commonmark.node.ListItem
@@ -154,10 +155,32 @@ internal class MarkdownBlocks(
             return listOf(MarkdownBlock(signature, text))
 
         val columns = mutableListOf<Int>()
+        // Markwon stores cell spans inside TableRowSpan. Keep the labels in the cells and
+        // place their tappable previews immediately below the corresponding table.
+        val tableMedia = mutableMapOf<Int, MutableList<MarkdownBlock>>()
         // One entry per code block, in document order like their spans.
         val fences = mutableListOf<DiagramRender?>()
         group.accept(
             object : AbstractVisitor() {
+                private var insideTable = false
+
+                override fun visit(image: Image) {
+                    if (
+                        !insideTable ||
+                            !image.destination.startsWith("artifact:", ignoreCase = true)
+                    )
+                        return
+                    val table = columns.lastIndex
+                    val figures = tableMedia.getOrPut(table) { mutableListOf() }
+                    figures.add(
+                        MarkdownBlock(
+                            "$signature#table$table-image${figures.size}",
+                            markwon.render(image),
+                            artifact = ArtifactSpan(image.destination),
+                        )
+                    )
+                }
+
                 override fun visit(block: CustomBlock) {
                     if (block is TableBlock) {
                         var cell = block.firstChild
@@ -168,8 +191,10 @@ internal class MarkdownBlocks(
                             cell = cell.next
                         }
                         columns.add(count)
+                        insideTable = true
                     }
                     visitChildren(block)
+                    if (block is TableBlock) insideTable = false
                 }
 
                 override fun visit(block: FencedCodeBlock) {
@@ -244,10 +269,12 @@ internal class MarkdownBlocks(
                     })
                 .sortedBy { it.start }
         var start = 0
+        var tableIndex = 0
         for (part in parts) {
             if (part.start < start) continue
             append(start, part.start)
             append(part.start, part.end, part.columns, part.diagram, part.artifact)
+            if (part.columns > 0) blocks.addAll(tableMedia[tableIndex++].orEmpty())
             start = part.end
         }
         append(start, text.length)

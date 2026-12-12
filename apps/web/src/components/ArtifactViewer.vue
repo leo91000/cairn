@@ -376,7 +376,12 @@ onBeforeUnmount(() => {
               ><span>v{{ current.version }}</span></label>
             </div>
             <div v-else-if="current.kind === 'image'" class="flex min-h-full" :class="zoom ? 'w-max' : 'items-center justify-center'">
-              <img :src="artifactUrl(current)" :alt="current.title" :class="zoom ? 'max-w-none' : 'max-h-[calc(100dvh-190px)] max-w-full object-contain'">
+              <img
+                :src="artifactUrl(current)"
+                :alt="current.title"
+                :class="zoom ? 'max-w-none' : 'max-h-[calc(100dvh-190px)] max-w-full object-contain'"
+                @error="error = 'Image preview unavailable. Download the original to open it.'"
+              >
             </div>
             <div v-else-if="current.kind === 'video' || current.kind === 'audio'" class="flex min-h-full items-center justify-center">
               <video

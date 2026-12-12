@@ -9,7 +9,9 @@ Le web lit aussi les vidéos sur place et remplace les images externes en
 échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
 lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
 un bouton si une image sans vignette dépasse 10 Mio ou utilise le format SVG.
-Les images externes restent des liens sur Android.
+Les images externes restent des liens sur Android. Dans un tableau, Android
+conserve les descriptions dans les cellules et affiche les aperçus juste en
+dessous, dans l’ordre de lecture.
 
 ## Suppression des artifacts (2026-12-12)
 

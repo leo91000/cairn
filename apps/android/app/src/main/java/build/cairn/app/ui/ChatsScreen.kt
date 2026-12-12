@@ -1624,7 +1624,8 @@ internal fun ChatPage(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
                                                 LocalMessageFiles provides
-                                                    if (it.message) messageFiles else null,
+                                                    if (it.message || it.proposal) messageFiles
+                                                    else null,
                                                 LocalLiveWait provides
                                                     chat?.let {
                                                         LiveWait(

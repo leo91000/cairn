@@ -57,9 +57,8 @@ export function markdownMedia(renderer: Renderer) {
       }
 
       media.addEventListener('error', () => {
-        if (media instanceof HTMLVideoElement)
-          media.remove()
-        link.replaceWith(unavailable(label))
+        media.remove()
+        link.textContent = `Preview unavailable · Open ${label}`
       }, { once: true })
       media.src = artifactUrl(item, item.kind === 'image' && item.previewStatus === 'ready' ? 'preview' : undefined)
     }

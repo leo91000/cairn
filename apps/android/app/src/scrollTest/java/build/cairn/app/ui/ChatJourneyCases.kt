@@ -340,7 +340,7 @@ abstract class ChatJourneyCases {
                                                     picture,
                                                 ),
                                         ),
-                                        listOf(
+                                        listOfNotNull(
                                             ChatEvent(
                                                 id = 9,
                                                 createdAt = 1789315189000,
@@ -358,6 +358,25 @@ abstract class ChatJourneyCases {
                                             // snapshot: its output loads when it is opened.
                                             summarizedCommand,
                                             event.copy(id = 13),
+                                            if (inlineMedia)
+                                                event.copy(
+                                                    id = 14,
+                                                    payload =
+                                                        buildJsonObject {
+                                                            put(
+                                                                "item",
+                                                                buildJsonObject {
+                                                                    put("id", "plan")
+                                                                    put("type", "proposed_plan")
+                                                                    put(
+                                                                        "text",
+                                                                        "![Plan mobile](artifact:image)",
+                                                                    )
+                                                                },
+                                                            )
+                                                        },
+                                                )
+                                            else null,
                                         ),
                                     )
                                 "/api/installations/fixture/api/chats/$chatId/event-content" -> {
@@ -520,9 +539,12 @@ abstract class ChatJourneyCases {
                 compose.onNodeWithText("Invalide · Fichier indisponible").assertExists()
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodesWithContentDescription("Vue mobile")
+                        .onAllNodes(
+                            hasContentDescription("Vue mobile") or
+                                hasContentDescription("Plan mobile")
+                        )
                         .fetchSemanticsNodes()
-                        .isNotEmpty()
+                        .size == 2
                 }
                 compose.onNodeWithContentDescription("Vue mobile").performClick()
                 waitText("projet.png")

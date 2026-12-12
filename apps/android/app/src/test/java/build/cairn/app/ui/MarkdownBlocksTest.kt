@@ -25,6 +25,20 @@ class MarkdownBlocksTest {
             .build()
 
     @Test
+    fun `media in comparison cells follows its table in reading order`() {
+        val blocks =
+            MarkdownBlocks(markwon)
+                .render(
+                    "| A | B |\n| --- | --- |\n| ![Avant](artifact:a) | ![Après](artifact:b) |\n\nFin"
+                )
+        assertEquals(2, blocks.first().tableColumns)
+        assertEquals(listOf("Avant", "Après", "Fin"), blocks.drop(1).map { it.text.toString() })
+        val files =
+            listOf("a", "b").map { Deliverable(chatId = "chat", id = it, key = it, kind = "image") }
+        assertEquals(files, blocks.mapNotNull { it.artifact?.resolve("chat", files) })
+    }
+
+    @Test
     fun `only image tokens resolve against media versions from the current chat`() {
         val blocks =
             MarkdownBlocks(markwon)
