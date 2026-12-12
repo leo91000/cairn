@@ -242,6 +242,7 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         // A detached retirement cannot own a new preparation, even before
         // admission clears environmentExpired.
         let has_workspace = workspace.is_some()
+            || checkpoint["prepared"].is_object()
             || environment["workspaces"]
                 .as_array()
                 .is_some_and(|items| !items.is_empty())
@@ -255,8 +256,12 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
 
         if !already_expired {
             let retirement_id = id();
+            // The preparation checkpoint precedes publication of workspace
+            // paths on the execution boundary.
             let workspaces: Vec<Value> = environment["workspaces"]
                 .as_array()
+                .filter(|items| !items.is_empty())
+                .or_else(|| checkpoint["prepared"]["workspaces"].as_array())
                 .into_iter()
                 .flatten()
                 .filter(|item| item["kind"] == "worktree")
@@ -560,7 +565,12 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
         if shipped {
             fill_missing_flags(&mut raw);
         }
-        group.push((shipped, serde_json::from_value(raw)?));
+        let mut entry: Retirement = serde_json::from_value(raw)?;
+        if shipped && synthetic_local_target(db, &entry, &mappings[&entry.run_id])? {
+            entry.attempt_node = None;
+            entry.nodes.clear();
+        }
+        group.push((shipped, entry));
     }
     for (old, mut group) in groups {
         let purge = crate::environment_expiration::pending_purge_nodes(db, &old)?;
@@ -610,6 +620,35 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// The shipped writer inferred a local disk solely from an isolated
+// preparation. Only discard that fallback when there is no controller,
+// placement, volume or deletion evidence. Purge targets are added separately.
+fn synthetic_local_target(db: &Db<'_>, entry: &Retirement, chat: &str) -> Result<bool> {
+    let local = crate::nodes::LOCAL_NODE_ID;
+    if !entry.isolated
+        || entry.attempt_node.as_deref() != Some(local)
+        || entry.nodes != [local]
+        || entry.attempt.is_some()
+        || !entry.attempts.is_empty()
+        || !entry.manager_plans.is_empty()
+        || entry.process.is_some()
+    {
+        return Ok(false);
+    }
+    let old = &entry.run_id;
+    let has_owner =
+        db.0.prepare_cached(
+            "SELECT 1 FROM nodes WHERE id=?1
+         UNION ALL SELECT 1 FROM placements WHERE node_id=?1 AND chat_id IN (?2,?3)
+         UNION ALL SELECT 1 FROM records WHERE kind='node-volumes'
+             AND json_extract(data,'$.runId')=?2 AND json_extract(data,'$.nodeId')=?1
+         UNION ALL SELECT 1 FROM records WHERE kind='native-capacity-disk-deletions'
+             AND id GLOB 'native-capacity-disk-deletions:' || ?1 || ':' || ?2 || ':*'",
+        )?
+        .exists(params![local, old, chat])?;
+    Ok(!has_owner)
 }
 
 fn fill_missing_flags(data: &mut Value) {

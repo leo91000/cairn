@@ -890,6 +890,10 @@ async fn manager_preparation_and_unpublished_reservation_need_no_local_controlle
     {
         let conn = legacy_database(&config);
         conn.execute(
+            "UPDATE runs SET boundary=json_object('environmentExpired',json('true'),'workspaces',json('[]'))
+             WHERE id=?1", [ACTIVE_RUN],
+        ).unwrap();
+        conn.execute(
             "INSERT INTO run_checkpoints VALUES (?1,?2)",
             params![
                 ACTIVE_RUN,
@@ -898,6 +902,10 @@ async fn manager_preparation_and_unpublished_reservation_need_no_local_controlle
                         "isolated": true,
                         "backend": "native",
                         "preparedBeforePlacement": true,
+                        "workspaces": [{
+                            "kind": "worktree",
+                            "path": config.data_dir.join("runs").join(ACTIVE_RUN).join("project"),
+                        }],
                     },
                 })
                 .to_string()
@@ -931,6 +939,15 @@ async fn manager_preparation_and_unpublished_reservation_need_no_local_controlle
     }
 
     let service = Service::new(config).await.unwrap();
+    let run = service.store.run(ACTIVE).await.unwrap();
+    let key = run["environmentRetirementId"].as_str().unwrap();
+    let staged: Retirement = service
+        .store
+        .get_as("environment-retirements", key)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(staged.workspaces.len(), 1);
     service.worker.initialize(&service).await.unwrap();
     assert!(
         service
@@ -950,6 +967,14 @@ async fn manager_preparation_and_unpublished_reservation_need_no_local_controlle
             .await
             .unwrap()
             .is_empty()
+    );
+    assert!(
+        !service
+            .config
+            .data_dir
+            .join("runs")
+            .join(ACTIVE_RUN)
+            .exists()
     );
     for chat in [ACTIVE, RETAINED] {
         placement::reserve(&service, &service.store.run(chat).await.unwrap(), &id())
@@ -1117,4 +1142,53 @@ async fn provisional_first_admission_only_restores_a_matching_automatic_backend(
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn v45_manager_seed_repair_preserves_a_real_offline_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    let local = crate::nodes::LOCAL_NODE_ID;
+    {
+        let conn = legacy_database(&config);
+        let db = Db(&conn);
+        db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
+            .unwrap();
+        db.put(
+            "node-volumes",
+            &json!({
+                "id":format!("{RETAINED_RUN}:{local}"), "runId":RETAINED_RUN, "nodeId":local,
+                "materialized":true, "diskMiB":256,
+            }),
+        )
+        .unwrap();
+        for run in [ACTIVE_RUN, RETAINED_RUN] {
+            let receipt = id();
+            conn.execute(
+                "UPDATE runs SET status='cancelled', boundary=json_object('environmentExpired',json('true'),
+                 'environmentRetirementId',?2) WHERE id=?1",
+                params![run,receipt],
+            ).unwrap();
+            db.put("environment-retirements",&json!({
+                "id":receipt, "runId":run, "expiredAt":1, "attemptNode":local, "nodes":[local],
+                "isolated":true, "workspaces":[], "projects":[], "attempts":[], "managerPlans":[],
+            })).unwrap();
+        }
+        conn.execute_batch(include_str!("../schema_v45.sql"))
+            .unwrap();
+    }
+    let service = Service::new(config).await.unwrap();
+    service.retire_environments().await.unwrap();
+    let remaining = service.store.list("environment-retirements").await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["runId"], RETAINED);
+    assert_eq!(remaining[0]["nodes"], json!([local]));
+    assert!(
+        !service
+            .config
+            .data_dir
+            .join("runs")
+            .join(ACTIVE_RUN)
+            .exists()
+    );
 }
