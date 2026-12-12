@@ -202,10 +202,17 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         let isolated =
             environment["isolated"] == true || checkpoint["prepared"]["isolated"] == true;
         let checkpoint_node = checkpoint["nodeId"].as_str().map(str::to_owned);
+        // An isolated seed prepared by the manager has no local controller
+        // disk yet. Keep every explicit placement and volume target.
+        let manager_only = checkpoint["prepared"]["preparedBeforePlacement"] == true
+            && checkpoint["runnerId"].is_null()
+            && checkpoint["process"].is_null();
         let attempt_node = checkpoint_node
             .clone()
             .or_else(|| placement_node_id.clone())
-            .or_else(|| isolated.then(|| crate::nodes::LOCAL_NODE_ID.to_owned()));
+            .or_else(|| {
+                (isolated && !manager_only).then(|| crate::nodes::LOCAL_NODE_ID.to_owned())
+            });
         for candidate in [
             checkpoint_node,
             placement_node_id.clone(),
@@ -364,6 +371,60 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
     }
 
     rekey(db, &mappings)
+}
+
+/// Run after the schema switch so reservation release uses the current
+/// placement, stage and volume accounting. As in release_unclaimed, a
+/// reservation without a launch claim, materialization or lease never
+/// reached a controller. Do not send it a stop or a disk delete.
+pub(crate) fn release_unpublished(db: &Db<'_>) -> Result<()> {
+    for record in db.list("environment-retirements")? {
+        let Some(old) = record["legacyRunId"].as_str() else {
+            continue;
+        };
+        if record["attempts"].as_array().is_none_or(Vec::is_empty) {
+            continue;
+        }
+
+        let old = old.to_owned();
+        let mut entry: Retirement = serde_json::from_value(record)?;
+        let mut released = std::collections::HashSet::new();
+        let mut candidates = std::collections::HashSet::new();
+        for held in &entry.attempts {
+            if entry.attempt.as_ref() == Some(&held.id) {
+                continue;
+            }
+            if let Some(attempt) = db.attempt(&held.id)?
+                && !attempt.disk_materialized
+                && !attempt.lease_required
+            {
+                crate::nodes::placement::release_legacy_reservation(db, &held.id, &old)?;
+                released.insert(held.id.clone());
+                candidates.insert(held.node_id.clone());
+            }
+        }
+        if released.is_empty() {
+            continue;
+        }
+        entry.attempts.retain(|held| !released.contains(&held.id));
+        let purge = crate::environment_expiration::pending_purge_nodes(db, &entry.run_id)?;
+        for node in candidates {
+            let volume = db.get("node-volumes", &format!("{}:{node}", entry.run_id))?;
+            let retained = volume.is_some_and(|value| {
+                value["legacyRunId"] == old
+                    && (value["materialized"] == true || value["stagingCleanup"] == true)
+            });
+            if !retained
+                && !purge.contains(&node)
+                && entry.attempt_node.as_ref() != Some(&node)
+                && !entry.attempts.iter().any(|held| held.node_id == node)
+            {
+                entry.nodes.retain(|target| target != &node);
+            }
+        }
+        db.put("environment-retirements", &serde_json::to_value(entry)?)?;
+    }
+    Ok(())
 }
 
 type RunMap = HashMap<String, String>;

@@ -881,3 +881,142 @@ async fn v45_chat_requests_keep_their_owner_without_a_retirement_pointer() {
             .is_empty()
     );
 }
+
+#[tokio::test]
+async fn manager_preparation_and_unpublished_reservation_need_no_local_controller() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    let local = crate::nodes::LOCAL_NODE_ID;
+    {
+        let conn = legacy_database(&config);
+        conn.execute(
+            "INSERT INTO run_checkpoints VALUES (?1,?2)",
+            params![
+                ACTIVE_RUN,
+                json!({
+                    "prepared": {
+                        "isolated": true,
+                        "backend": "native",
+                        "preparedBeforePlacement": true,
+                    },
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+             VALUES (?1,?2,?3,1,128,256,'local',1)",
+            params![ATTEMPT, RETAINED_RUN, local],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+             VALUES (?1,0,256,0,0)", [ATTEMPT],
+        ).unwrap();
+        let db = Db(&conn);
+        db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
+            .unwrap();
+        db.put(
+            "node-volumes",
+            &json!({
+                "id": format!("{RETAINED_RUN}:{local}"),
+                "nodeId": local,
+                "runId": RETAINED_RUN,
+                "materialized": false,
+                "diskMiB": 256,
+                "automaticAdmissionAttempt": ATTEMPT,
+            }),
+        )
+        .unwrap();
+    }
+
+    let service = Service::new(config).await.unwrap();
+    service.worker.initialize(&service).await.unwrap();
+    assert!(
+        service
+            .store
+            .attempt(ATTEMPT)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
+    assert!(service.store.list("node-volumes").await.unwrap().is_empty());
+    service.retire_environments().await.unwrap();
+    assert!(
+        service
+            .store
+            .list("environment-retirements")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    for chat in [ACTIVE, RETAINED] {
+        placement::reserve(&service, &service.store.run(chat).await.unwrap(), &id())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn orphan_disk_acknowledgement_protects_a_plan_across_chat_cleanup_and_purge() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::common::config(root.path());
+    let plans = config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    let plan = plans.join(format!("{ATTEMPT}.json"));
+    std::fs::write(&plan, "{}").unwrap();
+    let orphan = id();
+    {
+        let conn = legacy_database(&config);
+        conn.execute_batch(include_str!("../schema_v45.sql"))
+            .unwrap();
+        for (run, nodes, retry_after) in [
+            (RETAINED_RUN, vec![NODE.to_owned()], Some(i64::MAX)),
+            (RETAINED, vec![], None),
+        ] {
+            let receipt = Retirement {
+                id: if run == RETAINED_RUN {
+                    orphan.clone()
+                } else {
+                    id()
+                },
+                run_id: run.into(),
+                nodes,
+                local: true,
+                fenced: true,
+                cleaned: true,
+                manager_plans: vec![ATTEMPT.into()],
+                retry_after,
+                ..Default::default()
+            };
+            Db(&conn)
+                .put(
+                    "environment-retirements",
+                    &serde_json::to_value(receipt).unwrap(),
+                )
+                .unwrap();
+        }
+    }
+
+    let (origin, server) = crate::common::serve_locally(controller()).await;
+    config.public_url = origin;
+    let service = Service::new(config).await.unwrap();
+    service.purge_retired_resources(RETAINED).await.unwrap();
+    assert!(plan.exists());
+    service.cleanup_retired_environments().await.unwrap();
+    assert!(plan.exists());
+    service
+        .store
+        .transaction(move |db| {
+            let mut pending = db.get("environment-retirements", &orphan)?.unwrap();
+            pending["retryAfter"] = Value::Null;
+            db.put("environment-retirements", &pending)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.cleanup_retired_environments().await.unwrap();
+    assert!(!plan.exists());
+    server.abort();
+}

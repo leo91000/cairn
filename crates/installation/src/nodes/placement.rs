@@ -2254,6 +2254,14 @@ pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
 }
 
 pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
+    release_reservation(db, attempt, None)
+}
+
+pub(crate) fn release_legacy_reservation(db: &Db<'_>, attempt: &str, old: &str) -> Result<()> {
+    release_reservation(db, attempt, Some(old))
+}
+
+fn release_reservation(db: &Db<'_>, attempt: &str, old: Option<&str>) -> Result<()> {
     let Some(mut record) = db.attempt(attempt)? else {
         return Ok(());
     };
@@ -2280,6 +2288,10 @@ pub(crate) fn release_in(db: &Db<'_>, attempt: &str) -> Result<()> {
     let Some(mut volume) = db.get("node-volumes", &volume_id)? else {
         return Ok(());
     };
+    // A replacement may already own the conversation-keyed volume.
+    if old.is_some_and(|id| volume["legacyRunId"] != id) {
+        return Ok(());
+    }
     if returned_provisional && volume["materializedBy"] == record.id {
         // Keep staged-file cleanup scope without counting a working volume
         // that this controller positively refused to create.

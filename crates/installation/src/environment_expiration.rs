@@ -977,6 +977,31 @@ fn retirements(db: &Db<'_>, run: &str) -> Result<Vec<Retirement>> {
         .collect()
 }
 
+// A superseded v45 receipt may have no chat pointer. Attempt IDs are
+// globally unique, so check every outstanding disk owner regardless of
+// which run key still names it. Purge has already erased its own disks.
+fn unclaimed_plans(
+    db: &Db<'_>,
+    mut plans: Vec<String>,
+    purged: Option<&str>,
+) -> Result<Vec<String>> {
+    if plans.is_empty() {
+        return Ok(plans);
+    }
+    let mut pending = std::collections::HashSet::new();
+    for record in db.list(RETIREMENTS)? {
+        if purged.is_some_and(|run| record["runId"] == run)
+            || record["nodes"].as_array().is_none_or(Vec::is_empty)
+        {
+            continue;
+        }
+        let entry: Retirement = serde_json::from_value(record)?;
+        pending.extend(entry.plan_ids());
+    }
+    plans.retain(|attempt| !pending.contains(attempt));
+    Ok(plans)
+}
+
 /// Detaches the environment immediately. A live worker retains its execution
 /// checkpoint solely to finish stopping. A managed wait may also keep the
 /// checkpoint for its startup result after a manager restart. Returns whether
@@ -1722,9 +1747,18 @@ impl Service {
     /// The caller owns the retirement cleanup gate and has fenced all disks/ACKs.
     pub(crate) async fn purge_retired_resources(&self, run: &str) -> Result<()> {
         let owned = run.to_owned();
-        for retirement in self.store.read(move |db| retirements(db, &owned)).await? {
-            crate::conversation_deletion::retired::erase_plans(self, &retirement.plan_ids())
-                .await?;
+        let (entries, plans) = self
+            .store
+            .read(move |db| {
+                let entries = retirements(db, &owned)?;
+                let plans = entries.iter().flat_map(Retirement::plan_ids).collect();
+                Ok((entries, unclaimed_plans(db, plans, Some(&owned))?))
+            })
+            .await?;
+        if !plans.is_empty() {
+            crate::conversation_deletion::retired::erase_plans(self, &plans).await?;
+        }
+        for retirement in entries {
             let directory = crate::conversation_deletion::retired::directory(self, &retirement.id);
             if tokio::fs::try_exists(directory).await? {
                 crate::conversation_deletion::retired::erase(
@@ -1842,8 +1876,7 @@ impl Service {
         }
         retirement.nodes = remaining;
         let released = serde_json::to_value(&retirement)?;
-        let run = retirement.run_id.clone();
-        let mut plans = if retirement.nodes.is_empty() {
+        let plans = if retirement.nodes.is_empty() {
             retirement.plan_ids()
         } else {
             Vec::new()
@@ -1855,15 +1888,7 @@ impl Service {
             .store
             .transaction(move |db| {
                 db.put(RETIREMENTS, &released)?;
-                if !plans.is_empty() {
-                    let pending = retirements(db, &run)?
-                        .into_iter()
-                        .filter(|entry| !entry.nodes.is_empty())
-                        .flat_map(|entry| entry.plan_ids())
-                        .collect::<std::collections::HashSet<_>>();
-                    plans.retain(|attempt| !pending.contains(attempt));
-                }
-                Ok(plans)
+                unclaimed_plans(db, plans, None)
             })
             .await?;
         self.worker.notify();
