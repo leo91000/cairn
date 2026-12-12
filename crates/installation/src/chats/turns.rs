@@ -275,7 +275,8 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
         && !saved.completed()
         && !saved.provider_failed()
         && saved.output_error().is_none()
-        && saved.finalization_error().is_none()
+        // Explicit queue resume still waits for retirement and repeats the
+        // physical fence. A failed flush continues to prevent automatic retry.
         && saved.progress.as_ref().is_some_and(|progress| {
             progress.complete
                 && progress.advanced_at.is_none()
@@ -804,6 +805,10 @@ pub(super) fn continue_run(
         db.save_wakeup(&chat.id, None)?;
     }
     let compaction = execution.operation.as_deref() == Some(COMPACT);
+    // A provider switch can relaunch the frozen turn directly, without
+    // selecting a live queue entry. Keep its original edit/withdrawal guard.
+    let same_frozen_message =
+        same_input && execution.recovery && wakeup_id.is_none() && !compaction;
     let mut patch = crate::runs::RunChanges {
         snapshot: Some(serde_json::from_value(snapshot["snapshot"].clone())?),
         status: Some(RunStatus::Queued),
@@ -815,8 +820,8 @@ pub(super) fn continue_run(
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
             "waitInputId": wakeup_id,
-            "chatMessageDigest": null,
-            "chatMessageChanged": null,
+            "chatMessageDigest": same_frozen_message.then_some(&run["chatMessageDigest"]),
+            "chatMessageChanged": same_frozen_message.then_some(&run["chatMessageChanged"]),
             "environmentExpired": expired,
             "retiredWait": null,
             // The next turn's adapter announces again whether it can answer side questions.

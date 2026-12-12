@@ -2332,7 +2332,7 @@ async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
 async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interruption() {
     use crate::worker::progress::Progress;
 
-    for withdraw_first in [false, true] {
+    for (withdraw_first, failed_flush) in [(false, false), (true, false), (false, true)] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -2368,6 +2368,10 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                     "nativeCodexTurn": "controller-turn",
                     "prepared": { "backend": "native", "isolated": true, "workspace": "preserved" },
                 }))?;
+                if failed_flush {
+                    saved.finalization_failure_attempt = Some("attempt".into());
+                    saved.terminal_code = Some(Some(crate::runner::CONTROLLER_FAILED));
+                }
                 saved.progress = Some(Progress::launched(
                     "execution".into(),
                     Some("attempt".into()),
@@ -2419,6 +2423,14 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                 );
                 let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
                 assert!(!saved.launched());
+                if failed_flush {
+                    assert_eq!(
+                        saved.acknowledged_finalization_failure_attempt.as_deref(),
+                        Some("attempt")
+                    );
+                    assert!(saved.runner_id().is_some());
+                    assert!(saved.turn_pending == Some(true));
+                }
                 assert_eq!(saved.prepared().unwrap()["workspace"], "preserved");
                 if !withdraw_first {
                     // The next attempt failed in staging, before the relay
@@ -2503,6 +2515,21 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                 }
                 launch_turn(db, "chat", Some(run), message, snapshot)?;
                 assert!(db.run("run")?.unwrap()["sessionId"].is_null());
+                if !switching && !rejected {
+                    // Switching while waiting for an account goes straight
+                    // through continue_run, without claiming a new message.
+                    let original = db.run("run")?.unwrap();
+                    let chat = db.conversation_boundary("chat")?.unwrap();
+                    let mut replacement = original.clone();
+                    replacement["snapshot"]["agent"]["provider"] = "claude".into();
+                    let mut execution: ChatExecution =
+                        serde_json::from_value(original["chatExecution"].clone())?;
+                    execution.recovery = true;
+                    continue_run(db, &chat, &original, &replacement, execution)?;
+                    let switched = db.run("run")?.unwrap();
+                    assert!(original["chatMessageDigest"].is_string());
+                    assert_eq!(switched["chatMessageDigest"], original["chatMessageDigest"]);
+                }
                 let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
                 // An explicit POST rejection restores the claim without requiring
                 // a second refusal receipt from an environment that never started.
