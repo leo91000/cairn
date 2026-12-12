@@ -948,6 +948,17 @@ impl RunCheckpoint {
         execution["recovery"] = false.into();
         db.update_run_boundary(id, &serde_json::json!({ "chatExecution": execution }))?;
 
+        // A controlled mode change has already reserved this restart. Its
+        // old controller may exit with 143 or lose the relay. Leave settlement
+        // (including cancellation, deadline and flush checks) to finish_recovery.
+        if run.status == RunStatus::Queued
+            && record.placement.native_mode_interruption.is_some()
+            && self.has_controller_recovery_reservation()
+            && self.settled().is_none()
+        {
+            return Ok(true);
+        }
+
         // A no-send proof alone says nothing about whether retry can help.
         // Only a transient loss of the relay while awaiting startup qualifies.
         // A completed refusal, Stop or time-limit outcome stays terminal.

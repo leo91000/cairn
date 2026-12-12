@@ -2282,14 +2282,17 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
     })
     .await
     .unwrap();
-    for (count, forbidden, cancelled) in [
-        (3, false, false),
-        (4, false, false),
-        (3, true, false),
-        (3, false, true),
+    for (count, forbidden, cancelled, receipt_exit) in [
+        (3, false, false, None),
+        (4, false, false, None),
+        (3, true, false, None),
+        (3, false, true, None),
+        (3, false, false, Some(Some(143))),
+        (4, false, false, Some(None)),
     ] {
         let id = crate::config::id();
         let run = json!({ "id": id, "taskId": id, "status": "running", "createdAt": now(),
+            "chatExecution": { "messageId": "first", "recovery": true },
             "nativeModeInterruption": crate::config::id(),
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } } });
         service
@@ -2297,12 +2300,20 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
+        let mut saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true }, "runnerId": crate::config::id(),
             "completed": false, "terminalCode": null, "remainingMs": null,
             "controllerRecoveries": count,
         }))
         .unwrap();
+        if let Some(exit) = receipt_exit {
+            saved.launched = Some(true);
+            saved.launched_before = Some(false);
+            saved.launched_turn = Some("first".into());
+            saved.native_initial_turn = Some("turn".into());
+            // A controlled shutdown can surface either an exit or a lost relay.
+            saved.terminal_code = Some(exit);
+        }
         saved.store(&service.store, &id).await.unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
         let cancel = CancellationToken::new();
@@ -2328,6 +2339,26 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             assert_eq!(reserved.controller_recoveries(), count + 1);
             assert!(reserved.has_controller_recovery_reservation());
         }
+        if receipt_exit.is_some() {
+            let proof = crate::background_jobs::protocol::NativeRecoveryRefusal {
+                attempt_id: reserved.runner_id().unwrap().into(),
+                turn_id: "turn".into(),
+                message: "Stopped before delivery".into(),
+                capacity: false,
+            };
+            let run_id = id.clone();
+            let restored = checkpoint
+                .decide(move |current, db| {
+                    current.settle_native_recovery_refusal_in(db, &run_id, &proof)
+                })
+                .await
+                .unwrap();
+            assert!(restored);
+            let restored = checkpoint.snapshot().await;
+            assert!(!restored.launched());
+            assert!(restored.settled().is_none());
+            assert!(!restored.has_provider_retry_reservation());
+        }
         // Fencing uses only the disposable controller; tick then settles the
         // durable reservation before any new placement can be admitted.
         service.worker.tick(&service).await.unwrap();
@@ -2343,6 +2374,7 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             );
         } else {
             assert_eq!(current.status, RunStatus::Queued);
+            assert!(current.retry.is_none());
             assert!(!current.recovery_pending);
             let saved = RunCheckpoint::load(&service.store, &id)
                 .await
