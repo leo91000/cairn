@@ -213,8 +213,8 @@ impl Db<'_> {
 
     pub fn pending_exclusive_reservations(&self) -> Result<Vec<Reservation>> {
         self.snapshot(|db| {
-let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE state IN ('queued','acquiring','acquired','releasing') ORDER BY queue_order"))?.query_map([],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        db.hydrate_reservations(records)
+            let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE state IN ('queued','acquiring','acquired','releasing') ORDER BY queue_order"))?.query_map([],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_reservations(records)
         })
     }
 
@@ -225,8 +225,8 @@ let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_rese
 
     pub fn owned_exclusive_reservations(&self, run: &str) -> Result<Vec<Reservation>> {
         self.snapshot(|db| {
-let records=db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE owner_run_id=? ORDER BY CASE WHEN state IN ('queued','acquiring','acquired','releasing') THEN 0 ELSE 1 END,created_at DESC LIMIT 20"))?.query_map([run],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        db.hydrate_reservations(records)
+            let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE owner_run_id=? ORDER BY CASE WHEN state IN ('queued','acquiring','acquired','releasing') THEN 0 ELSE 1 END,created_at DESC LIMIT 20"))?.query_map([run],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_reservations(records)
         })
     }
 

@@ -118,17 +118,17 @@ impl Db<'_> {
 
     pub fn save_agent(&self, agent: &Agent) -> Result<Agent> {
         self.write_atomic(|db| {
-let settings = &agent.settings;
-        let provider = serde_json::to_value(settings.provider)?;
-        let avatar = agent.avatar.as_ref();
-        db.0.prepare_cached("INSERT INTO agents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+            let settings = &agent.settings;
+            let provider = serde_json::to_value(settings.provider)?;
+            let avatar = agent.avatar.as_ref();
+            db.0.prepare_cached("INSERT INTO agents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
 ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,description=excluded.description,model=excluded.model,reasoning=excluded.reasoning,speed=excluded.speed,instructions=excluded.instructions,timeout_minutes=excluded.timeout_minutes,revision=excluded.revision,created_at=excluded.created_at,updated_at=excluded.updated_at,avatar_status=excluded.avatar_status,avatar_revision=excluded.avatar_revision,avatar_url=excluded.avatar_url,avatar_error=excluded.avatar_error")?.execute(params![
- agent.id.to_string(), settings.name, provider.as_str().unwrap(), settings.description, settings.model, settings.reasoning, settings.speed, settings.instructions, settings.timeout_minutes,
- agent.revision, agent.created_at, now(),
- avatar.map(|a| &a.status), avatar.map(|a| &a.revision), avatar.and_then(|a| a.url.as_ref()), avatar.and_then(|a| a.error.as_ref())
- ])?;
-        db.save_permissions(agent)?;
-        Ok(agent.clone())
+                agent.id.to_string(), settings.name, provider.as_str().unwrap(), settings.description, settings.model, settings.reasoning, settings.speed, settings.instructions, settings.timeout_minutes,
+                agent.revision, agent.created_at, now(),
+                avatar.map(|a| &a.status), avatar.map(|a| &a.revision), avatar.and_then(|a| a.url.as_ref()), avatar.and_then(|a| a.error.as_ref())
+            ])?;
+            db.save_permissions(agent)?;
+            Ok(agent.clone())
         })
     }
 

@@ -197,47 +197,47 @@ impl Db<'_> {
                 .collect());
         }
         self.read_consistent(|db| {
-let (owner, join, filter) = if chat {
-            ("w.chat_id", "", "")
-        } else {
-            (
-                "conversation.run_id",
-                "JOIN conversations conversation ON conversation.id=w.chat_id",
-                "WHERE conversation.run_id IS NOT NULL",
-            )
-        };
-        let query =
-            format!("SELECT {owner},{WAKEUP_COLUMNS} FROM durable_wakeups w {join} {filter}");
-        let mut rows = db
-            .0
-            .prepare_cached(&query)?
-            .query_map([], wakeup_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut conditions = HashMap::<String, Vec<(WaitCondition, WaitMemberProgress)>>::new();
-        let query = format!(
-            "SELECT {owner},{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key {join} {filter} ORDER BY {owner},c.position"
-        );
-        let mut statement = db.0.prepare_cached(&query)?;
-        for value in statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
-        })? {
-            let (id, slot) = value?;
-            conditions.entry(id).or_default().push(slot);
-        }
-        for (id, mode, wakeup) in &mut rows {
-            attach_conditions(
-                wakeup,
-                mode.take(),
-                conditions.remove(id).unwrap_or_default(),
+            let (owner, join, filter) = if chat {
+                ("w.chat_id", "", "")
+            } else {
+                (
+                    "conversation.run_id",
+                    "JOIN conversations conversation ON conversation.id=w.chat_id",
+                    "WHERE conversation.run_id IS NOT NULL",
+                )
+            };
+            let query =
+                format!("SELECT {owner},{WAKEUP_COLUMNS} FROM durable_wakeups w {join} {filter}");
+            let mut rows = db
+                .0
+                .prepare_cached(&query)?
+                .query_map([], wakeup_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let mut conditions = HashMap::<String, Vec<(WaitCondition, WaitMemberProgress)>>::new();
+            let query = format!(
+                "SELECT {owner},{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key {join} {filter} ORDER BY {owner},c.position"
             );
-        }
-        Ok(rows
-            .into_iter()
-            .map(|(id, _, wakeup)| (id, wakeup))
-            .collect())
+            let mut statement = db.0.prepare_cached(&query)?;
+            for value in statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
+            })? {
+                let (id, slot) = value?;
+                conditions.entry(id).or_default().push(slot);
+            }
+            for (id, mode, wakeup) in &mut rows {
+                attach_conditions(
+                    wakeup,
+                    mode.take(),
+                    conditions.remove(id).unwrap_or_default(),
+                );
+            }
+            Ok(rows
+                .into_iter()
+                .map(|(id, _, wakeup)| (id, wakeup))
+                .collect())
         })
     }
 

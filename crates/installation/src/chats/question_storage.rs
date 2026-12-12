@@ -208,54 +208,54 @@ impl Db<'_> {
 
     fn load_questions(&self, chat: &str) -> Result<Vec<ChatQuestion>> {
         self.read_consistent(|db| {
-let filter = "q.chat_id=?1";
-        let mut questions=db.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        if questions.is_empty() {
-            return Ok(questions);
-        }
-        let mut options = HashMap::<(String, String), Vec<QuestionOption>>::new();
-        let mut statement=db.0.prepare_cached(&format!("SELECT q.id,o.field_id,o.id,o.label,o.description,o.recommended FROM question_options o JOIN chat_questions q ON q.key=o.question_key WHERE {filter} ORDER BY q.id,o.field_id,o.position"))?;
-        for value in statement.query_map([chat], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                QuestionOption {
-                    id: row.get(2)?,
-                    label: row.get(3)?,
-                    description: row.get(4)?,
-                    recommended: row.get(5)?,
-                },
-            ))
-        })? {
-            let (question, field, option) = value?;
-            options.entry((question, field)).or_default().push(option);
-        }
-        let mut fields = HashMap::<String, Vec<QuestionField>>::new();
-        let mut statement=db.0.prepare_cached(&format!("SELECT q.id,f.id,f.title,f.secret,f.mode,f.min_choices,f.max_choices FROM question_fields f JOIN chat_questions q ON q.key=f.question_key WHERE {filter} ORDER BY q.id,f.position"))?;
-        for value in statement.query_map([chat], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                QuestionField {
-                    id: row.get(1)?,
-                    title: row.get(2)?,
-                    secret: row.get(3)?,
-                    mode: row.get(4)?,
-                    min_choices: row.get::<_, Option<u32>>(5)?.map(|n| n as usize),
-                    max_choices: row.get::<_, Option<u32>>(6)?.map(|n| n as usize),
-                    options: Vec::new(),
-                },
-            ))
-        })? {
-            let (question, mut field) = value?;
-            field.options = options
-                .remove(&(question.clone(), field.id.clone()))
-                .unwrap_or_default();
-            fields.entry(question).or_default().push(field);
-        }
-        for question in &mut questions {
-            question.fields = fields.remove(&question.id).unwrap_or_default();
-        }
-        Ok(questions)
+            let filter = "q.chat_id=?1";
+            let mut questions = db.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            if questions.is_empty() {
+                return Ok(questions);
+            }
+            let mut options = HashMap::<(String, String), Vec<QuestionOption>>::new();
+            let mut statement = db.0.prepare_cached(&format!("SELECT q.id,o.field_id,o.id,o.label,o.description,o.recommended FROM question_options o JOIN chat_questions q ON q.key=o.question_key WHERE {filter} ORDER BY q.id,o.field_id,o.position"))?;
+            for value in statement.query_map([chat], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    QuestionOption {
+                        id: row.get(2)?,
+                        label: row.get(3)?,
+                        description: row.get(4)?,
+                        recommended: row.get(5)?,
+                    },
+                ))
+            })? {
+                let (question, field, option) = value?;
+                options.entry((question, field)).or_default().push(option);
+            }
+            let mut fields = HashMap::<String, Vec<QuestionField>>::new();
+            let mut statement = db.0.prepare_cached(&format!("SELECT q.id,f.id,f.title,f.secret,f.mode,f.min_choices,f.max_choices FROM question_fields f JOIN chat_questions q ON q.key=f.question_key WHERE {filter} ORDER BY q.id,f.position"))?;
+            for value in statement.query_map([chat], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    QuestionField {
+                        id: row.get(1)?,
+                        title: row.get(2)?,
+                        secret: row.get(3)?,
+                        mode: row.get(4)?,
+                        min_choices: row.get::<_, Option<u32>>(5)?.map(|n| n as usize),
+                        max_choices: row.get::<_, Option<u32>>(6)?.map(|n| n as usize),
+                        options: Vec::new(),
+                    },
+                ))
+            })? {
+                let (question, mut field) = value?;
+                field.options = options
+                    .remove(&(question.clone(), field.id.clone()))
+                    .unwrap_or_default();
+                fields.entry(question).or_default().push(field);
+            }
+            for question in &mut questions {
+                question.fields = fields.remove(&question.id).unwrap_or_default();
+            }
+            Ok(questions)
         })
     }
 

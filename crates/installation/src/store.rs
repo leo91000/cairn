@@ -726,12 +726,12 @@ impl Db<'_> {
 
     pub fn active(&self) -> Result<Vec<Value>> {
         self.read_consistent(|db| {
-let mut rows=db.json_rows(
-            "SELECT data FROM run_views AS runs WHERE status IN ('queued','running','waiting') ORDER BY created_at",
-            [],
-        )?;
-        db.hydrate_run_wakeups(&mut rows)?;
-        Ok(rows)
+            let mut rows = db.json_rows(
+                "SELECT data FROM run_views AS runs WHERE status IN ('queued','running','waiting') ORDER BY created_at",
+                [],
+            )?;
+            db.hydrate_run_wakeups(&mut rows)?;
+            Ok(rows)
         })
     }
 
@@ -994,14 +994,14 @@ let mut rows=db.json_rows(
     ) -> Result<Vec<Event>> {
         // Read the event and all of its current source grants in one snapshot.
         self.snapshot(|db| {
-let sql = "SELECT id,run_id,created_at,type,text,payload,NULL,NULL,NULL FROM events WHERE run_id=? \
+            let sql = "SELECT id,run_id,created_at,type,text,payload,NULL,NULL,NULL FROM events WHERE run_id=? \
             AND id>? ORDER BY id LIMIT ?";
-        let mut stmt = db.0.prepare_cached(sql)?;
-        let rows = stmt.query_map(params![run, after, limit], event_row)?;
-        let mut events =
-            within_budget(rows, limit, EventBudget::Raw(max_bytes), false, Reader::RAW)?.0;
-        crate::waits::revalidate_wait_events(db, run, &mut events)?;
-        Ok(events)
+            let mut stmt = db.0.prepare_cached(sql)?;
+            let rows = stmt.query_map(params![run, after, limit], event_row)?;
+            let mut events =
+                within_budget(rows, limit, EventBudget::Raw(max_bytes), false, Reader::RAW)?.0;
+            crate::waits::revalidate_wait_events(db, run, &mut events)?;
+            Ok(events)
         })
     }
 
@@ -1205,7 +1205,7 @@ let sql = "SELECT id,run_id,created_at,type,text,payload,NULL,NULL,NULL FROM eve
         reader: Reader,
     ) -> Result<SummarizedWindow> {
         self.snapshot(|db| {
-let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
+            let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
 CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
  AND COALESCE(json_extract(e.payload,'$.item.id'),'')!='' THEN (
  SELECT MIN(a.id) FROM events a WHERE a.run_id=e.run_id AND a.id<=e.id
@@ -1223,49 +1223,49 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
    AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
    AND n.id>e.id AND n.id<COALESCE((SELECT t.id FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>e.id ORDER BY t.id LIMIT 1),9223372036854775807)
  )) ORDER BY e.id DESC LIMIT ?";
-        let mut stmt = db.0.prepare_cached(sql)?;
-        let rows_limit = if reader.summarize {
-            limit * READ_FACTOR
-        } else {
-            limit
-        };
-        let mut rows = stmt.query_map(
-            params![
-                reader.summarize,
-                reader.summarize,
-                run,
-                after,
-                before,
-                rows_limit + 1
-            ],
-            event_row,
-        )?;
-        let mut read = 0_i64;
-        let mut oldest = before;
-        let mut counted = (&mut rows).take(rows_limit as usize).inspect(|row| {
-            read += 1;
-            if let Ok(row) = row {
-                oldest = row.0;
+            let mut stmt = db.0.prepare_cached(sql)?;
+            let rows_limit = if reader.summarize {
+                limit * READ_FACTOR
+            } else {
+                limit
+            };
+            let mut rows = stmt.query_map(
+                params![
+                    reader.summarize,
+                    reader.summarize,
+                    run,
+                    after,
+                    before,
+                    rows_limit + 1
+                ],
+                event_row,
+            )?;
+            let mut read = 0_i64;
+            let mut oldest = before;
+            let mut counted = (&mut rows).take(rows_limit as usize).inspect(|row| {
+                read += 1;
+                if let Ok(row) = row {
+                    oldest = row.0;
+                }
+            });
+            let (mut events, trimmed) = within_budget(&mut counted, limit, budget, true, reader)?;
+            drop(counted);
+            // A page cut to its budget continues at its oldest delivered event; only skipped
+            // subagent steps let the boundary go below it.
+            if trimmed {
+                oldest = events.last().map_or(before, |event| event.id);
             }
-        });
-        let (mut events, trimmed) = within_budget(&mut counted, limit, budget, true, reader)?;
-        drop(counted);
-        // A page cut to its budget continues at its oldest delivered event; only skipped
-        // subagent steps let the boundary go below it.
-        if trimmed {
-            oldest = events.last().map_or(before, |event| event.id);
-        }
-        // Rows of skipped subagent steps may exhaust the read before the page fills.
-        let more = trimmed
-            || (reader.summarize && read >= rows_limit)
-            || rows.next().transpose()?.is_some();
-        events.reverse();
-        crate::waits::revalidate_wait_events(db, run, &mut events)?;
-        Ok(SummarizedWindow {
-            events,
-            more,
-            oldest,
-        })
+            // Rows of skipped subagent steps may exhaust the read before the page fills.
+            let more = trimmed
+                || (reader.summarize && read >= rows_limit)
+                || rows.next().transpose()?.is_some();
+            events.reverse();
+            crate::waits::revalidate_wait_events(db, run, &mut events)?;
+            Ok(SummarizedWindow {
+                events,
+                more,
+                oldest,
+            })
         })
     }
 

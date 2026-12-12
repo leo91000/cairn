@@ -402,12 +402,12 @@ impl Db<'_> {
 
     fn run_records(&self, status: RunStatus) -> Result<Vec<RunRecord>> {
         self.read_consistent(|db| {
-let mut records=db.0.prepare_cached(&format!("SELECT {STATE_COLUMNS},snapshot,boundary,{} FROM runs WHERE status=? ORDER BY created_at",crate::nodes::run_placement::COLUMNS))?.query_map([status.as_str()],record_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut wakeups = db.wakeups(false, None)?;
-        for record in &mut records {
-            record.wakeup = wakeups.remove(&record.state.id);
-        }
-        Ok(records)
+            let mut records = db.0.prepare_cached(&format!("SELECT {STATE_COLUMNS},snapshot,boundary,{} FROM runs WHERE status=? ORDER BY created_at",crate::nodes::run_placement::COLUMNS))?.query_map([status.as_str()],record_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut wakeups = db.wakeups(false, None)?;
+            for record in &mut records {
+                record.wakeup = wakeups.remove(&record.state.id);
+            }
+            Ok(records)
         })
     }
 

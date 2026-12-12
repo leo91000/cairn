@@ -299,14 +299,14 @@ impl Db<'_> {
 
     pub fn delegated_conversations(&self, requester: &str) -> Result<Vec<Conversation>> {
         self.read_consistent(|db| {
-let mut records=db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations JOIN conversation_lineage l ON l.chat_id=conversations.id WHERE l.requester_chat_id=? ORDER BY persisted_at DESC,id"))?.query_map([requester],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut wakeups = db.wakeups(true, None)?;
-        let mut lineages = db.lineages()?;
-        for record in &mut records {
-            record.wakeup = wakeups.remove(&record.id);
-            record.requested_by = lineages.remove(&record.id);
-        }
-        Ok(records)
+            let mut records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations JOIN conversation_lineage l ON l.chat_id=conversations.id WHERE l.requester_chat_id=? ORDER BY persisted_at DESC,id"))?.query_map([requester],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut wakeups = db.wakeups(true, None)?;
+            let mut lineages = db.lineages()?;
+            for record in &mut records {
+                record.wakeup = wakeups.remove(&record.id);
+                record.requested_by = lineages.remove(&record.id);
+            }
+            Ok(records)
         })
     }
 
@@ -478,81 +478,81 @@ let mut records=db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversation
         undelivered: bool,
     ) -> Result<Vec<Message>> {
         self.read_consistent(|db| {
-let filter = if message.is_some() {
-            "chat_id=?1 AND id=?2"
-        } else if undelivered {
-            "chat_id=?1 AND ?2 IS NULL AND status!='delivered'"
-        } else {
-            "chat_id=?1 AND ?2 IS NULL"
-        };
-        // A message a failed or stopped turn returned names the person it went back to.
-        let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
-        let rows = statement
-            .query_map(params![chat, message], |r| {
+            let filter = if message.is_some() {
+                "chat_id=?1 AND id=?2"
+            } else if undelivered {
+                "chat_id=?1 AND ?2 IS NULL AND status!='delivered'"
+            } else {
+                "chat_id=?1 AND ?2 IS NULL"
+            };
+            // A message a failed or stopped turn returned names the person it went back to.
+            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
+            let rows = statement
+                .query_map(params![chat, message], |r| {
+                    Ok((
+                        ChatMessage {
+                            id: r.get(0)?,
+                            chat_id: r.get(1)?,
+                            revision: r.get(2)?,
+                            text: r.get(3)?,
+                            provider: r.get(4)?,
+                            model: r.get(5)?,
+                            reasoning: r.get(6)?,
+                            speed: r.get(7)?,
+                            mode: MessageMode::parse(&r.get::<_, String>(8)?).unwrap(),
+                            status: MessageStatus::parse(&r.get::<_, String>(9)?).unwrap(),
+                            created_at: r.get(10)?,
+                            question_id: r.get(11)?,
+                            attachments: Vec::new(),
+                            plan: r.get(13)?,
+                            returned_to: r.get(14)?,
+                        },
+                        columns::optional_json::<std::collections::BTreeMap<String, MessageAnswer>>(r, 12)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // One ordered relation read for the entire conversation, avoiding N+1 per message.
+            let mut attachments = std::collections::HashMap::<String, Vec<ChatAttachment>>::new();
+            let attachment_filter = if message.is_some() {
+                "m.chat_id=?1 AND a.message_id=?2"
+            } else if undelivered {
+                "m.chat_id=?1 AND ?2 IS NULL AND m.status!='delivered'"
+            } else {
+                "m.chat_id=?1 AND ?2 IS NULL"
+            };
+            let mut statement = db.0.prepare_cached(&format!("SELECT a.message_id,a.attachment_id,a.chat_id,a.name,a.size,a.media_type,a.kind,a.width,a.height,a.digest,a.created_at FROM message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE {attachment_filter} ORDER BY a.message_id,a.position"))?;
+            for item in statement.query_map(params![chat, message], |r| {
                 Ok((
-                    ChatMessage {
-                        id: r.get(0)?,
-                        chat_id: r.get(1)?,
-                        revision: r.get(2)?,
-                        text: r.get(3)?,
-                        provider: r.get(4)?,
-                        model: r.get(5)?,
-                        reasoning: r.get(6)?,
-                        speed: r.get(7)?,
-                        mode: MessageMode::parse(&r.get::<_, String>(8)?).unwrap(),
-                        status: MessageStatus::parse(&r.get::<_, String>(9)?).unwrap(),
+                    r.get::<_, String>(0)?,
+                    ChatAttachment {
+                        id: r.get(1)?,
+                        chat_id: r.get(2)?,
+                        name: r.get(3)?,
+                        size: r.get::<_, i64>(4)? as u64,
+                        media_type: r.get(5)?,
+                        kind: r.get(6)?,
+                        width: r.get(7)?,
+                        height: r.get(8)?,
+                        digest: r.get(9)?,
                         created_at: r.get(10)?,
-                        question_id: r.get(11)?,
-                        attachments: Vec::new(),
-                        plan: r.get(13)?,
-                        returned_to: r.get(14)?,
                     },
-                    columns::optional_json::<std::collections::BTreeMap<String, MessageAnswer>>(r, 12)?,
                 ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        // One ordered relation read for the entire conversation, avoiding N+1 per message.
-        let mut attachments = std::collections::HashMap::<String, Vec<ChatAttachment>>::new();
-        let attachment_filter = if message.is_some() {
-            "m.chat_id=?1 AND a.message_id=?2"
-        } else if undelivered {
-            "m.chat_id=?1 AND ?2 IS NULL AND m.status!='delivered'"
-        } else {
-            "m.chat_id=?1 AND ?2 IS NULL"
-        };
-        let mut statement = db.0.prepare_cached(&format!("SELECT a.message_id,a.attachment_id,a.chat_id,a.name,a.size,a.media_type,a.kind,a.width,a.height,a.digest,a.created_at FROM message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE {attachment_filter} ORDER BY a.message_id,a.position"))?;
-        for item in statement.query_map(params![chat, message], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                ChatAttachment {
-                    id: r.get(1)?,
-                    chat_id: r.get(2)?,
-                    name: r.get(3)?,
-                    size: r.get::<_, i64>(4)? as u64,
-                    media_type: r.get(5)?,
-                    kind: r.get(6)?,
-                    width: r.get(7)?,
-                    height: r.get(8)?,
-                    digest: r.get(9)?,
-                    created_at: r.get(10)?,
-                },
-            ))
-        })? {
-            let (message, attachment) = item?;
-            attachments.entry(message).or_default().push(attachment);
-        }
-        let (mut answers, mut deliveries) = db.message_answers(chat, message)?;
-        Ok(rows
-            .into_iter()
-            .map(|(mut content, _)| {
-                let answers = answers.remove(&content.id);
-                if let Some(text) = deliveries.remove(&content.id) {
-                    content.text = text;
-                }
-                content.attachments = attachments.remove(&content.id).unwrap_or_default();
-                Message { content, answers }
-            })
-            .collect())
+            })? {
+                let (message, attachment) = item?;
+                attachments.entry(message).or_default().push(attachment);
+            }
+            let (mut answers, mut deliveries) = db.message_answers(chat, message)?;
+            Ok(rows
+                .into_iter()
+                .map(|(mut content, _)| {
+                    let answers = answers.remove(&content.id);
+                    if let Some(text) = deliveries.remove(&content.id) {
+                        content.text = text;
+                    }
+                    content.attachments = attachments.remove(&content.id).unwrap_or_default();
+                    Message { content, answers }
+                })
+                .collect())
         })
     }
 

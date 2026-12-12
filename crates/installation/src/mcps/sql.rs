@@ -99,15 +99,15 @@ impl Db<'_> {
 
     pub fn mcp_servers(&self) -> Result<Vec<McpServer>> {
         self.read_consistent(|db| {
-let mut servers = db
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS},COALESCE(cache.tools,'[]') FROM mcp_servers LEFT JOIN mcp_discovery_cache AS cache ON cache.server_id=mcp_servers.id ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        db.hydrate_mcps(&mut servers)?;
-        Ok(servers)
+            let mut servers = db
+                .0
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS},COALESCE(cache.tools,'[]') FROM mcp_servers LEFT JOIN mcp_discovery_cache AS cache ON cache.server_id=mcp_servers.id ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_mcps(&mut servers)?;
+            Ok(servers)
         })
     }
 
@@ -227,59 +227,59 @@ let mut servers = db
 
     pub fn mcp_run_grant(&self, digest: &str) -> Result<Option<RunGrant>> {
         self.read_consistent(|db| {
-let grant = db.0.prepare_cached("SELECT run_id,message_id,workspace,installation FROM mcp_run_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
-            .query_row(params![digest, now()], |row| {
+            let grant = db.0.prepare_cached("SELECT run_id,message_id,workspace,installation FROM mcp_run_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
+                .query_row(params![digest, now()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })
+                .optional()?;
+            let Some((run_id, message_id, workspace, installation)) = grant else {
+                return Ok(None);
+            };
+            let mut servers = BTreeMap::new();
+            let mut statement = db.0.prepare_cached(
+                "SELECT server_id,revision,all_tools FROM mcp_grant_servers WHERE digest=?",
+            )?;
+            let scopes = statement.query_map([digest], |r| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, bool>(2)?,
                 ))
-            })
-            .optional()?;
-        let Some((run_id, message_id, workspace, installation)) = grant else {
-            return Ok(None);
-        };
-        let mut servers = BTreeMap::new();
-        let mut statement = db.0.prepare_cached(
-            "SELECT server_id,revision,all_tools FROM mcp_grant_servers WHERE digest=?",
-        )?;
-        let scopes = statement.query_map([digest], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, bool>(2)?,
-            ))
-        })?;
-        for scope in scopes {
-            let (id, revision, all) = scope?;
-            servers.insert(
-                id,
-                GrantScope {
-                    revision,
-                    tools: if all { None } else { Some(vec![]) },
-                },
-            );
-        }
-        let mut statement = db.0.prepare_cached(
-            "SELECT server_id,name FROM mcp_grant_tools WHERE digest=? ORDER BY server_id,position",
-        )?;
-        let tools = statement.query_map([digest], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for tool in tools {
-            let (id, name) = tool?;
-            if let Some(scope) = servers.get_mut(&id) {
-                scope.tools.get_or_insert_default().push(name);
+            })?;
+            for scope in scopes {
+                let (id, revision, all) = scope?;
+                servers.insert(
+                    id,
+                    GrantScope {
+                        revision,
+                        tools: if all { None } else { Some(vec![]) },
+                    },
+                );
             }
-        }
-        Ok(Some(RunGrant {
-            run_id,
-            message_id,
-            servers,
-            workspace,
-            installation,
-        }))
+            let mut statement = db.0.prepare_cached(
+                "SELECT server_id,name FROM mcp_grant_tools WHERE digest=? ORDER BY server_id,position",
+            )?;
+            let tools = statement.query_map([digest], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for tool in tools {
+                let (id, name) = tool?;
+                if let Some(scope) = servers.get_mut(&id) {
+                    scope.tools.get_or_insert_default().push(name);
+                }
+            }
+            Ok(Some(RunGrant {
+                run_id,
+                message_id,
+                servers,
+                workspace,
+                installation,
+            }))
         })
     }
 
