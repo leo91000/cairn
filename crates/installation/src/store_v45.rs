@@ -427,11 +427,18 @@ pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
         mappings.insert(old.to_owned(), old.to_owned());
     }
 
-    for (old, chat) in &mappings {
-        if old != chat {
-            rekey_chat_requests(db, old, chat)?;
-        }
-    }
+    // A fully expired environment left no retirement pointer. These keys
+    // independently identify their chat, but cannot identify a physical disk.
+    db.0.execute(
+        "UPDATE kv SET data=json_set(data,'$.runId',e.chat_id)
+         FROM conversation_executions e
+         WHERE kv.key IN ('wait-takeover:' || e.chat_id, 'chat-title-pending:' || e.chat_id)
+           AND json_type(kv.data,'$.runId')='text'
+           AND NOT EXISTS (SELECT 1 FROM conversation_executions live
+                           WHERE live.chat_id=json_extract(kv.data,'$.runId'))",
+        [],
+    )?;
+
     repair_targets(db, &mappings)?;
     rekey(db, &mappings)
 }
@@ -514,7 +521,7 @@ fn fill_missing_flags(data: &mut Value) {
 }
 
 // These requests already have chat-scoped keys. The embedded run still
-// has to match the execution that survived, including during v45 repair.
+// has to match the execution that survives the v44 upgrade.
 fn rekey_chat_requests(db: &Db<'_>, old: &str, chat: &str) -> Result<()> {
     db.0.execute(
         "UPDATE kv SET data=json_set(data,'$.runId',?2)

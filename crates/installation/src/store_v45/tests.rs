@@ -793,3 +793,29 @@ async fn superseded_v45_pointer_settles_only_the_captured_attempts_jobs() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn v45_chat_requests_keep_their_owner_without_a_retirement_pointer() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    {
+        let conn = legacy_database(&config);
+        conn.execute(
+            "UPDATE runs SET status='succeeded',boundary=json_object(
+             'environmentExpired',json('true')) WHERE id=?1",
+            [ACTIVE_RUN],
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("../schema_v45.sql"))
+            .unwrap();
+    }
+    let store = crate::store::Store::open(&config.data_dir).unwrap();
+    check_chat_requests(&store).await;
+    assert!(
+        store
+            .list("environment-retirements")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
