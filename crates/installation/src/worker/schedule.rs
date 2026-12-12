@@ -832,8 +832,11 @@ fn controller_budget_exhausted(
     saved: &RunCheckpoint,
     state: &RunState,
     native_mode_interruption: bool,
+    boundary: &Value,
 ) -> bool {
     if !saved.managed()
+        || saved.preparing_paused_native_input(boundary)
+        || saved.native_admission_deferred()
         || saved.terminal_code() == Some(0)
         || provider_recovery_authorized(saved, state)
     {
@@ -920,7 +923,12 @@ fn recovery_cannot_replay(
                 .is_some()
                 && saved.confirmed_provider_failure().is_none()
                 && !provider_recovery_authorized(saved, state))
-            || controller_budget_exhausted(saved, state, run["nativeModeInterruption"].is_string())
+            || controller_budget_exhausted(
+                saved,
+                state,
+                run["nativeModeInterruption"].is_string(),
+                run,
+            )
     })
 }
 
@@ -1861,6 +1869,7 @@ fn finish_recovery_in(
                 checkpoint,
                 current,
                 record.placement.native_mode_interruption.is_some(),
+                &record.boundary,
             )
         {
             let expired = matches!(checkpoint.remaining_ms, None | Some(Some(i64::MIN..=0)));
@@ -1898,6 +1907,7 @@ fn finish_recovery_in(
         && saved.start_rejected != Some(true)
         && saved.runner_id().is_some()
         && saved.turn_pending != Some(true)
+        && !saved.preparing_paused_native_input(&record.boundary)
         && !saved.has_controller_recovery_reservation()
         && !provider_recovery_authorized(saved, current)
         && !RunCheckpoint::load_in(db, id)?

@@ -504,6 +504,83 @@ async fn a_turn_streams_delivers_replays_its_receipt_and_resumes_the_conversatio
 }
 
 #[tokio::test]
+async fn planned_native_pause_cannot_certify_a_prior_headless_disconnect() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s, "gemini", KEY).await;
+    let mut input = plan(&root, "gemini-4-neon-high", "fixture:agy-closed-output");
+    input["backend"] = "native".into();
+    let cancel = CancellationToken::new();
+    let stop = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.path().join("agy-closed-output").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+    };
+    let ((result, events), ()) = tokio::join!(
+        run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+        stop
+    );
+    assert!(delivered(&events, "initial"));
+    assert_ne!(
+        result.unwrap_err().code.as_deref(),
+        Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+    );
+}
+
+#[tokio::test]
+async fn planned_native_headless_pause_cannot_repeat_an_unacknowledged_input() {
+    for steer in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s, "gemini", KEY).await;
+        let pending = "fixture:agy-hold-user-step";
+        let initial = if steer {
+            "fixture:agy-slow=1000"
+        } else {
+            pending
+        };
+        let mut input = plan(&root, "gemini-4-neon-high", initial);
+        input["backend"] = "native".into();
+        input["antigravitySettings"]["permissions"]["deny"] = json!(["command(*)"]);
+        let cancel = CancellationToken::new();
+        let stop = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !root.path().join("agy-before-user-step").exists() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+            cancel.cancel();
+        };
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input.clone(), cancel.clone(), 256, |event| {
+                if steer && event["type"] == "chat.delivered" && event["messageId"] == "initial" {
+                    write_inbox(&root, &json!([{ "id": "steer", "text": pending }]));
+                }
+            }),
+            stop
+        );
+        assert!(result.unwrap_err().message.contains("execution stopped"));
+        assert_eq!(delivered(&events, "initial"), steer);
+        assert!(events.iter().any(
+            |e| e["type"] == "antigravity.stop_disposition" && e["requiresFreshInput"] == true
+        ));
+        input["sessionId"] = thread(&events).into();
+        input["execution"]["recovery"] = true.into();
+        let sent = records(&native_home(&s), "message").len();
+        let (result, _) = run(&s, input).await;
+        assert!(result.is_err());
+        assert_eq!(records(&native_home(&s), "message").len(), sent);
+    }
+}
+
+#[tokio::test]
 async fn steering_messages_join_the_running_process_in_order() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -2553,7 +2630,20 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
             run_cancellable(&s, input.clone(), cancel.clone(), 256, |_| {}),
             stopped
         );
-        assert!(result.unwrap_err().message.contains("execution stopped"));
+        let stopped = result.unwrap_err();
+        assert!(stopped.message.contains("execution stopped"));
+        let terminal = marker.contains("late-acp-completion") || marker.contains("late-acp-stop=");
+        if terminal || marker.contains("without-reply") {
+            assert_ne!(
+                stopped.code.as_deref(),
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+            );
+        } else if marker == "fixture:late-acp-step" {
+            assert_eq!(
+                stopped.code.as_deref(),
+                Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+            );
+        }
         let notice = events
             .iter()
             .find(|e| e["type"] == "antigravity.stop_disposition")
@@ -2657,11 +2747,29 @@ async fn acp_stop_preserves_admission_evidence_and_resumes_only_safe_input() {
 
         input["sessionId"] = thread(&events).into();
         input["execution"]["recovery"] = true.into();
+        if !steering && marker == "fixture:late-acp-step" {
+            // A plain restart lacks the manager's one-shot admission, even
+            // if the interrupted ACP conversation is present on disk.
+            let (refused, _) = run(&s, input.clone()).await;
+            let error = refused.unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("antigravity_acp_unconfirmed"));
+            assert!(
+                error.message.contains(
+                    "could not confirm what happened in the interrupted Antigravity turn"
+                ),
+                "{}",
+                error.message
+            );
+        }
         input["antigravityManualResume"] = true.into();
         let (result, events) = run(&s, input).await;
 
         if admitted {
             result.unwrap();
+            assert!(
+                delivered(&events, "initial"),
+                "the resumed prompt must enable steering"
+            );
             assert!(events.iter().any(|e| e["type"] == "turn.completed"));
         } else {
             assert_eq!(

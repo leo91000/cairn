@@ -11,9 +11,9 @@ pub(crate) use broker::validate as validate_plan;
 pub(crate) use client::{
     ANTIGRAVITY_STOP_DRAIN, CODEX_CLOSE_WAIT_QUERY, ControllerResult,
     MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV, MANAGED_CODEX_RECOVERY_DIR_ENV, MANAGED_CODEX_RUN_ENV,
-    NATIVE_CLEANUP_RETIREMENT_QUERY, NATIVE_START_OBSERVE_UNTIL_ENV,
-    RETAINED_ANTIGRAVITY_RELAY_ENV, observe_cleanup_retirement, observe_fence_outcome,
-    plain_finalization_failure, read_codex_close, wait_for_exit,
+    NATIVE_CLEANUP_RETIREMENT_QUERY, NATIVE_START_OBSERVE_UNTIL_ENV, RETAINED_TURN_RELAY_ENV,
+    observe_cleanup_retirement, observe_fence_outcome, plain_finalization_failure,
+    read_codex_close, wait_for_exit,
 };
 pub use client::{TerminalReason, client};
 pub(crate) use client::{native_cleanup_failure, native_start_refusal};

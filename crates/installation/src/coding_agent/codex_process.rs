@@ -255,6 +255,7 @@ struct Chat<'a> {
     session: &'a mut Session,
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
+    native: bool,
     thread: String,
     /// The model Codex reports for the thread, which a plan without one runs.
     thread_model: String,
@@ -872,7 +873,18 @@ impl Chat<'_> {
         loop {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => {
+                    // Codex can persist the user item and notify chat.delivered
+                    // before replying to turn/start. Finish only that already
+                    // recorded request. A rejection or missing reply cannot
+                    // authorize a pause. On acceptance wait() drains the queue.
+                    if self.native && method == "turn/start" && self.turn_recorded {
+                        return tokio::time::timeout(Duration::from_secs(1), &mut request)
+                            .await
+                            .map_err(|_| Error::conflict(STOPPED))?;
+                    }
+                    return Err(Error::conflict(STOPPED));
+                }
                 result = &mut request => return result,
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
@@ -1078,6 +1090,10 @@ impl Chat<'_> {
         self.planning = plan["planning"] == true;
         let effort = self.effort(plan).await;
         let resume = plan["sessionId"].is_string();
+        let require_saved_input = plan["codexRequireSavedInput"] == true;
+        if require_saved_input && !resume {
+            return Err(Error::conflict("The paused Codex session is unavailable."));
+        }
         if compacting(plan) && !resume {
             return Err(Error::conflict(
                 "This conversation has no saved Codex session to compact.",
@@ -1092,21 +1108,35 @@ impl Chat<'_> {
         if paginated {
             chronological.reverse();
         }
+        // Open native steering only when this replacement accepts the input.
+        // Old history proves prior delivery but cannot establish admission.
+        let message_id = &plan["execution"]["messageId"];
+        let native_recovery = plan["backend"] == "native" && plan["execution"]["recovery"] == true;
         for turn in chronological {
             for item in turn["items"].as_array().into_iter().flatten() {
                 if item["type"] == "userMessage"
                     && let Some(id) = item["clientId"].as_str()
                 {
-                    self.acknowledge(id).await?;
+                    if native_recovery && message_id == id {
+                        if !id.starts_with(OPERATIONAL_ID) {
+                            self.proposal_request = Some(id.to_owned());
+                        }
+                    } else {
+                        self.acknowledge(id).await?;
+                    }
                 }
             }
         }
-        let message_id = &plan["execution"]["messageId"];
         let accepted = turns.iter().rev().find(|t| {
             t["items"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|i| i["clientId"] == *message_id))
         });
+        if require_saved_input && accepted.is_none() {
+            return Err(Error::conflict(
+                "The saved Codex session does not confirm the paused input. Check its partial output and send a new message to continue.",
+            ));
+        }
         let previous = if accepted.is_some() && plan["execution"]["recovery"] == true {
             if paginated {
                 turns.first()
@@ -1117,8 +1147,10 @@ impl Chat<'_> {
             accepted
         };
         if let Some(previous) = previous {
-            self.acknowledge(text(&plan["execution"], "messageId"))
-                .await?;
+            if !native_recovery || previous["status"] == "completed" {
+                self.acknowledge(text(&plan["execution"], "messageId"))
+                    .await?;
+            }
             if previous["status"] == "completed" {
                 // Native history can place the initial request block after its first
                 // output. Subsequent user blocks change only the items that follow them.
@@ -1220,8 +1252,14 @@ impl Chat<'_> {
         let started = self.request("turn/start", params).await?;
         self.turn = text(&started["turn"], "id").to_owned();
         let starting = self.starting_items.take();
+        // Admission of a continuation is not another user request. A
+        // clarification later in the saved history still owns the proposal.
+        let prior_request = self.proposal_request.clone();
         self.acknowledge(text(&plan["execution"], "messageId"))
             .await?;
+        if continuing && plan["backend"] == "native" && prior_request.is_some() {
+            self.proposal_request = prior_request;
+        }
         // The durable initial request must precede proposals that the server sent
         // before its acceptance reply. Rejected starts never flush these items.
         if let Some(starting) = starting {
@@ -1494,7 +1532,28 @@ impl Chat<'_> {
         while self.completed.is_none() {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => {
+                    // A queued terminal notification wins over interruption.
+                    // Never certify a closed or still backlogged RPC stream.
+                    // Include notifications arriving while we process the
+                    // first batch, bounded by one full channel of work.
+                    for _ in 0..self.session.incoming.max_capacity() {
+                        let Ok(incoming) = self.session.incoming.try_recv() else { break };
+                        self.incoming(incoming).await?;
+                        if self.completed.is_some() {
+                            break;
+                        }
+                    }
+                    if self.completed.is_some() {
+                        break;
+                    }
+                    if self.session.incoming.is_closed() || !self.session.incoming.is_empty()
+                        || self.session.rpc.is_closed()
+                    {
+                        return Err(Error::conflict(STOPPED));
+                    }
+                    return Err(crate::coding_agent::stopped(409, STOPPED));
+                }
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
                 }
@@ -1695,6 +1754,7 @@ async fn run_session(
         session,
         events,
         cancel,
+        native: plan["backend"] == "native",
         thread: String::new(),
         thread_model: String::new(),
         turn: String::new(),

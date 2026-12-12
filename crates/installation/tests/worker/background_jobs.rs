@@ -249,7 +249,8 @@ async fn serve_jobs_controller(
                 state.start(plan).await;
                 Event::Accepted { request_id }
             }
-            JobRequest::CancelTurn { request_id, .. } => Event::Refused {
+            JobRequest::PauseTurn { request_id, .. }
+            | JobRequest::CancelTurn { request_id, .. } => Event::Refused {
                 request_id,
                 message: "The fixture does not run Antigravity turns.".into(),
             },

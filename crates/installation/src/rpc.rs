@@ -640,6 +640,10 @@ impl Session {
 }
 
 impl Rpc {
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.is_cancelled()
+    }
+
     pub async fn failure(&self) -> Error {
         match &*self.failure.lock().await {
             Some((status, message)) => Error::new(*status, message),
