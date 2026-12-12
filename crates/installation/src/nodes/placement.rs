@@ -331,13 +331,8 @@ fn disk_wait(name: &str, bytes: u64, reason: &str) -> String {
     if matches!(bytes, 0 | u64::MAX) {
         return format!("{name} is measuring disk capacity ({reason})");
     }
-    // Decimal GB. Round up to avoid saying a positive shortfall is zero.
-    let hundredths = bytes.div_ceil(10_000_000);
-    format!(
-        "{name} needs {}.{:02} GB more disk space ({reason})",
-        hundredths / 100,
-        hundredths % 100
-    )
+    let deficit = super::disk_capacity::disk_gb(bytes);
+    format!("{name} needs {deficit} more disk space ({reason})")
 }
 
 fn disk_reason(deficit: &super::disk_capacity::DiskDeficit, active: bool) -> &'static str {

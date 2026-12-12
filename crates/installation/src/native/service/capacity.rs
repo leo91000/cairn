@@ -485,7 +485,7 @@ impl Controller {
                 0,
             )?
             .saturating_sub(disk::METADATA_RESERVE);
-            let raw_headroom = free.saturating_sub(pending_pool);
+            let raw_headroom = i128::from(free) - i128::from(pending_pool);
             let charged = usage.used_with_uncovered_preparations();
             let basis = usage.dedicated_pool.and_then(|pool_used| {
                 let owners = capacity
@@ -517,24 +517,24 @@ impl Controller {
                     let backed = basis.backed_bytes(charged, free);
                     let remaining = promised.saturating_sub(backed);
                     (
-                        limit.saturating_sub(charged.saturating_add(remaining)),
-                        raw_headroom.saturating_sub(remaining),
+                        i128::from(limit) - i128::from(charged) - i128::from(remaining),
+                        raw_headroom - i128::from(remaining),
                     )
                 }
                 Some((basis, outside)) => {
                     let work = basis.unowned_pool_bytes.saturating_add(promised);
                     (
-                        limit.saturating_sub(work.saturating_add(outside)),
+                        i128::from(limit) - i128::from(work) - i128::from(outside),
                         raw_headroom.min(
-                            basis
-                                .usable_pool_bytes
-                                .saturating_sub(work.saturating_add(pending_pool)),
+                            i128::from(basis.usable_pool_bytes)
+                                - i128::from(work)
+                                - i128::from(pending_pool),
                         ),
                     )
                 }
                 None => (
-                    limit.saturating_sub(charged.saturating_add(promised)),
-                    raw_headroom.saturating_sub(promised),
+                    i128::from(limit) - i128::from(charged) - i128::from(promised),
+                    raw_headroom - i128::from(promised),
                 ),
             };
             let mut headroom = AllowanceHeadroom {
@@ -580,16 +580,14 @@ impl Controller {
             )
             .await?;
         let additional = granted.saturating_sub(headroom.reuse).max(incoming);
-        if additional > headroom.logical {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
-            ));
-        }
-        if additional > headroom.physical {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
+        if !headroom.fits(additional) {
+            let deficit = |available: i128| {
+                let missing = (i128::from(additional) - available).max(0);
+                u64::try_from(missing).unwrap_or(u64::MAX)
+            };
+            return Err(crate::nodes::disk_capacity::preparation_refusal(
+                deficit(headroom.logical),
+                deficit(headroom.physical),
             ));
         }
         Ok(())
@@ -632,13 +630,13 @@ impl Controller {
                 headroom.pending_pool,
             )?
             .saturating_sub(disk::METADATA_RESERVE)
-            .min(headroom.physical)
+            .min(headroom.physical.max(0) as u64)
         } else {
             disk::physical_headroom(&self.state, filesystem, policy, None)?
                 .saturating_sub(disk::METADATA_RESERVE)
         };
         Ok((
-            headroom.logical.saturating_sub(disk::METADATA_RESERVE),
+            (headroom.logical.max(0) as u64).saturating_sub(disk::METADATA_RESERVE),
             physical,
             headroom.used,
         ))
@@ -790,9 +788,9 @@ impl Controller {
                 }
             }
             if physical < physical_need {
-                return Err(Error::new(
-                    507,
-                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
+                return Err(crate::nodes::disk_capacity::preparation_refusal(
+                    0,
+                    physical_need - physical,
                 ));
             }
             usage = load_usage().await?;
@@ -809,9 +807,13 @@ impl Controller {
         if incoming > disk::available(limit, usage.used_with_uncovered_preparations())
             || usage.used_with_uncovered_preparations() > limit
         {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
+            let required = usage
+                .used_with_uncovered_preparations()
+                .saturating_add(incoming)
+                .saturating_add(disk::METADATA_RESERVE);
+            return Err(crate::nodes::disk_capacity::preparation_refusal(
+                required.saturating_sub(limit),
+                0,
             ));
         }
         if let Some(active) = active {
@@ -1304,8 +1306,9 @@ struct StartupCommitment {
 }
 
 struct AllowanceHeadroom {
-    logical: u64,
-    physical: u64,
+    // Keep deficits below zero until the incoming demand has been included.
+    logical: i128,
+    physical: i128,
     used: u64,
     reuse: u64,
     work_device: u64,
@@ -1314,7 +1317,7 @@ struct AllowanceHeadroom {
 
 impl AllowanceHeadroom {
     fn fits(&self, additional: u64) -> bool {
-        additional <= self.logical.min(self.physical)
+        i128::from(additional) <= self.logical.min(self.physical)
     }
 }
 

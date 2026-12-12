@@ -23,6 +23,34 @@ pub(crate) const NATIVE_PREPARATION_HEADROOM: &str = "Native data pool lacks pre
 pub(crate) const NATIVE_PREPARATION_SHARED_BUDGET: &str =
     "Native preparation exceeds the remaining shared disk budget.";
 
+pub(crate) fn disk_gb(bytes: u64) -> String {
+    // Decimal GB. Round up to avoid saying a positive shortfall is zero.
+    let hundredths = bytes.div_ceil(10_000_000);
+    format!("{}.{:02} GB", hundredths / 100, hundredths % 100)
+}
+
+pub(crate) fn preparation_refusal(budget: u64, physical: u64) -> crate::error::Error {
+    let reason = if budget >= physical {
+        NATIVE_PREPARATION_SHARED_BUDGET
+    } else {
+        NATIVE_PREPARATION_HEADROOM
+    };
+    let mut error = crate::error::Error::new(507, reason);
+    error.disk_shortfall_bytes = Some(budget.max(physical));
+    error
+}
+
+pub(crate) fn preparation_detail(reason: &str, bytes: Option<u64>) -> String {
+    match (reason, bytes) {
+        (NATIVE_PREPARATION_SHARED_BUDGET | NATIVE_PREPARATION_HEADROOM, Some(bytes))
+            if bytes > 0 =>
+        {
+            format!("{reason} {} more disk space required.", disk_gb(bytes))
+        }
+        _ => reason.to_owned(),
+    }
+}
+
 pub(crate) fn native_preparation_refused(
     status: u16,
     reason: Option<&str>,

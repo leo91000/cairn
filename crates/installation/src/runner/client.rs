@@ -127,8 +127,12 @@ impl Controller {
             } else {
                 reason
             };
+            let measured = (native_refusal && status == StatusCode::INSUFFICIENT_STORAGE)
+                .then(|| error["diskShortfallBytes"].as_u64())
+                .flatten();
+            let detail = crate::nodes::disk_capacity::preparation_detail(reason, measured);
             let (message, capacity_rejection) =
-                startup_rejection(status, Some(reason), native_refusal);
+                startup_rejection(status, Some(&detail), native_refusal);
             let input_not_dispatched = capacity_rejection
                 || (status == StatusCode::CONFLICT
                     && matches!(
@@ -1390,6 +1394,9 @@ mod tests {
                 (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(pieces)).into_response()
             }))
             .route("/workspace", post(move || async move { busy() }))
+            .route("/shortfall", post(|| async {
+                crate::nodes::disk_capacity::preparation_refusal(0, 2 * 1024 * 1024 * 1024)
+            }))
             .route("/retiring", post(|| async {
                 Error::coded(503, crate::nodes::disk_capacity::NATIVE_DISK_RETIRING, "Shared node resources are under pressure.")
             }))
@@ -1410,6 +1417,7 @@ mod tests {
             ("interrupted", None),
             ("workspace", Some(true)),
             ("retiring", Some(true)),
+            ("shortfall", Some(true)),
             ("vm-capacity", Some(true)),
             ("lease", Some(false)),
             ("revoked", Some(false)),
@@ -1433,6 +1441,15 @@ mod tests {
                 assert_eq!(event["type"], "runner.start_rejected");
                 assert_eq!(event["capacityRejection"], capacity);
                 assert_eq!(event["nativeWorkspaceRefusal"], path == "workspace");
+                if path == "shortfall" {
+                    assert_eq!(event["nativePreparationRefusal"], true);
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("2.15 GB more disk space")
+                    );
+                }
                 if path == "retiring" {
                     assert!(
                         event["message"]

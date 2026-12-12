@@ -437,6 +437,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
         .check_preparation_space(&plan, false)
         .await
         .unwrap_err();
+    assert!(error.disk_shortfall_bytes.is_some_and(|bytes| bytes > 0));
     assert_eq!(error.status, 507);
     assert_eq!(
         error.message,
