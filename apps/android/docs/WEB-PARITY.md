@@ -1,5 +1,18 @@
 # Android 0.6.0 / web parity
 
+## Médias dans les réponses des agents (2026-12-12)
+
+Les deux applications résolvent `![description](artifact:<id>)` parmi les
+versions de la conversation sur l’installation active. Un clic ouvre le
+fichier. Une version supprimée ou inconnue reste signalée comme indisponible.
+Le web lit aussi les vidéos sur place et remplace les images externes en
+échec par des liens. Android affiche la vignette vidéo disponible et ouvre le
+lecteur natif au toucher. Pour limiter les téléchargements, Android affiche
+un bouton si une image sans vignette dépasse 10 Mio ou utilise le format SVG.
+Les images externes restent des liens sur Android. Dans un tableau, Android
+conserve les descriptions dans les cellules et affiche les aperçus juste en
+dessous, dans l’ordre de lecture.
+
 ## Suppression des artifacts (2026-12-12)
 
 Le propriétaire peut supprimer un ou plusieurs fichiers ou vider les artifacts

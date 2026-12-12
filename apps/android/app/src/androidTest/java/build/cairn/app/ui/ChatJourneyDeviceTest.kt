@@ -6,5 +6,7 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class ChatJourneyDeviceTest : ChatJourneyCases() {
+    @Test fun inlineImageOpensTheChatFile() = exercise(sharingOnly = false, inlineMedia = true)
+
     @Test fun conversationSharingUsesChosenExpirationAndRevokesLink() = exercise(true)
 }

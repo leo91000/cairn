@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
+import type { ArtifactResolver } from '../markdown-media'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import {
@@ -16,8 +17,9 @@ import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
 import { Check, Copy } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
+import { markdownMedia } from '../markdown-media'
 
-const props = defineProps<{ content: string, compactLinks?: boolean }>()
+const props = defineProps<{ content: string, compactLinks?: boolean, resolveArtifact?: ArtifactResolver }>()
 const ArtifactViewer = defineAsyncComponent(() => import('./ArtifactViewer.vue'))
 const DiagramViewer = defineAsyncComponent(() => import('./DiagramViewer.vue'))
 const opening = ref<{ items: Deliverable[], id: string }>()
@@ -25,6 +27,8 @@ const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
+// Live snapshots may replace the file list without changing a failed media source.
+const failedPreviews = new Set<string>()
 const highlights = new HighlightCache()
 const diagrams = new DiagramCache()
 // Sources whose figure shows its code; re-renders while streaming keep the reader's choice.
@@ -142,6 +146,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   let rawHtml = false
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
+  const renderMedia = markdownMedia(codeRenderer, failedPreviews)
   const closedFenceAttribute = `data-diagram-${crypto.randomUUID()}`
   let hasDiagrams = false
   const renderCode = codeRenderer.code.bind(codeRenderer)
@@ -164,7 +169,9 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
       return []
     },
   }) as string
-  const container = document.createElement('div')
+  // Keep image sources inert until URLs are checked and error handlers installed.
+  const inert = document.createElement('template').content.ownerDocument
+  const container = inert.createElement('div')
   container.innerHTML = DOMPurify.sanitize(parsed)
   highlights.beginRender()
   if (hasDiagrams) {
@@ -256,17 +263,14 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     }
   }
 
-  for (const image of container.querySelectorAll('img[src]'))
-    image.setAttribute('src', apiResourceUrl(image.getAttribute('src')!))
-
   if (rawHtml) {
     // Existing link/table transformations can create nodes in parser-sensitive
     // contexts (SVG, textarea, etc.). Preserve their historical HTML round-trip.
-    const normalized = document.createElement('div')
-    normalized.innerHTML = container.innerHTML
-    return normalized
+    const transformed = container.innerHTML
+    container.innerHTML = transformed
   }
 
+  renderMedia(container, props.resolveArtifact)
   return container
 }))
 </script>

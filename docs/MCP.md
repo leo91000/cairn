@@ -389,6 +389,14 @@ it. File IDs are checked against the specified chat. These tools accept no host
 filesystem paths. Agents publish new deliverables from their current workspace
 using the existing `cairn_workspace.publish_artifact` tool.
 
+For images and videos, paste the successful publication’s `inlineMarkdown` into
+the agent reply. The syntax is `![description](artifact:<id>)`. Use the exact
+version ID in that conversation. Never embed GitHub `user-attachments` or
+private URLs. The reference grants no access. Readers of chat history through
+public MCP and `cairn_installation` can match the ID in `list_chat_artifacts`
+for the same chat and use `read_chat_artifact` with that chat and version ID
+under their existing grants. See [inline media](DELIVERABLES.md#embedding-media-in-an-agent-reply).
+
 `set_chat_artifact_visibility` shares or revokes one artifact version. Files stay
 private unless public sharing is requested explicitly. This management tool works
 across the installation; the workspace tool remains limited to its current run.

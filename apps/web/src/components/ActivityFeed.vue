@@ -119,6 +119,12 @@ const emit = defineEmits<{
   /** Show the side questions asked about a reply. */
   sideQuestions: [reply: { itemId: string, replyEventId: number | null, replyEventIds: number[] }]
 }>()
+
+// Only messages with an embed need to re-render when the live file list changes.
+function resolveArtifact(id: string) {
+  return props.deliverables?.find(item => item.chatId === props.chatId && item.id === id)
+}
+
 const skillNames = computed(() => new Set(props.skills ?? []))
 const messageTimes = new MessageTimes()
 onBeforeMount(() => messageTimes.beginRender())
@@ -875,14 +881,14 @@ defineExpose({
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                     </span>
                   </p>
-                  <ActivityContent :content="entry.text" />
+                  <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
                 </article>
                 <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
                   <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
                     <span class="inline-flex items-center gap-1.5 font-semibold text-accent"><Icon :name="NotebookPen" :size="14" />Proposed plan</span>
                     <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                   </p>
-                  <ActivityContent :content="entry.text" />
+                  <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
                   <div v-if="entry.id === implementable" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
                     <span class="text-2xs text-muted">Nothing was changed. Implementing starts a turn with the agent’s usual permissions.</span>
                     <UiButton
