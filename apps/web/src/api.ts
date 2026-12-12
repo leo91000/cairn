@@ -5,6 +5,7 @@ import type {
 } from '../../../packages/contracts/contracts'
 import type { McpView } from '../../../packages/contracts/mcp'
 import {
+  computed,
   reactive,
   ref,
   shallowRef,
@@ -118,12 +119,26 @@ function connectionScope() {
 
 const workspaceGeneration = ref(0)
 const recovered = shallowRef<Promise<void>>()
-const recoveries = new Map<string, {
+
+interface Recovery {
   scope: string
   controller: AbortController
   promise: Promise<void>
   reconcile: boolean
-}>()
+  announced: boolean
+}
+
+const recoveries = new Map<string, Recovery>()
+
+// Announce the first successful probe and the one that actually restores
+// the read. A permanently unavailable endpoint must not reload every list
+// on every retry, or prevent another read from reporting a new recovery.
+function announceRecovery(attempt: Recovery) {
+  if (attempt.reconcile || attempt.announced)
+    return
+  attempt.announced = true
+  recovered.value = attempt.promise
+}
 
 watch(() => [connectionScope(), state.authenticated, state.signingOut, documentLifetime.value.signal.aborted], () => {
   for (const [probe, recovery] of recoveries) {
@@ -187,7 +202,7 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
   const recovery = recoveries.get(probe)
   if (recovery?.scope === scope) {
     recovery.reconcile ||= reconcile
-    return recovery.promise
+    return recovery
   }
 
   const controller = new AbortController()
@@ -219,6 +234,7 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
     controller,
     promise,
     reconcile,
+    announced: false,
   }
   recoveries.set(probe, attempt)
   // Mutations are never replayed; reload lists to reconcile an uncertain result.
@@ -227,13 +243,11 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
       return
     if (attempt.reconcile)
       await refresh()
-    else
-      recovered.value = promise
   }).catch((error) => {
     if (!signal.aborted && connectionScope() === scope && state.authenticated && !state.signingOut)
       state.error = (error as Error).message
   })
-  return promise
+  return attempt
 }
 
 export function redirect(url: string) {
@@ -370,12 +384,17 @@ async function recoverableRequest<T = any>(
   onRecovery?: OnRecovery,
 ): Promise<T> {
   const scope = connectionScope()
+  const generation = workspaceGeneration.value
+  let retry: Recovery | undefined
   while (true) {
     try {
-      return await requestOnce<T>(url, options, measurement)
+      const result = await requestOnce<T>(url, options, measurement)
+      if (retry && generation === workspaceGeneration.value)
+        announceRecovery(retry)
+      return result
     }
     catch (error) {
-      const active = !!state.installationId && connectionScope() === scope && state.authenticated && !state.signingOut
+      const active = !!state.installationId && generation === workspaceGeneration.value && state.authenticated && !state.signingOut
       if (!(error instanceof ConnectionError))
         throw error
       if (!active)
@@ -389,12 +408,15 @@ async function recoverableRequest<T = any>(
         throw new ApiError('', 0)
       }
 
-      onRecovery?.(pending)
-      await awaitRecovery(pending, options.signal)
+      onRecovery?.(pending.promise)
+      await awaitRecovery(pending.promise, options.signal)
       if (options.signal?.aborted)
         throw options.signal.reason
-      if (connectionScope() !== scope || !state.authenticated || state.signingOut)
+      if (generation !== workspaceGeneration.value || !state.authenticated || state.signingOut)
         throw new ApiError('', 0)
+      if (!retry)
+        announceRecovery(pending)
+      retry = pending
     }
   }
 }
@@ -570,10 +592,20 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
     status,
     refresh,
     join: () => pending ?? refresh(),
-    recover: (probe: Promise<void>) => pending && retryAfter === probe ? pending : refresh(),
+    recover(probe: Promise<void>) {
+      if (retryAfter === probe) {
+        if (pending)
+          return pending
+        if (status.value.phase === 'ready')
+          return Promise.resolve()
+      }
+
+      return refresh()
+    },
     fence() {
       applied = ++started
       pending = undefined
+      retryAfter = undefined
     },
   }
 }
@@ -674,11 +706,21 @@ const resources = {
 }
 const lists = Object.values(resources)
 
+function resourceStatus(kind: keyof typeof resources) {
+  return computed<ListStatus>(() => {
+    const status = resources[kind].status.value
+    const offline = state.installationOnline === false || state.connectionLost
+    if (offline && !state[kind].length && status.phase === 'ready')
+      return { phase: 'loading' }
+    return status
+  })
+}
+
 export const listStatus = reactive({
-  agents: agents.status,
-  projects: projects.status,
-  skills: skills.status,
-  mcps: mcps.status,
+  agents: resourceStatus('agents'),
+  projects: resourceStatus('projects'),
+  skills: resourceStatus('skills'),
+  mcps: resourceStatus('mcps'),
 })
 
 // A tab can miss a whole outage while asleep. Recheck a cached empty
@@ -702,6 +744,11 @@ watch([connectionScope, () => state.authenticated, () => state.signingOut, () =>
   }
 
   state.workspaceLoaded = false
+}, { flush: 'sync' })
+
+// Renewing the same session keeps open editors and the last usable rows
+// intact. Never retain them across accounts, installations or role changes.
+watch([() => state.accountId, () => state.installationId, () => state.installationRole, () => state.authenticated], () => {
   state.usableAgents = null
   state.agents = []
   state.projects = []
@@ -735,8 +782,6 @@ async function loadWorkspace(probe?: Promise<void>) {
   catch (error) {
     if (request === workspaceRequest)
       state.workspaceLoaded = false
-    if (probe)
-      await Promise.allSettled(reads)
     throw error
   }
 }
@@ -747,26 +792,15 @@ export function refresh() {
 
 export function useWorkspaceRefresh() {
   const active = () => state.authenticated && !state.signingOut && !state.redirecting && !documentLifetime.value.signal.aborted
-  let recovery: Promise<void> | undefined
 
   watch([workspaceGeneration, documentLifetime, () => state.redirecting, () => state.installationOnline], () => {
-    if (!active() || state.installationOnline === false)
-      return
-    recovery = undefined
-    void refresh().catch(() => {})
+    if (active() && state.installationOnline !== false)
+      void refresh().catch(() => {})
   }, { immediate: true })
 
-  // GETs already waiting on this probe retry themselves. Join them and
-  // refresh the other lists once, even if a single endpoint stays down.
   watch(recovered, (probe) => {
-    if (!probe || !active() || recovery)
-      return
-    const pending = loadWorkspace(probe).catch(() => {})
-    recovery = pending
-    void pending.then(() => {
-      if (recovery === pending)
-        recovery = undefined
-    })
+    if (probe && active())
+      void loadWorkspace(probe).catch(() => {})
   })
 }
 

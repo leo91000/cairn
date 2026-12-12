@@ -432,6 +432,8 @@ it('reloads all lists after an offline installation comes back and keeps newer r
   expect(client.state.agents).toEqual([])
   client.state.installationOnline = false
   await vi.advanceTimersByTimeAsync(0)
+  client.checkResourceList('agents')
+  expect(client.listStatus.agents.phase).toBe('loading')
   online = true
   client.state.installationOnline = true
   await vi.advanceTimersByTimeAsync(0)
@@ -531,4 +533,64 @@ it('replaces an outstanding pre-outage read when a different list reconnects', a
   previous.resolve(json({ agents: [] }))
   await vi.advanceTimersByTimeAsync(0)
   expect(client.state.agents).toEqual(agents)
+})
+
+it('rechecks settled lists after another outage during recovery', async () => {
+  let probes = 0
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/overview'))
+      probes++
+    if (url.endsWith('/projects') && probes < 2)
+      return json({ error: 'Installation unavailable' }, 503)
+    if (url.endsWith('/agents'))
+      return probes < 2 ? json({ error: 'Try later' }, 500) : json({ agents: [{ id: 'existing' }] })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(client.state.connectionLost).toBe(false)
+  expect(client.state.agents).toEqual([{ id: 'existing' }])
+  expect(client.listStatus.agents.phase).toBe('ready')
+})
+
+it('refreshes healthy lists on a second outage even while one endpoint keeps retrying', async () => {
+  let available = false
+  let projectsDown = true
+  request.mockImplementation((url: string) => {
+    if ((url.endsWith('/projects') && projectsDown) || (url.endsWith('/settings') && !available))
+      return json({ error: 'Installation unavailable' }, 503)
+    if (url.endsWith('/agents') && available)
+      return json({ agents: [{ id: 'existing' }] })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(1000)
+  const settings = client.api('/settings')
+  await vi.advanceTimersByTimeAsync(0)
+  available = true
+  await vi.advanceTimersByTimeAsync(1000)
+  await settings
+  expect(client.state.agents).toEqual([{ id: 'existing' }])
+
+  projectsDown = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('keeps the open MCP visible during session renewal even when reloading fails', async () => {
+  const mcps = [{ id: 'editing' }]
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/mcps'))
+      return client.state.csrf === 'fixture' ? json({ mcps }) : json({ error: 'Try later' }, 500)
+    return successful(url)
+  })
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  client.state.csrf = 'renewed'
+  expect(client.state.mcps).toEqual(mcps)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.mcps.phase).toBe('error')
+  expect(client.state.mcps).toEqual(mcps)
 })
