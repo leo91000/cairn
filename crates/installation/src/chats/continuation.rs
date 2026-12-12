@@ -440,10 +440,26 @@ struct TurnActivity {
 }
 
 /// A reservation, node maintenance or storage protection holds the turn.
-fn suspended(run: &Value) -> bool {
+pub(super) fn suspended(run: &Value) -> bool {
     !run["suspendedByExclusive"].is_null()
         || !run["nodeState"].is_null()
         || run["storage"]["paused"] == true
+}
+
+pub(super) fn latest_turn_boundary(
+    db: &Db<'_>,
+    run_id: &str,
+) -> Result<Option<(i64, String, i64)>> {
+    Ok(db
+        .0
+        .prepare_cached(
+            "SELECT id,type,created_at FROM events WHERE chat_id=? \
+             AND (type IN ('turn.started','turn.completed','turn.failed') \
+             OR (type='status' AND json_type(payload,'$.attempt')='true')) \
+             ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?)
 }
 
 fn turn_activity(
@@ -462,15 +478,7 @@ fn turn_activity(
     };
     // An attempt can end without a new turn starting (for example during recovery).
     // Include a turn's start marker, but never scan earlier attempts for progress.
-    let boundary: Option<(i64, String, i64)> =
-        db.0.prepare_cached(
-            "SELECT id,type,created_at FROM events WHERE chat_id=? \
-             AND (type IN ('turn.started','turn.completed','turn.failed') \
-             OR (type='status' AND json_type(payload,'$.attempt')='true')) \
-             ORDER BY id DESC LIMIT 1",
-        )?
-        .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
-        .optional()?;
+    let boundary = latest_turn_boundary(db, run_id)?;
     if let Some((_, kind, at)) = &boundary
         && matches!(kind.as_str(), "turn.started" | "status")
     {

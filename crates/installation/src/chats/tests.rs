@@ -1126,6 +1126,79 @@ async fn a_paused_takeover_still_fences_steering_when_its_wakeup_is_replaced() {
 }
 
 #[tokio::test]
+async fn preferred_steering_requires_an_open_provider_for_the_current_attempt() {
+    use crate::worker::progress::Progress;
+
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let message = serde_json::from_value(json!({
+                "id": "guide",
+                "text": "Change the merge rule",
+                "mode": "steer",
+            }))?;
+            for provider in Provider::ALL {
+                let id = provider.as_str();
+                db.add_run_fixture(&json!({
+                    "chatId": id,
+                    "status": "running",
+                    "chatExecution": { "messageId": "current" },
+                    "snapshot": { "agent": { "provider": provider } },
+                }))?;
+                let chat = conversation(db, id)?;
+                let ready = || can_steer_now(db, &chat, &message);
+                let mut saved = RunCheckpoint::fresh(None);
+                saved.launched = Some(true);
+                saved.launched_turn = Some("current".into());
+                saved.runner_id = Some(Some("attempt".into()));
+                saved.turn_pending = Some(true);
+                saved.store_in(db, id)?;
+                assert!(!ready()?);
+
+                saved.turn_pending = None;
+                saved.store_in(db, id)?;
+                let mut progress = Progress::launched(
+                    "execution".into(),
+                    Some("attempt".into()),
+                    None,
+                    Some("current".into()),
+                    now(),
+                );
+                progress.store_in(db, id)?;
+                assert!(!ready()?);
+
+                let replay = json!({
+                    "type": "item.completed",
+                    "item": { "id": "reply", "type": "agent_message", "text": "Saved reply" },
+                });
+                assert!(progress.observe(&replay, now()));
+                progress.store_in(db, id)?;
+                assert!(!ready()?);
+
+                if provider == Provider::Claude {
+                    db.update_run_boundary(id, &json!({ "sideQuestions": false }))?;
+                } else {
+                    db.event(id, &EventKind::TurnStarted, "", None)?;
+                    progress.observe(&json!({ "type": "turn.started" }), now());
+                    progress.store_in(db, id)?;
+                }
+                assert!(ready()?, "{provider:?}");
+                saved.runner_id = Some(Some("replacement".into()));
+                saved.store_in(db, id)?;
+                assert!(!ready()?);
+                saved.runner_id = Some(Some("attempt".into()));
+                saved.store_in(db, id)?;
+                db.update_run_boundary(id, &json!({ "sideQuestionsClosed": true }))?;
+                assert!(!ready()?);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn steering_waits_until_a_retained_native_provider_is_admitted() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
