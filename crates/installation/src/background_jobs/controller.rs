@@ -479,6 +479,13 @@ impl Control {
     }
 
     pub async fn request(&self, request: Request) -> Result<Event> {
+        if let Request::PauseTurn { turn_id, .. } = &request {
+            // The matching ResumeTurn can still be preparing files or
+            // awaiting admission. Never pause the preceding provider.
+            tokio::time::timeout(Duration::from_secs(5), self.start_offset(turn_id))
+                .await
+                .map_err(|_| Error::unavailable("Native turn start was not observed."))??;
+        }
         self.request_with_storage_gate(request, None, std::future::ready(Ok(None)))
             .await
     }
@@ -918,6 +925,54 @@ mod tests {
                 assert!(request.await.unwrap().is_err());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn planned_native_pause_waits_for_the_matching_admission() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let control = Control::for_plan(serde_json::json!({ "backend": "native" }));
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        control.begin("previous", 0).await.unwrap();
+        let mut pause = std::pin::pin!(control.request(Request::PauseTurn {
+            request_id: "pause".into(),
+            turn_id: "new".into(),
+        }));
+        assert!(futures_util::poll!(&mut pause).is_pending());
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), wire::read(&mut read))
+                .await
+                .is_err()
+        );
+        control
+            .finished("attempt", "previous", 0, 100)
+            .await
+            .unwrap();
+        control.begin("new", 100).await.unwrap();
+        let peer = async {
+            let frame = wire::read(&mut read).await.unwrap().unwrap();
+            assert_eq!(frame["operation"], "pause_turn");
+            assert_eq!(frame["turnId"], "new");
+            wire::write(
+                &mut write,
+                &Event::Accepted {
+                    request_id: "pause".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(&mut pause, peer)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Ok(Event::Accepted { .. })));
     }
 
     #[tokio::test]

@@ -92,7 +92,7 @@ fn disk_retirement_busy() -> Error {
     Error::coded(
         503,
         crate::nodes::disk_capacity::NATIVE_DISK_RETIRING,
-        "Shared node resources are under pressure.",
+        crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE,
     )
 }
 
@@ -899,7 +899,15 @@ impl Controller {
             return;
         }
         if let Err(failure) = self
-            .record_native_refusal(id, turn, &error.message, true)
+            .record_native_refusal(
+                id,
+                turn,
+                &crate::nodes::disk_capacity::preparation_detail(
+                    &error.message,
+                    error.disk_shortfall_bytes,
+                ),
+                true,
+            )
             .await
         {
             tracing::warn!(attempt = id, turn, error = %failure.message, "Could not persist native capacity refusal");
@@ -2020,8 +2028,16 @@ impl Controller {
                 {
                     // This attempt is registered, but no unit or control connection
                     // was submitted. The registration prevents a second start.
-                    self.record_native_refusal(id, turn, &error.message, true)
-                        .await?;
+                    self.record_native_refusal(
+                        id,
+                        turn,
+                        &crate::nodes::disk_capacity::preparation_detail(
+                            &error.message,
+                            error.disk_shortfall_bytes,
+                        ),
+                        true,
+                    )
+                    .await?;
                 }
                 return Err(error);
             }

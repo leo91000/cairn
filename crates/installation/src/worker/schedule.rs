@@ -474,6 +474,22 @@ async fn report_account_wait(
         .await
 }
 
+/// A controller can refuse an already placed start between heartbeats.
+/// Keep its canonical reason and identify the selected node for the reader.
+pub(super) fn controller_wait_detail(
+    db: &Db<'_>,
+    saved: &RunCheckpoint,
+    detail: &str,
+) -> Result<String> {
+    let Some(node) = saved.node_id.as_ref().and_then(Option::as_deref) else {
+        return Ok(detail.to_owned());
+    };
+    let name = db
+        .node(node)?
+        .map_or_else(|| node.to_owned(), |record| record.name);
+    Ok(format!("{detail} Selected node: {name}."))
+}
+
 /// Shows why `run` waits for a node. Updated figures replace the reason
 /// without adding another status event.
 pub(super) async fn report_capacity_wait(s: &Service, run: &RunState, detail: &str) -> Result<()> {
@@ -816,8 +832,11 @@ fn controller_budget_exhausted(
     saved: &RunCheckpoint,
     state: &RunState,
     native_mode_interruption: bool,
+    boundary: &Value,
 ) -> bool {
     if !saved.managed()
+        || saved.preparing_paused_native_input(boundary)
+        || saved.native_admission_deferred()
         || saved.terminal_code() == Some(0)
         || provider_recovery_authorized(saved, state)
     {
@@ -904,7 +923,12 @@ fn recovery_cannot_replay(
                 .is_some()
                 && saved.confirmed_provider_failure().is_none()
                 && !provider_recovery_authorized(saved, state))
-            || controller_budget_exhausted(saved, state, run["nativeModeInterruption"].is_string())
+            || controller_budget_exhausted(
+                saved,
+                state,
+                run["nativeModeInterruption"].is_string(),
+                run,
+            )
     })
 }
 
@@ -1830,7 +1854,8 @@ fn finish_recovery_in(
             saved
                 .capacity_retry_at
                 .get_or_insert(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
-            let reason = format!("{CAPACITY_WAIT_REASON} {}", saved.last_error());
+            let detail = controller_wait_detail(db, &saved, saved.last_error())?;
+            let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
             saved.store_in(db, id)?;
             db.change_run(
                 id,
@@ -1851,6 +1876,7 @@ fn finish_recovery_in(
                 checkpoint,
                 current,
                 record.placement.native_mode_interruption.is_some(),
+                &record.boundary,
             )
         {
             let expired = matches!(checkpoint.remaining_ms, None | Some(Some(i64::MIN..=0)));
@@ -1888,6 +1914,7 @@ fn finish_recovery_in(
         && saved.start_rejected != Some(true)
         && saved.runner_id().is_some()
         && saved.turn_pending != Some(true)
+        && !saved.preparing_paused_native_input(&record.boundary)
         && !saved.has_controller_recovery_reservation()
         && !provider_recovery_authorized(saved, current)
         && !RunCheckpoint::load_in(db, id)?

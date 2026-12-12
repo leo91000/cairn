@@ -1592,6 +1592,49 @@ impl Turn<'_> {
         self.emit(json!({ "type": "turn.completed" })).await
     }
 
+    async fn interrupted(
+        &mut self,
+        stdout: &mut BufReader<ChildStdout>,
+        buffer: &mut Vec<u8>,
+    ) -> Result<()> {
+        if self.plan["backend"] != "native" {
+            return Err(Error::conflict(STOPPED));
+        }
+        // A final result may already be buffered behind an acknowledgement.
+        // Drain complete frames to a quiet boundary. A truncated frame, EOF
+        // or a stream that never settles cannot certify a pause.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            if self.finishing.is_some() {
+                // Only an optional context estimate is still missing.
+                return self.complete().await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::conflict(STOPPED));
+            }
+            let bytes =
+                match tokio::time::timeout(Duration::from_millis(30), stdout.fill_buf()).await {
+                    Ok(bytes) => bytes?,
+                    Err(_) if buffer.is_empty() => {
+                        return Err(crate::coding_agent::stopped(409, STOPPED));
+                    }
+                    Err(_) => return Err(Error::conflict(STOPPED)),
+                };
+            let (count, complete) = take_line(bytes, buffer)?;
+            stdout.consume(count);
+            if complete && self.handle_line(buffer).await? {
+                return Ok(());
+            }
+        }
+    }
+
+    async fn handle_line(&mut self, buffer: &mut Vec<u8>) -> Result<bool> {
+        let value: Value = serde_json::from_slice(buffer)
+            .map_err(|_| Error::bad_gateway("Claude Code returned an invalid streaming event."))?;
+        buffer.clear();
+        self.handle(&value).await
+    }
+
     async fn execute(
         &mut self,
         stdout: &mut BufReader<ChildStdout>,
@@ -1607,11 +1650,11 @@ impl Turn<'_> {
         loop {
             // read_until is cancellation safe. Bound allocation using fill_buf below.
             tokio::select! {
-                () = cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
                 _ = auth_timer.tick(), if auth.is_some() => {
                     let client = auth.as_deref_mut().unwrap();
                     tokio::select! {
-                        () = cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                        () = cancel.cancelled() => return self.interrupted(stdout, &mut buffer).await,
                         result = client.sync() => result?,
                     }
                 }
@@ -1630,11 +1673,7 @@ impl Turn<'_> {
                     if !complete {
                         continue;
                     }
-                    let value: Value = serde_json::from_slice(&buffer).map_err(|_| {
-                        Error::bad_gateway("Claude Code returned an invalid streaming event.")
-                    })?;
-                    buffer.clear();
-                    if self.handle(&value).await? {
+                    if self.handle_line(&mut buffer).await? {
                         return Ok(());
                     }
                 }
@@ -1898,10 +1937,18 @@ pub async fn run(
     let closed = turn.close_side_admission().await;
     // Preserve an original stop/provider error while retiring admission before
     // the potentially slow child-group and stderr cleanup.
-    let operation = operation.and(closed);
-    // Closes Claude Code's stdin.
+    let mut operation = operation.and(closed);
+    if operation.as_ref().is_err_and(|error| {
+        error.code.as_deref() == Some(crate::background_jobs::environment::ADAPTER_STOPPED)
+    }) && child.try_wait()?.is_some()
+    {
+        operation = Err(Error::bad_gateway(DISCONNECTED));
+    }
+    // Closes Claude Code's stdin. Never signal an already reaped PID.
     drop(turn);
-    stop(&mut child, pid).await;
+    if child.id().is_some() {
+        stop(&mut child, pid).await;
+    }
     let sandbox_unavailable = match tokio::time::timeout(Duration::from_secs(1), &mut drain).await {
         Ok(result) => result.unwrap_or_default(),
         Err(_) => {

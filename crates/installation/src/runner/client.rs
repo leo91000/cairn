@@ -44,7 +44,7 @@ pub(crate) const NATIVE_START_OBSERVE_UNTIL_ENV: &str = "CAIRN_NATIVE_START_OBSE
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
-pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
+pub(crate) const RETAINED_TURN_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
 // Stay inside the supervisor's two-second child grace period.
 pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 
@@ -120,8 +120,19 @@ impl Controller {
             let reason = error["error"].as_str().ok_or_else(unconfirmed)?;
             let code = error["code"].as_str();
             let native_refusal = native_preparation_refused(status, Some(reason), code);
+            let reason = if native_refusal
+                && code == Some(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING)
+            {
+                crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE
+            } else {
+                reason
+            };
+            let measured = (native_refusal && status == StatusCode::INSUFFICIENT_STORAGE)
+                .then(|| error["diskShortfallBytes"].as_u64())
+                .flatten();
+            let detail = crate::nodes::disk_capacity::preparation_detail(reason, measured);
             let (message, capacity_rejection) =
-                startup_rejection(status, Some(reason), native_refusal);
+                startup_rejection(status, Some(&detail), native_refusal);
             let input_not_dispatched = capacity_rejection
                 || (status == StatusCode::CONFLICT
                     && matches!(
@@ -1085,10 +1096,10 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         token,
     };
     let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
-    let result = if std::env::var_os(RETAINED_ANTIGRAVITY_RELAY_ENV).is_some() {
+    let result = if std::env::var_os(RETAINED_TURN_RELAY_ENV).is_some() {
         let turn = turn
             .as_deref()
-            .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
+            .ok_or_else(|| Error::bad("Missing retained provider turn."))?;
         tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
             result = controller.observe_turn(turn) => result,
@@ -1405,6 +1416,12 @@ mod tests {
                 (StatusCode::SERVICE_UNAVAILABLE, Body::from_stream(pieces)).into_response()
             }))
             .route("/workspace", post(move || async move { busy() }))
+            .route("/shortfall", post(|| async {
+                crate::nodes::disk_capacity::preparation_refusal(0, 2 * 1024 * 1024 * 1024)
+            }))
+            .route("/retiring", post(|| async {
+                Error::coded(503, crate::nodes::disk_capacity::NATIVE_DISK_RETIRING, "Shared node resources are under pressure.")
+            }))
             .route("/lease", post(|| async {
                 Error::coded(409, crate::runner::START_LEASE_EXPIRED, "Native execution lease is missing or expired.")
             }))
@@ -1421,6 +1438,8 @@ mod tests {
             ("malformed", None),
             ("interrupted", None),
             ("workspace", Some(true)),
+            ("retiring", Some(true)),
+            ("shortfall", Some(true)),
             ("vm-capacity", Some(true)),
             ("lease", Some(false)),
             ("revoked", Some(false)),
@@ -1444,6 +1463,23 @@ mod tests {
                 assert_eq!(event["type"], "runner.start_rejected");
                 assert_eq!(event["capacityRejection"], capacity);
                 assert_eq!(event["nativeWorkspaceRefusal"], path == "workspace");
+                if path == "shortfall" {
+                    assert_eq!(event["nativePreparationRefusal"], true);
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("2.15 GB more disk space")
+                    );
+                }
+                if path == "retiring" {
+                    assert!(
+                        event["message"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(crate::nodes::disk_capacity::NATIVE_DISK_RETIRING_MESSAGE)
+                    );
+                }
                 assert_eq!(event["inputNotDispatched"], path != "conflict");
             } else {
                 assert!(events.is_empty(), "{path} produced startup evidence");

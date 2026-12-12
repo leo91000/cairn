@@ -22,6 +22,58 @@ async fn fence_service(
 }
 
 #[tokio::test]
+async fn queued_capacity_notice_names_the_controller_and_measured_disk_deficit() {
+    use crate::{node_fixture::DbNodeFixture, nodes::disk_capacity};
+
+    let (_root, service, server) = fence_service(axum::Router::new()).await;
+    let id = crate::config::id();
+    let owner = id.clone();
+    let saved = service
+        .store
+        .transaction(move |db| {
+            let node = crate::config::id();
+            db.put_node_fixture(&json!({"id": node, "name": "Titan"}))?;
+            db.add_run_fixture(&json!({"id": owner, "taskId": owner, "status": "running"}))?;
+            let saved = RunCheckpoint::from_value(json!({
+                "nodeId": node,
+                "startRejected": true,
+                "remainingMs": 60_000,
+            }))?;
+            saved.store_in(db, &owner)?;
+            Ok(saved)
+        })
+        .await
+        .unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    let detail = disk_capacity::preparation_detail(
+        disk_capacity::NATIVE_PREPARATION_HEADROOM,
+        Some(2 * 1024 * 1024 * 1024),
+    );
+    let error = Error::unavailable(format!(
+        "{} can accept this execution right now. {detail}",
+        crate::nodes::placement::NO_CAPACITY
+    ));
+    record_failure_fixture(
+        &service,
+        &checkpoint,
+        &CancellationToken::new(),
+        &error,
+        &[],
+    )
+    .await
+    .unwrap();
+    let run = service.store.run_state(&id).await.unwrap();
+    assert_eq!(run.status, RunStatus::Queued);
+    let reason = run.account_wait_reason.unwrap();
+    assert!(
+        reason.contains("Titan") && reason.contains("2.15 GB"),
+        "{reason}"
+    );
+    server.abort();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn committed_stop_survives_interrupted_output_settlement() {
     let (_root, service, server) = fence_service(axum::Router::new()).await;
     let id = crate::config::id();
