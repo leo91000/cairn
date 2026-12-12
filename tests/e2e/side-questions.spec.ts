@@ -274,12 +274,22 @@ test('anchors an event-less question before an item ID is reused', async ({ page
   workspace.service.store.event(run, 'item.completed', '', { item: { id: 'reused-reply', type: 'agent_message', text: 'Second distinct reply' } })
   const retried = await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', question)
   expect(retried.replyEventId).toBe(asked.replyEventId)
+  workspace.service.store.seedEvents(run, Array.from({ length: 24 }, (_, i) => {
+    const text = `Later reply ${i}.`
+    return { type: 'item.completed', text, payload: { item: { id: `later-${i}`, type: 'agent_message', text } } }
+  }))
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const first = page.locator('.activity-message').filter({ hasText: 'First distinct reply' })
   const second = page.locator('.activity-message').filter({ hasText: 'Second distinct reply' })
   await expect(first.getByRole('button', { name: 'Show 1 side question about this reply' })).toBeVisible()
   await expect(second.getByRole('button', { name: /Show .* side question/ })).toHaveCount(0)
+  // Following the latest output, jump back to the original reply through the drawer.
+  await expect(first).not.toBeInViewport()
+  await page.getByTestId('side-question-button').click()
+  await page.getByRole('button', { name: 'Show reply' }).click()
+  await expect(first).toBeFocused()
+  await expect(first).toBeInViewport()
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
 })
 

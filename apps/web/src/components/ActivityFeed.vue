@@ -422,11 +422,12 @@ function loadOlder() {
   emit('load')
 }
 
-watch([() => props.events, () => props.loadingOlder, follow], async ([events, loading, following], [oldEvents, wasLoading, wasFollowing]) => {
-  const paused = wasFollowing && !following
-  const prepended = prependPending && !loading && (wasLoading || events !== oldEvents)
-  if (!paused && !prepended)
-    return
+watch([() => props.events, () => props.loadingOlder], () => {
+  if (!props.loadingOlder && prependPending)
+    return retainReadingPosition('prepend')
+})
+
+async function retainReadingPosition(change: 'pause' | 'prepend') {
   // Pausing replaces estimated row heights above the reader. A large prepend can
   // also suppress native anchoring. Correct only the movement the browser missed.
   // Measure just before rendering: the reader may have scrolled during the request.
@@ -461,18 +462,18 @@ watch([() => props.events, () => props.loadingOlder, follow], async ([events, lo
   }
 
   await nextTick()
-  if (el && anchor && (paused || !props.olderError)) {
+  if (el && anchor && (change === 'pause' || !props.olderError)) {
     const top = anchor.element?.isConnected
       ? el.scrollTop + anchor.element.getBoundingClientRect().top - anchor.offset
       : anchor.top + el.scrollHeight - anchor.height
     setScroll(el, top)
   }
 
-  if (prepended)
+  if (change === 'prepend')
     prependPending = false
   savePosition()
   schedulePaging()
-})
+}
 
 function schedulePaging() {
   if (pagingFrame !== undefined)
@@ -572,10 +573,17 @@ function scrolled() {
   if (!own) {
     const distance = el.scrollHeight - top - el.clientHeight
     if (distance <= 60) {
-      follow.value = true
+      // A smooth jump to an older reply starts near the end and moves away from it.
+      if (top >= lastTop)
+        follow.value = true
     }
     else if (top < lastTop - 1) {
-      follow.value = false
+      // Only a reader's scroll needs an anchor. Show reply scrolls to its own target.
+      if (follow.value) {
+        follow.value = false
+        void retainReadingPosition('pause')
+      }
+
       reading.value = true
     }
   }
