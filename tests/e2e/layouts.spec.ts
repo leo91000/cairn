@@ -121,11 +121,14 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       await expect(page.getByRole('heading', { name: headings[destination], exact: true }).first()).toBeVisible()
     if (url.startsWith('/chats/')) {
       const targetId = url.slice('/chats/'.length)
-      const toggle = page.getByRole('button', { name: /^Show all|Show everything|All/i })
-      const row = page.locator(`[data-fil-key="chat:${targetId}"]`)
-      if (!await row.isVisible() && await toggle.count())
-        await toggle.first().click()
-      await row.first().click()
+      const open = page.locator(`[data-fil-key="chat:${targetId}"]:visible`).first().getByRole('button', { name: /^Open “/ })
+      await expect(async () => {
+        const recentToggle = page.locator('[data-fil-section="recent"] [data-fil-section-control="toggle"]:visible')
+        if (!await open.isVisible() && await recentToggle.count() && await recentToggle.first().getAttribute('aria-expanded') === 'false')
+          await recentToggle.first().click()
+        await expect(open).toBeVisible({ timeout: 1000 })
+      }).toPass({ timeout: 10000 })
+      await open.click()
       await expect(page.locator('.chat-header')).toBeVisible()
     }
 

@@ -231,10 +231,14 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
 
 test('a wait with a retired environment stays visible without a resume action', async ({ page, workspace }) => {
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
-  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
+  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, delegation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
   workspace.service.chatRun(chat.id, 'Finish the previous job')
   const completedChat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.store.put('chats', {
+    ...workspace.service.store.get('chats', completedChat.id),
+    requestedBy: { chatId: chat.id, requestId: null },
+  })
   workspace.service.chatRun(completedChat.id, 'Completed work')
   workspace.service.store.updateRun(completedChat.id, { status: 'succeeded', finishedAt: Date.now() - 11 * 60_000 })
   const messageId = randomUUID()
@@ -288,7 +292,7 @@ test('a wait with a retired environment stays visible without a resume action', 
 test('a durable condition wait follows a dependency across restart and queue pause', async ({ page, workspace }) => {
   test.setTimeout(90000)
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
-  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
+  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, delegation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after the dependency' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
@@ -296,6 +300,10 @@ test('a durable condition wait follows a dependency across restart and queue pau
   workspace.service.store.set('deployment-lease', 'condition-wait-fixture', Date.now() + 120000)
   try {
     const dependency = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+    workspace.service.store.put('chats', {
+      ...workspace.service.store.get('chats', dependency.id),
+      requestedBy: { chatId: chat.id, requestId: null },
+    })
     await workspace.api(`/api/chats/${dependency.id}/messages`, 'POST', { id: randomUUID(), text: 'Condition dependency' })
     await expect.poll(async () => (await workspace.api(`/api/chats/${dependency.id}`)).execution?.status).toBe('queued')
     const wakeup = {
@@ -368,7 +376,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
 test('a large grouped wait pages through every condition and resumes once all are in', async ({ page, workspace }) => {
   test.setTimeout(90000)
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
-  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
+  workspace.service.store.put('agents', { ...agent, access: { ...agent.access, delegation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after all dependencies' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
@@ -377,6 +385,10 @@ test('a large grouped wait pages through every condition and resumes once all ar
   try {
     const targets = await Promise.all(Array.from({ length: 23 }, (_, index) => `Grouped dependency ${index + 1}`).map(async (name) => {
       const dependency = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
+      workspace.service.store.put('chats', {
+        ...workspace.service.store.get('chats', dependency.id),
+        requestedBy: { chatId: chat.id, requestId: null },
+      })
       workspace.service.chatRun(dependency.id, name)
       workspace.service.store.updateRun(dependency.id, { status: 'queued', finishedAt: null })
       return dependency

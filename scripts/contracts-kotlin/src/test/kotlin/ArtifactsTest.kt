@@ -13,11 +13,11 @@ class ArtifactsTest {
                 .parseToJsonElement(File("../../tests/fixtures/artifact-contracts.json").readText())
                 .jsonObject
         for (value in corpus.getValue("visibilityInputs").jsonArray) {
-            val decoded = json.decodeFromJsonElement<SetRunArtifactVisibilityInput>(value)
+            val decoded = json.decodeFromJsonElement<SetChatArtifactVisibilityInput>(value)
             assertEquals(value, json.encodeToJsonElement(decoded))
         }
         for (value in corpus.getValue("invalidVisibilityInputs").jsonArray) {
-            assertFails { json.decodeFromJsonElement<SetRunArtifactVisibilityInput>(value) }
+            assertFails { json.decodeFromJsonElement<SetChatArtifactVisibilityInput>(value) }
         }
         val metadata = json.decodeFromJsonElement<Deliverable>(corpus.getValue("metadata"))
         assertEquals(2L, metadata.version)

@@ -315,7 +315,7 @@ test('owner shares an installation and member works without management controls'
     })
     expect(runResponse.status()).toBe(200)
     const launched = async () => (await (await member.request.get(`${apiRoot}/chats`)).json())
-      .find((chat: any) => chat.originRule?.ruleId === task.id && chat.execution)
+      .find((chat: any) => chat.originRule?.ruleId === task.id && chat.status !== 'idle')
     await expect.poll(launched).toBeTruthy()
     const launchedChatId = (await launched()).id
     const report = {

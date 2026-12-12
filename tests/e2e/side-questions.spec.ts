@@ -351,8 +351,7 @@ test('retained questions without a reply stay accessible after reopening', async
 
   // The hanging CLI fixture omits the user-message echo. Record the acknowledgement
   // explicitly: the row and its focused trigger stay where they are.
-  const { run } = await workspace.api(`/api/chats/${chat.id}`)
-  workspace.service.store.event(run.id, 'chat.user', text, { messageId, text })
+  workspace.service.store.event(chat.id, 'chat.user', text, { messageId, text })
   await expect(workingButton).toHaveAccessibleName('Side question · Saved (1)')
   await expect(workingButton).toBeFocused()
   await page.screenshot({ path: test.info().outputPath('side-question-working-row.png'), animations: 'disabled' })
@@ -421,8 +420,7 @@ test('acknowledging a message keeps the side-question icon, focus and reading po
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text, provider: 'claude' })
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
     try {
-      const { run } = await workspace.api(`/api/chats/${chat.id}`)
-      workspace.service.store.event(run.id, 'item.completed', '', {
+      workspace.service.store.event(chat.id, 'item.completed', '', {
         item: { id: 'long-reply', type: 'agent_message', text: 'A line of earlier history.\n\n'.repeat(85) },
       })
       await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -444,8 +442,8 @@ test('acknowledging a message keeps the side-question icon, focus and reading po
         await expect(page.getByRole('button', { name: 'Latest messages' })).toBeVisible()
       }
 
-      workspace.service.store.event(run.id, 'chat.user', text, { messageId, text })
-      await expect.poll(() => workspace.service.store.events(run.id, 0, 500).some((event: { type: string }) => event.type === 'chat.user')).toBe(true)
+      workspace.service.store.event(chat.id, 'chat.user', text, { messageId, text })
+      await expect.poll(() => workspace.service.store.events(chat.id, 0, 500).some((event: { type: string }) => event.type === 'chat.user')).toBe(true)
       // Let the live stream deliver the acknowledgement; nothing on screen may move for it.
       await page.waitForTimeout(500)
       await expect(workingButton).toHaveCount(1)

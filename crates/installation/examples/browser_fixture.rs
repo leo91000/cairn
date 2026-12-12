@@ -348,7 +348,7 @@ async fn main() -> Result<()> {
                         }],
                     });
                     db.0.execute(
-                        "INSERT INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source,resumed_display_source)
+                        "INSERT INTO wait_observation_sources(chat_id,wakeup_id,observation_digest,source,resumed_display_source)
                          VALUES(?1,?2,?3,?4,?4)",
                         rusqlite::params![string(0), string(1), digest, source.to_string()],
                     )?;
@@ -384,7 +384,7 @@ async fn main() -> Result<()> {
                     Value::Null
                 }
                 "clearEvents" => {
-                    db.0.execute("DELETE FROM events WHERE run_id=?", [string(0)])?;
+                    db.0.execute("DELETE FROM events WHERE chat_id=?", [string(0)])?;
                     Value::Null
                 }
                 _ => return Err(Error::bad("Unknown browser fixture operation")),

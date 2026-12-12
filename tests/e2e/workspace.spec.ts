@@ -189,7 +189,13 @@ test('edits supporting files and cancels work without losing history', async ({
   await page.getByRole('button', { name: 'Stop response', exact: true }).click()
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('cancelled')
   await page.goto(workspacePath('/'))
-  await expect(page.locator(`[data-fil-key="chat:${chat.id}"]`).first()).toBeVisible()
+  const row = page.locator(`[data-fil-key="chat:${chat.id}"]:visible`).first()
+  await expect(async () => {
+    const recentToggle = page.locator('[data-fil-section="recent"] [data-fil-section-control="toggle"]:visible')
+    if (!await row.isVisible() && await recentToggle.count() && await recentToggle.first().getAttribute('aria-expanded') === 'false')
+      await recentToggle.first().click()
+    await expect(row).toBeVisible({ timeout: 1000 })
+  }).toPass({ timeout: 10000 })
 })
 
 test('approves a scoped OAuth connector and revokes its grant', async ({

@@ -159,7 +159,7 @@ isolatedWorkspaceTest('a live update keeps the focused Unread row visible in a s
   const agent = workspace.service.agent({ name: 'Fil focus fixture' })
   const { chat } = await startConversation(workspace, 'Keep this result in view', 'Draft the release notes.', agent.id)
   await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
-  await page.setViewportSize({ width: 720, height: 320 })
+  await page.setViewportSize({ width: 720, height: 340 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)

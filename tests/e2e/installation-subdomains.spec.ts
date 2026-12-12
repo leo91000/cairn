@@ -306,8 +306,8 @@ async function runInstallationSubdomainJourney(
       await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
       await page.context().clearCookies({ name: 'cairn_session' })
       await save.click()
+      await expect(page).toHaveURL(url => url.origin === origin)
       await expect(page.getByLabel('Email address')).toBeVisible()
-      expect(new URL(page.url()).origin).toBe(origin)
       return
     }
 
@@ -1299,7 +1299,7 @@ async function runInstallationSubdomainJourney(
         return
       const open = IDBFactory.prototype.open
       IDBFactory.prototype.open = function (name, version) {
-        if (name === 'cairn-history-v4')
+        if (name === 'cairn-history-v5')
           throw new DOMException('History storage unavailable', 'SecurityError')
         return open.call(this, name, version)
       }
