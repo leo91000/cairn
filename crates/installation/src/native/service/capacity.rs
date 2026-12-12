@@ -742,21 +742,23 @@ impl Controller {
         let mut usage = load_usage().await?;
         let growth = disk::available(limit, usage.used_with_uncovered_preparations());
         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-        let headroom = |usage: disk::Usage| {
+        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
+        let shortfall = |usage: disk::Usage| {
             let (state, policy) = (self.state.clone(), policy.clone());
             let pending = active.as_ref().map(|_| usage.uncovered_pool_preparations);
             async move {
                 let sample = tokio::task::spawn_blocking(move || {
                     let pool = workspace::data_root(&state);
                     if !pool.try_exists()? {
-                        return Ok(u64::MAX);
+                        return Ok::<_, Error>(0);
                     }
-                    if let Some(pending) = pending {
-                        return disk::physical_headroom_after_preparations(
-                            &state, &pool, &policy, pending,
-                        );
-                    }
-                    disk::data_pool_headroom(&state, &policy, None)
+                    let peers = match pending {
+                        Some(bytes) => bytes,
+                        None => disk::physical_preparations(&state, &pool, None)?,
+                    };
+                    let (free, deficit, _) =
+                        disk::physical_headroom_and_deficit(&state, &pool, &policy, peers)?;
+                    Ok(physical_need.saturating_add(deficit).saturating_sub(free))
                 });
                 tokio::time::timeout(Duration::from_secs(5), sample)
                     .await
@@ -766,32 +768,26 @@ impl Controller {
                     .map_err(Error::internal)?
             }
         };
-        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
-        let mut physical = headroom(usage).await?;
-        if (incoming > growth || physical_need > physical)
+        let mut missing = shortfall(usage).await?;
+        if (incoming > growth || missing > 0)
             && super::super::spares::discard_unclaimed(&self.state, spare_key.as_deref()).await?
         {
             usage = load_usage().await?;
-            physical = headroom(usage).await?;
+            missing = shortfall(usage).await?;
         }
-        if physical_need > physical {
+        if missing > 0 {
             // Cache allocation can be shared with retained reflink clones.
             // Recheck actual free space before relying on an eviction's credit.
             let bases = self.bases();
             loop {
-                let credited = bases
-                    .trim(u64::MAX, physical_need - physical, base_key.as_deref())
-                    .await?;
-                physical = headroom(usage).await?;
-                if physical >= physical_need || credited == 0 {
+                let credited = bases.trim(u64::MAX, missing, base_key.as_deref()).await?;
+                missing = shortfall(usage).await?;
+                if missing == 0 || credited == 0 {
                     break;
                 }
             }
-            if physical < physical_need {
-                return Err(crate::nodes::disk_capacity::preparation_refusal(
-                    0,
-                    physical_need - physical,
-                ));
+            if missing > 0 {
+                return Err(crate::nodes::disk_capacity::preparation_refusal(0, missing));
             }
             usage = load_usage().await?;
         }

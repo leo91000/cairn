@@ -890,14 +890,16 @@ impl Snapshot {
                     full.push(format!("{name} lacks free inodes for staging"));
                     continue;
                 }
-                // The controller requires strictly more than its metadata reserve.
-                let required = crate::native::disk::METADATA_RESERVE + 1;
-                full.push(disk_wait(
-                    name,
-                    capacity.shortfall(required, pending),
-                    "staging reserve",
-                ));
-                continue;
+                if !matches!(request.preparation, PreparationProof::Measured(_)) {
+                    // Without a measured seed, report the controller's own threshold.
+                    let required = crate::native::disk::METADATA_RESERVE + 1;
+                    full.push(disk_wait(
+                        name,
+                        capacity.shortfall(required, pending),
+                        "staging reserve",
+                    ));
+                    continue;
+                }
             }
             let model = current.map_or(
                 DiskModel::Exclusive(super::disk_capacity::PreparationCharges::default()),
@@ -1027,7 +1029,13 @@ impl Snapshot {
                                 reuse && staging.verified_quota,
                                 staging.charge(model),
                             );
-                            let reserve = staging.shortfall();
+                            let reserve = if staging_pressure {
+                                let required =
+                                    staging.bytes.max(crate::native::disk::METADATA_RESERVE + 1);
+                                staging.storage.shortfall(required, staging.pending)
+                            } else {
+                                staging.shortfall()
+                            };
                             let bytes = reserve.max(deficit.bytes());
                             if bytes > 0 {
                                 let reason = if reserve >= deficit.bytes() {
@@ -1038,6 +1046,10 @@ impl Snapshot {
                                 if minimum.is_none_or(|(best, _)| bytes < best) {
                                     minimum = Some((bytes, reason));
                                 }
+                                return None;
+                            }
+                            if staging_pressure {
+                                shortage = Some(format!("{name} is measuring its staging reserve"));
                                 return None;
                             }
                             Some(staging)
@@ -1358,9 +1370,13 @@ impl Snapshot {
             work_inodes,
             verified_quota,
             fits_quota: quota_fits,
-            quota_deficit: retained_bytes
-                .saturating_add(new_bytes)
-                .saturating_sub(allowance),
+            quota_deficit: if resume {
+                0
+            } else {
+                retained_bytes
+                    .saturating_add(new_bytes)
+                    .saturating_sub(allowance)
+            },
             // Existing home targets may already be present. Let the
             // controller measure their actual cost on a normal resume.
             fits: inodes_fit && (resume || quota_fits),
@@ -2645,20 +2661,42 @@ mod tests {
                 report(db, &mut snapshot.nodes[0], &sample)?;
                 assert!(reason(&snapshot).contains("lacks free inodes for staging"));
 
-                snapshot.nodes[0]["pressure"] = Value::Null;
                 snapshot.nodes[0]["limits"]["diskMiB"] = (100 * 1024).into();
                 snapshot.attempts.clear();
-                sample["staging"]["sharesPool"] = true.into();
                 sample["staging"]["freeInodes"] = 1000000.into();
-                sample["staging"]["headroomBytes"] = (30 * 1024 * MIB).into();
-                sample["staging"]["headroomDeficitBytes"] = 0.into();
+                sample["freeBytes"] = (70 * 1024 * MIB).into();
                 report(db, &mut snapshot.nodes[0], &sample)?;
                 let mut preparation = super::super::workspace::empty_preparation_bound();
                 preparation.staging_bytes = 4 * 1024 * MIB;
                 let mut request = Request::new(&run, &snapshot.access, &snapshot.checkpoint);
                 request.preparation = PreparationProof::Measured(preparation);
                 let message = snapshot.select(db, &request, true).err().unwrap().message;
+                assert!(message.contains("Titan needs 6.30 GB more disk space (staging reserve)"), "{message}");
+
+                snapshot.nodes[0]["pressure"] = Value::Null;
+                sample["freeBytes"] = (30 * 1024 * MIB).into();
+                sample["staging"]["sharesPool"] = true.into();
+                sample["staging"]["headroomBytes"] = (30 * 1024 * MIB).into();
+                sample["staging"]["headroomDeficitBytes"] = 0.into();
+                report(db, &mut snapshot.nodes[0], &sample)?;
+                let message = snapshot.select(db, &request, true).err().unwrap().message;
                 assert!(message.contains("Titan needs 6.45 GB more"), "{message}");
+
+                snapshot.attempts.push(attempt(&json!({
+                    "id": "previous", "runId": "waiting", "nodeId": id,
+                    "released": true, "diskMaterialized": true, "createdAt": now() - 5000,
+                }))?);
+                sample["freeBytes"] = (70 * 1024 * MIB).into();
+                sample["retainedQuota"] = json!({
+                    "waiting": {"attemptId": "previous", "bytes": 32 * 1024 * MIB, "inodes": 10, "initialized": true}
+                });
+                sample["staging"]["workPoolFreeInodes"] = 0.into();
+                report(db, &mut snapshot.nodes[0], &sample)?;
+                let message = snapshot.select(db, &request, true).err().unwrap().message;
+                assert!(message.contains("lacks free inodes"), "{message}");
+                sample["staging"]["workPoolFreeInodes"] = 1000000.into();
+                report(db, &mut snapshot.nodes[0], &sample)?;
+                assert!(snapshot.select(db, &request, true).is_ok());
                 Ok(())
             })
             .await
