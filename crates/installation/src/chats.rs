@@ -945,6 +945,8 @@ pub(crate) enum Delivery {
 /// Decide in the insertion transaction. A fallback must stay queued even if
 /// the provider starts accepting steering before the next worker tick.
 fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<bool> {
+    use crate::worker::progress::Phase;
+
     let Some(run) = db.run(&chat.id)? else {
         return Ok(false);
     };
@@ -952,6 +954,7 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
         || run["status"] != RunStatus::Running
         || !run["cancelRequestedAt"].is_null()
         || run["providerTurnTerminal"] == true
+        || run["sideQuestionsClosed"] == true
         || run["sideQuestionsCompacting"] == true
         || is_compaction(&run)
         || crate::environment_expiration::pending(db, &chat.id)?
@@ -962,15 +965,36 @@ fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<
         return Ok(false);
     }
 
-    // All four current adapters consume the steering inbox. Side question
-    // support is independent (in particular, OpenCode can steer).
-    let supports_steering = matches!(
-        Provider::of_run(&run),
-        Ok(Provider::Codex | Provider::Claude | Provider::Opencode | Provider::Antigravity)
-    );
-    Ok(supports_steering
-        && can_join_current_turn(db, &run)?
-        && !never_received(db, &run)?
+    let Ok(provider) = Provider::of_run(&run) else {
+        return Ok(false);
+    };
+    // A resumed message can retain its previous launch while a replacement
+    // prepares. Only this attempt's provider can receive steering.
+    let checkpoint = RunCheckpoint::load_in(db, &chat.id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.turn_pending == Some(true))
+    {
+        return Ok(false);
+    }
+    if let Some(progress) = checkpoint.and_then(|saved| saved.progress) {
+        if !progress.bound_in(db, &chat.id)? || progress.phase == Phase::Finalizing {
+            return Ok(false);
+        }
+        // Claude emits no turn.started. It announces either availability or
+        // unavailability of side questions when its session initializes.
+        let claude_started = provider == Provider::Claude && run["sideQuestions"].is_boolean();
+        if progress.phase == Phase::Preparing && !claude_started {
+            return Ok(false);
+        }
+    } else if never_received(db, &run)? {
+        return Ok(false);
+    }
+
+    Ok(matches!(
+        provider,
+        Provider::Codex | Provider::Claude | Provider::Opencode | Provider::Antigravity
+    ) && can_join_current_turn(db, &run)?
         && !RunCheckpoint::held_steering_blocked_in(
             db,
             &chat.id,
