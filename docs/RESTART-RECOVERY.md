@@ -50,6 +50,9 @@ within ten minutes of the first failure. Stop and failed finalization prevent
 automatic replay. On exhaustion, [unsent-message handling](adr/0091-failed-turns-return-unsent-messages.md)
 returns ordinary messages to their authors. A new message continues on the
 existing run. Held input can resume from the queue without a provider session.
+Direct turn resume checks the pending message against its recorded content
+and claims it in the same transaction. If the author edited or withdrew it,
+resume the queue to select the current input instead.
 
 ## Persistence and limits
 

@@ -965,6 +965,51 @@ pub async fn status(state: &Path, run: &str) -> Result<DiskStatus> {
     ))
 }
 
+/// Recovery has fenced the interrupted unit and its directory consumers.
+/// Reclaim a disposable first seed before admission charges quota for its
+/// replacement. Never infer that a retained workspace is disposable from
+/// the absence of a success marker alone.
+async fn recover_unpublished_seed(state: &Path, run: &str) -> Result<()> {
+    let control = workspace::directory(state, run)?;
+    let seeding = control.join("block-seeding");
+    if !seeding.try_exists()? {
+        return Ok(());
+    }
+
+    let _lease = environment::lock(state, run, DISK_BUSY).await?;
+    if !seeding.symlink_metadata()?.is_file()
+        || std::fs::read(seeding)? != b"1"
+        || control.join("block-initialized").try_exists()?
+        || control.join("initialized").try_exists()?
+    {
+        return Ok(());
+    }
+
+    let data = view(state, run)?.data;
+    workspace::require_no_mounts(&workspace::workload(state, run)?)?;
+    if !data.symlink_metadata()?.is_dir() {
+        return Err(Error::conflict("Invalid native seed directory."));
+    }
+    let staged = data.join(".cairn-initial-seed");
+    if !staged.try_exists()? || !staged.symlink_metadata()?.is_dir() {
+        return Ok(());
+    }
+    match data.join(".cairn-seed-complete").symlink_metadata() {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+
+    // The staging directory survives the rename until after publication.
+    // Keep it as evidence until cleanup of the renamed copy is durable.
+    let directory = tokio::fs::File::open(&data).await?;
+    remove_temporary(&data.join("workspaces")).await?;
+    directory.sync_all().await?;
+    remove_temporary(&staged).await?;
+    directory.sync_all().await?;
+    Ok(())
+}
+
 pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result<()> {
     if environment::directory(state, run)?
         .join("directory.json")
@@ -974,6 +1019,7 @@ pub async fn recover_completed(state: &Path, run: &str, attempt: &str) -> Result
         let workload = workspace::workload(state, run)?;
         if workload.exists() && !root.join("quota-retirement.json").exists() {
             super::systemd::directory_consumers::stop(&workload).await?;
+            recover_unpublished_seed(state, run).await?;
         }
         if workload.exists() {
             sync(&workload).await?;
@@ -1211,6 +1257,44 @@ fn observe(volume: std::sync::Weak<Volume>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn interrupted_seed_recovery_frees_the_replacement_allowance_only_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        for (renamed, committed) in [(false, false), (true, false), (true, true)] {
+            let run = crate::config::id();
+            let root = workspace::directory(state, &run).unwrap();
+            let data = view(state, &run).unwrap().data;
+            let staged = data.join(".cairn-initial-seed");
+            private_dir(&root).await.unwrap();
+            private_dir(&staged).await.unwrap();
+            let files = if renamed {
+                data.join("workspaces")
+            } else {
+                staged.join("workspaces")
+            };
+            private_dir(&files).await.unwrap();
+            let incoming = 600 * 1024;
+            let allowance = 1024 * 1024;
+            std::fs::write(files.join("project"), vec![1; incoming as usize]).unwrap();
+            std::fs::write(root.join("block-seeding"), b"1").unwrap();
+            if committed {
+                std::fs::write(data.join(".cairn-seed-complete"), &run).unwrap();
+            }
+            assert!(workspace::bytes(&data).await.unwrap() + incoming > allowance);
+            let owner = environment::lock(state, &run, DISK_BUSY).await.unwrap();
+            assert!(recover_unpublished_seed(state, &run).await.is_err());
+            assert!(files.join("project").exists());
+            drop(owner);
+            recover_unpublished_seed(state, &run).await.unwrap();
+            recover_unpublished_seed(state, &run).await.unwrap();
+            assert_eq!(files.join("project").exists(), committed);
+            if !committed {
+                assert!(workspace::bytes(&data).await.unwrap() + incoming <= allowance);
+            }
+        }
+    }
 
     #[test]
     fn control_waits_for_confirmed_thaw_after_the_pressure_signal_clears() {

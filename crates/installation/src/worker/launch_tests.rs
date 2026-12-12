@@ -3214,10 +3214,22 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
         let saved = service
             .store
             .transaction(move |db| {
+                db.put_message(&json!({
+                    "id": "first",
+                    "chatId": owner,
+                    "text": "Question",
+                    "status": "sending",
+                    "createdAt": 1,
+                }))?;
                 db.update_run_boundary(
                     &owner,
                     &json!({
-                        "chatExecution": { "messageId": "first", "recovery": true },
+                        "chatExecution": {
+                            "messageId": "first",
+                            "text": "Question",
+                            "attachments": [],
+                            "recovery": true,
+                        },
                     }),
                 )?;
                 if stopped {
@@ -3316,8 +3328,24 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
                 );
                 assert!(state.retry.is_none());
                 saved.store_in(db, &id)?;
-                let resumed =
-                    super::super::control::requeue(db, &id, Some("first"), None, None, None)?;
+                let mut message = db.conversation_message(&id, "first")?.unwrap();
+                message.status = cairn_contracts::MessageStatus::Queued;
+                message.text = "Edited".into();
+                db.save_message(&message)?;
+                let resume =
+                    || super::super::control::requeue(db, &id, Some("first"), None, None, None);
+                assert!(resume().unwrap_err().message.contains("Resume the queue"));
+                message.status = cairn_contracts::MessageStatus::Cancelled;
+                message.text = "Question".into();
+                db.save_message(&message)?;
+                assert!(resume().unwrap_err().message.contains("Resume the queue"));
+                message.status = cairn_contracts::MessageStatus::Queued;
+                db.save_message(&message)?;
+                let resumed = resume()?;
+                assert_eq!(
+                    db.conversation_message(&id, "first")?.unwrap().status,
+                    cairn_contracts::MessageStatus::Sending,
+                );
                 assert_eq!(resumed["status"], "queued");
                 assert_eq!(resumed["chatExecution"]["recovery"], false);
                 Ok(())

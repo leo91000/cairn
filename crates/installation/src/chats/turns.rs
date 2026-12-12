@@ -922,7 +922,15 @@ pub(super) fn launch_turn(
         .validate_agent(&snapshot["snapshot"]["agent"])?;
     let message_id = text(&message, "id");
     let input = text(&message, "text");
-    let scheduled_brief = run.is_none()
+    let first_input = match &run {
+        None => true,
+        Some(previous) if previous["chatExecution"]["messageId"] == message_id => {
+            RunCheckpoint::load_in(db, text(previous, "id"))?
+                .is_some_and(|saved| interrupted_native_start(previous, &saved))
+        }
+        _ => false,
+    };
+    let scheduled_brief = first_input
         && crate::rules::engine::conversations::origin_rule_for_chat(db, chat_id)?
             .is_some_and(|origin| origin.schedule)
         && crate::conversation_writers::person(db, chat_id, message_id)?.is_none();

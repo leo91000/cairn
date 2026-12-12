@@ -837,7 +837,7 @@ pub(crate) fn requeue(
     let resume = resume_paths(&run, &state, checkpoint.as_ref());
     let antigravity_retry = resume
         .failed_probe_started_at
-        .map(|at| antigravity_retry_input(db, &run, at))
+        .map(|at| unchanged_retry_input(db, &run, Some(at)))
         .transpose()?;
     let before_launch = resume.before_launch;
     let resumable = resume.saved_session;
@@ -896,6 +896,16 @@ pub(crate) fn requeue(
             "This turn's message went back to the person who wrote it. Sending it again continues the conversation.",
         ));
     }
+    let native_retry = if before_launch
+        && checkpoint.as_ref().is_some_and(|saved| {
+            saved.native_initial_turn.is_some()
+                && !saved.launched()
+                && saved.start_rejected == Some(true)
+        }) {
+        Some(unchanged_retry_input(db, &run, None)?)
+    } else {
+        None
+    };
     if pending_switch && selection.is_some() {
         crate::chats::coding_agent::cancel_in(db, id)?;
     }
@@ -998,7 +1008,7 @@ pub(crate) fn requeue(
         })),
         ..Default::default()
     };
-    if let Some((mut message, mut execution)) = antigravity_retry {
+    if let Some((mut message, mut execution)) = antigravity_retry.or(native_retry) {
         // Fence edits and withdrawals while the scheduler stops the old attempt.
         if message.status == MessageStatus::Queued {
             message.status = MessageStatus::Sending;
@@ -1018,15 +1028,17 @@ pub(crate) fn requeue(
     Ok(result)
 }
 
-fn antigravity_retry_input(
+fn unchanged_retry_input(
     db: &Db<'_>,
     run: &Value,
-    launched_at: i64,
+    launched_at: Option<i64>,
 ) -> Result<(crate::chats::Message, ChatExecution)> {
     let changed = || {
-        Error::conflict(
-            "The failed Antigravity turn's message is no longer pending or has changed.",
-        )
+        Error::conflict(if launched_at.is_some() {
+            "The failed Antigravity turn's message is no longer pending or has changed."
+        } else {
+            "The original message changed or was withdrawn. Resume the queue to use its current messages."
+        })
     };
     if run["chatMessageChanged"] == true {
         return Err(changed());
@@ -1041,7 +1053,7 @@ fn antigravity_retry_input(
     if !matches!(
         message.status,
         MessageStatus::Queued | MessageStatus::Sending
-    ) || message.created_at > launched_at
+    ) || launched_at.is_some_and(|at| message.created_at > at)
     {
         return Err(changed());
     }
@@ -1991,11 +2003,11 @@ mod tests {
                     },
                 )?;
                 let run = db.run("run")?.unwrap();
-                antigravity_retry_input(db, &run, 0)?;
+                unchanged_retry_input(db, &run, Some(0))?;
                 message.mode = cairn_contracts::MessageMode::Steer;
                 db.save_message(&message)?;
                 assert!(
-                    antigravity_retry_input(db, &run, 0)
+                    unchanged_retry_input(db, &run, Some(0))
                         .unwrap_err()
                         .is_conflict()
                 );
@@ -2006,7 +2018,7 @@ mod tests {
                 crate::chats::edit(db, "chat", "message", Some(values))?;
                 let edited_run = db.run("run")?.unwrap();
                 assert!(
-                    antigravity_retry_input(db, &edited_run, 0)
+                    unchanged_retry_input(db, &edited_run, Some(0))
                         .unwrap_err()
                         .is_conflict()
                 );
@@ -2018,7 +2030,7 @@ mod tests {
                 db.save_message(&message)?;
                 let run = db.run("run")?.unwrap();
                 assert!(
-                    antigravity_retry_input(db, &run, 0)
+                    unchanged_retry_input(db, &run, Some(0))
                         .unwrap_err()
                         .is_conflict()
                 );

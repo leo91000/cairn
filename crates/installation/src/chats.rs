@@ -1161,7 +1161,8 @@ pub(crate) fn edit_as(
     if let Some(run_id) = chat.run_id.as_deref()
         && let Some(run) = db.run(run_id)?
         && run["chatExecution"]["messageId"] == current.id
-        && Provider::of_run(&run).ok() == Some(Provider::Antigravity)
+        && (run["chatMessageDigest"].is_string()
+            || Provider::of_run(&run).ok() == Some(Provider::Antigravity))
     {
         // Reusing an ID or reverting an edit does not restore the execution
         // that froze the earlier input and its writer.

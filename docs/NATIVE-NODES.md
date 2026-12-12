@@ -199,6 +199,9 @@ the same cgroup limits.
 On a base cache miss, the controller assigns workspace ownership while the
 initial seed is still disposable. The existing seed writeback barrier covers
 the assignment. An interruption before publication discards the staged copy.
+After a controller crash, recovery fences the workload and directory consumers,
+locks the environment and reclaims the unpublished seed before the next
+admission counts its replacement. A completed seed stays in place.
 Retained files and interrupted ownership transitions still use the replayable
 journal with a filesystem sync per 32 changed entries. This avoids charging
 each new project the cost of repeatedly flushing a pool shared with busy builds.
