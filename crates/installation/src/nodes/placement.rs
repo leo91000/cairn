@@ -2690,6 +2690,7 @@ mod tests {
                 sample["retainedQuota"] = json!({
                     "waiting": {"attemptId": "previous", "bytes": 32 * 1024 * MIB, "inodes": 10, "initialized": true}
                 });
+                sample["staging"]["sharesPool"] = false.into();
                 sample["staging"]["workPoolFreeInodes"] = 0.into();
                 report(db, &mut snapshot.nodes[0], &sample)?;
                 let message = snapshot.select(db, &request, true).err().unwrap().message;

@@ -37,6 +37,7 @@ async fn queued_capacity_notice_names_the_controller_and_measured_disk_deficit()
             let saved = RunCheckpoint::from_value(json!({
                 "nodeId": node,
                 "startRejected": true,
+                "remainingMs": 60_000,
             }))?;
             saved.store_in(db, &owner)?;
             Ok(saved)
