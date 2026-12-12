@@ -11,6 +11,13 @@
     ]
   },
   {
+    "input": "ReadRunActivityInput",
+    "method": "POST",
+    "name": "readRunActivity",
+    "output": "RunActivityPage",
+    "path": "/runs/{runId}/activity"
+  },
+  {
     "input": "RunInput",
     "method": "POST",
     "name": "cancelRun",

@@ -90,6 +90,21 @@ class HistoryCacheTest {
         }
 
     @Test
+    fun `copies saved with whole events before summarized activity are rejected`() = runBlocking {
+        assertEquals(4, SAVED_HISTORY_SHAPE)
+        val previous = record().copy(version = SAVED_HISTORY_SHAPE - 1)
+        val key = cache().key("origin", "session", "/chats/c/stream")
+        val file = File(directory.root, key)
+        file.writeText(wireJson.encodeToString(previous))
+        assertNull(cache().read(key))
+        assertFalse(file.exists())
+
+        // The current format reads back.
+        cache().save(key, record(), true)
+        assertEquals(SAVED_HISTORY_SHAPE, cache().read(key)?.version)
+    }
+
+    @Test
     fun `a forgotten conversation is never saved again until the cache is cleared`() = runBlocking {
         val cache = cache()
         cache.save("gone", record(), true)

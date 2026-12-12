@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +50,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
 
 /** Opens a subagent's full activity, when the screen hosts it for the bar and every team. */
 internal val LocalOpenSubagent = compositionLocalOf<((String) -> Unit)?> { null }
@@ -488,7 +491,13 @@ internal fun SubagentSheet(
     select: (String) -> Unit,
     close: () -> Unit,
 ) {
-    val team = teams.firstOrNull { members -> members.any { it.id == selected } }
+    val reader = LocalActivityReader.current
+    // Steps read so far, with the nested teams they reveal; each of them opens the same way.
+    val openedTeams =
+        teams
+            .flatMap { members -> members.map { reader?.opened(it) ?: it }.withNestedTeams() }
+            .distinctBy { members -> members.map { it.id } }
+    val team = openedTeams.firstOrNull { members -> members.any { it.id == selected } }
     if (team == null) {
         // The subagent left the loaded history.
         LaunchedEffect(selected) { close() }
@@ -496,6 +505,24 @@ internal fun SubagentSheet(
     }
     val agent = team.first { it.id == selected }
     val state = agent.state(active)
+    val read = reader?.steps(agent)
+    // Without a reader, as in a preview, only the steps it carries can show.
+    val stepsRead = reader == null || !agent.opensSteps || read?.read == true
+    // Its steps load as it opens, then follow it while it works and the app is in view, as the
+    // stream does.
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(reader, agent.id, state == SubagentState.RUNNING) {
+        if (reader == null || !agent.opensSteps) return@LaunchedEffect
+        lifecycle.repeatOnLifecycle(androidx.lifecycle.Lifecycle.State.STARTED) {
+            reader.loadSteps(agent)
+            while (state == SubagentState.RUNNING) {
+                // A failed read is tried again less often, as on the web.
+                val failed = reader.steps(agent)?.error != null
+                kotlinx.coroutines.delay(SUBAGENT_STEPS_POLL_MILLIS * if (failed) 5 else 1)
+                reader.loadSteps(agent)
+            }
+        }
+    }
     val now = rememberNow(state)
     var promptOpen by remember(selected) { mutableStateOf(false) }
     var opened by remember(selected) { mutableStateOf<Int?>(null) }
@@ -585,7 +612,10 @@ internal fun SubagentSheet(
                 Text(
                     listOf(
                             agent.elapsed(active, now),
-                            if (agent.steps.size == 1) "1 étape" else "${agent.steps.size} étapes",
+                            // Before its steps are read, the engine's count of tool uses says it.
+                            if (!stepsRead) ""
+                            else if (agent.steps.size == 1) "1 étape"
+                            else "${agent.steps.size} étapes",
                             agent.details(),
                         )
                         .filter { it.isNotBlank() }
@@ -593,7 +623,10 @@ internal fun SubagentSheet(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                if (agent.prompt.isNotBlank())
+                // The summary shortens a long prompt and report: read them whole as it opens.
+                val prompt = wholeField(agent.runId, agent.promptEvent, "prompt") ?: agent.prompt
+                val result = wholeField(agent.runId, agent.resultEvent, "result") ?: agent.result
+                if (prompt.isNotBlank())
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -602,13 +635,13 @@ internal fun SubagentSheet(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Text(
-                                "Consigne · ${agent.prompt}",
+                                "Consigne · $prompt",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = if (promptOpen) Int.MAX_VALUE else 3,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                            if (agent.prompt.length > 160 || agent.prompt.lines().size > 3)
+                            if (prompt.length > 160 || prompt.lines().size > 3)
                                 TextButton(onClick = { promptOpen = !promptOpen }) {
                                     Text(if (promptOpen) "Réduire" else "Tout afficher")
                                 }
@@ -622,7 +655,32 @@ internal fun SubagentSheet(
                     remember(runs, teamKeys) {
                         teamKeys.stabilize(runs.filter { it.agents.isNotEmpty() }.map { it.agents })
                     }
-                if (agent.steps.isEmpty())
+                if (!stepsRead && read?.error != null)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Étapes indisponibles · ${read.error}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        val scope = rememberCoroutineScope()
+                        TextButton(onClick = { scope.launch { reader?.loadSteps(agent) } }) {
+                            Text("Réessayer")
+                        }
+                    }
+                else if (!stepsRead)
+                    Row(
+                        Modifier.testTag("subagent-steps-loading"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Text(
+                            "Chargement des étapes…",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                else if (agent.steps.isEmpty())
                     Text(
                         if (state == SubagentState.RUNNING) "Aucune étape pour l’instant."
                         else "Ce sous-agent n’a signalé aucune étape.",
@@ -655,7 +713,20 @@ internal fun SubagentSheet(
                             }
                         }
                     }
-                val report = agent.result.ifBlank { agent.message }
+                // A failed read of newer steps says so under the steps already read.
+                if (stepsRead && read?.error != null)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            "Étapes indisponibles · ${read.error}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                        val scope = rememberCoroutineScope()
+                        TextButton(onClick = { scope.launch { reader?.loadSteps(agent) } }) {
+                            Text("Réessayer")
+                        }
+                    }
+                val report = result.ifBlank { agent.message }
                 if (report.isNotBlank())
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -666,7 +737,7 @@ internal fun SubagentSheet(
                             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Text(
-                                if (agent.result.isNotBlank()) "Rapport" else "Dernier message",
+                                if (result.isNotBlank()) "Rapport" else "Dernier message",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -683,6 +754,9 @@ internal fun SubagentSheet(
         }
     }
 }
+
+/** How often an open subagent's new steps are read while it works. */
+internal const val SUBAGENT_STEPS_POLL_MILLIS = 2000L
 
 /** Consecutive actions, or consecutive delegations, in the order the subagent took them. */
 private class StepRun(val agents: List<Subagent>, val actions: List<AgentStep>?)
@@ -703,4 +777,14 @@ private fun stepRuns(steps: List<SubagentStep>): List<StepRun> {
             else agentSteps(run.filterIsInstance<SubagentStep.Action>().map { it.activity }),
         )
     }
+}
+
+/** A field of a subagent's event read whole, once read; null until then or without a reader. */
+@Composable
+private fun wholeField(runId: String, eventId: Long, field: String): String? {
+    val reader = LocalActivityReader.current ?: return null
+    if (eventId <= 0 || runId.isBlank()) return null
+    LaunchedEffect(runId, eventId) { reader.loadDetails(runId, eventId) }
+    val read = (reader.details(runId, eventId) as? Opened.Read)?.value ?: return null
+    return read.activityData()?.get("item").asObject().string(field).takeIf { it.isNotBlank() }
 }
