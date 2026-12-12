@@ -103,6 +103,7 @@ import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
 import QueueStrip from '../components/QueueStrip.vue'
 import RecoveryNotice from '../components/RecoveryNotice.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import SideQuestionButton from '../components/SideQuestionButton.vue'
 import SkillTextarea from '../components/SkillTextarea.vue'
 import SubagentBar from '../components/SubagentBar.vue'
@@ -2002,6 +2003,11 @@ function key(event: KeyboardEvent) {
               <h2 class="mb-7 text-[30px] font-semibold tracking-tight phone:text-2xl">
                 What are we building?
               </h2>
+              <ResourceListStatus
+                v-if="!route.params.id && !targetReady && !noAgent"
+                kind="agents"
+                errors-only
+              />
               <div v-if="!route.params.id && agents.length" class="mb-6 grid w-full gap-4 text-left">
                 <fieldset :disabled="busy" class="min-w-0">
                   <legend class="mb-2 text-xs font-semibold text-muted">

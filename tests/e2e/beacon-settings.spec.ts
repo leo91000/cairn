@@ -135,8 +135,10 @@ for (const delayed of ['projects', 'agents']) {
       await useRelayForHttpMocks(member)
       await member.route(`**/api/${delayed}`, async (route) => {
         await release.promise
+        if (delayed === 'agents')
+          return route.fulfill({ status: 500, json: { error: 'Agents unavailable' } })
         await route.continue()
-      })
+      }, { times: 1 })
 
       const permissions = member.waitForResponse('**/api/usable-agents')
       const otherList = member.waitForResponse(delayed === 'projects' ? '**/api/agents' : '**/api/projects')
@@ -148,6 +150,14 @@ for (const delayed of ['projects', 'agents']) {
       const send = member.getByRole('button', { name: 'Send', exact: true })
       await expect(send).toBeDisabled()
       release.resolve()
+      if (delayed === 'agents') {
+        const failure = member.getByRole('alert').filter({ hasText: 'Agents unavailable' })
+        await expect(failure).toBeVisible()
+        await expect(send).toBeDisabled()
+        await failure.getByRole('button', { name: 'Try again' }).click()
+        await expect(failure).toHaveCount(0)
+      }
+
       await expect(member.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
       await expect(member.getByRole('radio', { name: project.name, exact: true })).toBeChecked()
       await expect(member.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Scoped draft')

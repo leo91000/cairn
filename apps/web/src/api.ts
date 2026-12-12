@@ -635,6 +635,7 @@ const agents = workspaceList(get => listAgents(get, {}), output => state.agents 
 const projects = workspaceList(get => listProjects(get, {}), output => state.projects = output.projects)
 const skills = workspaceList(get => listSkills(get, {}), items => state.skills = items)
 const usableAgents = workspaceList(get => listUsableAgents(get, {}), output => state.usableAgents = output.agentIds)
+export const usableAgentStatus = usableAgents.status
 export const refreshAgentList = agents.refresh
 export const refreshSkills = skills.refresh
 
