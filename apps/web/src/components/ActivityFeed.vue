@@ -312,6 +312,7 @@ let arrivals: MutationObserver | undefined
 // The position the feed set itself, whose scroll event is not the reader's.
 let assigned: number | undefined
 let lastTop = 0
+let lastHeight = 0
 // Opening shows the conversation first, filling only the view and one screen above it.
 // Once the browser is idle, older pages keep Android's three-screen buffer ahead of the
 // reader; anchoring keeps them out of sight.
@@ -330,6 +331,7 @@ function setScroll(el: HTMLElement, top: number) {
 
   assigned = el.scrollTop
   lastTop = assigned
+  lastHeight = el.scrollHeight
 }
 
 // Runs after layout and before paint, so following never shows an intermediate frame.
@@ -344,10 +346,17 @@ watch([scroller, conversation], ([element, content]) => {
   if (!element)
     return
   follow.value = props.position?.follow ?? true
-  if (follow.value)
+  if (follow.value) {
     stick()
-  else if (props.position)
+  }
+  else if (props.position) {
     setScroll(element, props.position.top)
+  }
+  else {
+    lastTop = element.scrollTop
+    lastHeight = element.scrollHeight
+  }
+
   // A reader who left older messages open keeps reading there.
   reading.value = !follow.value
   resizeObserver = new ResizeObserver(() => {
@@ -609,10 +618,11 @@ function scrolled() {
   if (selection.value)
     selectionChanged()
   const top = el.scrollTop
+  const height = el.scrollHeight
   const own = assigned !== undefined && Math.abs(top - assigned) < 1
   assigned = undefined
   if (!own) {
-    const distance = el.scrollHeight - top - el.clientHeight
+    const distance = height - top - el.clientHeight
     if (distance <= 60) {
       // A smooth jump to an older reply starts near the end and moves away from it.
       if (top >= lastTop) {
@@ -620,7 +630,9 @@ function scrolled() {
         follow.value = true
       }
     }
-    else if (top < lastTop - 1) {
+    else if (top < lastTop - 1 && (height - top) > (lastHeight - lastTop) + 1) {
+      // Shrinking content-visibility estimates clamp scrollTop downward without
+      // moving away from the end of the feed; a real upward scroll moves both.
       if (follow.value) {
         follow.value = false
         pausePending.value = true
@@ -631,6 +643,7 @@ function scrolled() {
   }
 
   lastTop = top
+  lastHeight = height
   measureEnd()
   scrolling.value = true
   clearTimeout(scrollEnd)
@@ -688,6 +701,7 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
     if (scroller.value) {
       assigned = scroller.value.scrollTop
       lastTop = assigned
+      lastHeight = scroller.value.scrollHeight
     }
 
     reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
