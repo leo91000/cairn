@@ -376,6 +376,15 @@ impl Settled {
         }
     }
 
+    /// Publish this failure with the final status after fencing, once a
+    /// concurrent Stop can no longer supersede it.
+    fn pending_failure(message: &str) -> Self {
+        Self {
+            pending_failure_event: true,
+            ..Self::failure(RunStatus::Failed, message)
+        }
+    }
+
     /// Captures the outcome already recorded by a typed lifecycle transition.
     pub fn from_state(run: &cairn_contracts::RunState) -> Self {
         Self {
@@ -943,8 +952,7 @@ impl RunCheckpoint {
         // Only a transient loss of the relay while awaiting startup qualifies.
         // A completed refusal, Stop or time-limit outcome stays terminal.
         if !interrupted && self.settled().is_none() && run.status == RunStatus::Queued {
-            let failure = Settled::failure(
-                RunStatus::Failed,
+            let failure = Settled::pending_failure(
                 "Native preparation failed before delivery. Your message and workspace were preserved.",
             );
             self.settled = Some(Some(failure));
@@ -972,8 +980,7 @@ impl RunCheckpoint {
         if super::retry::schedule_in(db, id, self, run, &record.boundary, cause)? {
             self.settled = Some(None);
         } else {
-            self.settled = Some(Some(Settled::failure(
-                RunStatus::Failed,
+            self.settled = Some(Some(Settled::pending_failure(
                 "Native preparation stopped before delivery. Automatic retries are exhausted. Your message and workspace were preserved.",
             )));
         }

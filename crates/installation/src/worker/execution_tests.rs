@@ -2550,6 +2550,16 @@ async fn native_preparation_deadline_requeues_the_unsent_first_message_after_fen
     let run = service.store.run(&id).await.unwrap();
     assert_eq!(run["chatExecution"]["messageId"], "first");
     assert_eq!(run["chatExecution"]["recovery"], false);
+    let events = service
+        .store
+        .read(move |db| db.events_fixture(&id, 0, 100))
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["type"] != "error" && event["text"] != "failed")
+    );
     server.abort();
 }
 
@@ -2621,7 +2631,24 @@ async fn native_initial_refusal_cannot_replay_an_earlier_launch_or_reset_a_spent
             let state = db.run_state("run")?.unwrap();
             assert_eq!(state.status, RunStatus::Failed);
             assert!(state.retry.unwrap().next_attempt_at.is_none());
-            assert!(state.error.unwrap().contains("exhausted"));
+            let error = state.error.unwrap();
+            assert!(error.contains("exhausted"));
+
+            // Re-observing the same settlement cannot duplicate the status.
+            let published = RunCheckpoint::load_in(db, "run")?.unwrap();
+            assert!(!super::super::schedule::finish_recovery(
+                db,
+                "run",
+                Some(&published)
+            )?);
+            let events = db.events_fixture("run", 0, 100)?;
+            let failures = events
+                .iter()
+                .filter(|event| event["type"] == "status" && event["text"] == "failed")
+                .collect::<Vec<_>>();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0]["payload"]["error"]["message"], error);
+            assert!(events.iter().all(|event| event["type"] != "error"));
             Ok(())
         })
         .await
