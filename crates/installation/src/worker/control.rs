@@ -898,9 +898,9 @@ pub(crate) fn requeue(
     }
     let native_retry = if before_launch
         && checkpoint.as_ref().is_some_and(|saved| {
-            saved.native_initial_turn.is_some()
-                && !saved.launched()
-                && saved.start_rejected == Some(true)
+            !saved.launched()
+                && saved.native_execution(&run)
+                && (run["chatMessageDigest"].is_string() || saved.native_initial_turn.is_some())
         }) {
         Some(unchanged_retry_input(db, &run, None)?)
     } else {

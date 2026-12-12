@@ -960,6 +960,10 @@ pub(super) fn launch_turn(
             "error": run["error"],
         })
     });
+    // Freeze the original input before the runner can reject its POST.
+    // The fingerprint survives admission changes until a new turn is selected.
+    let native_first_input = run.as_ref().is_none_or(|run| run["sessionId"].is_null())
+        && crate::native::policy::supports(&snapshot["snapshot"]["agent"], "native");
     let run_id = if let Some(run) = run {
         continue_run(
             db,
@@ -985,7 +989,7 @@ pub(super) fn launch_turn(
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;
-            if provider == Provider::Antigravity {
+            if provider == Provider::Antigravity || native_first_input {
                 let input = required(find_message(db, chat_id, message)?, "Message not found")?;
                 let digest = crate::conversation_writers::entry_digest(&input)?;
                 db.change_run(

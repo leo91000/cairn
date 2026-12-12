@@ -186,6 +186,11 @@ pub(crate) async fn stage(
         ),
     )
     .await?;
+    // A cold seed can stop after publishing directory.json. A later
+    // warm must not replace the ZIPs needed to finish that same directory.
+    let base_disk_mib =
+        crate::native::directory::seed_base_size(&crate::native::state_dir(), run, base_disk_mib)
+            .await?;
     if let Some(disk_mib) = base_disk_mib {
         let lookup = crate::native::bases::request(
             "lookup",

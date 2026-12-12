@@ -3221,9 +3221,11 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
                     "status": "sending",
                     "createdAt": 1,
                 }))?;
+                let original = db.conversation_message(&owner, "first")?.unwrap();
                 db.update_run_boundary(
                     &owner,
                     &json!({
+                        "chatMessageDigest": crate::conversation_writers::entry_digest(&original)?,
                         "chatExecution": {
                             "messageId": "first",
                             "text": "Question",

@@ -669,9 +669,9 @@ impl Controller {
                 let size = plan["resources"]["diskMiB"]
                     .as_u64()
                     .ok_or_else(|| Error::bad("Missing native disk size."))?;
-                if let Some(base) = self.bases().lookup(&descriptors, size).await? {
+                if !retained && let Some(base) = self.bases().lookup(&descriptors, size).await? {
                     base_key = Some(base.key.clone());
-                    if !retained && self.bases().claimable_spare(run, &base.key)? {
+                    if self.bases().claimable_spare(run, &base.key)? {
                         spare_key = Some(base.key);
                         0
                     } else {

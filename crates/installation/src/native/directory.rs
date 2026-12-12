@@ -418,6 +418,20 @@ pub async fn exists(state: &Path, run: &str) -> Result<bool> {
     Ok(directory.join("directory.json").exists())
 }
 
+/// Only a new directory can claim a prepared base. Existing directories
+/// keep their files and finish any interrupted extraction from archives.
+pub(crate) async fn seed_base_size(
+    state: &Path,
+    run: &str,
+    disk_mib: Option<u64>,
+) -> Result<Option<u64>> {
+    Ok(if exists(state, run).await? {
+        None
+    } else {
+        disk_mib
+    })
+}
+
 pub async fn mount(
     state: &Path,
     run: &str,

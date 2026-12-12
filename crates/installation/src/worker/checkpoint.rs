@@ -899,9 +899,7 @@ impl RunCheckpoint {
         let interrupted =
             (lost_start || self.settled().is_none()) && self.terminal_code().is_none();
         let restored_stop = self.resolve_unobserved_antigravity_stop();
-        // Preserve the wire turn until a new admission. A direct Resume
-        // must verify the held message before using the frozen execution.
-        self.native_initial_turn = self.initial_native_input().map(str::to_owned);
+        self.native_initial_turn = None;
         self.launched = Some(false);
         self.launched_turn = None;
         self.start_rejected = Some(true);
@@ -915,23 +913,8 @@ impl RunCheckpoint {
                 },
             )?;
         }
-        let digest = if let Some(chat) = db.conversation_for_run(id)?
-            && let Some(message) =
-                db.conversation_message(&chat.id, crate::validation::text(&execution, "messageId"))?
-            && message.status == cairn_contracts::MessageStatus::Sending
-        {
-            Some(crate::conversation_writers::entry_digest(&message)?)
-        } else {
-            None
-        };
         execution["recovery"] = false.into();
-        db.update_run_boundary(
-            id,
-            &serde_json::json!({
-                "chatExecution": execution,
-                "chatMessageDigest": digest,
-            }),
-        )?;
+        db.update_run_boundary(id, &serde_json::json!({ "chatExecution": execution }))?;
 
         // A no-send proof alone says nothing about whether retry can help.
         // Only a transient loss of the relay while awaiting startup qualifies.
