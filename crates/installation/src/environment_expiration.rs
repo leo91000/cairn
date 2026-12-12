@@ -1731,13 +1731,26 @@ impl Service {
             // v45 replaced the checkpoint before restart recovery could
             // settle held jobs. Only the captured attempts are fenced here.
             let run = retirement.run_id.clone();
+            let orphan = retirement.physical_id() == run;
             let attempts = retirement.plan_ids();
             self.store
                 .transaction(move |db| {
                     for attempt in attempts {
+                        // A superseded v45 boundary may no longer name this
+                        // receipt. Jobs still record the exact attempt owner.
+                        let owner: Option<String> = if orphan {
+                            db.0.query_row(
+                                "SELECT CASE WHEN count(DISTINCT chat_id)=1 THEN max(chat_id) END
+                                 FROM background_jobs WHERE attempt_id=?1",
+                                [&attempt],
+                                |row| row.get(0),
+                            )?
+                        } else {
+                            None
+                        };
                         crate::worker::jobs::unknown(
                             db,
-                            &run,
+                            owner.as_deref().unwrap_or(&run),
                             &attempt,
                             "The retired environment stopped before job completion was confirmed.",
                         )?;

@@ -705,3 +705,49 @@ async fn replacement_expiration_never_claims_a_legacy_disk() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn superseded_v45_pointer_settles_only_the_captured_attempts_jobs() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    {
+        let conn = legacy_database(&config);
+        Db(&conn)
+            .put(
+                "environment-retirements",
+                &json!({
+                    "id": id(), "runId": ACTIVE_RUN, "expiredAt": 1, "nodes": [],
+                    "isolated": false, "workspaces": [], "projects": [],
+                    "managerPlans": [ATTEMPT],
+                }),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO background_jobs(request_id,run_id,attempt_id,job_id,payload_hash,outcome)
+             VALUES ('old',?1,?2,?3,'payload',NULL), ('replacement',?1,'next',?4,'payload',NULL)",
+            params![ACTIVE_RUN, ATTEMPT, id(), id()],
+        )
+        .unwrap();
+        conn.execute_batch(include_str!("../schema_v45.sql"))
+            .unwrap();
+    }
+    let service = Service::new(config).await.unwrap();
+    service.retire_environments().await.unwrap();
+    service
+        .store
+        .read(|db| {
+            assert!(!crate::worker::jobs::has_pending_job(
+                db,
+                ACTIVE,
+                Some(ATTEMPT)
+            )?);
+            assert!(crate::worker::jobs::has_pending_job(
+                db,
+                ACTIVE,
+                Some("next")
+            )?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

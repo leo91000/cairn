@@ -389,11 +389,14 @@ pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
     // If the pointer has been superseded, keep the old ID for physical
     // cleanup only. Never create an execution or guess another chat.
     let mut query = db.0.prepare(
-        "SELECT json_extract(r.data,'$.runId') AS old,
+        "WITH pointers AS MATERIALIZED (
+             SELECT chat_id, json_extract(boundary,'$.environmentRetirementId') AS retirement_id
+             FROM conversation_executions
+         )
+         SELECT json_extract(r.data,'$.runId') AS old,
                 CASE WHEN count(DISTINCT e.chat_id)=1 THEN max(e.chat_id)
                      ELSE json_extract(r.data,'$.runId') END
-         FROM records r LEFT JOIN conversation_executions e
-           ON r.id=json_extract(e.boundary,'$.environmentRetirementId')
+         FROM records r LEFT JOIN pointers e ON r.id=e.retirement_id
          WHERE r.kind='environment-retirements'
            AND json_type(r.data,'$.runId')='text'
            AND NOT EXISTS (SELECT 1 FROM conversation_executions live
