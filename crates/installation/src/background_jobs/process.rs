@@ -982,9 +982,29 @@ mod tests {
         assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 
+    // Start the short fixture deadline after libtest has loaded the helper.
+    // The production helper protocol has no readiness byte.
+    fn deadline_ready() {
+        assert_eq!(unsafe { libc::write(3, b"r".as_ptr().cast(), 1) }, 1);
+    }
+
+    #[test]
+    #[ignore = "isolated helper whose workload inherits ignored SIGTERM"]
+    fn helper_ignoring_term() {
+        // SIG_IGN survives exec, so even a delayed shell ignores the first
+        // signal without racing a shell trap against the 100 ms deadline.
+        assert_ne!(
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) },
+            libc::SIG_ERR
+        );
+        deadline_ready();
+        helper().unwrap();
+    }
+
     #[test]
     #[ignore = "isolated helper process suspended during grace"]
     fn helper_frozen_during_grace() {
+        deadline_ready();
         let mut suspended = false;
         run_helper(false, |process, signal| {
             if signal == libc::SIGTERM && !suspended {
@@ -1092,6 +1112,17 @@ mod tests {
         }
         let process = process.spawn().unwrap();
         drop(child);
+        parent
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        if matches!(
+            helper,
+            "helper_ignoring_term" | "helper_frozen_during_grace"
+        ) {
+            let mut ready = [0];
+            parent.read_exact(&mut ready).unwrap();
+            assert_eq!(ready, *b"r");
+        }
         serde_json::to_writer(
             &mut parent,
             &Request {
@@ -1106,9 +1137,6 @@ mod tests {
         )
         .unwrap();
         parent.write_all(b"\n").unwrap();
-        parent
-            .set_read_timeout(Some(Duration::from_secs(8)))
-            .unwrap();
         (process, parent)
     }
 
@@ -1384,7 +1412,12 @@ mod tests {
 
     #[test]
     fn deadline_stops_a_job_ignoring_term() {
-        let (child, control) = launch("trap '' TERM; while :; do sleep 1; done", 100);
+        let (child, control) = launch_with_helper(
+            "helper_ignoring_term",
+            "while :; do sleep 1; done",
+            100,
+            HashMap::new(),
+        );
         let result = receipt(child, control);
         assert!(result.timed_out);
         assert_eq!(result.signal, Some(libc::SIGKILL));
