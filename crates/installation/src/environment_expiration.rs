@@ -2842,6 +2842,7 @@ mod tests {
                 EventChanges {
                     run: None,
                     failure: Some(("Usage limit reached".into(), None, true)),
+                    quota_failure: true,
                     antigravity_quota_refusal: true,
                     antigravity_retry: None,
                     antigravity_requires_fresh_input: false,
@@ -2929,6 +2930,7 @@ mod tests {
                     completed: false,
                     finalizing: false,
                     failure: None,
+                    quota_failure: false,
                     antigravity_quota_refusal: false,
                     antigravity_retry: None,
                     antigravity_requires_fresh_input: false,

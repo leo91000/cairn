@@ -1285,6 +1285,11 @@ impl Execution<'_> {
             )));
         }
 
+        // Closing a managed environment returns zero even though the provider
+        // failed. Re-enter admission only after the normal cleanup fence.
+        if saved.confirmed_codex_quota() {
+            return Err(Error::conflict(saved.last_error()));
+        }
         if let Some(session) = session.as_ref()
             && self.may_switch_account(&exit)
         {

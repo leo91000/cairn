@@ -8,12 +8,14 @@ import {
   readFileSync,
   readlinkSync,
   rmSync,
+  statfsSync,
   statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -98,6 +100,27 @@ function createProcEntry(root, {
 function readProcessStartTicks(pid) {
   const stat = readFileSync(`/proc/${pid}/stat`, 'utf8')
   return parseProcStat(stat).startTicks
+}
+
+function createSamplerDirectory() {
+  const prefix = 'cairn-observer-spawn-'
+  const sharedMemory = '/dev/shm'
+  const tmpfsMagic = 0x01021994
+
+  // The startup receipt is fsynced before spawn. Keep unrelated disk writeback
+  // out of the launch time while exercising the real receipt and snapshot I/O.
+  try {
+    const filesystem = statfsSync(sharedMemory)
+    const hasSpace = filesystem.bavail * filesystem.bsize >= 1024 * 1024 && filesystem.ffree >= 16
+    if (filesystem.type === tmpfsMagic && hasSpace)
+      return mkdtempSync(path.join(sharedMemory, prefix))
+  }
+  catch (error) {
+    if (!['EACCES', 'EDQUOT', 'ENOENT', 'ENOSPC', 'ENOTDIR', 'EPERM', 'EROFS'].includes(error.code))
+      throw error
+  }
+
+  return mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
 async function waitForFile(directory, name, timeoutMs = 3000) {
@@ -381,7 +404,7 @@ describe('android action closure observer', () => {
   })
 
   it('spawns a detached sampler promptly and stops it after its owned target disappears', async () => {
-    const root = mkdtempSync(path.join(os.tmpdir(), 'cairn-observer-spawn-'))
+    const root = createSamplerDirectory()
     const outputDirectory = path.join(root, 'snapshots')
     const target = spawn(process.execPath, ['-e', 'process.title = "node"; setInterval(() => {}, 1000); process.send("ready")'], { stdio: ['ignore', 'ignore', 'ignore', 'ipc'] })
     let observer
@@ -392,7 +415,7 @@ describe('android action closure observer', () => {
       target.disconnect()
 
       const targetStartTicks = readProcessStartTicks(target.pid)
-      const startedAt = Date.now()
+      const startedAt = performance.now()
       observer = startObservation({
         outputDirectory,
         actionNode: { pid: target.pid, startTicks: targetStartTicks },
@@ -400,7 +423,7 @@ describe('android action closure observer', () => {
 
       const observerExit = once(observer, 'exit')
       expect(observer.pid).toBeTruthy()
-      expect(Date.now() - startedAt).toBeLessThan(500)
+      expect(performance.now() - startedAt).toBeLessThan(500)
       expect(['0', '1', '2'].map(fd => classifyFdTarget(readlinkSync(`/proc/${observer.pid}/fd/${fd}`))))
         .toEqual(['devnull', 'devnull', 'devnull'])
 

@@ -46,6 +46,7 @@ pub struct Fixture {
     pub client: Client,
     pub mail: Arc<Mailbox>,
     pub pool: PgPool,
+    pub push_pool: PgPool,
     pub admin: PgPool,
     pub schema: String,
     pub server: JoinHandle<()>,
@@ -199,7 +200,7 @@ impl Fixture {
             url.clone()
         };
         let mail = Arc::new(Mailbox::default());
-        let app = cairn_beacon::router_with_installation_hosts(
+        let (app, push_pool) = cairn_beacon::router_and_push_pool(
             pool.clone(),
             mail.clone(),
             cairn_beacon::InstallationHosts::new(&browser_origin, subdomains).unwrap(),
@@ -230,6 +231,7 @@ impl Fixture {
                 .unwrap(),
             mail,
             pool,
+            push_pool,
             admin,
             schema,
             server,
@@ -299,7 +301,10 @@ impl Fixture {
 
     pub async fn close(self) {
         self.server.abort();
-        self.pool.close().await;
+
+        // Relay jobs can still hold installation locks in the separate push pool.
+        tokio::join!(self.pool.close(), self.push_pool.close());
+
         query(&format!("DROP SCHEMA {} CASCADE", self.schema))
             .execute(&self.admin)
             .await

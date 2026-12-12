@@ -527,7 +527,9 @@ impl Controller {
                     }
                 }
                 Some(_) => {}
-                None => return Err(channel.disconnect_error()),
+                // After Close the helper can drop its socket before systemd-run
+                // exits. Let the supervisor observe the process and disk result.
+                None => return channel.finish_native(),
             }
         }
     }

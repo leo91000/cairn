@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -407,7 +408,28 @@ suspend fun CairnApi.readLargeTimeline(
     return cards
 }
 
-fun CairnApi.live(path: String, session: LiveSession = LiveSession()): Flow<LiveSnapshot> = flow {
+fun CairnApi.live(
+    path: String,
+    session: LiveSession = LiveSession(),
+    stopAfterPreview: Boolean = false,
+): Flow<LiveSnapshot> {
+    val snapshots = liveSnapshots(path, session)
+
+    // Stop at the first complete preview before flowOn. Otherwise the producer can connect
+    // and replace the retained status before the UI consumes the cached snapshot.
+    val updates =
+        if (stopAfterPreview)
+            snapshots.transformWhile {
+                emit(it)
+                it.catchingUp && it.httpStatus == null
+            }
+        else snapshots
+
+    // Only decoded, complete snapshots can be conflated. Never drop wire deltas.
+    return updates.flowOn(Dispatchers.Default).conflate()
+}
+
+private fun CairnApi.liveSnapshots(path: String, session: LiveSession): Flow<LiveSnapshot> = flow {
     session.mutex.withLock {
         val generation = streamGeneration.get()
         if (session.generation != generation || session.path != path) {
@@ -512,9 +534,6 @@ fun CairnApi.live(path: String, session: LiveSession = LiveSession()): Flow<Live
         }
     }
 }
-    .flowOn(Dispatchers.Default)
-    // Only decoded, complete snapshots can be conflated. Never drop wire deltas.
-    .conflate()
 
 /** Prepending a full page keeps the newer copy of an event already loaded. */
 internal fun mergeHistory(older: List<RunEvent>, recent: List<RunEvent>): List<RunEvent> {

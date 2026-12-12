@@ -499,17 +499,31 @@ pub(crate) fn exhausted_message(message: &str) -> bool {
 }
 
 pub fn exhausted(event: &Value) -> bool {
-    if event["willRetry"] == true || !["turn.failed", "error"].contains(&text(event, "type")) {
-        return false;
+    quota_message(text(event, "type"), event, "").is_some()
+}
+
+/// Old journal entries may store the message only in the event text.
+pub(crate) fn quota_message<'a>(kind: &str, data: &'a Value, fallback: &'a str) -> Option<&'a str> {
+    if data["willRetry"] == true || data["runtimeDiskFailure"] == true {
+        return None;
     }
-    let error = if event["type"] == "turn.failed" {
-        &event["error"]
-    } else {
-        event
+    let error = match kind {
+        "turn.failed" => &data["error"],
+        "error" => data,
+        _ => return None,
     };
-    error["code"] == "usage_limit_reached"
+    let message = match text(error, "message") {
+        "" => fallback,
+        message => message,
+    };
+    let exhausted = error["code"] == "usage_limit_reached"
         || error["codexErrorInfo"] == "usageLimitExceeded"
-        || EXHAUSTED.is_match(text(error, "message"))
+        || exhausted_message(message);
+    exhausted.then_some(if message.is_empty() {
+        "Usage limit reached"
+    } else {
+        message
+    })
 }
 
 /// The rule that sets chat turns apart from scheduled work.
