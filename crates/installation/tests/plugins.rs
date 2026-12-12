@@ -2759,6 +2759,78 @@ async fn public_question_partial_answers_require_the_starters_authority() {
 }
 
 #[tokio::test]
+async fn plugin_followup_resumes_the_queue_after_a_native_first_message_refusal() {
+    for settled in [false, true] {
+        let (_root, s, connection) = fixture().await;
+        let event = plugin_message(&connection, "530");
+        let args = json!({ "text": "first", "thread": "530", "shared": true });
+        let receipt = work::submit(&s, &context(&connection, &event), &args)
+            .await
+            .unwrap();
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let chat_id = text(&receipt, "chatId");
+        let chat = s.conversation_boundary(chat_id).await.unwrap();
+        let run = text(&chat, "runId");
+        s.store
+            .save_checkpoint_boundary(
+                run,
+                json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "launched": false,
+                    "startRejected": true,
+                    "nativeCodexTurn": "legacy-turn",
+                }),
+            )
+            .await
+            .unwrap();
+        s.store
+            .change_run(
+                run,
+                cairn_installation::runs::RunChanges {
+                    status: Some(cairn_contracts::RunStatus::Failed),
+                    recovery_pending: Some(false),
+                    finished_at: Some(Some(now())),
+                    boundary: Some(json!({ "chatMessageDigest": null })),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        if settled {
+            s.chat_tick(&std::collections::HashSet::new())
+                .await
+                .unwrap();
+            assert_eq!(
+                s.conversation_boundary(chat_id).await.unwrap()["paused"],
+                true
+            );
+        }
+
+        let follow = plugin_message(&connection, "531");
+        let next = work::submit(
+            &s,
+            &context(&connection, &follow),
+            &json!({ "text": "second", "thread": "530", "shared": true }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(next["chatId"], chat_id);
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let resumed = s.store.run(run).await.unwrap();
+        assert_eq!(resumed["status"], "queued");
+        assert_eq!(resumed["chatExecution"]["messageId"], receipt["messageId"]);
+        assert_eq!(
+            s.conversation_boundary(chat_id).await.unwrap()["paused"],
+            false
+        );
+    }
+}
+
+#[tokio::test]
 async fn failures_before_acknowledgement_finish_and_followups_resume_stopped_runs() {
     for status in ["cancelled", "failed", "interrupted"] {
         let (_root, s, connection) = fixture().await;

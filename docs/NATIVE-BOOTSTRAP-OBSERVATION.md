@@ -30,7 +30,7 @@ attempt or a mutable conversation marker.
 
 The fixed phases cover admission wait, plan validation, storage admission,
 workspace ownership, mount, identity provisioning and mapping, file admission,
-seed ownership, filesystem initialization,
+seed ownership and writeback, filesystem initialization,
 temporary preparation, identity reconciliation, home refresh, staging ownership,
 runtime preparation, base release, pool accounting and workload launch. Phase durations
 accumulate if an existing wait loop revisits a phase.

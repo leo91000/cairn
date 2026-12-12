@@ -35,6 +35,7 @@ pub(super) enum Phase {
     IdentityMapping,
     FileAdmission,
     SeedOwnership,
+    SeedWriteback,
     BaseRelease,
     FilesystemInitialize,
     TemporaryPrepare,
@@ -47,7 +48,7 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::AdmissionWait,
         Self::Plan,
         Self::StorageAdmission,
@@ -57,6 +58,7 @@ impl Phase {
         Self::IdentityMapping,
         Self::FileAdmission,
         Self::SeedOwnership,
+        Self::SeedWriteback,
         Self::BaseRelease,
         Self::FilesystemInitialize,
         Self::TemporaryPrepare,

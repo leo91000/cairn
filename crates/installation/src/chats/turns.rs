@@ -265,7 +265,7 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
         return false;
     }
     if !saved.launched() {
-        return saved.start_rejected == Some(true);
+        return saved.start_rejected == Some(true) || run["chatMessageDigest"].is_string();
     }
     // A previous ambiguous launch of this same input rules out automatic
     // retry, but a person can still resume the held queue a second time.
@@ -285,6 +285,11 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
         })
 }
 
+pub(crate) fn resume_native_queue(db: &Db<'_>, run: &Value) -> Result<bool> {
+    Ok(RunCheckpoint::load_in(db, text(run, "id"))?
+        .is_some_and(|saved| interrupted_native_start(run, &saved)))
+}
+
 /// Whether resuming the conversation should leave its stopped turn alone: the turn's
 /// message went back to its author, or it is no longer waiting and a message written since
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
@@ -298,8 +303,7 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
         return Ok(true);
     }
     if turn_returned(db, run_id)?
-        || RunCheckpoint::load_in(db, run_id)?
-            .is_some_and(|saved| interrupted_native_start(run, &saved))
+        || resume_native_queue(db, run)?
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::native_replay_refused_in(db, run_id)?
         || RunCheckpoint::wait_launch_claimed_in(db, run)?

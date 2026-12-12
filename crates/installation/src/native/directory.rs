@@ -152,6 +152,9 @@ where
     if !data.join(".cairn-seed-complete").exists() {
         // No writer has been admitted while block-seeding is present. Build the
         // initial contents off to one side and install only a complete copy.
+        // Observe writeback errors from the first extracted byte, including
+        // errors already observed by another pool user during preparation.
+        let writeback = tokio::fs::File::open(&data).await?.into_std().await;
         let staged = data.join(".cairn-initial-seed");
         if staged.exists() {
             tokio::fs::remove_dir_all(&staged).await?;
@@ -182,7 +185,7 @@ where
                 )
                 .await?;
             }
-            if let Some(owner) = owner {
+            if let Some(owner) = &owner {
                 owner.trace.phase(super::bootstrap::Phase::SeedOwnership);
                 super::identity::assign_seed(
                     &staged.join("workspaces"),
@@ -215,6 +218,11 @@ where
         let publication = async {
             workspace::sync_directories(&data).await?;
             admit.lock().map_err(Error::internal)?(5120)?;
+            if let Some(owner) = &owner {
+                owner.trace.phase(super::bootstrap::Phase::SeedWriteback);
+            }
+            // Only a durable seed may suppress extraction after a crash.
+            sync_opened(writeback).await?;
             atomic_write(&marker, run.as_bytes()).await
         }
         .await;
@@ -227,7 +235,6 @@ where
             }
             return Err(error);
         }
-        sync(&data).await?;
         tokio::fs::remove_dir_all(staged).await?;
     }
     atomic_write(&root.join("block-initialized"), b"1").await?;

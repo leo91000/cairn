@@ -2441,65 +2441,85 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
 
 #[tokio::test]
 async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_direct_resume() {
-    let root = tempfile::tempdir().unwrap();
-    let store = crate::store::Store::open(root.path()).unwrap();
-    store
-        .transaction(|db| {
-            let run = db.add_run_fixture(&json!({
-                "id": "run",
-                "taskId": "chat",
-                "status": "failed",
-                "snapshot": {
-                    "agent": { "provider": "codex", "access": { "backend": "native" } },
-                },
-            }))?;
-            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
-            db.save_conversation_boundary(&json!({
-                "id": "chat",
-                "runId": "run",
-                "agentId": crate::config::MAIN_AGENT_ID,
-            }))?;
-            let message = db.put_message(&json!({
-                "id": "input",
-                "chatId": "chat",
-                "text": "Question",
-                "status": "queued",
-                "createdAt": 1,
-            }))?;
-            RunCheckpoint::fresh(None).store_in(db, "run")?;
-            launch_turn(db, "chat", Some(run.clone()), message, run)?;
-            let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
-            // An explicit POST rejection restores the claim without requiring
-            // a second refusal receipt from an environment that never started.
-            saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
-            saved.native_initial_turn = Some("wire".into());
-            saved.start_rejected = Some(true);
-            saved.launched = Some(false);
-            saved.turn_pending = None;
-            saved.store_in(db, "run")?;
-            db.change_run(
-                "run",
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Failed),
-                    recovery_pending: Some(false),
-                    finished_at: Some(Some(1000)),
-                    ..Default::default()
-                },
-            )?;
-            settle_turn(db, "chat", &db.run("run")?.unwrap())?;
-            assert_eq!(
-                find_message(db, "chat", "input")?.unwrap().status,
-                MessageStatus::Queued
-            );
-            let resumed =
-                crate::worker::control::requeue(db, "run", Some("input"), None, None, None)?;
-            assert_eq!(resumed["status"], "queued");
-            assert_eq!(
-                find_message(db, "chat", "input")?.unwrap().status,
-                MessageStatus::Sending
-            );
-            Ok(())
-        })
-        .await
-        .unwrap();
+    for rejected in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "status": "failed",
+                    "snapshot": {
+                        "agent": { "provider": "codex", "access": { "backend": "native" } },
+                    },
+                }))?;
+                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "runId": "run",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                let message = db.put_message(&json!({
+                    "id": "input",
+                    "chatId": "chat",
+                    "text": "Question",
+                    "status": "queued",
+                    "createdAt": 1,
+                }))?;
+                RunCheckpoint::fresh(None).store_in(db, "run")?;
+                launch_turn(db, "chat", Some(run.clone()), message, run)?;
+                let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                // An explicit POST rejection restores the claim without requiring
+                // a second refusal receipt from an environment that never started.
+                saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+                saved.native_initial_turn = rejected.then(|| "wire".into());
+                saved.start_rejected = rejected.then_some(true);
+                saved.launched = Some(false);
+                saved.turn_pending = None;
+                saved.store_in(db, "run")?;
+                db.change_run(
+                    "run",
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Failed),
+                        recovery_pending: Some(false),
+                        finished_at: Some(Some(1000)),
+                        ..Default::default()
+                    },
+                )?;
+                settle_turn(db, "chat", &db.run("run")?.unwrap())?;
+                assert_eq!(
+                    find_message(db, "chat", "input")?.unwrap().status,
+                    MessageStatus::Queued
+                );
+                if !rejected {
+                    // A staging failure precedes POST. An edit must go through
+                    // normal queue selection, not replay the frozen question.
+                    let mut edited = find_message(db, "chat", "input")?.unwrap();
+                    edited.text = "Updated".into();
+                    db.save_message(&edited)?;
+                    let error =
+                        crate::worker::control::requeue(db, "run", Some("input"), None, None, None)
+                            .unwrap_err();
+                    assert!(error.message.contains("Resume the queue"));
+                    let failed = db.run("run")?.unwrap();
+                    assert!(skips_replay(db, "chat", &failed)?);
+                    pause_in(db, "chat", false)?;
+                    let message = next_queued(db, "chat")?.unwrap();
+                    launch_turn(db, "chat", Some(failed.clone()), message, failed)?;
+                    assert_eq!(db.run("run")?.unwrap()["chatExecution"]["text"], "Updated");
+                    return Ok(());
+                }
+                let resumed =
+                    crate::worker::control::requeue(db, "run", Some("input"), None, None, None)?;
+                assert_eq!(resumed["status"], "queued");
+                assert_eq!(
+                    find_message(db, "chat", "input")?.unwrap().status,
+                    MessageStatus::Sending
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 }
