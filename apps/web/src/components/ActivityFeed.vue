@@ -565,8 +565,20 @@ function prepareKeyboardScroll(event: KeyboardEvent) {
   const el = scroller.value
   if (!el || !follow.value || event.defaultPrevented || event.isComposing)
     return
-  const backwards = event.key === 'Home' || event.key === 'PageUp' || event.key === 'ArrowUp' || (event.shiftKey && event.key === ' ')
-  if (backwards && el.scrollTop > 60) {
+  // An arrow key can move within the follow threshold or leave the feed still.
+  // Leave those small gestures to the scroll handler.
+  const pageUp = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey && !(event.target instanceof HTMLButtonElement))
+  if (!pageUp && event.key !== 'Home')
+    return
+  const target = event.target
+  if (!(target instanceof HTMLElement) || target.closest('input, textarea, select, [contenteditable="true"]'))
+    return
+  for (let node: HTMLElement | null = target; node && node !== el; node = node.parentElement) {
+    if (node.scrollHeight > node.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(node).overflowY))
+      return
+  }
+
+  if (el.scrollTop > 60) {
     follow.value = false
     void retainReadingPosition('pause')
   }
@@ -740,7 +752,7 @@ defineExpose({
             tabindex="0"
             role="region"
             aria-label="Activity output"
-            @keydown.self="prepareKeyboardScroll"
+            @keydown="prepareKeyboardScroll"
             @scroll="scrolled"
           >
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a

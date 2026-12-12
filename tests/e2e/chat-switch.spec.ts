@@ -284,7 +284,7 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await expect(previous).toBeAttached()
   const scroller = page.getByRole('region', { name: 'Activity output' })
   // Pausing to read must let the browser finish scrolling to the beginning.
-  await scroller.press('Home')
+  await scroller.locator('[data-item-id]').last().press('Home')
   await expect(scroller).toHaveJSProperty('scrollTop', 0)
   await expect(previous).toBeInViewport()
   await scroller.evaluate(element => element.scrollTop = 300)
