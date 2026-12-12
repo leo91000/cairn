@@ -1249,8 +1249,8 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await expect(confirmation).toHaveCount(0)
 
   const divider = page.getByTestId('context-compaction')
-  await expect(divider).toHaveCount(1)
-  await expect(divider).toContainText('Context compacted', { timeout: 15000 })
+  // The divider arrives with the worker's first compaction event. Check its count and completion together.
+  await expect(divider).toHaveText([/Context compacted/], { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).contextUsage?.contextTokens).toBe(6200)
   ;({ details } = await openChatDetails(page))
   await expect(details.getByTestId('context-usage')).toContainText('≈ 6K / 258K · 2%')
