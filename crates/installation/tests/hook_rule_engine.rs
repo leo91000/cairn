@@ -1411,7 +1411,17 @@ async fn has_seen(f: &Fixture, rule: &str) -> bool {
 
 #[tokio::test]
 async fn a_slow_resolver_does_not_block_other_listeners_or_new_instances() {
-    let f = Fixture::new().await;
+    use std::sync::Arc;
+
+    let mut f = Fixture::new().await;
+    // The Luau worker runs in another process with its own wall clock.
+    // Keep its deadline beyond the watchdog for this fixture alone.
+    let mut plugins = cairn_installation::plugins::Plugins::default();
+    plugins.host = plugins.host.with_deadline(Duration::from_secs(120));
+    plugins.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    plugins.route_http_to(Some(f.http_origin.clone()));
+    Arc::make_mut(&mut f.s).plugins = Arc::new(plugins);
+
     f.marker("live-parent").await;
     let other = common::save_plugin(
         &f.s,
