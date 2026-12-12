@@ -403,6 +403,24 @@ class NodesTest {
     }
 
     @Test
+    fun supervisorRecoveryAppearsOnTheNodeEvenDuringAPrivilegeChange() {
+        val native =
+            node.copy(
+                capabilities = node.capabilities.copy(backend = NATIVE_BACKEND, kvm = false),
+                nativeModeStatus = "pending",
+                executionReady = false,
+                updateError =
+                    "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.",
+            )
+        val health = nodeHealth(native)
+        assertEquals(NodeHealthState.ATTENTION, health.state)
+        assertTrue(health.detail.contains("superviseur natif"))
+        assertTrue(health.detail.contains("commande d’installation affichée par le manager"))
+        assertTrue(health.detail.contains("redémarrez cairn-native-node"))
+        assertTrue(health.detail.contains("inactif"))
+    }
+
+    @Test
     fun supervisorRecoveryInstructionSurvivesOlderReadinessWarnings() {
         val updateError = "Rerun the install command, then restart cairn-native-node."
         val updating =

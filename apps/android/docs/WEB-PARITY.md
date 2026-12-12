@@ -1,5 +1,13 @@
 # Android 0.6.0 / web parity
 
+## Superviseur natif incompatible (2026-12-11)
+
+Dans **Nodes**, la ligne web et la carte Android indiquent directement que le
+superviseur ne peut pas installer la version proposée. La consigne est en anglais
+sur le web et en français sur Android. Relancez la commande d’installation affichée
+par le manager, puis redémarrez `cairn-native-node` lorsque le node est inactif.
+Une machine hors ligne conserve ce diagnostic dans ses détails.
+
 ## Summarized activity and read-ahead opening (2026-12-10)
 
 Conversations and run logs receive tool calls as summaries: a command keeps its

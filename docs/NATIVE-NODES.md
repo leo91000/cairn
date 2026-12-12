@@ -185,14 +185,43 @@ container stores are not converted or transferred.
 
 ## Updates and removal
 
-The native supervisor installs each release the manager approves, as long as it
-speaks the release's native host protocol. It names that protocol when it asks for
-the release. The combined tool bundle requires native host protocol 3. A supervisor
-installed before that change cannot install this release. The node keeps its previous
-runtime, takes no new work and shows “The native supervisor on this node cannot
-install this Cairn release”. Rerun the node's install command once on its host to
-refresh the supervisor, then restart `cairn-native-node` when idle; the next
-update then proceeds as usual and clears the message.
+The native supervisor checks for an approved release every five minutes.
+The combined tool bundle requires native host protocol 3. If an authenticated
+supervisor omits `nativeHostProtocol` or reports an incompatible protocol,
+**Nodes** shows “The native supervisor on this node cannot install this Cairn
+release” with recovery instructions. The same warning is available in
+`list_nodes` as `updateError`.
+
+1. On the affected host, rerun the native installation command shown by the
+   manager. If needed, use **Nodes → Add a machine → Native process** to display
+   the command for the same installation and connection route. The installer
+   detects the existing identity and refreshes the supervisor without enrolling
+   again. If it asks for a code, stop and check the identity and installation.
+2. When the node is idle, run `sudo systemctl restart cairn-native-node`.
+   Restarting while it is busy interrupts work.
+3. Check **Nodes**. The next protocol 3 request clears the supervisor warning.
+   The runtime still has to update and pass the normal readiness checks before
+   the node can take new work.
+
+For diagnosis, inspect `journalctl -u cairn-native-node`. Protocol 2 sends
+`{}` to `/internal/nodes/native-release` and expects both `nativeHostProtocol`
+and `executionProtocol` to equal 2. Earlier managers returned a protocol 3
+manifest, which these hosts logged as `Native update postponed: ValueError`.
+The manager now refuses the release with HTTP 422 and code
+`native_supervisor_incompatible`. It logs the node ID and required protocol.
+A mismatched runtime gets the same refusal on heartbeat once the manager has
+identified the supervisor. Before identification, or after the supervisor is
+refreshed, a runtime mismatch alone still returns 409. Old software logs only
+`HTTPError` on update and the numeric status on heartbeat. Look for
+`Node heartbeat rejected` with status 422. Neither refusal grants work.
+
+The protocol 2 updater only downloads runtime and tool artifacts after validating
+the manifest. It has no operation to fetch, verify or replace its own root-owned
+`host.py`. Adding a SHA-256 field to a release it rejects cannot change that.
+The installer downloads the supervisor from the configured manager, checks
+Python syntax and installs it. The SHA-256 checks on runtime artifacts do not
+cover that script. Loading the new supervisor therefore requires the manual
+restart above.
 
 Revoke the node in Cairn first, then stop/disable `cairn-native-node.service` on its
 host. Removing `/opt/cairn-native` and `/var/lib/cairn-native` deletes binaries and

@@ -425,6 +425,7 @@ async fn heartbeat(
         stop.clone(),
     ));
     let mut last_report = 0;
+    let mut supervisor_warning = false;
     let mut allowance_release_ack: Option<AllowanceReleaseAck> = None;
     loop {
         let started = super::boot_ms();
@@ -478,6 +479,7 @@ async fn heartbeat(
                 ));
             }
             Ok(response) if response.status().is_success() => {
+                supervisor_warning = false;
                 let value: Value = response
                     .json()
                     .await
@@ -517,7 +519,18 @@ async fn heartbeat(
                     last_report = finished;
                 }
             }
+            Ok(response) if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
+                if !supervisor_warning {
+                    tracing::warn!(
+                        status = response.status().as_u16(),
+                        "Node heartbeat rejected. {}",
+                        crate::native::releases::OUTDATED_SUPERVISOR
+                    );
+                    supervisor_warning = true;
+                }
+            }
             Ok(response) => {
+                supervisor_warning = false;
                 tracing::warn!(
                     status = response.status().as_u16(),
                     elapsed_ms = super::boot_ms().saturating_sub(started),
