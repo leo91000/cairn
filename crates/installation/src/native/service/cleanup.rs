@@ -135,7 +135,7 @@ async fn record_pending(state: &Path, id: &str, message: &str) -> Result<()> {
         "NativeCleanup": { "attemptId": id, "workloadFenced": true, "message": diagnostic },
     });
     if let Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) =
-        Controller::read_terminal_reason(state, id).await
+        Controller::read_terminal_reason(&state.join(format!("{id}.terminal"))).await
     {
         result["TerminalReason"] = json!(reason);
     }
