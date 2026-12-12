@@ -742,7 +742,8 @@ test('following the latest output resumes a long backlog on the recent window, w
   await expectFollowing(page)
   const scroller = page.getByRole('region', { name: 'Activity output' })
   // Pausing to read keeps the last rows in place as older entries acquire their real heights.
-  await scroller.evaluate(el => el.scrollTop -= 160)
+  await scroller.hover()
+  await page.mouse.wheel(0, -160)
   await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
   await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
 

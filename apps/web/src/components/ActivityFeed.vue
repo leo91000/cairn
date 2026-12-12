@@ -286,6 +286,7 @@ watch(latestRequest, async (id) => {
 
 const atStart = ref(true)
 const scrolling = ref(false)
+const pausePending = ref(false)
 const atEnd = ref(true)
 // The way back stays mounted while paused, so a scroll (including an older page
 // anchoring the reader) only fades it out and never takes its keyboard focus.
@@ -410,6 +411,7 @@ function savePosition() {
 }
 
 function followLatest() {
+  pausePending.value = false
   follow.value = true
   stick()
   savePosition()
@@ -486,7 +488,7 @@ function schedulePaging() {
     atStart.value = el.scrollTop < 1
     // Pages can fold into only a few rows. Following new output is independent from history.
     const buffer = settled.value || reading.value ? 3 * el.clientHeight : el.clientHeight
-    if (el.scrollTop < buffer && !props.olderError)
+    if (!pausePending.value && el.scrollTop < buffer && !props.olderError)
       loadOlder()
   })
 }
@@ -559,31 +561,6 @@ onBeforeUnmount(() => {
 })
 watch(() => props.canAsk, () => selectionChanged())
 
-// Measure the loaded rows before WebKit starts a keyboard scroll. Correcting the
-// anchor during the native animation would stop Home or Page Up partway through.
-function prepareKeyboardScroll(event: KeyboardEvent) {
-  const el = scroller.value
-  if (!el || !follow.value || event.defaultPrevented || event.isComposing)
-    return
-  // An arrow key can move within the follow threshold or leave the feed still.
-  // Leave those small gestures to the scroll handler.
-  const pageUp = event.key === 'PageUp' || (event.key === ' ' && event.shiftKey && !(event.target instanceof HTMLButtonElement))
-  if (!pageUp && event.key !== 'Home')
-    return
-  const target = event.target
-  if (!(target instanceof HTMLElement) || target.closest('input, textarea, select, [contenteditable="true"]'))
-    return
-  for (let node: HTMLElement | null = target; node && node !== el; node = node.parentElement) {
-    if (node.scrollHeight > node.clientHeight && ['auto', 'scroll'].includes(getComputedStyle(node).overflowY))
-      return
-  }
-
-  if (el.scrollTop > 60) {
-    follow.value = false
-    void retainReadingPosition('pause')
-  }
-}
-
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
 function scrolled() {
@@ -599,14 +576,15 @@ function scrolled() {
     const distance = el.scrollHeight - top - el.clientHeight
     if (distance <= 60) {
       // A smooth jump to an older reply starts near the end and moves away from it.
-      if (top >= lastTop)
+      if (top >= lastTop) {
+        pausePending.value = false
         follow.value = true
+      }
     }
     else if (top < lastTop - 1) {
-      // Only a reader's scroll needs an anchor. Show reply scrolls to its own target.
       if (follow.value) {
         follow.value = false
-        void retainReadingPosition('pause')
+        pausePending.value = true
       }
 
       reading.value = true
@@ -617,7 +595,16 @@ function scrolled() {
   measureEnd()
   scrolling.value = true
   clearTimeout(scrollEnd)
-  scrollEnd = setTimeout(() => scrolling.value = false, 150)
+  // Writing scrollTop during a wheel or keyboard animation stops WebKit's scroll.
+  // Wait for the gesture to finish before measuring and correcting its anchor.
+  scrollEnd = setTimeout(() => {
+    scrolling.value = false
+    if (pausePending.value) {
+      pausePending.value = false
+      if (!follow.value)
+        void retainReadingPosition('pause')
+    }
+  }, 150)
   schedulePaging()
   savePosition()
 }
@@ -657,6 +644,7 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   if (!reply)
     return false
   follow.value = false
+  pausePending.value = false
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
@@ -752,12 +740,11 @@ defineExpose({
             tabindex="0"
             role="region"
             aria-label="Activity output"
-            @keydown="prepareKeyboardScroll"
             @scroll="scrolled"
           >
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a
                  run's short activity sits at the bottom, next to the latest step. -->
-            <div ref="conversation" :class="{ 'mt-auto': !chat, 'is-following': follow }" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
+            <div ref="conversation" :class="{ 'mt-auto': !chat, 'defer-layout': follow || pausePending }" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>

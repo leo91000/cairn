@@ -132,8 +132,9 @@ byte budget.
   outdated one, is kept: it resumes from its own cursor with its loaded pages and position.
   One read runs at a time; none runs offline. Opening the conversation stops its read ahead;
   on Android, pressing or swiping to a conversation waits only for a read ahead under way.
-- While following new output, entries between the first and last eight use
-  `content-visibility: auto` so off-screen entries skip layout and paint. Pausing
+- While following new output and until a scroll gesture ends, entries between
+  the first and last eight use `content-visibility: auto` to skip layout and paint
+  for off-screen rows. Pausing
   keeps a visible row anchored while the browser measures the loaded rows. Saved
   offsets and prepended pages then use actual heights when the reader returns.
   Collapsed calls, folded runs and unopened subagents render no details.
