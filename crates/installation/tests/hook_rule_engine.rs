@@ -102,6 +102,102 @@ async fn detail(f: &Fixture, account: &str, triggering: &Value) -> Value {
 }
 
 #[tokio::test]
+async fn history_reads_imported_terminal_triggerings() {
+    let f = granted().await;
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 60).await;
+    support_message(&f, "recent", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+
+    let id = rule.clone();
+    f.s.store.transaction(move |db| {
+        db.0.execute(
+            "INSERT INTO hook_rule_triggerings( \
+             id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,verify,created_at,updated_at,finished_at) \
+             VALUES(?1,?2,1,'legacy','{}','stopped','{}',0,1,0,0,1,2,2)",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), id],
+        )?;
+        Ok(())
+    }).await.unwrap();
+
+    let listed = history(&f, OWNER, &rule).await;
+    let rows = listed["triggerings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["status"], "completed");
+    assert_eq!(rows[1]["status"], "stopped");
+    assert_eq!(detail(&f, OWNER, &rows[1]).await["actions"], 1);
+}
+
+#[tokio::test]
+async fn history_ignores_execution_state_and_isolates_unreadable_records() {
+    let f = granted().await;
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 60).await;
+    support_message(&f, "recent", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+
+    let id = rule.clone();
+    f.s.store.transaction(move |db| {
+        db.0.execute(
+            r#"UPDATE hook_rule_triggerings SET cursor='{"frames":false}',pending='{}' WHERE rule_id=?"#,
+            [&id],
+        )?;
+        db.0.execute(
+            "INSERT INTO hook_rule_steps(triggering_id,position,node_id,label,kind,status,attempts,started_at) \
+             SELECT id,2,'broken','Broken','wait','failed',4294967296,1 FROM hook_rule_triggerings WHERE rule_id=?",
+            [&id],
+        )?;
+
+        // A broken definition cannot authorize details. A broken ID cannot identify a
+        // triggering at all. Neither should displace readable rows from the page.
+        db.0.execute(
+            "INSERT INTO hook_rule_versions(rule_id,version,definition,saved_by,source,native_grant,saved_at) \
+             VALUES(?1,2,'{}','owner','app','{}',1)",
+            [&id],
+        )?;
+        for at in 1..=51 {
+            let triggering = if at == 3 {
+                "broken".to_owned()
+            } else {
+                uuid::Uuid::new_v4().to_string()
+            };
+            let version = if at == 51 { 2 } else { 1 };
+            db.0.execute(
+                "INSERT INTO hook_rule_triggerings( \
+                 id,rule_id,version,event_id,event,status,cursor,in_flight,actions,tool_calls,verify,error,created_at,updated_at,finished_at) \
+                 VALUES(?1,?2,?3,?1,'{}','failed','{}',0,1,0,0,'private',?4,?4,?4)",
+                rusqlite::params![triggering, id, version, at],
+            )?;
+        }
+        Ok(())
+    }).await.unwrap();
+
+    let listed = history(&f, OWNER, &rule).await;
+    let rows = listed["triggerings"].as_array().unwrap();
+    assert_eq!(rows.len(), 50);
+    let recent = detail(&f, OWNER, &rows[0]).await;
+    assert_eq!(recent["event"]["payload"]["author"], "alice");
+    assert_eq!(recent["steps"].as_array().unwrap().len(), 1);
+    assert_eq!(recent["steps"][0]["nodeId"], "remember");
+    assert_eq!(rows[1]["detailsVisible"], false);
+    assert!(rows[1]["error"].is_null());
+    let locked = detail(&f, OWNER, &rows[1]).await;
+    assert!(locked["event"].is_null() && locked["steps"].is_null() && locked["error"].is_null());
+    assert_eq!(rows[2]["error"], "private");
+    assert_eq!(rows[49]["createdAt"], 2);
+
+    let cursor = text(&listed, "nextCursor");
+    let (status, page) = f
+        .get(
+            OWNER,
+            &format!("/api/hook-rules/{rule}/triggerings?cursor={cursor}"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["triggerings"].as_array().unwrap().len(), 1);
+    assert_eq!(page["triggerings"][0]["createdAt"], 1);
+    assert!(page["nextCursor"].is_null());
+}
+
+#[tokio::test]
 async fn an_event_calls_the_tool_remembers_a_value_and_resumes_after_a_wait() {
     let f = granted().await;
     let rule = rule(
