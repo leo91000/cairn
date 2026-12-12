@@ -1034,6 +1034,29 @@ async fn switching_before_wait_dispatch_keeps_the_receipt_binding() {
             assert!(!text(&switched["chatExecution"], "text").contains("fixture completed receipt"));
             assert!(continuation::append_wait_input(db, &mut switched)?.is_some());
             assert!(text(&switched["chatExecution"], "text").contains("fixture completed receipt"));
+
+            // The replacement unit refused admission before receiving the
+            // scheduled wake. Its input lives in the event, not the queue.
+            let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+            saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+            saved.turn_pending = None;
+            saved.start_rejected = Some(true);
+            assert!(!saved.launched());
+            assert!(!saved.wait_launch_claimed(&switched));
+            saved.store_in(db, "run")?;
+            db.change_run("run", crate::runs::RunChanges {
+                status: Some(RunStatus::Failed),
+                recovery_pending: Some(false),
+                finished_at: Some(Some(now())),
+                ..Default::default()
+            })?;
+            let failed = db.run("run")?.unwrap();
+            assert!(!skips_replay(db, "chat", &failed)?);
+            let mut resumed = crate::worker::control::requeue(db, "run", Some("wake"), None, None, None)?;
+            assert_eq!(resumed["status"], "queued");
+            assert_eq!(resumed["waitInputId"], "wake");
+            assert!(continuation::append_wait_input(db, &mut resumed)?.is_some());
+            assert!(text(&resumed["chatExecution"], "text").contains("fixture completed receipt"));
             Ok(())
         })
         .await

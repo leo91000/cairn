@@ -265,7 +265,7 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
         return false;
     }
     if !saved.launched() {
-        return saved.start_rejected == Some(true) || run["chatMessageDigest"].is_string();
+        return saved.unlaunched_native_message(run);
     }
     // A previous ambiguous launch of this same input rules out automatic
     // retry, but a person can still resume the held queue a second time.

@@ -721,6 +721,18 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    /// Only an ordinary message can be edited in the queue. A scheduled
+    /// continuation retains its input in the wakeup event across switches.
+    pub(crate) fn unlaunched_native_message(&self, run: &Value) -> bool {
+        !self.launched()
+            && self.native_execution(run)
+            && run["chatExecution"]["operation"].is_null()
+            && run["chatExecution"]["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && run["waitInputId"] != id)
+            && (run["chatMessageDigest"].is_string() || self.start_rejected == Some(true))
+    }
+
     /// Admission claims a wakeup before sending it. Only a proven refusal
     /// can restore the earlier launch identity and allow another attempt.
     pub(crate) fn wait_launch_claimed(&self, boundary: &Value) -> bool {
