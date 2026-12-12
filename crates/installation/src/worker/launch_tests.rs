@@ -3106,7 +3106,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
     );
     let cancel = CancellationToken::new();
     let sensitive = History::default();
-    let execution = Execution {
+    let mut execution = Execution {
         s: &service,
         id: id.clone(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
@@ -3119,7 +3119,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
         observation: None,
         provider: Provider::Antigravity,
         directory: root.path().join("run"),
-        attempt_id: String::new(),
+        attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
         turn: String::new(),
@@ -3135,12 +3135,59 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
             .read(|saved| saved.antigravity_replay_refused(Some(&id)))
             .await
     );
-    execution.mark_paid_retry_started().await.unwrap();
+    let workspace = Workspace {
+        prepared: json!({}),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::default(),
+            &RunCredentials::default(),
+        ),
+    };
+    execution
+        .publish_launch(
+            &workspace,
+            None,
+            None,
+            None,
+            RelayOptions {
+                paid_retry: true,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
     let state = service.store.run_state(&id).await.unwrap();
     assert!(state.retry.unwrap().next_attempt_at.is_none());
     assert!(!state.resume_available);
     assert!(
         checkpoint
+            .read(|saved| saved.antigravity_replay_refused(Some(&id)))
+            .await
+    );
+    assert!(execution.mark_paid_retry_started().await.is_err());
+
+    // Stop wins while the supervisor is still idle. The automatic retry
+    // stays spent, but the owner may resume the saved session manually.
+    cancel.cancel();
+    execution
+        .record_unstarted_relay(
+            output::Attempt {
+                previously_launched: true,
+                antigravity_adapter: true,
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let state = service.store.run_state(&id).await.unwrap();
+    assert!(state.resume_available);
+    assert!(state.retry.unwrap().next_attempt_at.is_none());
+    assert!(
+        !checkpoint
             .read(|saved| saved.antigravity_replay_refused(Some(&id)))
             .await
     );

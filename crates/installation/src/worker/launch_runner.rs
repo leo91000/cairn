@@ -1033,7 +1033,11 @@ impl Execution<'_> {
             Provider::Antigravity => (None, controller_turn.cloned()),
             _ => (None, None),
         };
-        let launched_turn = launched_turn(self.run);
+        let launched_turn = if paid_retry {
+            antigravity_execution_id(self.run).map(str::to_owned)
+        } else {
+            launched_turn(self.run)
+        };
         let observed_turn = crate::waits::execution_id(self.run)
             .as_str()
             .map(str::to_owned);
@@ -1053,7 +1057,7 @@ impl Execution<'_> {
             self.provider == Provider::Codex && workspace.prepared["backend"] == "native";
         let controller_turn = controller_turn.cloned();
         let message = text(&self.run["chatExecution"], "messageId").to_owned();
-        let paid_turn = antigravity_execution_id(self.run).map(str::to_owned);
+
         let retry_attempt = self.run["retry"]["attempt"].as_u64();
         let claim = self
             .checkpoint
@@ -1077,7 +1081,8 @@ impl Execution<'_> {
                         }
                     }
                     if paid_retry {
-                        let paid_turn = paid_turn
+                        let paid_turn = launched_turn
+                            .clone()
                             .ok_or_else(|| Error::conflict("Missing Antigravity retry turn."))?;
                         if !claim_paid_retry(db, c, &run_id, paid_turn, retry_attempt)? {
                             return Ok(false);
@@ -1278,7 +1283,8 @@ impl Execution<'_> {
             && recovery_deadline.is_none()
         {
             child.stop().await;
-            self.record_unstarted_relay(attempt).await?;
+            self.record_unstarted_relay(attempt, wait_at_start, recovery_deadline)
+                .await?;
             return Err(Error::conflict("Execution stopped before launch."));
         }
         let stdout = child.child.stdout.take().unwrap();
@@ -1315,20 +1321,10 @@ impl Execution<'_> {
             self.revoke_output_scope();
             child.stop().await;
             close_output_readers(out, err, true).await;
-            if wait_at_start || recovery_deadline.is_some() {
-                // A failed control write never delivered the terminating
-                // newline of the start command to the supervisor.
-                self.checkpoint
-                    .update(|saved| {
-                        saved.launched = Some(attempt.previously_launched);
-                        saved.launched_turn = saved.launched_turn_before.take();
-                        if let Some(deadline) = recovery_deadline {
-                            saved.native_resume = Some(NativeResume::Preparing { deadline });
-                            saved.native_recovery_turn = None;
-                        }
-                    })
-                    .await?;
-            }
+            // A failed control write never delivered the terminating
+            // newline of the start command to the supervisor.
+            self.record_unstarted_relay(attempt, wait_at_start, recovery_deadline)
+                .await?;
             return Err(error);
         }
         let span = tracing::info_span!(target: "cairn_performance", "agent_attempt", run_id = self.id, attempt_id = self.attempt_id);
@@ -1350,23 +1346,51 @@ impl Execution<'_> {
         result
     }
 
-    async fn record_unstarted_relay(&self, attempt: output::Attempt) -> Result<()> {
+    pub(super) async fn record_unstarted_relay(
+        &self,
+        attempt: output::Attempt,
+        wait_at_start: bool,
+        recovery_deadline: Option<i64>,
+    ) -> Result<()> {
         // A retained turn can already be running remotely before the local
         // supervisor receives its start signal for the relay.
-        if attempt.antigravity_adapter && !self.retained {
-            self.checkpoint
-                .update_and_publish_if(
-                    |saved| {
-                        saved.reject_unstarted_antigravity_launch(
-                            &self.attempt_id,
-                            attempt.previously_launched,
-                        )
-                    },
-                    |_| Ok(()),
-                )
-                .await?;
+        if self.retained
+            || !(attempt.antigravity_adapter || wait_at_start || recovery_deadline.is_some())
+        {
+            return Ok(());
         }
-        Ok(())
+
+        let id = self.id.clone();
+        let execution = self.attempt_id.clone();
+        self.checkpoint
+            .decide(move |saved, db| {
+                if saved
+                    .progress
+                    .as_ref()
+                    .is_none_or(|progress| progress.execution_id != execution)
+                {
+                    return Err(Error::conflict("Execution changed before launch rollback."));
+                }
+
+                if attempt.antigravity_adapter {
+                    saved.restore_unstarted_antigravity_stop(
+                        db,
+                        &id,
+                        &execution,
+                        attempt.previously_launched,
+                    )?;
+                    saved.restore_rejected_manual_antigravity_resume();
+                } else {
+                    saved.launched = Some(attempt.previously_launched);
+                    saved.launched_turn = saved.launched_turn_before.take();
+                }
+                if let Some(deadline) = recovery_deadline {
+                    saved.native_resume = Some(NativeResume::Preparing { deadline });
+                    saved.native_recovery_turn = None;
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub(super) async fn mark_paid_retry_started(&self) -> Result<()> {
