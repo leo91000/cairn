@@ -159,12 +159,28 @@ pub async fn router_with_relay(
 pub async fn router_with_installation_hosts(
     pool: PgPool,
     sender: Arc<dyn EmailSender>,
-    mut hosts: InstallationHosts,
+    hosts: InstallationHosts,
     oauth: OAuthProviders,
     relay: Relay,
     trusted_proxies: TrustedProxies,
     push: Option<Arc<dyn PushSender>>,
 ) -> Result<Router, sqlx_core::migrate::MigrateError> {
+    let (router, _) =
+        router_and_push_pool(pool, sender, hosts, oauth, relay, trusted_proxies, push).await?;
+
+    Ok(router)
+}
+
+/// Return the dedicated delivery pool so callers can drain it before database teardown.
+pub async fn router_and_push_pool(
+    pool: PgPool,
+    sender: Arc<dyn EmailSender>,
+    mut hosts: InstallationHosts,
+    oauth: OAuthProviders,
+    relay: Relay,
+    trusted_proxies: TrustedProxies,
+    push: Option<Arc<dyn PushSender>>,
+) -> Result<(Router, PgPool), sqlx_core::migrate::MigrateError> {
     let origin = hosts.origin().to_owned();
     if hosts.enabled() {
         hosts.reserve_service_host(pool.connect_options().get_host());
@@ -200,7 +216,7 @@ pub async fn router_with_installation_hosts(
         relay,
         push,
         push_receipts: Arc::default(),
-        push_pool,
+        push_pool: push_pool.clone(),
     };
     let router = Router::new()
         .route("/.well-known/assetlinks.json", get(passkeys::assetlinks))
@@ -464,7 +480,7 @@ pub async fn router_with_installation_hosts(
             trusted_proxies,
             network::client_peer,
         ));
-    Ok(hosts.layer(router, pool))
+    Ok((hosts.layer(router, pool), push_pool))
 }
 
 const EMAIL_CHALLENGE_ATTEMPT_LIMIT: i32 = 5;
