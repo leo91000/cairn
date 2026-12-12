@@ -436,6 +436,27 @@ class TimelineTest {
         assertEquals(group, extended.first().key)
     }
 
+    @Test
+    fun `the shared corpus carries calls as summaries the timeline presents`() {
+        val calls =
+            timelineCorpus()
+                .flatMap { it.first }
+                .filter { it.item().string("type") == "command_execution" }
+        assertTrue(calls.isNotEmpty())
+        for (call in calls) {
+            val item = call.item()
+            // Summaries never carry a command's whole output.
+            assertNull(item?.get("aggregated_output"))
+            val p = presentActivity(call)
+            assertEquals(item?.get("detail_omitted") == JsonPrimitive(true), p.omitted)
+            assertEquals(item.string("output_tail"), p.outputTail)
+            // A summary that replaced earlier snapshots starts at the first of them.
+            val startedAt = (item?.get("started_at") as? JsonPrimitive)?.longOrNull
+            assertEquals(startedAt ?: call.createdAt, p.startedAt)
+        }
+        assertTrue(calls.any { presentActivity(it).omitted })
+    }
+
     /** The server's UI events and cards for the corpus web renders too. */
     private fun timelineCorpus(): List<Pair<List<RunEvent>, List<TimelineCard>>> {
         val corpus =

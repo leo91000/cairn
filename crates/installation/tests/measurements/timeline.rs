@@ -102,17 +102,22 @@ fn read(db: &Connection, reference: bool, after: i64, window: bool) -> Vec<u8> {
     }
     let store = Db(db);
     let (events, cursor) = if window {
-        // The opening window the live stream sends, like the reference's 100-event page.
-        let (events, more) = store.live_events_between(RUN, 0, after).unwrap();
+        // A 100-event window, like the reference's page; the stream now opens on `live_window`.
+        let window = store.live_events_between(RUN, 0, after).unwrap();
+        let (events, more) = (window.events, window.more);
+        // The window's boundary lies below any subagent steps it skipped.
         let oldest = if more {
-            events.first().map_or(0, |e| e.id)
+            events.first().map_or(0, |e| window.oldest.min(e.id))
         } else {
             0
         };
         let cursor = events.last().map_or(0, |event| event.id);
         let cards = read_cards(&store, oldest, cursor, true);
         return serde_json::to_vec(&Wire {
-            events: cairn_installation::live::ui_events(events),
+            events: cairn_installation::live::ui_events(
+                events,
+                cairn_installation::live::wire::Shape::Window,
+            ),
             entries: cards,
         })
         .unwrap();
@@ -123,7 +128,10 @@ fn read(db: &Connection, reference: bool, after: i64, window: bool) -> Vec<u8> {
     };
     let cards = read_cards(&store, after, cursor, false);
     serde_json::to_vec(&Wire {
-        events: cairn_installation::live::ui_events(events),
+        events: cairn_installation::live::ui_events(
+            events,
+            cairn_installation::live::wire::Shape::Live,
+        ),
         entries: cards,
     })
     .unwrap()

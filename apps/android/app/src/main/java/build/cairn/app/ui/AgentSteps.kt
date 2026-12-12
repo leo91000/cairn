@@ -77,6 +77,7 @@ internal fun ActivityKind.glyph(): ImageVector =
         ActivityKind.THINKING -> CairnIcons.Spark
         ActivityKind.TOOL -> CairnIcons.Plug
         ActivityKind.NOTICE -> CairnIcons.Clock
+        ActivityKind.FOLDED -> CairnIcons.Layers
     }
 
 /** "A lu 2 fichiers, cherché 1 fois, modifié 2 fichiers, lancé 1 commande". */
@@ -84,27 +85,33 @@ internal fun actionSentence(items: List<ActivityPresentation>): String {
     fun count(value: Int, one: String, many: String) =
         if (value == 1) one else many.replace("#", value.toString())
     val parts = mutableListOf<String>()
+    // A folded run counts its calls by kind, without telling reads from other commands.
+    fun folded(vararg kinds: String) =
+        items.sumOf { item -> kinds.sumOf { item.folded?.kinds?.get(it) ?: 0L } }.toInt()
     val reads =
         items.filter { it.kind == ActivityKind.READ }.sumOf { it.paths.size.coerceAtLeast(1) }
     if (reads > 0) parts += count(reads, "lu 1 fichier", "lu # fichiers")
     val browses = items.count { it.kind == ActivityKind.BROWSE }
     if (browses > 0)
         parts += count(browses, "parcouru les fichiers", "parcouru les fichiers # fois")
-    val searches = items.count { it.kind == ActivityKind.SEARCH }
+    val searches = items.count { it.kind == ActivityKind.SEARCH } + folded("web_search")
     if (searches > 0) parts += count(searches, "cherché 1 fois", "cherché # fois")
     val edits =
         items
             .filter { it.kind == ActivityKind.FILES }
-            .sumOf { it.changedFiles().size.coerceAtLeast(1) }
+            .sumOf { it.changedFiles().size.coerceAtLeast(1) } + folded("file_change")
     if (edits > 0) parts += count(edits, "modifié 1 fichier", "modifié # fichiers")
-    val commands = items.count { it.kind == ActivityKind.COMMAND || it.kind == ActivityKind.OUTPUT }
+    val commands =
+        items.count { it.kind == ActivityKind.COMMAND || it.kind == ActivityKind.OUTPUT } +
+            folded("command_execution")
     if (commands > 0) parts += count(commands, "lancé 1 commande", "lancé # commandes")
-    val tools = items.count { it.kind == ActivityKind.TOOL }
+    val tools =
+        items.count { it.kind == ActivityKind.TOOL } + folded("mcp_tool_call", "collab_tool_call")
     if (tools > 0) parts += count(tools, "utilisé 1 outil", "utilisé # outils")
     if (items.any { it.kind == ActivityKind.PLAN }) parts += "mis à jour le plan"
     return when {
         parts.isNotEmpty() -> "A " + parts.joinToString(", ")
-        items.any { it.kind == ActivityKind.THINKING } -> "A réfléchi"
+        items.any { it.kind == ActivityKind.THINKING || folded("reasoning") > 0 } -> "A réfléchi"
         else -> "Suivi de l’exécution"
     }
 }
@@ -139,7 +146,8 @@ internal fun agentSteps(items: List<ActivityPresentation>): List<AgentStep> {
                 ActivityKind.FILES -> p.changedFiles().joinToString(" · ").ifBlank { p.subtitle }
                 ActivityKind.THINKING ->
                     p.output.lineSequence().firstOrNull { it.isNotBlank() }.orEmpty()
-                ActivityKind.NOTICE -> p.subtitle
+                ActivityKind.NOTICE,
+                ActivityKind.FOLDED -> p.subtitle
                 else -> p.command.ifBlank { p.subtitle }
             }
         steps += AgentStep(listOf(p), p.title, detail)
@@ -276,8 +284,17 @@ internal fun AgentActions(
             }
             if (expanded)
                 Column(Modifier.padding(start = 14.dp, end = 10.dp, bottom = 12.dp)) {
+                    val reader = LocalActivityReader.current
                     steps.forEachIndexed { index, step ->
-                        StepRow(step, last = index == steps.lastIndex) { opened = index }
+                        // A folded run of calls opens in place, as the calls it stood for.
+                        val folded = step.lead.takeIf { it.folded != null }
+                        StepRow(
+                            step,
+                            last = index == steps.lastIndex,
+                            fold = folded?.let { reader?.fold(it) },
+                        ) {
+                            if (folded != null) reader?.expand(folded) else opened = index
+                        }
                     }
                 }
         }
@@ -290,16 +307,25 @@ internal fun AgentActions(
 }
 
 @Composable
-internal fun StepRow(step: AgentStep, last: Boolean, open: () -> Unit) {
+internal fun StepRow(
+    step: AgentStep,
+    last: Boolean,
+    /** A folded run being read, or that failed to be. */
+    fold: Opened<Unit>? = null,
+    open: () -> Unit,
+) {
     val p = step.lead
     val tint =
         when {
-            step.failed -> signal.attention
+            step.failed || fold is Opened.Failed -> signal.attention
             step.running -> MaterialTheme.colorScheme.primary
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         }
+    val detail = (fold as? Opened.Failed)?.message ?: step.detail
     val status =
         when {
+            fold == Opened.Loading -> "chargement…"
+            fold is Opened.Failed -> "Réessayer"
             step.failed ->
                 step.items
                     .firstNotNullOfOrNull { it.exitCode }
@@ -315,9 +341,7 @@ internal fun StepRow(step: AgentStep, last: Boolean, open: () -> Unit) {
         modifier =
             Modifier.fillMaxWidth().testTag("agent-step").semantics {
                 contentDescription =
-                    listOf(step.title, status, step.detail)
-                        .filter { it.isNotBlank() }
-                        .joinToString(", ")
+                    listOf(step.title, status, detail).filter { it.isNotBlank() }.joinToString(", ")
             },
     ) {
         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min)) {
@@ -374,9 +398,9 @@ internal fun StepRow(step: AgentStep, last: Boolean, open: () -> Unit) {
                             tint = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
                         )
                 }
-                if (step.detail.isNotBlank())
+                if (detail.isNotBlank())
                     Text(
-                        step.detail,
+                        detail,
                         style = MaterialTheme.typography.labelSmall,
                         fontFamily =
                             if (p.kind == ActivityKind.THINKING || p.kind == ActivityKind.NOTICE)
@@ -456,9 +480,10 @@ internal fun StepSheet(step: AgentStep, index: Int, total: Int, close: () -> Uni
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                ActivityBody(p)
-                if (p.output.isNotBlank()) CopyButton("Copier la sortie", p.output)
-                AdvancedSource(p.raw)
+                ActivityDetails(p) { shown ->
+                    if (shown.output.isNotBlank()) CopyButton("Copier la sortie", shown.output)
+                    AdvancedSource(shown.raw)
+                }
             }
         }
     }

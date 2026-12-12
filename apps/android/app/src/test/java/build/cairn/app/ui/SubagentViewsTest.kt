@@ -101,10 +101,39 @@ class SubagentViewsTest {
 
     @Test
     fun `a team lists its subagents and opens one's full activity`() {
+        // A subagent's steps are read when it opens: here, from the same events.
+        val source =
+            object : ActivitySource {
+                override suspend fun content(runId: String, eventId: Long) = events.first {
+                    it.id == eventId
+                }
+
+                override suspend fun activity(
+                    runId: String,
+                    after: Long,
+                    before: Long,
+                    parentIds: List<String>?,
+                    finishedFrom: Long?,
+                ): build.cairn.app.data.OpenedActivity {
+                    val steps = events.filter {
+                        it.id > after && it.item().string("parent_id") in parentIds.orEmpty()
+                    }
+                    return build.cairn.app.data.OpenedActivity(
+                        steps,
+                        steps.lastOrNull()?.id ?: after,
+                    )
+                }
+            }
         compose.setContent {
+            val scope = rememberCoroutineScope()
+            val reader = remember { ActivityReader(source, scope) }
             CairnTheme("light") {
-                Column(Modifier.background(MaterialTheme.colorScheme.background).padding(16.dp)) {
-                    SubagentTeam(team, active = true, identity = "team")
+                CompositionLocalProvider(LocalActivityReader provides reader) {
+                    Column(
+                        Modifier.background(MaterialTheme.colorScheme.background).padding(16.dp)
+                    ) {
+                        SubagentTeam(team, active = true, identity = "team")
+                    }
                 }
             }
         }
@@ -118,6 +147,9 @@ class SubagentViewsTest {
         compose.onAllNodesWithTag("subagent")[0].performClick()
         compose.onNodeWithTag("subagent-sheet").assertIsDisplayed()
         compose.onNodeWithText("Consigne", substring = true).assertIsDisplayed()
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithTag("subagent-steps").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("Rechercher dans les fichiers").assertIsDisplayed()
         compose.onNodeWithText("Lire webhook.rs").assertIsDisplayed()
         compose.onNodeWithText("Dernier message").assertIsDisplayed()
@@ -132,6 +164,12 @@ class SubagentViewsTest {
             )
             .performClick()
         compose.onNodeWithText("Rapport").assertIsDisplayed()
+        compose.waitUntil(5000) {
+            compose
+                .onAllNodesWithText("Ce sous-agent n’a signalé aucune étape.")
+                .fetchSemanticsNodes()
+                .isNotEmpty()
+        }
         compose.onNodeWithText("Ce sous-agent n’a signalé aucune étape.").assertIsDisplayed()
     }
 
