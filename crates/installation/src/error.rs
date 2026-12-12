@@ -11,6 +11,8 @@ pub struct Error {
     pub message: String,
     pub oauth: Option<String>,
     pub code: Option<String>,
+    /// Internal evidence from a revision guard, never supplied by a remote peer.
+    pub(crate) stale_agent_revision: bool,
     /// Measured at native startup. Keep the canonical refusal string stable
     /// so that an older runner can still recognize a safe retry.
     pub disk_shortfall_bytes: Option<u64>,
@@ -27,8 +29,14 @@ impl Error {
             message: message.into(),
             oauth: None,
             code: None,
+            stale_agent_revision: false,
             disk_shortfall_bytes: None,
         }
+    }
+
+    pub(crate) fn with_stale_agent_revision(mut self) -> Self {
+        self.stale_agent_revision = true;
+        self
     }
 
     pub fn coded(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
@@ -107,11 +115,8 @@ impl Error {
 
     pub fn oauth(code: &str, message: &str) -> Self {
         Self {
-            status: 400,
-            message: message.into(),
             oauth: Some(code.into()),
-            code: None,
-            disk_shortfall_bytes: None,
+            ..Self::bad(message)
         }
     }
 

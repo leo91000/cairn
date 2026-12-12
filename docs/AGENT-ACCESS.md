@@ -70,6 +70,28 @@ access, other saved agent settings and node grants do not
 interrupt work: it continues with the grants it was queued with. Running work keeps
 its snapshot: cancel it before changing permissions when immediate revocation matters.
 
+Saving an agent changes its revision even when its permissions stay the same.
+If that invalidates credential or project preparation, the worker discards the
+stale authorization and prepares again against the current profile. It checks
+the queued policy, delegation and live plugin grants again. The same applies
+when the requesting agent of a delegated task is saved. The worker only retries
+before dispatch, while it can prove that no turn was submitted. While observing a
+background job, it retries on the next observation with the same `wait_for`,
+provider session, environment and deadline. This does not start the job again.
+If a retained turn has already been accepted, the worker can reconnect its
+output relay after verifying the same environment, live permissions, plugin
+grants and credential suppliers. It never submits that turn a second time.
+A policy reduction that no longer covers the run still blocks execution.
+
+An OAuth provider can rotate a single-use refresh token while a profile is
+being saved. If a revision change or loss of access prevents publication,
+the manager keeps the encrypted replacement in memory for up to ten minutes.
+A fresh request must still authorize the same instance, package and unchanged
+vault entry before the replacement can be saved. Disconnecting during that
+interval uses the matching replacement for provider revocation and clears
+the pending rotation. A manager restart loses this temporary result and
+the account may need to be reconnected.
+
 ## Execution modes
 
 Every production run, including Main, executes in a Firecracker microVM. Resource
