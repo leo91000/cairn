@@ -277,6 +277,21 @@ async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
         )
         .unwrap();
         db.put("node-volumes", &replacement).unwrap();
+        // Another replacement crashed after reserving but before recording a runner.
+        conn.execute(
+            "UPDATE conversation_executions SET boundary=json_set(boundary,
+             '$.environmentExpiredAt',10) WHERE chat_id=?1",
+            [ACTIVE],
+        )
+        .unwrap();
+        db.save_attempt(
+            &crate::attempt_fixture::attempt(&json!({
+                "id": ATTEMPT, "runId": ACTIVE, "released": false,
+                "leaseRequired": false, "diskMaterialized": false,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         conn.execute_batch("COMMIT").unwrap();
     }
     let store = crate::store::Store::open(&config.data_dir).unwrap();
@@ -306,6 +321,16 @@ async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
         service.store.list("environment-retirements").await.unwrap(),
         repaired
     );
+    service.worker.initialize(&service).await.unwrap();
+    assert!(
+        service
+            .store
+            .attempt(ATTEMPT)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
     service.retire_environments().await.unwrap();
     assert!(
         service
@@ -323,6 +348,8 @@ async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
         service.store.run(RETAINED).await.unwrap()["storage"]["mode"],
         "native"
     );
+    let run = service.store.run(ACTIVE).await.unwrap();
+    placement::reserve(&service, &run, &id()).await.unwrap();
     server.abort();
 }
 

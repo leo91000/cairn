@@ -2191,7 +2191,11 @@ pub(crate) fn release_unclaimed(db: &Db<'_>, run: Option<&str>) -> Result<()> {
             || attempt.disk_materialized
             || attempt.lease_required
             || run.is_some_and(|run| run != attempt.run_id)
-            || crate::environment_expiration::admission_blocked(db, &attempt.run_id)?
+            || crate::environment_expiration::retirement_blocks(
+                db,
+                &attempt.run_id,
+                run.is_none().then_some(attempt.id.as_str()),
+            )?
         {
             continue;
         }

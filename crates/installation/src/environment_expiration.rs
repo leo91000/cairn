@@ -830,12 +830,31 @@ pub(crate) fn restore_interrupted_deletion_fences(db: &Db<'_>) -> Result<()> {
 
 /// Why the next environment of `run` cannot start yet, if it cannot.
 pub fn admission_blocked(db: &Db<'_>, run: &str) -> Result<bool> {
+    retirement_blocks(db, run, None)
+}
+
+/// During startup only, v45 may have admitted an unpublished replacement
+/// before the old receipt was repaired. That reservation is still eligible
+/// for the normal unclaimed-attempt checks unless a retirement owns it.
+pub(crate) fn retirement_blocks(
+    db: &Db<'_>,
+    run: &str,
+    recovering_attempt: Option<&str>,
+) -> Result<bool> {
     if db.get(PENDING, run)?.is_some() {
         return Ok(true);
     }
-    Ok(retirements(db, run)?
-        .iter()
-        .any(|retirement| !retirement.fenced || !retirement.local))
+    Ok(retirements(db, run)?.iter().any(|entry| {
+        if entry.fenced && entry.local {
+            return false;
+        }
+        entry.legacy_run_id.is_none()
+            || recovering_attempt.is_none_or(|attempt| {
+                entry.attempt.as_deref() == Some(attempt)
+                    || entry.attempts.iter().any(|held| held.id == attempt)
+                    || entry.manager_plans.iter().any(|plan| plan == attempt)
+            })
+    }))
 }
 
 /// Nodes that must delete the retired disk of `run` before admitting its next environment.
