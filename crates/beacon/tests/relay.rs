@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{Fixture, RelayedInstallation, chat_run_fixture, login};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -40,10 +42,8 @@ async fn history_compression_is_negotiated_and_preserved_through_the_relay() {
     let response = relay
         .get(&path)
         .header("accept-encoding", "gzip")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["content-encoding"], "gzip");
     assert_eq!(response.headers()["x-cairn-transport"], "relay");
     let encoded = response.bytes().await.unwrap();
@@ -60,17 +60,15 @@ async fn history_compression_is_negotiated_and_preserved_through_the_relay() {
     let plain = relay
         .get(&path)
         .header("accept-encoding", "identity")
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert!(!plain.headers().contains_key("content-encoding"));
     assert_eq!(plain.json::<Value>().await.unwrap(), page);
     let stream = relay
         .get(&format!("/runs/{run_id}/stream?window=1"))
         .header("accept-encoding", "gzip")
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert!(!stream.headers().contains_key("content-encoding"));
     drop(stream);
     relay.close().await;
@@ -113,8 +111,7 @@ async fn history_endpoint_measurement() {
             let pending = relay.get(&path).header("accept-encoding", "gzip");
             async move {
                 let started = Instant::now();
-                let response = pending.send().await.unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
+                let response = pending.expect_status(StatusCode::OK).await;
                 let gzip = response
                     .headers()
                     .get("content-encoding")
@@ -209,10 +206,8 @@ async fn additional_nodes_enroll_directly_and_keep_their_channel_outside_the_rel
             "name": "Direct execution node",
             "managerUrl": manager_url,
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let invitation: Value = response.json().await.unwrap();
     assert_eq!(invitation["managerUrl"], manager_url);
 
@@ -236,9 +231,8 @@ async fn additional_nodes_enroll_directly_and_keep_their_channel_outside_the_rel
                 "diskTotalMiB": 32768,
             },
         }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let identity: Value = response.json().await.unwrap();
 
@@ -250,31 +244,27 @@ async fn additional_nodes_enroll_directly_and_keep_their_channel_outside_the_rel
         // Even a node bearer credential and owner session cannot relay machine
         // traffic. Neither the real path nor an API-prefixed lookalike is routed.
         for prefix in [installation_url, relay.base.as_str()] {
-            let response = relay
+            relay
                 .app
                 .client
                 .get(format!("{prefix}{route}"))
                 .header("cookie", &relay.cookie)
                 .bearer_auth(identity["token"].as_str().unwrap())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+                .expect_status(StatusCode::NOT_FOUND)
+                .await;
         }
     }
 
     relay.stop.cancel();
-    let heartbeat = relay
+    relay
         .app
         .client
         .post(format!("{direct_url}/internal/nodes/heartbeat"))
         .header("host", "manager.vpn.example")
         .bearer_auth(identity["token"].as_str().unwrap())
         .json(&json!({ "runtimeId": "development" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(heartbeat.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
 
     server.abort();
     relay.close().await;
@@ -296,59 +286,35 @@ async fn owner_renames_a_relayed_installation_without_changing_its_identity() {
     };
     let csrf = relay.session["csrf"].as_str().unwrap();
 
-    assert_eq!(
-        rename(&relay.cookie, "", "Forbidden")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    rename(&relay.cookie, "", "Forbidden")
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
 
     let (foreign, session) = login(app, "foreign@example.test").await;
-    assert_eq!(
-        rename(&foreign, session["csrf"].as_str().unwrap(), "Foreign")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    rename(&foreign, session["csrf"].as_str().unwrap(), "Foreign")
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
 
     for invalid in [" ".to_owned(), "x".repeat(101), "Invalid\nname".to_owned()] {
-        assert_eq!(
-            rename(&relay.cookie, csrf, &invalid)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
+        rename(&relay.cookie, csrf, &invalid)
+            .expect_status(StatusCode::BAD_REQUEST)
+            .await;
     }
 
-    let response = rename(&relay.cookie, csrf, "  Home installation  ")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    rename(&relay.cookie, csrf, "  Home installation  ")
+        .expect_status(StatusCode::OK)
+        .await;
 
     let session: Value = app
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(session["installations"][0]["name"], "Home installation");
     assert_eq!(session["installations"][0]["id"], id);
 
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
 
     relay.close().await;
 }
@@ -364,10 +330,8 @@ async fn owner_claims_an_installation_with_a_single_use_code() {
         .header("cookie", &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     let claim: Value = response.json().await.unwrap();
     assert_eq!(claim["expiresIn"], 600);
     let claim_body = json!({
@@ -379,32 +343,21 @@ async fn owner_claims_an_installation_with_a_single_use_code() {
         .client
         .post(format!("{}/api/relay/claim", app.url))
         .json(&claim_body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     let identity: Value = response.json().await.unwrap();
     assert!(identity["token"].as_str().unwrap().len() >= 32);
-    assert_eq!(
-        app.client
-            .post(format!("{}/api/relay/claim", app.url))
-            .json(&claim_body)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    app.client
+        .post(format!("{}/api/relay/claim", app.url))
+        .json(&claim_body)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     let session: Value = app
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(
         session["installations"][0]["id"],
         identity["installationId"]
@@ -422,49 +375,29 @@ async fn owner_uses_the_real_installation_api_over_an_outbound_relay() {
     let base = &relay.base;
     // Owner-only routes prove the connector uses the trusted owner context,
     // regardless of identity-looking headers supplied by a browser.
-    assert_eq!(
-        app.client
-            .get(format!("{base}/accounts"))
-            .header("cookie", &cookie)
-            .header("x-cairn-role", "member")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        app.client
-            .get(format!("{base}/chats"))
-            .header("x-cairn-role", "owner")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        app.client
-            .post(format!("{base}/chats"))
-            .header("cookie", &cookie)
-            .header("origin", &app.url)
-            .json(&json!({}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        app.client
-            .get(format!("{base}/session"))
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    app.client
+        .get(format!("{base}/accounts"))
+        .header("cookie", &cookie)
+        .header("x-cairn-role", "member")
+        .expect_status(StatusCode::OK)
+        .await;
+    app.client
+        .get(format!("{base}/chats"))
+        .header("x-cairn-role", "owner")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    app.client
+        .post(format!("{base}/chats"))
+        .header("cookie", &cookie)
+        .header("origin", &app.url)
+        .json(&json!({}))
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    app.client
+        .get(format!("{base}/session"))
+        .header("cookie", &cookie)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     let request = |path: String, body: Value| {
         app.client
             .post(path)
@@ -474,58 +407,45 @@ async fn owner_uses_the_real_installation_api_over_an_outbound_relay() {
             .json(&body)
     };
     let response = request(format!("{base}/chats"), json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let chat: Value = response.json().await.unwrap();
     let chat_id = chat["id"].as_str().unwrap();
-    let response = request(
+    request(
         format!("{base}/chats/{chat_id}/messages"),
         json!({
             "id": uuid::Uuid::new_v4().to_string(),
             "text": "Relayed message",
         }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    .expect_status(StatusCode::OK)
+    .await;
     let detail: Value = app
         .client
         .get(format!("{base}/chats/{chat_id}"))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(detail["messages"][0]["text"], "Relayed message");
     let attachment_path = format!(
         "{base}/chats/{chat_id}/attachments/{}?name=hostile.svg",
         uuid::Uuid::new_v4()
     );
-    let response = app
-        .client
+    app.client
         .put(&attachment_path)
         .header("origin", &app.url)
         .header("cookie", &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .body("<svg onload='alert(1)'/>")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
 
     let response = app
         .client
         .get(&attachment_path)
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["x-content-type-options"], "nosniff");
     assert!(
         response.headers()["content-security-policy"]
@@ -542,15 +462,10 @@ async fn owner_uses_the_real_installation_api_over_an_outbound_relay() {
     );
 
     let (other_cookie, _) = login(app, "other@example.test").await;
-    assert_eq!(
-        app.client
-            .get(format!("{base}/chats"))
-            .header("cookie", other_cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    app.client
+        .get(format!("{base}/chats"))
+        .header("cookie", other_cookie)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
 }

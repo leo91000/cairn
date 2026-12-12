@@ -2105,10 +2105,7 @@ mod tests {
                 snapshot["agent"]["model"] = "gpt-6-luna".into();
                 db.change_run(
                     "chat-run",
-                    crate::runs::RunChanges {
-                        snapshot: Some(serde_json::from_value(snapshot)?),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot)?),
                 )?;
                 Ok(())
             })

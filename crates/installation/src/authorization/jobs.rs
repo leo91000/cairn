@@ -390,10 +390,7 @@ mod tests {
         f.s.store
             .change_run(
                 text(run, "id"),
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(RunStatus::Succeeded),
             )
             .await
             .unwrap();

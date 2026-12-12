@@ -858,10 +858,7 @@ mod tests {
         s.store
             .change_run(
                 "run",
-                crate::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -876,10 +873,7 @@ mod tests {
         s.store
             .change_run(
                 "run",
-                crate::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
             )
             .await
             .unwrap();

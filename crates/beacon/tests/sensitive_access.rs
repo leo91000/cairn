@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -12,34 +14,25 @@ async fn removing_members_requires_proof_and_preserves_access_on_refusal() {
     let app = &relay.app;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let (member_cookie, member_session) = login(app, "member@example.test").await;
-    let invitation: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    let invitation: Value = relay
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/sharing/invitations"),
         )
         .json(&json!({ "email": "member@example.test" }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let accepted = app
-        .authenticated(
-            &member_cookie,
-            &member_session,
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+        .response_json()
+        .await;
+    app.authenticated(
+        &member_cookie,
+        &member_session,
+        Method::POST,
+        &format!(
+            "/api/account/invitations/{}/accept",
+            invitation["id"].as_str().unwrap()
+        ),
+    )
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
     let member = member_session["account"]["id"].as_str().unwrap();
     let route = format!("/api/installations/{id}/sharing/members/{member}");
     let mut stream = app
@@ -49,9 +42,8 @@ async fn removing_members_requires_proof_and_preserves_access_on_refusal() {
             Method::GET,
             &format!("/api/installations/{id}/api/chats/stream"),
         )
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     stream.chunk().await.unwrap().unwrap();
     query("UPDATE web_sessions SET last_proof_at = NULL WHERE account_id = $1")
         .bind(relay.session["account"]["id"].as_str().unwrap())
@@ -59,12 +51,10 @@ async fn removing_members_requires_proof_and_preserves_access_on_refusal() {
         .await
         .unwrap();
 
-    let rejected = app
-        .authenticated(&relay.cookie, &relay.session, Method::DELETE, &route)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    relay
+        .owner_request(Method::DELETE, &route)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     assert!(
         tokio::time::timeout(Duration::from_millis(100), async {
             while let Ok(Some(_)) = stream.chunk().await {}
@@ -73,48 +63,39 @@ async fn removing_members_requires_proof_and_preserves_access_on_refusal() {
         .is_err(),
         "a refusal must preserve the member's live stream"
     );
-    let readable = app
-        .authenticated(
-            &member_cookie,
-            &member_session,
-            Method::GET,
-            &format!("/api/installations/{id}/api/chats"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(readable.status(), StatusCode::OK);
+    app.authenticated(
+        &member_cookie,
+        &member_session,
+        Method::GET,
+        &format!("/api/installations/{id}/api/chats"),
+    )
+    .expect_status(StatusCode::OK)
+    .await;
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
-    let removed = app
-        .authenticated(
-            &confirmed_cookie,
-            &confirmed_session,
-            Method::DELETE,
-            &route,
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+    app.authenticated(
+        &confirmed_cookie,
+        &confirmed_session,
+        Method::DELETE,
+        &route,
+    )
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while let Ok(Some(_)) = stream.chunk().await {}
     })
     .await
     .expect("confirmed removal must close the member's live stream");
-    let denied = app
-        .authenticated(
-            &member_cookie,
-            &member_session,
-            Method::GET,
-            &format!("/api/installations/{id}/api/chats"),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    app.authenticated(
+        &member_cookie,
+        &member_session,
+        Method::GET,
+        &format!("/api/installations/{id}/api/chats"),
+    )
+    .expect_status(StatusCode::NOT_FOUND)
+    .await;
     drop(stream);
     relay.close().await;
 }
@@ -134,37 +115,26 @@ async fn personal_tokens_require_proof_in_the_calling_session() {
             .json(&json!({ "label": "Read client", "scopes": ["read"] }))
     };
 
-    let rejected = create(&relay.cookie, &relay.session).send().await.unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-    let grants: Value = app
-        .authenticated(&relay.cookie, &relay.session, Method::GET, &route)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    create(&relay.cookie, &relay.session)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    let grants: Value = relay
+        .owner_request(Method::GET, &route)
+        .response_json()
+        .await;
     assert_eq!(grants, json!([]));
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
-    assert_eq!(
-        create(&relay.cookie, &relay.session)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    create(&relay.cookie, &relay.session)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     let accepted = create(&confirmed_cookie, &confirmed_session)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(accepted.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     let granted: Value = accepted.json().await.unwrap();
-    let call = app
-        .client
+    app.client
         .post(format!("{}/mcp", app.url))
         .bearer_auth(granted["token"].as_str().unwrap())
         .json(&json!({
@@ -176,10 +146,8 @@ async fn personal_tokens_require_proof_in_the_calling_session() {
                 "arguments": { "names": ["list_agents"] },
             },
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(call.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     relay.close().await;
 }
 
@@ -191,19 +159,10 @@ async fn revoking_other_sessions_requires_proof_but_self_logout_does_not() {
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (other_cookie, other_session) = login(app, "relay-owner@example.test").await;
-    let sessions: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::GET,
-            "/api/account/sessions",
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sessions: Value = relay
+        .owner_request(Method::GET, "/api/account/sessions")
+        .response_json()
+        .await;
     let other = sessions["sessions"]
         .as_array()
         .unwrap()
@@ -220,23 +179,18 @@ async fn revoking_other_sessions_requires_proof_but_self_logout_does_not() {
         (Method::DELETE, individual.as_str()),
         (Method::POST, "/api/account/sessions/revoke-others"),
     ] {
-        let rejected = app
-            .authenticated(&relay.cookie, &relay.session, method, route)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-        let readable = app
-            .authenticated(
-                &other_cookie,
-                &other_session,
-                Method::GET,
-                &format!("/api/installations/{id}/api/chats"),
-            )
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(readable.status(), StatusCode::OK);
+        relay
+            .owner_request(method, route)
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
+        app.authenticated(
+            &other_cookie,
+            &other_session,
+            Method::GET,
+            &format!("/api/installations/{id}/api/chats"),
+        )
+        .expect_status(StatusCode::OK)
+        .await;
     }
 
     let self_session = sessions["sessions"]
@@ -245,61 +199,44 @@ async fn revoking_other_sessions_requires_proof_but_self_logout_does_not() {
         .iter()
         .find(|session| session["current"] == true)
         .unwrap();
-    let logged_out = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::DELETE,
             &format!(
                 "/api/account/sessions/{}",
                 self_session["id"].as_str().unwrap()
             ),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(logged_out.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        app.authenticated(
-            &other_cookie,
-            &other_session,
-            Method::GET,
-            &format!("/api/installations/{id}/api/chats")
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    app.authenticated(
+        &other_cookie,
+        &other_session,
+        Method::GET,
+        &format!("/api/installations/{id}/api/chats"),
+    )
+    .expect_status(StatusCode::OK)
+    .await;
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
-    let revoked = app
-        .authenticated(
-            &confirmed_cookie,
-            &confirmed_session,
-            Method::DELETE,
-            &individual,
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        app.authenticated(
-            &other_cookie,
-            &other_session,
-            Method::GET,
-            &format!("/api/installations/{id}/api/chats")
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    app.authenticated(
+        &confirmed_cookie,
+        &confirmed_session,
+        Method::DELETE,
+        &individual,
+    )
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
+    app.authenticated(
+        &other_cookie,
+        &other_session,
+        Method::GET,
+        &format!("/api/installations/{id}/api/chats"),
+    )
+    .expect_status(StatusCode::UNAUTHORIZED)
+    .await;
     relay.close().await;
 }
 
@@ -318,12 +255,8 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
             "client_name": "Confirmed client",
             "redirect_uris": ["http://localhost:9999/callback"],
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let verifier = "a".repeat(43);
     let parameters = json!({
         "client_id": client["client_id"],
@@ -349,49 +282,31 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
         .unwrap();
 
     for _ in 0..31 {
-        assert_eq!(
-            consent(&relay.cookie, &relay.session, true)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::FORBIDDEN
-        );
+        consent(&relay.cookie, &relay.session, true)
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
     let denied = consent(&relay.cookie, &relay.session, false)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let denial: Value = denied.json().await.unwrap();
     let mut expected =
         url::Url::parse("http://localhost:9999/callback?state=preserved-state&error=access_denied")
             .unwrap();
     expected.query_pairs_mut().append_pair("iss", &app.url);
     assert_eq!(denial["redirect"], expected.as_str());
-    let grants: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::GET,
-            &format!("/api/installations/{id}/tokens"),
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let grants: Value = relay
+        .owner_request(Method::GET, &format!("/api/installations/{id}/tokens"))
+        .response_json()
+        .await;
     assert_eq!(grants, json!([]));
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (confirmed_cookie, confirmed_session) = login(app, "relay-owner@example.test").await;
     let approved = consent(&confirmed_cookie, &confirmed_session, true)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(approved.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let approval: Value = approved.json().await.unwrap();
     let redirect = url::Url::parse(approval["redirect"].as_str().unwrap()).unwrap();
     let code = redirect
@@ -411,13 +326,11 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
             ("code_verifier", &verifier),
             ("resource", &format!("{}/mcp", app.url)),
         ])
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(exchange.status(), StatusCode::OK);
     let token: Value = exchange.json().await.unwrap();
-    let call = app
-        .client
+    app.client
         .post(format!("{}/mcp", app.url))
         .bearer_auth(token["access_token"].as_str().unwrap())
         .json(&json!({
@@ -425,10 +338,8 @@ async fn mcp_consent_requires_proof_for_approval_but_not_denial() {
             "id": 1,
             "method": "tools/list",
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(call.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     relay.close().await;
 }
 
@@ -447,12 +358,8 @@ async fn confirmed_token_creation_can_wait_for_access_without_deadlocking_oauth_
             "client_name": "Concurrent client",
             "redirect_uris": ["http://localhost:9999/callback"],
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let verifier = "a".repeat(43);
     let parameters = json!({
         "client_id": client["client_id"],
@@ -463,24 +370,15 @@ async fn confirmed_token_creation_can_wait_for_access_without_deadlocking_oauth_
         "resource": format!("{}/mcp", app.url),
         "scope": "read",
     });
-    let approval: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/mcp/oauth/consent",
-        )
+    let approval: Value = relay
+        .owner_request(Method::POST, "/api/mcp/oauth/consent")
         .json(&json!({
             "parameters": parameters,
             "installationId": id,
             "approved": true,
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let redirect = url::Url::parse(approval["redirect"].as_str().unwrap()).unwrap();
     let code = redirect
         .query_pairs()
@@ -500,15 +398,10 @@ async fn confirmed_token_creation_can_wait_for_access_without_deadlocking_oauth_
         .execute(&mut *barrier)
         .await
         .unwrap();
-    let request = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("/api/installations/{id}/tokens"),
-        )
+    let request = relay
+        .owner_request(Method::POST, &format!("/api/installations/{id}/tokens"))
         .json(&json!({ "label": "Waiting personal client", "scopes": ["read"] }));
-    let personal = tokio::spawn(async move { request.send().await.unwrap() });
+    let personal = tokio::spawn(async move { request.response().await });
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let (waiting,): (bool,) = sqlx_core::query_as::query_as(

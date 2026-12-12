@@ -945,10 +945,7 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
         f.s.store
             .change_run(
                 &source,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(RunStatus::Succeeded),
             )
             .await
             .unwrap();
@@ -1094,10 +1091,7 @@ async fn automatic_creation_portrait_keeps_its_initiating_ceiling_after_the_requ
         f.s.store
             .change_run(
                 text(&caller, "id"),
-                crate::runs::RunChanges {
-                    status: Some(crate::run_status::RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(crate::run_status::RunStatus::Succeeded),
             )
             .await
             .unwrap();

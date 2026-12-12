@@ -93,71 +93,55 @@ fn row(
 
 impl Db<'_> {
     pub fn agents(&self) -> Result<Vec<Agent>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).agents();
-        }
-        let mut permissions = self.agent_permission_sets()?;
-        let mut agents: Vec<Agent> = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM agents ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], |value| {
-                let id: String = value.get(0)?;
-                let grants = permissions
-                    .remove(&id)
-                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-                row(value, grants)
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        crate::coding_agent_configuration::attach_defaults(self, &mut agents)?;
-        Ok(agents)
+        self.snapshot(|db| {
+            let mut permissions = db.agent_permission_sets()?;
+            let mut agents: Vec<Agent> =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM agents ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], |value| {
+                    let id: String = value.get(0)?;
+                    let grants = permissions
+                        .remove(&id)
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                    row(value, grants)
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            crate::coding_agent_configuration::attach_defaults(db, &mut agents)?;
+            Ok(agents)
+        })
     }
 
     pub fn agent(&self, id: &str) -> Result<Option<Agent>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).agent(id);
-        }
-        let mut agent = self
-            .0
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM agents WHERE id=?"))?
-            .query_row([id], |value| row(value, self.agent_permissions(id)?))
-            .optional()?;
-        if let Some(agent) = &mut agent {
-            crate::coding_agent_configuration::attach_defaults(self, std::slice::from_mut(agent))?;
-        }
-        Ok(agent)
+        self.snapshot(|db| {
+            let mut agent =
+                db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM agents WHERE id=?"))?
+                    .query_row([id], |value| row(value, db.agent_permissions(id)?))
+                    .optional()?;
+            if let Some(agent) = &mut agent {
+                crate::coding_agent_configuration::attach_defaults(
+                    db,
+                    std::slice::from_mut(agent),
+                )?;
+            }
+            Ok(agent)
+        })
     }
 
     pub fn save_agent(&self, agent: &Agent) -> Result<Agent> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let saved = Db(&tx).save_agent(agent)?;
-            tx.commit()?;
-            return Ok(saved);
-        }
-        let settings = &agent.settings;
+        self.write_atomic(|db| {
+let settings = &agent.settings;
         let provider = serde_json::to_value(settings.provider)?;
         let avatar = agent.avatar.as_ref();
-        self.0.prepare_cached("INSERT INTO agents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
+        db.0.prepare_cached("INSERT INTO agents VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)
 ON CONFLICT(id) DO UPDATE SET name=excluded.name,provider=excluded.provider,description=excluded.description,model=excluded.model,reasoning=excluded.reasoning,speed=excluded.speed,instructions=excluded.instructions,timeout_minutes=excluded.timeout_minutes,revision=excluded.revision,created_at=excluded.created_at,updated_at=excluded.updated_at,avatar_status=excluded.avatar_status,avatar_revision=excluded.avatar_revision,avatar_url=excluded.avatar_url,avatar_error=excluded.avatar_error")?.execute(params![
  agent.id.to_string(), settings.name, provider.as_str().unwrap(), settings.description, settings.model, settings.reasoning, settings.speed, settings.instructions, settings.timeout_minutes,
  agent.revision, agent.created_at, now(),
  avatar.map(|a| &a.status), avatar.map(|a| &a.revision), avatar.and_then(|a| a.url.as_ref()), avatar.and_then(|a| a.error.as_ref())
  ])?;
-        self.save_permissions(agent)?;
+        db.save_permissions(agent)?;
         Ok(agent.clone())
+        })
     }
 
     pub fn remove_agent(&self, id: &str) -> Result<()> {

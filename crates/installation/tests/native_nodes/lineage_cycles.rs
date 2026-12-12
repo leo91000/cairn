@@ -30,10 +30,7 @@ async fn running(f: &Fixture, chat: Value) -> Actor {
         .store
         .change_run(
             text(&chat, "runId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -63,10 +60,9 @@ async fn on_backend(f: &Fixture, actor: Actor, backend: &str) -> Actor {
         .store
         .change_run(
             text(&actor.run, "id"),
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(snapshot).unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -686,10 +682,7 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
         .store
         .change_run(
             text(&conversation, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -714,10 +707,7 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
         .store
         .change_run(
             text(&conversation, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Failed),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
         )
         .await
         .unwrap();
@@ -802,10 +792,7 @@ async fn equivalent_parent_directions_and_task_reports_preserve_revocation() {
         .store
         .change_run(
             text(&parent.run, "id"),
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(Some(now())),
         )
         .await
         .unwrap();

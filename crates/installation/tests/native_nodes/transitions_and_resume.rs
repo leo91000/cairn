@@ -458,10 +458,7 @@ async fn resume_run_rechecks_grant_and_cancellation_after_native_preparation() {
                 .store
                 .change_run(
                     text(&caller, "id"),
-                    cairn_installation::runs::RunChanges {
-                        cancel_requested_at: Some(Some(now())),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::cancel_requested_at(Some(now())),
                 )
                 .await
                 .unwrap();
@@ -806,10 +803,9 @@ async fn both_backend_change_routes_require_file_loss_confirmation_and_expire_wi
                 .store
                 .change_run(
                     &run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Queued),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Queued,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -935,10 +931,9 @@ async fn expired_backend_override_replaces_a_pending_destination_without_pinning
                 .store
                 .change_run(
                     &rid,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Cancelled),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Cancelled,
+                    ),
                 )
                 .await
                 .unwrap();

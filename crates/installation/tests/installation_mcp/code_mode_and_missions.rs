@@ -674,10 +674,7 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
         s.store
             .change_run(
                 run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
             )
             .await
             .unwrap();

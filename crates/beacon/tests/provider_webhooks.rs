@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use cairn_installation::{config::now, plugins::connections::Connection};
 use common::{Fixture, RelayedInstallation};
 use reqwest::StatusCode;
@@ -61,11 +63,9 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         .transaction(move |db| db.save_plugin_instance(&paused))
         .await
         .unwrap();
-    let unavailable = action(&connection.id, "show-webhook-secret", "octo/app")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unavailable.status(), StatusCode::CONFLICT);
+    action(&connection.id, "show-webhook-secret", "octo/app")
+        .expect_status(StatusCode::CONFLICT)
+        .await;
     let saved = connection.clone();
     relay
         .installation
@@ -74,29 +74,23 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         .await
         .unwrap();
     let response = action(&connection.id, "show-webhook-secret", "octo/app")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let result: Value = response.json().await.unwrap();
     assert_eq!(result["view"][0]["text"], "Webhook URL");
     assert_eq!(result["view"][1]["type"], "code");
     assert_eq!(result["view"][2]["text"], "Signing secret");
     let secret = result["view"][3]["text"].as_str().unwrap().to_owned();
     let refreshed = action(&connection.id, "refresh-webhook-status", "octo/app")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refreshed.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let panel: Value = refreshed.json().await.unwrap();
     assert!(panel["view"].is_array());
     assert!(!panel["view"].to_string().contains(&secret));
 
     let other = action(&connection.id, "show-webhook-secret", "octo/other")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(other.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let other: Value = other.json().await.unwrap();
     let other_secret = other["view"][3]["text"].as_str().unwrap();
     assert!(
@@ -139,7 +133,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     let send = |signature: &str| send_delivery(&delivery_id, signature);
 
     // The normal owner relay cannot submit a maintenance delivery.
-    let injected = relay
+    relay
         .app
         .client
         .post(format!("{}/provider-webhooks/deliver", relay.base))
@@ -147,32 +141,22 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(injected.status(), StatusCode::FORBIDDEN);
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
 
     relay.stop.cancel();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::SERVICE_UNAVAILABLE
-        {
+        while relay.get("/chats").response_status().await != StatusCode::SERVICE_UNAVAILABLE {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(
-        send("sha256=bad").send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        send(&signature).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        send(&signature).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
+    send("sha256=bad")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    send(&signature).expect_status(StatusCode::NO_CONTENT).await;
+    send(&signature).expect_status(StatusCode::NO_CONTENT).await;
     sqlx_core::query::query(
         "UPDATE provider_webhook_deliveries SET accepted_at = now() - interval '23 hours 59 minutes 10 seconds'",
     )
@@ -198,10 +182,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     .execute(&relay.app.pool)
     .await
     .unwrap();
-    assert_eq!(
-        send(&signature).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
+    send(&signature).expect_status(StatusCode::NO_CONTENT).await;
     let (fresh,): (bool,) = query_as(
         "SELECT accepted_at > now() - interval '1 minute' FROM provider_webhook_deliveries",
     )
@@ -230,17 +211,12 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     .unwrap();
     assert_eq!(
         send_delivery(&uuid::Uuid::new_v4().to_string(), &signature)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+            .response_status()
+            .await,
         StatusCode::SERVICE_UNAVAILABLE,
         "an offline repository cannot fill the whole installation's durable queue"
     );
-    assert_eq!(
-        send(&signature).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
+    send(&signature).expect_status(StatusCode::NO_CONTENT).await;
 
     let blocked_source = url.rsplit('/').nth(1).unwrap().to_owned();
     let first = connection.clone();
@@ -265,21 +241,16 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         })
         .await
         .unwrap();
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(other_url)
-            .header("x-github-event", "push")
-            .header("x-github-delivery", uuid::Uuid::new_v4().to_string())
-            .header("x-hub-signature-256", other_signature)
-            .body(other_body)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    relay
+        .app
+        .client
+        .post(other_url)
+        .header("x-github-event", "push")
+        .header("x-github-delivery", uuid::Uuid::new_v4().to_string())
+        .header("x-hub-signature-256", other_signature)
+        .body(other_body)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     sqlx_core::query::query(
         "DELETE FROM provider_webhook_deliveries WHERE delivery_id LIKE 'fixture-full-%'",
     )
@@ -329,21 +300,16 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
         ))
     );
     let hint_id = uuid::Uuid::new_v4().to_string();
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(&url)
-            .header("x-github-event", "pull_request")
-            .header("x-github-delivery", &hint_id)
-            .header("x-hub-signature-256", hint_signature)
-            .body(hint)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    relay
+        .app
+        .client
+        .post(&url)
+        .header("x-github-event", "pull_request")
+        .header("x-github-delivery", &hint_id)
+        .header("x-hub-signature-256", hint_signature)
+        .body(hint)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let (cleared,): (bool,) = query_as(
@@ -444,10 +410,7 @@ async fn signed_github_deliveries_are_durable_across_a_relay_reconnect() {
     })
     .await
     .expect("an idle tunnel must recover a committed database row without an ingress notification");
-    assert_eq!(
-        send(&signature).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
+    send(&signature).expect_status(StatusCode::NO_CONTENT).await;
     assert_eq!(
         relay
             .installation
@@ -507,8 +470,7 @@ async fn a_reclaimed_installation_cannot_register_a_previous_owners_webhook() {
             .bearer_auth(&token)
             .json(&[source])
     };
-    let response = register(&source).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = register(&source).expect_status(StatusCode::OK).await;
     let response: Value = response.json().await.unwrap();
     assert_eq!(response[&source_id]["invalid"], true);
     let (registered,): (i64,) =
@@ -523,8 +485,7 @@ async fn a_reclaimed_installation_cannot_register_a_previous_owners_webhook() {
         secret: "n".repeat(43),
         repository: "octo/app".into(),
     };
-    let response = register(&source).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = register(&source).expect_status(StatusCode::OK).await;
     let response: Value = response.json().await.unwrap();
     assert_eq!(response[&source_id]["invalid"], false);
     relay.close().await;
@@ -610,10 +571,8 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&json!({"action":"refresh-webhook-status","values":{}}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refreshed.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let panel: Value = refreshed.json().await.unwrap();
     let section = panel["view"]
         .as_array()
@@ -665,19 +624,13 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
             "projects/fixture/subscriptions/other",
         ),
     ] {
-        assert_eq!(
-            send(token, mailbox, sub).send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
+        send(token, mailbox, sub)
+            .expect_status(StatusCode::UNAUTHORIZED)
+            .await;
     }
-    assert_eq!(
-        send(sign(account, &url), "other@example.test", subscription)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    send(sign(account, &url), "other@example.test", subscription)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let (other_work,): (i64,) = query_as("SELECT count(*) FROM provider_webhook_deliveries")
         .fetch_one(&relay.app.pool)
         .await
@@ -697,14 +650,8 @@ async fn pubsub_binds_the_google_identity_audience_subscription_and_mailbox() {
         "another mailbox must not verify this signed source"
     );
     let valid = || send(sign(account, &url), "recipient@example.test", subscription);
-    assert_eq!(
-        valid().send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        valid().send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
+    valid().expect_status(StatusCode::NO_CONTENT).await;
+    valid().expect_status(StatusCode::NO_CONTENT).await;
     let queued = tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
             let events = relay

@@ -189,10 +189,9 @@ async fn dispatch(s: &Arc<Service>, requests: &AtomicU64, command: &Value) -> Re
             s.store
                 .change_run(
                     run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Succeeded),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Succeeded,
+                    ),
                 )
                 .await?;
             Ok(json!({ "ok": true }))

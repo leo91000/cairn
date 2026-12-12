@@ -892,10 +892,7 @@ async fn next_person_turn(f: &Fixture, chat: &str) -> String {
     f.s.store
         .change_run(
             text(&detail["run"], "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -1647,10 +1644,7 @@ async fn deleting_a_changed_skill_never_restores_conversation_eligibility() {
     f.s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();

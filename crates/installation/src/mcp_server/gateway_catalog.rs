@@ -913,13 +913,7 @@ mod tests {
         let detail = s.chat_detail(&chat_id).await.unwrap();
         let run = s.store.run(text(&detail, "runId")).await.unwrap();
         s.store
-            .change_run(
-                text(&run, "id"),
-                RunChanges {
-                    status: Some(RunStatus::Running),
-                    ..Default::default()
-                },
-            )
+            .change_run(text(&run, "id"), RunChanges::status(RunStatus::Running))
             .await
             .unwrap();
         let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();

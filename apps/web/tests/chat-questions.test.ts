@@ -2,13 +2,12 @@ import type { AskQuestionsInput } from '../../../packages/contracts/generated/ty
 import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { describe, expect, it } from 'vitest'
-import askSchema from '../../../packages/contracts/generated/AskQuestionsInput.json'
-import answerSchema from '../../../packages/contracts/generated/QuestionAnswerInput.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 
 const ajv = new Ajv({ useDefaults: true, strict: false })
 addFormats(ajv)
-const ask = ajv.compile(askSchema)
-const answer = ajv.compile(answerSchema)
+const ask = ajv.compile(contractSchema('AskQuestionsInput'))
+const answer = ajv.compile(contractSchema('QuestionAnswerInput'))
 
 function fields(input: unknown) {
   const request = { requestId: '00000000-0000-4000-8000-000000000001', questions: input }

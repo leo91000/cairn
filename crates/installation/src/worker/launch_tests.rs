@@ -63,10 +63,7 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
         .store
         .change_run(
             &id,
-            crate::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(snapshot.clone()).unwrap()),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot.clone()).unwrap()),
         )
         .await
         .unwrap();
@@ -111,10 +108,7 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
         .store
         .change_run(
             &id,
-            crate::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot).unwrap()),
         )
         .await
         .unwrap();
@@ -308,10 +302,7 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
         saved.store_in(db, run)?;
 
         if restarted {
-            db.change_run(run, crate::runs::RunChanges {
-                status: Some(RunStatus::Queued), recovery_pending: Some(true),
-                ..Default::default()
-            })?;
+            db.change_run(run, crate::runs::RunChanges { status: Some(RunStatus::Queued), recovery_pending: Some(true), ..Default::default() })?;
             return Ok(());
         }
         assert!(request_in(
@@ -332,10 +323,7 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
             )?;
             same_attempt.store_in(db, run)?;
         }
-        db.change_run(run, crate::runs::RunChanges {
-            status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
-            ..Default::default()
-        })?;
+        db.change_run(run, crate::runs::RunChanges::finished(RunStatus::Cancelled, time))?;
         Ok(())
     }).await.unwrap();
     if restarted {
@@ -1137,13 +1125,7 @@ async fn queued_turn_wins_over_an_idle_environment_close() {
             saved.completed = Some(false);
             saved.turn_pending = Some(true);
             saved.store_in(db, &id)?;
-            db.change_run(
-                &id,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Queued),
-                    ..Default::default()
-                },
-            )?;
+            db.change_run(&id, crate::runs::RunChanges::status(RunStatus::Queued))?;
             Ok(())
         })
         .await
@@ -1607,13 +1589,7 @@ async fn held_growth_requires_current_job_or_foreground_pressure() {
 
             let id = text(&run, "id");
             let at = now();
-            db.change_run(
-                id,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
-            )?;
+            db.change_run(id, crate::runs::RunChanges::status(RunStatus::Succeeded))?;
             let run = db.run(id)?.unwrap();
             let mut saved = RunCheckpoint::fresh(None);
             saved.runner_id = Some(Some("attempt".into()));
@@ -1676,7 +1652,7 @@ async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
     service.store.transaction({
         let id = id.clone();
         move |db| {
-            db.change_run(&id, crate::runs::RunChanges { status: Some(RunStatus::Succeeded), ..Default::default() })?;
+            db.change_run(&id, crate::runs::RunChanges::status(RunStatus::Succeeded))?;
             db.save_wakeup(&id, Some(&serde_json::from_value(json!({
                 "id": "wake",
                 "messageId": null,
@@ -2067,13 +2043,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
         })).unwrap();
         service
             .store
-            .change_run(
-                &id,
-                crate::runs::RunChanges {
-                    retry: Some(Some(retry)),
-                    ..Default::default()
-                },
-            )
+            .change_run(&id, crate::runs::RunChanges::retry(Some(retry)))
             .await
             .unwrap();
         saved.provider_retry_reservation = Some(attempt.clone());
@@ -2244,10 +2214,7 @@ async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
         .store
         .change_run(
             &id,
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )
         .await
         .unwrap();
@@ -2496,10 +2463,7 @@ async fn expiration_retires_materialized_admission_rejected_before_checkpoint_pu
         .store
         .change_run(
             &id,
-            crate::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot).unwrap()),
         )
         .await
         .unwrap();
@@ -2699,10 +2663,7 @@ async fn check_remote_lookup(case: Lookup) {
                     s.store
                         .change_run(
                             &id,
-                            crate::runs::RunChanges {
-                                cancel_requested_at: Some(Some(now())),
-                                ..Default::default()
-                            },
+                            crate::runs::RunChanges::cancel_requested_at(Some(now())),
                         )
                         .await
                         .unwrap();
@@ -3144,10 +3105,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
                 s.store
                     .change_run(
                         &id,
-                        crate::runs::RunChanges {
-                            cancel_requested_at: Some(Some(now())),
-                            ..Default::default()
-                        },
+                        crate::runs::RunChanges::cancel_requested_at(Some(now())),
                     )
                     .await
                     .unwrap();
@@ -3234,21 +3192,10 @@ async fn active_clean_exit_requires_managed_provider_completion() {
     use crate::run_fixture::DbRunFixture;
     let root = tempfile::tempdir().unwrap();
     let service = Service::new(crate::config::Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
-        public_url: "http://localhost:4310".into(),
-        host: "127.0.0.1".into(),
-        port: 0,
         codex_bin: "codex".into(),
         claude_bin: "claude".into(),
         opencode_bin: "opencode".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
-        runner_url: String::new(),
+        ..crate::config::Config::for_test(root.path())
     })
     .await
     .unwrap();

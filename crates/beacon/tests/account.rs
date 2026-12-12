@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use cairn_beacon::router;
 use common::Fixture;
 use reqwest::{Client, StatusCode};
@@ -26,9 +28,8 @@ async fn fixture_requests_reach_its_bound_listener_when_localhost_is_dual_stack(
     let response = app
         .client
         .get(format!("{}/api/account/session", app.url))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     other.abort();
     assert_eq!(response.status(), StatusCode::OK);
 }
@@ -132,9 +133,8 @@ async fn email_code_creates_a_verified_cairn_account_and_a_persistent_session() 
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", cookie.split(';').next().unwrap())
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["account"], account["account"]);
@@ -157,9 +157,8 @@ async fn foreign_and_missing_origins_cannot_start_or_complete_sign_in() {
                     "challenge": "missing",
                     "code": "12345678",
                 }))
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
 
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
@@ -206,16 +205,13 @@ async fn logout_requires_origin_and_csrf_and_revokes_the_server_session() {
         (app.url.as_str(), "wrong"),
         (app.url.as_str(), ""),
     ] {
-        let response = app
-            .client
+        app.client
             .post(format!("{}/api/account/logout", app.url))
             .header("origin", origin)
             .header("cookie", &cookie)
             .header("x-csrf-token", csrf)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
     let response = app
         .client
@@ -223,10 +219,8 @@ async fn logout_requires_origin_and_csrf_and_revokes_the_server_session() {
         .header("origin", &app.url)
         .header("cookie", &cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     assert!(
         response.headers()["set-cookie"]
             .to_str()
@@ -237,9 +231,8 @@ async fn logout_requires_origin_and_csrf_and_revokes_the_server_session() {
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.headers()["cache-control"], "no-store");
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["authenticated"], false);
@@ -299,10 +292,8 @@ async fn email_delivery_is_limited_across_processes_and_pending_codes_keep_worki
         .post(format!("{second_url}/api/account/email-code"))
         .header("origin", &second_url)
         .json(&json!({ "email": "rate@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
+        .expect_status(StatusCode::ACCEPTED)
+        .await;
     let second_challenge: Value = response.json().await.unwrap();
     assert_ne!(second_challenge["challenge"], challenge);
     assert_eq!(app.mail.0.lock().unwrap().len(), 1);
@@ -339,9 +330,8 @@ async fn a_peer_cannot_bypass_delivery_limits_by_changing_email_or_forwarded_ip(
             .header("origin", &app.url)
             .header("x-forwarded-for", format!("192.0.2.{index}"))
             .json(&json!({ "email": format!("rate-{index}@example.test") }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             if index < 10 {
@@ -419,9 +409,8 @@ async fn expired_codes_and_sessions_cannot_authenticate_and_sign_in_reuses_the_a
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["authenticated"], false);
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second'")
@@ -453,24 +442,19 @@ async fn the_last_sign_in_method_cannot_be_removed() {
         .client
         .get(format!("{}/api/account/methods", app.url))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let methods: Value = response.json().await.unwrap();
     assert_eq!(methods["methods"].as_array().unwrap().len(), 1);
     assert_eq!(methods["methods"][0]["kind"], "email");
-    let response = app
-        .client
+    app.client
         .post(format!("{}/api/account/methods/remove", app.url))
         .header("origin", &app.url)
         .header("cookie", cookie)
         .header("x-csrf-token", session["csrf"].as_str().unwrap())
         .json(&json!({ "id": methods["methods"][0]["id"] }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+        .expect_status(StatusCode::CONFLICT)
+        .await;
     app.close().await;
 }
 
@@ -527,12 +511,8 @@ async fn native_github_finish_recovers_a_lost_response_with_a_fresh_session() {
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(authenticated["account"]["id"], session["account"]["id"]);
     assert_eq!(session["account"]["email"], "alice@example.test");
     let link = app
@@ -543,9 +523,8 @@ async fn native_github_finish_recovers_a_lost_response_with_a_fresh_session() {
             "/api/account/oauth/github/start",
         )
         .json(&json!({ "native": true }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(
         link.status(),
         StatusCode::FORBIDDEN,
@@ -585,14 +564,14 @@ async fn native_github_finish_rejects_invalid_secrets_and_expired_or_removed_ide
                 .json(&json!({ "challenge": start["challenge"], "secret": secret }))
         };
         for before_consumption in [true, false] {
-            let refused = request(&json!("wrong-secret")).send().await.unwrap();
-            assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+            let refused = request(&json!("wrong-secret"))
+                .expect_status(StatusCode::UNAUTHORIZED)
+                .await;
             assert!(refused.headers().get("set-cookie").is_none());
             if before_consumption {
-                assert_eq!(
-                    request(&start["secret"]).send().await.unwrap().status(),
-                    StatusCode::OK
-                );
+                request(&start["secret"])
+                    .expect_status(StatusCode::OK)
+                    .await;
             }
         }
 
@@ -614,14 +593,14 @@ async fn native_github_finish_rejects_invalid_secrets_and_expired_or_removed_ide
             };
             query(lock).execute(&mut *barrier).await.unwrap();
             let request = request(&start["secret"]);
-            let pending = tokio::spawn(async move { request.send().await.unwrap() });
+            let pending = tokio::spawn(async move { request.response().await });
             app.wait_for_blocked_request(pid).await;
             query(mutation).execute(&mut *barrier).await.unwrap();
             barrier.commit().await.unwrap();
             pending.await.unwrap()
         } else {
             query(mutation).execute(&app.pool).await.unwrap();
-            request(&start["secret"]).send().await.unwrap()
+            request(&start["secret"]).response().await
         };
         assert_eq!(refused.status(), StatusCode::UNAUTHORIZED, "{invalidate}");
         assert!(refused.headers().get("set-cookie").is_none());
@@ -700,10 +679,8 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
             .header("cookie", &cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({"native": true}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let start: Value = response.json().await.unwrap();
         assert!(start["url"].as_str().unwrap().starts_with(&app.url));
         let exchange = || {
@@ -720,29 +697,19 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                     "secret": start["secret"],
                 }))
         };
-        assert_eq!(
-            exchange().send().await.unwrap().status(),
-            StatusCode::ACCEPTED
-        );
+        exchange().expect_status(StatusCode::ACCEPTED).await;
         let browser_client = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
         let launch = browser_client
             .get(start["url"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(launch.status(), StatusCode::SEE_OTHER);
-        assert_eq!(
-            browser_client
-                .get(start["url"].as_str().unwrap())
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::UNAUTHORIZED
-        );
+            .expect_status(StatusCode::SEE_OTHER)
+            .await;
+        browser_client
+            .get(start["url"].as_str().unwrap())
+            .expect_status(StatusCode::UNAUTHORIZED)
+            .await;
         let browser_cookie = launch.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -782,9 +749,8 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 app.url
             ))
             .header("cookie", browser_cookie)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         if expire_at == "callback" {
             assert_oauth_rejected(&callback);
             assert_eq!(
@@ -805,12 +771,8 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                     reqwest::Method::GET,
                     "/api/account/methods",
                 )
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+                .response_json()
+                .await;
             assert!(
                 methods["methods"]
                     .as_array()
@@ -833,20 +795,13 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
         );
         // Opening an beacon URL received from someone else must not authorize
         // their Android session, even after GitHub silently authenticates us.
-        assert_eq!(
-            exchange().send().await.unwrap().status(),
-            StatusCode::ACCEPTED
-        );
+        exchange().expect_status(StatusCode::ACCEPTED).await;
         let methods: Value = app
             .client
             .get(format!("{}/api/account/methods", app.url))
             .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         assert!(
             methods["methods"]
                 .as_array()
@@ -893,7 +848,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
             ("cairn_native_confirmation=another-browser", proof),
             (confirmation_cookie.as_str(), "wrong-proof"),
         ] {
-            let response = browser_client
+            browser_client
                 .post(&confirmation_url)
                 .header("origin", &app.url)
                 .header("cookie", supplied_cookie)
@@ -901,10 +856,8 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                     ("challenge", start["challenge"].as_str().unwrap()),
                     ("proof", supplied_proof),
                 ])
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                .expect_status(StatusCode::UNAUTHORIZED)
+                .await;
         }
         let foreign = browser_client
             .post(&confirmation_url)
@@ -914,14 +867,10 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 ("challenge", start["challenge"].as_str().unwrap()),
                 ("proof", proof),
             ])
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            exchange().send().await.unwrap().status(),
-            StatusCode::ACCEPTED
-        );
+        exchange().expect_status(StatusCode::ACCEPTED).await;
 
         if expire_at == "consent" {
             query("UPDATE web_sessions SET last_proof_at = NULL")
@@ -951,12 +900,9 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 .await
                 .unwrap();
             let pending_request = confirm();
-            let pending = tokio::spawn(async move { pending_request.send().await.unwrap() });
+            let pending = tokio::spawn(async move { pending_request.response().await });
             app.wait_for_blocked_request(pid).await;
-            assert_eq!(
-                exchange().send().await.unwrap().status(),
-                StatusCode::ACCEPTED
-            );
+            exchange().expect_status(StatusCode::ACCEPTED).await;
 
             let expiry = if expire_at == "session_locked" {
                 "UPDATE web_sessions SET expires_at = clock_timestamp() - interval '1 millisecond'"
@@ -982,10 +928,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
         }
 
         if expire_at == "consent" {
-            assert_eq!(
-                confirm().send().await.unwrap().status(),
-                StatusCode::FORBIDDEN
-            );
+            confirm().expect_status(StatusCode::FORBIDDEN).await;
             let methods: Value = app
                 .authenticated(
                     &cookie,
@@ -993,12 +936,8 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                     reqwest::Method::GET,
                     "/api/account/methods",
                 )
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+                .response_json()
+                .await;
             assert!(
                 methods["methods"]
                     .as_array()
@@ -1011,26 +950,21 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
             continue;
         }
 
-        assert_eq!(confirm().send().await.unwrap().status(), StatusCode::OK);
-        assert_eq!(
-            confirm().send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
+        confirm().expect_status(StatusCode::OK).await;
+        confirm().expect_status(StatusCode::UNAUTHORIZED).await;
         if expire_at == "finish" {
             query("UPDATE web_sessions SET last_proof_at = NULL")
                 .execute(&app.pool)
                 .await
                 .unwrap();
-            let refused = exchange().send().await.unwrap();
-            assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            let refused = exchange().expect_status(StatusCode::FORBIDDEN).await;
             assert!(refused.headers().get("set-cookie").is_none());
             provider.server.abort();
             app.close().await;
             continue;
         }
 
-        let response = exchange().send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = exchange().expect_status(StatusCode::OK).await;
         let new_cookie = response.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -1040,7 +974,7 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
             .to_owned();
         let new_session: Value = response.json().await.unwrap();
         assert_eq!(new_session["account"]["id"], session["account"]["id"]);
-        assert_eq!(exchange().send().await.unwrap().status(), StatusCode::OK);
+        exchange().expect_status(StatusCode::OK).await;
 
         // Even another session for this same account cannot replay a link.
         for (supplied_cookie, csrf, status) in [
@@ -1062,9 +996,8 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 .header("cookie", supplied_cookie)
                 .header("x-csrf-token", csrf)
                 .json(&json!({ "challenge": start["challenge"], "secret": start["secret"] }))
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             assert_eq!(refused.status(), status);
             assert!(refused.headers().get("set-cookie").is_none());
         }
@@ -1085,14 +1018,14 @@ async fn native_github_handover_keeps_one_use_consent_and_requires_the_original_
                 .await
                 .unwrap();
             let request = exchange();
-            let pending = tokio::spawn(async move { request.send().await.unwrap() });
+            let pending = tokio::spawn(async move { request.response().await });
             app.wait_for_blocked_request(pid).await;
             query(mutation).execute(&app.pool).await.unwrap();
             barrier.commit().await.unwrap();
             pending.await.unwrap()
         } else {
             query(mutation).execute(&app.pool).await.unwrap();
-            exchange().send().await.unwrap()
+            exchange().response().await
         };
         assert_eq!(
             refused.status(),
@@ -1244,10 +1177,8 @@ impl OAuthMock {
             .unwrap();
         let launch = browser
             .get(start["url"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(launch.status(), StatusCode::SEE_OTHER);
+            .expect_status(StatusCode::SEE_OTHER)
+            .await;
         let cookie = launch.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -1272,10 +1203,8 @@ impl OAuthMock {
                 app.url
             ))
             .header("cookie", cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(callback.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let cookie = callback
             .headers()
             .get_all("set-cookie")
@@ -1301,7 +1230,7 @@ impl OAuthMock {
             .split('\'')
             .next()
             .unwrap();
-        let confirmed = browser
+        browser
             .post(format!(
                 "{}/api/account/oauth/github/native/confirm",
                 app.url
@@ -1312,10 +1241,8 @@ impl OAuthMock {
                 ("challenge", start["challenge"].as_str().unwrap()),
                 ("proof", proof),
             ])
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(confirmed.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         start
     }
 
@@ -1335,8 +1262,7 @@ impl OAuthMock {
                 .header("cookie", cookie)
                 .header("x-csrf-token", csrf);
         }
-        let start = request.send().await.unwrap();
-        assert_eq!(start.status(), StatusCode::OK);
+        let start = request.expect_status(StatusCode::OK).await;
         let browser = start.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -1376,7 +1302,7 @@ impl OAuthMock {
         name: &str,
         session: Option<(&str, &str)>,
     ) -> reqwest::Response {
-        self.begin(app, name, session).await.send().await.unwrap()
+        self.begin(app, name, session).await.response().await
     }
 }
 
@@ -1438,10 +1364,8 @@ async fn oauth_linking_requires_recent_proof_in_the_calling_session_before_spend
                         &format!("/api/account/oauth/{name}/start"),
                     )
                     .json(&json!({ "native": native }))
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+                    .expect_status(StatusCode::FORBIDDEN)
+                    .await;
                 assert!(refused.headers().get("set-cookie").is_none());
             }
         }
@@ -1459,10 +1383,8 @@ async fn oauth_linking_requires_recent_proof_in_the_calling_session_before_spend
             "/api/account/oauth/github/start"
         )
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status(),
+        .response_status()
+        .await,
         StatusCode::FORBIDDEN,
         "a proof on another device cannot confirm this cookie"
     );
@@ -1470,20 +1392,15 @@ async fn oauth_linking_requires_recent_proof_in_the_calling_session_before_spend
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (challenge, code) = app.code("alice@example.test").await;
-    assert_eq!(
-        app.authenticated(
-            &cookie,
-            &session,
-            reqwest::Method::POST,
-            "/api/account/reauth/email"
-        )
-        .json(&json!({ "challenge": challenge, "code": code }))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+    app.authenticated(
+        &cookie,
+        &session,
+        reqwest::Method::POST,
+        "/api/account/reauth/email",
+    )
+    .json(&json!({ "challenge": challenge, "code": code }))
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
 
     for name in ["google", "github"] {
         let linked = provider
@@ -1505,18 +1422,11 @@ async fn native_google_linking_requires_recent_proof_before_reading_the_credenti
     let provider = OAuthMock::new().await;
     let relay = common::RelayedInstallation::with_oauth(provider.providers()).await;
     let app = &relay.app;
-    let started = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/oauth/google/start",
-        )
+    let started = relay
+        .owner_request(reqwest::Method::POST, "/api/account/oauth/google/start")
         .json(&json!({ "native": true }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(started.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let browser = started.headers()["set-cookie"]
         .to_str()
         .unwrap()
@@ -1541,15 +1451,11 @@ async fn native_google_linking_requires_recent_proof_before_reading_the_credenti
             "challenge": challenge["challenge"],
             "credential": "fixture-not-a-jwt",
         }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
     assert!(refused.headers().get("set-cookie").is_none());
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
 
     relay.close().await;
     provider.server.abort();
@@ -1573,13 +1479,9 @@ async fn oauth_linking_rechecks_proof_and_session_after_waiting_for_the_account_
                     )
                     .await
             } else {
-                app.authenticated(
-                    &relay.cookie,
-                    &relay.session,
-                    reqwest::Method::POST,
-                    "/api/account/oauth/google/start",
-                )
-                .json(&json!({ "native": phase == "native_start" }))
+                relay
+                    .owner_request(reqwest::Method::POST, "/api/account/oauth/google/start")
+                    .json(&json!({ "native": phase == "native_start" }))
             };
 
             let mut barrier = app.pool.begin().await.unwrap();
@@ -1591,7 +1493,7 @@ async fn oauth_linking_rechecks_proof_and_session_after_waiting_for_the_account_
                 .execute(&mut *barrier)
                 .await
                 .unwrap();
-            let pending = tokio::spawn(async move { request.send().await.unwrap() });
+            let pending = tokio::spawn(async move { request.response().await });
             app.wait_for_blocked_request(pid).await;
 
             let expiry = if expire_session {
@@ -1618,23 +1520,11 @@ async fn oauth_linking_rechecks_proof_and_session_after_waiting_for_the_account_
                 assert!(response.headers().get("set-cookie").is_none());
             }
             if !expire_session {
-                assert_eq!(
-                    relay.get("/chats").send().await.unwrap().status(),
-                    StatusCode::OK
-                );
-                let methods: Value = app
-                    .authenticated(
-                        &relay.cookie,
-                        &relay.session,
-                        reqwest::Method::GET,
-                        "/api/account/methods",
-                    )
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
+                relay.get("/chats").expect_status(StatusCode::OK).await;
+                let methods: Value = relay
+                    .owner_request(reqwest::Method::GET, "/api/account/methods")
+                    .response_json()
+                    .await;
                 assert_eq!(methods["methods"].as_array().unwrap().len(), 1);
             }
             relay.close().await;
@@ -1680,23 +1570,14 @@ async fn a_linked_oauth_identity_keeps_its_cairn_account_when_the_provider_email
             .client
             .get(format!("{}/api/account/session", app.url))
             .header("cookie", cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         assert_eq!(session["account"], relay.session["account"]);
-        assert_eq!(
-            app.client
-                .get(format!("{}/chats", relay.base))
-                .header("cookie", cookie)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        app.client
+            .get(format!("{}/chats", relay.base))
+            .header("cookie", cookie)
+            .expect_status(StatusCode::OK)
+            .await;
     }
     relay.close().await;
     provider.server.abort();
@@ -1770,7 +1651,7 @@ async fn oauth_distinguishes_required_linking_expired_proof_and_provider_outages
         .execute(&app.pool)
         .await
         .unwrap();
-    let refused = callback.send().await.unwrap();
+    let refused = callback.response().await;
     assert_eq!(refused.headers()["location"], "/?sign_in_error=oauth_proof");
 
     provider
@@ -1837,9 +1718,8 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
                 .header("cookie", &initial_cookie)
                 .header("x-csrf-token", account["csrf"].as_str().unwrap())
                 .json(&json!({}))
-                .send()
+                .response()
                 .await
-                .unwrap()
         } else {
             app.post(&format!("/api/account/oauth/{name}/start"), json!({}))
                 .await
@@ -1867,7 +1747,7 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             "{}/api/account/oauth/{name}/callback?state={}&code=verified",
             app.url, params["state"]
         );
-        assert_oauth_rejected(&client.get(&callback).send().await.unwrap());
+        assert_oauth_rejected(&client.get(&callback).response().await);
         let response = client
             .get(&callback)
             .header(
@@ -1878,9 +1758,8 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
                     cookie.clone()
                 },
             )
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_oauth_signed_in(&response);
         let session_cookie = response.headers()["set-cookie"]
             .to_str()
@@ -1892,23 +1771,15 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             .client
             .get(format!("{}/api/account/session", app.url))
             .header("cookie", session_cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         assert_eq!(session["account"], account["account"]);
         let methods: Value = app
             .client
             .get(format!("{}/api/account/methods", app.url))
             .header("cookie", session_cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let method = methods["methods"]
             .as_array()
             .unwrap()
@@ -1920,29 +1791,23 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
         query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
             .execute(&app.pool).await.unwrap();
         let (challenge, code) = app.code("alice@example.test").await;
-        let confirmation = app
-            .authenticated(
-                session_cookie,
-                &session,
-                reqwest::Method::POST,
-                "/api/account/reauth/email",
-            )
-            .json(&json!({ "challenge": challenge, "code": code }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(confirmation.status(), StatusCode::NO_CONTENT);
-        let removed = app
-            .client
+        app.authenticated(
+            session_cookie,
+            &session,
+            reqwest::Method::POST,
+            "/api/account/reauth/email",
+        )
+        .json(&json!({ "challenge": challenge, "code": code }))
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+        app.client
             .post(format!("{}/api/account/methods/remove", app.url))
             .header("origin", &app.url)
             .header("cookie", session_cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({ "id": method["id"] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         let start = app
             .post(&format!("/api/account/oauth/{name}/start"), json!({}))
             .await;
@@ -1969,9 +1834,8 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             &client
                 .get(removed_callback)
                 .header("cookie", removed_cookie)
-                .send()
-                .await
-                .unwrap(),
+                .response()
+                .await,
         );
 
         // Re-linking is an explicit mutation of an authenticated account.
@@ -1982,10 +1846,8 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             .header("cookie", session_cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(linked.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let browser = linked.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -2013,18 +1875,16 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             &client
                 .get(&link_callback)
                 .header("cookie", format!("{browser}; {session_cookie}"))
-                .send()
-                .await
-                .unwrap(),
+                .response()
+                .await,
         );
 
         assert_oauth_rejected(
             &client
                 .get(&callback)
                 .header("cookie", cookie)
-                .send()
-                .await
-                .unwrap(),
+                .response()
+                .await,
         );
     }
     for name in ["google", "github"] {
@@ -2058,17 +1918,15 @@ async fn verified_google_and_github_emails_attach_to_the_same_cairn_account() {
             &client
                 .get(&callback)
                 .header("cookie", &browser)
-                .send()
-                .await
-                .unwrap(),
+                .response()
+                .await,
         );
         assert_oauth_rejected(
             &client
                 .get(&callback)
                 .header("cookie", &browser)
-                .send()
-                .await
-                .unwrap(),
+                .response()
+                .await,
         );
     }
     provider.server.abort();
@@ -2097,10 +1955,8 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
             .header("cookie", &cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let registration: Value = response.json().await.unwrap();
         let mut authenticator = SoftwarePasskey::new(true);
         let credential = authenticator
@@ -2109,8 +1965,7 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
                 serde_json::from_value(registration["options"].clone()).unwrap(),
             )
             .unwrap();
-        let response = app
-            .client
+        app.client
             .post(format!("{}/api/account/passkeys/register/finish", app.url))
             .header("origin", &app.url)
             .header("cookie", &cookie)
@@ -2120,10 +1975,8 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
                 "credential": credential,
                 "label": "Laptop",
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
+            .expect_status(StatusCode::CREATED)
+            .await;
 
         let known = app
             .post(
@@ -2183,39 +2036,30 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
             .header("origin", &app.url)
             .header("cookie", &browser)
             .json(&payload)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let signed_in: Value = response.json().await.unwrap();
         assert_eq!(signed_in["account"], session["account"]);
         let methods: Value = app
             .client
             .get(format!("{}/api/account/methods", app.url))
             .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let email_method = methods["methods"]
             .as_array()
             .unwrap()
             .iter()
             .find(|method| method["kind"] == "email")
             .unwrap();
-        let response = app
-            .client
+        app.client
             .post(format!("{}/api/account/methods/remove", app.url))
             .header("origin", &app.url)
             .header("cookie", &cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({ "id": email_method["id"] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second'")
             .execute(&app.pool)
             .await
@@ -2226,27 +2070,20 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
             StatusCode::UNAUTHORIZED
         );
 
-        let response = app
-            .client
+        app.client
             .post(format!("{}/api/account/verify", app.url))
             .header("origin", &app.url)
             .header("cookie", &cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({ "challenge": email_challenge, "code": email_code }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let methods: Value = app
             .client
             .get(format!("{}/api/account/methods", app.url))
             .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         assert_eq!(methods["methods"].as_array().unwrap().len(), 2);
         let remove = |id: Value| {
             app.client
@@ -2265,16 +2102,13 @@ async fn passkeys_and_email_reactivation_preserve_methods_with_small_database_po
         assert!(statuses.contains(&StatusCode::NO_CONTENT));
         assert!(statuses.contains(&StatusCode::CONFLICT));
 
-        let response = app
-            .client
+        app.client
             .post(format!("{}/api/account/passkeys/login/finish", app.url))
             .header("origin", &app.url)
             .header("cookie", &browser)
             .json(&payload)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            .expect_status(StatusCode::UNAUTHORIZED)
+            .await;
         app.close().await;
     }
 }
@@ -2308,16 +2142,13 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
             .status(),
         StatusCode::UNAUTHORIZED
     );
-    let response = app
-        .client
+    app.client
         .post(format!("{}/api/account/passkeys/register/start", app.url))
         .header("origin", &app.url)
         .header("cookie", &cookie)
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     let origin = url::Url::parse(&app.url).unwrap();
     let mut authenticator = SoftwarePasskey::new(true);
     // Registration without user verification is not sufficient to add a passkey.
@@ -2377,17 +2208,14 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
         .unwrap()
         .to_owned();
     let other: Value = response.json().await.unwrap();
-    let response = app
-        .client
+    app.client
         .post(format!("{}/api/account/passkeys/register/finish", app.url))
         .header("origin", &app.url)
         .header("cookie", other_cookie)
         .header("x-csrf-token", other["csrf"].as_str().unwrap())
         .json(&registration)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     assert_eq!(
         signed(
             "/api/account/passkeys/register/finish",
@@ -2449,12 +2277,8 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
                     .client
                     .get(format!("{}/api/account/methods", app.url))
                     .header("cookie", &cookie)
-                    .send()
-                    .await
-                    .unwrap()
-                    .json()
-                    .await
-                    .unwrap();
+                    .response_json()
+                    .await;
                 let passkey = methods["methods"]
                     .as_array()
                     .unwrap()
@@ -2484,9 +2308,8 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
             .header("origin", &app.url)
             .header("cookie", &browser)
             .json(&payload)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{scenario}");
         assert!(
             response.headers()["set-cookie"]
@@ -2506,9 +2329,8 @@ async fn passkeys_require_user_verification_origin_session_binding_and_current_c
             .header("origin", &app.url)
             .header("cookie", &browser)
             .json(&payload)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::UNAUTHORIZED,
@@ -2620,10 +2442,8 @@ async fn oauth_denials_redirect_to_sign_in_and_clear_the_browser_cookie() {
             app.url
         ))
         .header("cookie", &browser)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        .expect_status(StatusCode::SEE_OTHER)
+        .await;
     assert_eq!(response.headers()["location"], "/?sign_in_error=oauth");
     assert!(
         response.headers()["set-cookie"]
@@ -2637,9 +2457,8 @@ async fn oauth_denials_redirect_to_sign_in_and_clear_the_browser_cookie() {
             app.url
         ))
         .header("cookie", &browser)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.headers()["location"], "/?sign_in_error=oauth");
     provider.server.abort();
     app.close().await;
@@ -2650,29 +2469,21 @@ async fn a_verified_passkey_confirms_only_its_bound_session_before_account_delet
     let relay = common::RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
     let mut authenticator = SoftwarePasskey::new(true);
-    let registration: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    let registration: Value = relay
+        .owner_request(
             reqwest::Method::POST,
             "/api/account/passkeys/register/start",
         )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let credential = authenticator
         .do_registration(
             url::Url::parse(&app.url).unwrap(),
             serde_json::from_value(registration["options"].clone()).unwrap(),
         )
         .unwrap();
-    let registered = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             reqwest::Method::POST,
             "/api/account/passkeys/register/finish",
         )
@@ -2681,10 +2492,8 @@ async fn a_verified_passkey_confirms_only_its_bound_session_before_account_delet
             "credential": credential,
             "label": "Confirmation key",
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(registered.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (other_cookie, other_session) = common::login(app, "relay-owner@example.test").await;
@@ -2693,17 +2502,10 @@ async fn a_verified_passkey_confirms_only_its_bound_session_before_account_delet
         .await
         .unwrap();
 
-    let start = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/reauth/start",
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(start.status(), StatusCode::OK);
+    let start = relay
+        .owner_request(reqwest::Method::POST, "/api/account/passkeys/reauth/start")
+        .expect_status(StatusCode::OK)
+        .await;
     let start: Value = start.json().await.unwrap();
     let credential = authenticator
         .do_authentication(
@@ -2712,67 +2514,40 @@ async fn a_verified_passkey_confirms_only_its_bound_session_before_account_delet
         )
         .unwrap();
     let proof = json!({ "challenge": start["challenge"], "credential": credential });
-    let cross_session = app
-        .authenticated(
-            &other_cookie,
-            &other_session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/reauth/finish",
-        )
+    app.authenticated(
+        &other_cookie,
+        &other_session,
+        reqwest::Method::POST,
+        "/api/account/passkeys/reauth/finish",
+    )
+    .json(&proof)
+    .expect_status(StatusCode::UNAUTHORIZED)
+    .await;
+    let confirmed = relay
+        .owner_request(reqwest::Method::POST, "/api/account/passkeys/reauth/finish")
         .json(&proof)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cross_session.status(), StatusCode::UNAUTHORIZED);
-    let confirmed = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/reauth/finish",
-        )
-        .json(&proof)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     assert!(!confirmed.headers().contains_key("set-cookie"));
-    let replay = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/reauth/finish",
-        )
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/passkeys/reauth/finish")
         .json(&proof)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
-    let other_delete = app
-        .authenticated(
-            &other_cookie,
-            &other_session,
-            reqwest::Method::POST,
-            "/api/account/delete",
-        )
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    app.authenticated(
+        &other_cookie,
+        &other_session,
+        reqwest::Method::POST,
+        "/api/account/delete",
+    )
+    .json(&json!({ "email": "relay-owner@example.test" }))
+    .expect_status(StatusCode::FORBIDDEN)
+    .await;
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/delete")
         .json(&json!({ "email": "relay-owner@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(other_delete.status(), StatusCode::FORBIDDEN);
-    let deleted = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/delete",
-        )
-        .json(&json!({ "email": "relay-owner@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     relay.close().await;
 }
 
@@ -2792,49 +2567,36 @@ async fn oauth_sign_in_requires_an_email_confirmation_before_account_deletion() 
         .client
         .get(format!("{}/api/account/session", app.url))
         .header("cookie", cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let rejected = app
-        .authenticated(
-            cookie,
-            &session,
-            reqwest::Method::POST,
-            "/api/account/delete",
-        )
-        .json(&json!({ "email": "alice@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        .response_json()
+        .await;
+    app.authenticated(
+        cookie,
+        &session,
+        reqwest::Method::POST,
+        "/api/account/delete",
+    )
+    .json(&json!({ "email": "alice@example.test" }))
+    .expect_status(StatusCode::FORBIDDEN)
+    .await;
     let (challenge, code) = app.code("alice@example.test").await;
-    let confirmed = app
-        .authenticated(
-            cookie,
-            &session,
-            reqwest::Method::POST,
-            "/api/account/reauth/email",
-        )
-        .json(&json!({ "challenge": challenge, "code": code }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
-    let deleted = app
-        .authenticated(
-            cookie,
-            &session,
-            reqwest::Method::POST,
-            "/api/account/delete",
-        )
-        .json(&json!({ "email": "alice@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    app.authenticated(
+        cookie,
+        &session,
+        reqwest::Method::POST,
+        "/api/account/reauth/email",
+    )
+    .json(&json!({ "challenge": challenge, "code": code }))
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
+    app.authenticated(
+        cookie,
+        &session,
+        reqwest::Method::POST,
+        "/api/account/delete",
+    )
+    .json(&json!({ "email": "alice@example.test" }))
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
     app.close().await;
     provider.server.abort();
 }
@@ -2844,15 +2606,13 @@ async fn a_session_alone_cannot_register_a_passkey_to_fabricate_a_deletion_proof
     let relay = common::RelayedInstallation::new(axum::Router::new()).await;
     let app = &relay.app;
     let start = || {
-        app.authenticated(
-            &relay.cookie,
-            &relay.session,
+        relay.owner_request(
             reqwest::Method::POST,
             "/api/account/passkeys/register/start",
         )
     };
     let mut authenticator = SoftwarePasskey::new(true);
-    let registration: Value = start().send().await.unwrap().json().await.unwrap();
+    let registration: Value = start().response_json().await;
     let credential = authenticator
         .do_registration(
             url::Url::parse(&app.url).unwrap(),
@@ -2863,29 +2623,23 @@ async fn a_session_alone_cannot_register_a_passkey_to_fabricate_a_deletion_proof
         .execute(&app.pool)
         .await
         .unwrap();
-    assert_eq!(
-        start().send().await.unwrap().status(),
-        StatusCode::FORBIDDEN
-    );
+    start().expect_status(StatusCode::FORBIDDEN).await;
     let finish = |challenge: &Value,
                   credential: webauthn_rs::prelude::RegisterPublicKeyCredential| {
-        app.authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/register/finish",
-        )
-        .json(&json!({
-            "challenge": challenge,
-            "credential": credential,
-            "label": "Independent confirmation",
-        }))
+        relay
+            .owner_request(
+                reqwest::Method::POST,
+                "/api/account/passkeys/register/finish",
+            )
+            .json(&json!({
+                "challenge": challenge,
+                "credential": credential,
+                "label": "Independent confirmation",
+            }))
     };
-    let rejected = finish(&registration["challenge"], credential)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+    finish(&registration["challenge"], credential)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let challenge: Value = app
@@ -2898,37 +2652,22 @@ async fn a_session_alone_cannot_register_a_passkey_to_fabricate_a_deletion_proof
         .await
         .unwrap();
     let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
-    let confirmed = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/reauth/email",
-        )
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/reauth/email")
         .json(&json!({ "challenge": challenge["challenge"], "code": code }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
-    let registration: Value = start().send().await.unwrap().json().await.unwrap();
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    let registration: Value = start().response_json().await;
     let credential = authenticator
         .do_registration(
             url::Url::parse(&app.url).unwrap(),
             serde_json::from_value(registration["options"].clone()).unwrap(),
         )
         .unwrap();
-    assert_eq!(
-        finish(&registration["challenge"], credential)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    finish(&registration["challenge"], credential)
+        .expect_status(StatusCode::CREATED)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -2945,34 +2684,27 @@ async fn register_confirmation_key(
             reqwest::Method::POST,
             "/api/account/passkeys/register/start",
         )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let credential = authenticator
         .do_registration(
             url::Url::parse(&app.url).unwrap(),
             serde_json::from_value(registration["options"].clone()).unwrap(),
         )
         .unwrap();
-    let registered = app
-        .authenticated(
-            cookie,
-            session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/register/finish",
-        )
-        .json(&json!({
-            "challenge": registration["challenge"],
-            "credential": credential,
-            "label": "Confirmation key",
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(registered.status(), StatusCode::CREATED);
+    app.authenticated(
+        cookie,
+        session,
+        reqwest::Method::POST,
+        "/api/account/passkeys/register/finish",
+    )
+    .json(&json!({
+        "challenge": registration["challenge"],
+        "credential": credential,
+        "label": "Confirmation key",
+    }))
+    .expect_status(StatusCode::CREATED)
+    .await;
     authenticator
 }
 
@@ -2982,51 +2714,26 @@ async fn removing_sign_in_methods_requires_a_recent_reusable_session_proof() {
     let app = &relay.app;
     register_confirmation_key(app, &relay.cookie, &relay.session).await;
     register_confirmation_key(app, &relay.cookie, &relay.session).await;
-    let methods: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::GET,
-            "/api/account/methods",
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let methods: Value = relay
+        .owner_request(reqwest::Method::GET, "/api/account/methods")
+        .response_json()
+        .await;
     assert_eq!(methods["methods"].as_array().unwrap().len(), 3);
     query("UPDATE web_sessions SET last_proof_at = now() - interval '6 minutes'")
         .execute(&app.pool)
         .await
         .unwrap();
     for method in &methods["methods"].as_array().unwrap()[..2] {
-        let rejected = app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
-                reqwest::Method::POST,
-                "/api/account/methods/remove",
-            )
+        relay
+            .owner_request(reqwest::Method::POST, "/api/account/methods/remove")
             .json(&json!({ "id": method["id"] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
-    let preserved: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::GET,
-            "/api/account/methods",
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let preserved: Value = relay
+        .owner_request(reqwest::Method::GET, "/api/account/methods")
+        .response_json()
+        .await;
     assert_eq!(preserved, methods);
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second'")
@@ -3034,48 +2741,24 @@ async fn removing_sign_in_methods_requires_a_recent_reusable_session_proof() {
         .await
         .unwrap();
     let (challenge, code) = app.code("relay-owner@example.test").await;
-    let confirmed = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/reauth/email",
-        )
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/reauth/email")
         .json(&json!({ "challenge": challenge, "code": code }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     for method in &methods["methods"].as_array().unwrap()[..2] {
-        let removed = app
-            .authenticated(
-                &relay.cookie,
-                &relay.session,
-                reqwest::Method::POST,
-                "/api/account/methods/remove",
-            )
+        relay
+            .owner_request(reqwest::Method::POST, "/api/account/methods/remove")
             .json(&json!({ "id": method["id"] }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
     }
-    let last = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/methods/remove",
-        )
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/methods/remove")
         .json(&json!({ "id": methods["methods"][2]["id"] }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(last.status(), StatusCode::CONFLICT);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::CONFLICT)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -3089,53 +2772,27 @@ async fn another_accounts_passkey_cannot_confirm_a_session_or_authorize_deletion
         .execute(&app.pool)
         .await
         .unwrap();
-    let start: Value = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/reauth/start",
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let start: Value = relay
+        .owner_request(reqwest::Method::POST, "/api/account/passkeys/reauth/start")
+        .response_json()
+        .await;
     let credential = foreign_key
         .do_authentication(
             url::Url::parse(&app.url).unwrap(),
             serde_json::from_value(start["options"].clone()).unwrap(),
         )
         .unwrap();
-    let response = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/passkeys/reauth/finish",
-        )
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/passkeys/reauth/finish")
         .json(&json!({ "challenge": start["challenge"], "credential": credential }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let rejected = app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            reqwest::Method::POST,
-            "/api/account/delete",
-        )
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    relay
+        .owner_request(reqwest::Method::POST, "/api/account/delete")
         .json(&json!({ "email": "relay-owner@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -3167,10 +2824,8 @@ async fn a_fresh_passkey_sign_in_can_delete_the_account_without_another_confirma
         .header("origin", &app.url)
         .header("cookie", browser_cookie)
         .json(&json!({ "challenge": start["challenge"], "credential": credential }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let cookie = response.headers()["set-cookie"]
         .to_str()
         .unwrap()
@@ -3180,21 +2835,18 @@ async fn a_fresh_passkey_sign_in_can_delete_the_account_without_another_confirma
         .to_owned();
     let session: Value = response.json().await.unwrap();
     assert_eq!(session["account"], relay.session["account"]);
-    let deleted = app
-        .authenticated(
-            &cookie,
-            &session,
-            reqwest::Method::POST,
-            "/api/account/delete",
-        )
-        .json(&json!({ "email": "relay-owner@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+    app.authenticated(
+        &cookie,
+        &session,
+        reqwest::Method::POST,
+        "/api/account/delete",
+    )
+    .json(&json!({ "email": "relay-owner@example.test" }))
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     relay.close().await;
 }

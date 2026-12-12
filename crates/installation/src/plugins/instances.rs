@@ -113,22 +113,15 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Connection> {
 
 impl Db<'_> {
     pub fn plugin_instance(&self, id: &str) -> Result<Option<Connection>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).plugin_instance(id);
-        }
-        let Some(mut instance) = self
-            .0
-            .prepare_cached(&format!("{SELECT} WHERE i.id=?"))?
-            .query_row([id], row)
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        instance.people = self
+        self.snapshot(|db| {
+            let Some(mut instance) =
+                db.0.prepare_cached(&format!("{SELECT} WHERE i.id=?"))?
+                    .query_row([id], row)
+                    .optional()?
+            else {
+                return Ok(None);
+            };
+            instance.people = db
             .0
             .prepare_cached(
                 "SELECT user_id,name FROM instance_people WHERE instance_id=? ORDER BY position",
@@ -140,87 +133,73 @@ impl Db<'_> {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        instance.user_ids = instance
-            .people
-            .iter()
-            .map(|person| person.id.clone())
-            .collect();
-        instance.agent_ids = self
-            .0
-            .prepare_cached(
-                "SELECT agent_id FROM instance_grants WHERE instance_id=? ORDER BY agent_id",
-            )?
-            .query_map([id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(instance))
+            instance.user_ids = instance
+                .people
+                .iter()
+                .map(|person| person.id.clone())
+                .collect();
+            instance.agent_ids =
+                db.0.prepare_cached(
+                    "SELECT agent_id FROM instance_grants WHERE instance_id=? ORDER BY agent_id",
+                )?
+                .query_map([id], |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(Some(instance))
+        })
     }
 
     /// One snapshot and three queries for the entire catalogue, independent of size.
     pub fn plugin_instances(&self) -> Result<Vec<Connection>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).plugin_instances();
-        }
-        let mut instances = self
-            .0
-            .prepare_cached(&format!("{SELECT} ORDER BY i.updated_at DESC,i.id"))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let positions: BTreeMap<String, usize> = instances
-            .iter()
-            .enumerate()
-            .map(|(index, instance)| (instance.id.clone(), index))
-            .collect();
-        let mut people = self.0.prepare_cached(
+        self.snapshot(|db| {
+            let mut instances =
+                db.0.prepare_cached(&format!("{SELECT} ORDER BY i.updated_at DESC,i.id"))?
+                    .query_map([], row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+            let positions: BTreeMap<String, usize> = instances
+                .iter()
+                .enumerate()
+                .map(|(index, instance)| (instance.id.clone(), index))
+                .collect();
+            let mut people = db.0.prepare_cached(
             "SELECT instance_id,user_id,name FROM instance_people ORDER BY instance_id,position",
         )?;
-        for person in people.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                Label {
-                    id: row.get(1)?,
-                    name: row.get(2)?,
-                },
-            ))
-        })? {
-            let (id, person) = person?;
-            if let Some(index) = positions.get(&id) {
-                instances[*index].user_ids.push(person.id.clone());
-                instances[*index].people.push(person);
+            for person in people.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    Label {
+                        id: row.get(1)?,
+                        name: row.get(2)?,
+                    },
+                ))
+            })? {
+                let (id, person) = person?;
+                if let Some(index) = positions.get(&id) {
+                    instances[*index].user_ids.push(person.id.clone());
+                    instances[*index].people.push(person);
+                }
             }
-        }
-        let mut grants = self.0.prepare_cached(
-            "SELECT instance_id,agent_id FROM instance_grants ORDER BY instance_id,agent_id",
-        )?;
-        for grant in grants.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })? {
-            let (id, agent) = grant?;
-            if let Some(index) = positions.get(&id) {
-                instances[*index].agent_ids.push(agent);
+            let mut grants = db.0.prepare_cached(
+                "SELECT instance_id,agent_id FROM instance_grants ORDER BY instance_id,agent_id",
+            )?;
+            for grant in grants.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })? {
+                let (id, agent) = grant?;
+                if let Some(index) = positions.get(&id) {
+                    instances[*index].agent_ids.push(agent);
+                }
             }
-        }
-        Ok(instances)
+            Ok(instances)
+        })
     }
 
     /// Caller owns the transaction and revision check. Agent grants are written
     /// exclusively by the existing typed profile writer, never copied from here.
     pub fn save_plugin_instance(&self, instance: &Connection) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_plugin_instance(instance)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0.prepare_cached("INSERT INTO plugin_instances(id,plugin_id,name,enabled,revision,settings,secret_keys,owner_access_id,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,revision=excluded.revision,settings=excluded.settings,secret_keys=excluded.secret_keys,owner_access_id=excluded.owner_access_id,updated_at=excluded.updated_at")?.execute(params![instance.id,instance.plugin_id,instance.name,instance.enabled,instance.revision,serde_json::to_string(&instance.settings)?,serde_json::to_string(&instance.secret_keys)?,instance.owner_access_id,instance.updated_at])?;
+        self.write_atomic(|db| {
+db.0.prepare_cached("INSERT INTO plugin_instances(id,plugin_id,name,enabled,revision,settings,secret_keys,owner_access_id,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,enabled=excluded.enabled,revision=excluded.revision,settings=excluded.settings,secret_keys=excluded.secret_keys,owner_access_id=excluded.owner_access_id,updated_at=excluded.updated_at")?.execute(params![instance.id,instance.plugin_id,instance.name,instance.enabled,instance.revision,serde_json::to_string(&instance.settings)?,serde_json::to_string(&instance.secret_keys)?,instance.owner_access_id,instance.updated_at])?;
         if instance.agent_id.is_empty() {
-            self.0
+            db.0
                 .prepare_cached("DELETE FROM external_delegations WHERE instance_id=?")?
                 .execute([&instance.id])?;
         } else {
@@ -229,12 +208,12 @@ impl Db<'_> {
                 AccessMode::Requests => "requests",
                 AccessMode::Everyone => "everyone",
             };
-            self.0.prepare_cached("INSERT INTO external_delegations VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(instance_id) DO UPDATE SET agent_id=excluded.agent_id,project_id=excluded.project_id,granted_access=excluded.granted_access,native_authority=excluded.native_authority,access_mode=excluded.access_mode,max_messages_per_hour=excluded.max_messages_per_hour,max_per_person_per_hour=excluded.max_per_person_per_hour")?.execute(params![instance.id,instance.agent_id,instance.project_id,serde_json::to_string(&instance.granted_access)?,instance.native_authority.as_ref().map(serde_json::to_string).transpose()?,mode,instance.max_messages_per_hour,instance.max_per_person_per_hour])?;
+            db.0.prepare_cached("INSERT INTO external_delegations VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(instance_id) DO UPDATE SET agent_id=excluded.agent_id,project_id=excluded.project_id,granted_access=excluded.granted_access,native_authority=excluded.native_authority,access_mode=excluded.access_mode,max_messages_per_hour=excluded.max_messages_per_hour,max_per_person_per_hour=excluded.max_per_person_per_hour")?.execute(params![instance.id,instance.agent_id,instance.project_id,serde_json::to_string(&instance.granted_access)?,instance.native_authority.as_ref().map(serde_json::to_string).transpose()?,mode,instance.max_messages_per_hour,instance.max_per_person_per_hour])?;
         }
-        self.0
+        db.0
             .prepare_cached("DELETE FROM instance_people WHERE instance_id=?")?
             .execute([&instance.id])?;
-        let mut people = self
+        let mut people = db
             .0
             .prepare_cached("INSERT INTO instance_people VALUES(?,?,?,?)")?;
         for (position, id) in instance.user_ids.iter().enumerate() {
@@ -246,6 +225,7 @@ impl Db<'_> {
             people.execute(params![instance.id, id, name, position as i64])?;
         }
         Ok(())
+        })
     }
 
     pub fn set_plugin_status(

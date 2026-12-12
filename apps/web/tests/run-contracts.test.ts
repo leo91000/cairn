@@ -3,20 +3,17 @@ import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
 import { cancelRun } from '../../../packages/contracts/generated/cancelRun'
 import { cleanupRun } from '../../../packages/contracts/generated/cleanupRun'
-import listSchema from '../../../packages/contracts/generated/ListRunsInput.json'
-import retrySchema from '../../../packages/contracts/generated/Retry.json'
 import wire from '../../../packages/contracts/generated/run-wire.json'
-import inputSchema from '../../../packages/contracts/generated/RunInput.json'
-import stateSchema from '../../../packages/contracts/generated/RunState.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/run-contracts.json'
 
 it('qualifies run commands, list defaults, lifecycle states and retry wire values', () => {
   const ajv = new Ajv({ useDefaults: true, strict: false })
   addFormats(ajv)
-  const command = ajv.compile(inputSchema)
-  const list = ajv.compile(listSchema)
-  const state = ajv.compile(stateSchema)
-  const retry = ajv.compile(retrySchema)
+  const command = ajv.compile(contractSchema('RunInput'))
+  const list = ajv.compile(contractSchema('ListRunsInput'))
+  const state = ajv.compile(contractSchema('RunState'))
+  const retry = ajv.compile(contractSchema('Retry'))
   for (const value of corpus.commands)
     expect(command(structuredClone(value)), JSON.stringify(command.errors)).toBe(true)
   for (const value of corpus.invalidCommands)

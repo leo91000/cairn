@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -147,10 +149,8 @@ async fn personal_mcp_token_enforces_scopes_and_revocation() {
             "label": "Read client",
             "scopes": ["read"],
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
 
     let created: Value = response.json().await.unwrap();
     let token = created["token"].as_str().unwrap();
@@ -172,8 +172,9 @@ async fn personal_mcp_token_enforces_scopes_and_revocation() {
             }))
     };
 
-    let response = call("list_agents", json!({})).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = call("list_agents", json!({}))
+        .expect_status(StatusCode::OK)
+        .await;
 
     let result: Value = response.json().await.unwrap();
     assert!(
@@ -183,12 +184,8 @@ async fn personal_mcp_token_enforces_scopes_and_revocation() {
 
     // Account actions are outside the public installation catalogue.
     let account_denied: Value = call("list_account_methods", json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(
         account_denied["result"]["isError"], true,
         "{account_denied}"
@@ -205,41 +202,24 @@ async fn personal_mcp_token_enforces_scopes_and_revocation() {
             "path": "/tmp",
         }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     assert_eq!(denied["result"]["isError"], true);
 
-    let response = app
-        .client
+    app.client
         .delete(format!("{tokens}/{}", created["id"].as_str().unwrap()))
         .header("cookie", &relay.cookie)
         .header("origin", &app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
 
-    assert_eq!(
-        call("list_agents", json!({}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        call("list_account_methods", json!({}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    call("list_agents", json!({}))
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    call("list_account_methods", json!({}))
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     relay.close().await;
 }
 
@@ -267,12 +247,8 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
             "{}/.well-known/oauth-protected-resource/mcp",
             app.url
         ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(metadata["resource"], format!("{}/mcp", app.url));
 
     let response = app
@@ -283,9 +259,8 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
             "redirect_uris": ["http://localhost:9999/callback"],
             "token_endpoint_auth_method": "none",
         }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), StatusCode::CREATED);
 
     let client: Value = response.json().await.unwrap();
@@ -301,12 +276,8 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
         "state": "client-state",
     });
     let preview: Value = owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(
         preview["client"]["redirect_uri"],
         "http://localhost:9999/callback"
@@ -323,12 +294,8 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
     .await
     .unwrap();
     let stale: Value = owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(stale["confirmationRequired"], true);
     sqlx_core::query::query("UPDATE web_sessions SET last_proof_at = clock_timestamp()")
         .execute(&app.pool)
@@ -344,12 +311,8 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
             "approved": true,
         }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let redirect = url::Url::parse(consent["redirect"].as_str().unwrap()).unwrap();
     let pairs: std::collections::HashMap<_, _> = redirect.query_pairs().collect();
     assert_eq!(pairs["state"], "client-state");
@@ -369,10 +332,9 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
     };
     let mut wrong = exchange.clone();
     wrong["code_verifier"] = "b".repeat(43).into();
-    assert_eq!(
-        exchange_request(&wrong).send().await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
+    exchange_request(&wrong)
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
 
     // An old registration with a pending code must survive maintenance.
     sqlx_core::query::query("UPDATE mcp_clients SET created_at = now() - interval '31 days'")
@@ -381,22 +343,18 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
         .unwrap();
     cairn_beacon::cleanup_expired(&app.pool).await.unwrap();
 
-    let response = exchange_request(&exchange).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = exchange_request(&exchange)
+        .expect_status(StatusCode::OK)
+        .await;
 
     let tokens: Value = response.json().await.unwrap();
     assert_eq!(tokens["scope"], "read run");
 
     let mut wrong_client = exchange.clone();
     wrong_client["client_id"] = "another-client".into();
-    assert_eq!(
-        exchange_request(&wrong_client)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+    exchange_request(&wrong_client)
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
 
     let refresh = json!({
         "grant_type": "refresh_token",
@@ -406,18 +364,11 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
     });
     let mut escalation = refresh.clone();
     escalation["scope"] = "read manage".into();
-    assert_eq!(
-        exchange_request(&escalation).send().await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
+    exchange_request(&escalation)
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
 
-    let rotated: Value = exchange_request(&refresh)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let rotated: Value = exchange_request(&refresh).response_json().await;
     assert_eq!(rotated["scope"], "read");
     // Preserve active clients and used refresh proofs during rotation.
     cairn_beacon::cleanup_expired(&app.pool).await.unwrap();
@@ -432,23 +383,14 @@ async fn oauth_pkce_registration_rotation_and_reuse_are_bound_to_the_selected_in
                 "method": "tools/list",
             }))
     };
-    assert_eq!(
-        call(&rotated["access_token"])
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        exchange_request(&refresh).send().await.unwrap().status(),
-        StatusCode::BAD_REQUEST
-    );
+    call(&rotated["access_token"])
+        .expect_status(StatusCode::OK)
+        .await;
+    exchange_request(&refresh)
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     for token in [&rotated["access_token"], &tokens["access_token"]] {
-        assert_eq!(
-            call(token).send().await.unwrap().status(),
-            StatusCode::UNAUTHORIZED
-        );
+        call(token).expect_status(StatusCode::UNAUTHORIZED).await;
     }
     relay.close().await;
 }
@@ -503,12 +445,8 @@ async fn an_external_mcp_connection_returns_through_the_beacon_installation_and_
             "allowPrivateNetwork": true,
         }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     assert_eq!(
         saved["callbackUrl"],
@@ -523,50 +461,32 @@ async fn an_external_mcp_connection_returns_through_the_beacon_installation_and_
         &format!("/mcps/{id}/connect"),
         json!({ "revision": saved["revision"] }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
-    let response = http
-        .get(consent["url"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
+    let response = http.get(consent["url"].as_str().unwrap()).response().await;
     let callback = url::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
     let parameters: std::collections::HashMap<String, String> = callback
         .query_pairs()
         .map(|(k, v)| (k.into_owned(), v.into_owned()))
         .collect();
     let completed = mutate("/mcps/oauth/callback", json!(parameters))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(completed.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         completed.json::<Value>().await.unwrap()["result"],
         "connected"
     );
 
-    let replay = mutate("/mcps/oauth/callback", json!(parameters))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(replay.status(), StatusCode::NOT_FOUND);
+    mutate("/mcps/oauth/callback", json!(parameters))
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
 
-    let connections: cairn_contracts::ListMcpsOutput = relay
-        .get("/mcps")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let connections: cairn_contracts::ListMcpsOutput =
+        relay.get("/mcps").response().await.json().await.unwrap();
     let connection = connections
         .mcps
         .iter()
@@ -576,10 +496,8 @@ async fn an_external_mcp_connection_returns_through_the_beacon_installation_and_
         &format!("/mcps/{id}/test-at-revision"),
         json!({ "id": id, "revision": connection.server.revision }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(tested.status(), StatusCode::OK);
+    .expect_status(StatusCode::OK)
+    .await;
     assert_eq!(tested.json::<Value>().await.unwrap()["state"], "connected");
     provider.kill().await.unwrap();
     relay.close().await;
@@ -594,12 +512,8 @@ async fn detaching_and_reclaiming_an_installation_permanently_revokes_its_mcp_gr
         &format!("/api/installations/{id}/tokens"),
         &json!({ "label": "Before detachment", "scopes": ["read"] }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let identity: Value = serde_json::from_slice(
         &std::fs::read(
             relay
@@ -611,15 +525,13 @@ async fn detaching_and_reclaiming_an_installation_permanently_revokes_its_mcp_gr
         .unwrap(),
     )
     .unwrap();
-    let detached = owner_post(
+    owner_post(
         &relay,
         &format!("/api/installations/{id}/detach"),
         &json!({}),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(detached.status(), StatusCode::NO_CONTENT);
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
 
     let start = relay
         .app
@@ -640,23 +552,17 @@ async fn detaching_and_reclaiming_an_installation_permanently_revokes_its_mcp_gr
         "/api/installations/device-claim/preview",
         &json!({ "code": device["userCode"] }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let approved = owner_post(
+    .response_json()
+    .await;
+    owner_post(
         &relay,
         "/api/installations/device-claim",
         &json!({
             "code": device["userCode"], "confirmation": preview["confirmation"],
         }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(approved.status(), StatusCode::OK);
+    .expect_status(StatusCode::OK)
+    .await;
 
     let reclaimed = relay
         .app
@@ -667,7 +573,7 @@ async fn detaching_and_reclaiming_an_installation_permanently_revokes_its_mcp_gr
         .await;
     assert_eq!(reclaimed.status(), StatusCode::OK);
 
-    let response = relay
+    relay
         .app
         .client
         .post(format!("{}/mcp", relay.app.url))
@@ -677,22 +583,16 @@ async fn detaching_and_reclaiming_an_installation_permanently_revokes_its_mcp_gr
             "id": 1,
             "method": "tools/list",
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
 
     let grants: Value = relay
         .app
         .client
         .get(format!("{}/api/installations/{id}/tokens", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(grants, json!([]));
     relay.close().await;
 }
@@ -718,9 +618,8 @@ async fn dynamic_registration_has_no_permanent_global_client_ceiling() {
                 "client_name": "Public client",
                 "redirect_uris": ["http://localhost:9999/callback"],
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::CREATED,
@@ -757,7 +656,7 @@ fn stalled_mcp_upload(
         .body(body);
     (
         sender,
-        tokio::spawn(async move { request.send().await.unwrap() }),
+        tokio::spawn(async move { request.response().await }),
     )
 }
 
@@ -772,33 +671,24 @@ async fn slow_mcp_uploads_have_a_body_deadline_and_release_their_admission() {
         &format!("/api/installations/{id}/tokens"),
         &json!({ "label": "Stalled client", "scopes": ["read"] }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let (_sender, response) = stalled_mcp_upload(&relay, minted["token"].as_str().unwrap());
     let response = tokio::time::timeout(Duration::from_secs(15), response)
         .await
         .expect("a slow MCP body must expire")
         .unwrap();
     assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-    assert_eq!(
-        relay.get("/projects").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/projects").expect_status(StatusCode::OK).await;
 
-    let response = relay
+    relay
         .app
         .client
         .post(format!("{}/mcp", relay.app.url))
         .bearer_auth(minted["token"].as_str().unwrap())
         .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     relay.close().await;
 }
 
@@ -814,12 +704,8 @@ async fn slow_mcp_uploads_cannot_block_owner_access_even_after_revocation() {
         &tokens_path,
         &json!({ "label": "Revoked upload", "scopes": ["read", "manage"] }),
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let start_upload = || stalled_mcp_upload(&relay, minted["token"].as_str().unwrap());
     // A rejected upload proves that the authenticated uploads reached admission.
     // Keep 32 stalled bodies open without allowing them to consume owner capacity.
@@ -838,12 +724,9 @@ async fn slow_mcp_uploads_cannot_block_owner_access_even_after_revocation() {
     .await
     .expect("excess MCP uploads must be rejected without waiting for their bodies");
     assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(
-        relay.get("/projects").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/projects").expect_status(StatusCode::OK).await;
 
-    let revoked = relay
+    relay
         .app
         .client
         .delete(format!(
@@ -854,10 +737,8 @@ async fn slow_mcp_uploads_cannot_block_owner_access_even_after_revocation() {
         .header("cookie", &relay.cookie)
         .header("origin", &relay.app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
 
     let payload = json!({
         "jsonrpc": "2.0",
@@ -877,10 +758,7 @@ async fn slow_mcp_uploads_cannot_block_owner_access_even_after_revocation() {
         },
     })
     .to_string();
-    assert_eq!(
-        relay.get("/projects").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/projects").expect_status(StatusCode::OK).await;
 
     let mut revoked_uploads = 0;
     for (sender, response) in uploads {
@@ -898,14 +776,7 @@ async fn slow_mcp_uploads_cannot_block_owner_access_even_after_revocation() {
         "admitted uploads must be rejected after revocation"
     );
 
-    let projects: Value = relay
-        .get("/projects")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let projects: Value = relay.get("/projects").response_json().await;
     assert_eq!(projects, json!({ "projects": [] }));
     relay.close().await;
 }
@@ -922,10 +793,8 @@ async fn oauth_parameters(relay: &RelayedInstallation, redirect: &str) -> Value 
             "client_name": "Native client",
             "redirect_uris": [redirect],
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
 
     let client: Value = response.json().await.unwrap();
     json!({
@@ -948,10 +817,8 @@ async fn approved_code_request(relay: &RelayedInstallation, parameters: &Value) 
             "approved": true,
         }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    .expect_status(StatusCode::OK)
+    .await;
 
     let consent: Value = response.json().await.unwrap();
     let redirect = url::Url::parse(consent["redirect"].as_str().unwrap()).unwrap();
@@ -986,10 +853,8 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
         wrong["redirect_uri"] = redirect.into();
         assert_eq!(
             owner_post(&relay, "/api/mcp/oauth/preview", &wrong)
-                .send()
-                .await
-                .unwrap()
-                .status(),
+                .response_status()
+                .await,
             StatusCode::BAD_REQUEST,
             "{redirect}"
         );
@@ -1005,9 +870,8 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
             .client
             .post(format!("{}/oauth/register", relay.app.url))
             .json(&json!({ "redirect_uris": [redirect] }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{redirect}");
     }
 
@@ -1016,9 +880,8 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
         let mut parameters = oauth_parameters(&relay, &registered).await;
         parameters["redirect_uri"] = format!("http://{host}:54321/callback").into();
         let preview = owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             preview.status(),
             StatusCode::OK,
@@ -1030,14 +893,9 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
         );
         let mut wrong_path = parameters.clone();
         wrong_path["redirect_uri"] = format!("http://{host}:54321/callback/extra").into();
-        assert_eq!(
-            owner_post(&relay, "/api/mcp/oauth/preview", &wrong_path)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
+        owner_post(&relay, "/api/mcp/oauth/preview", &wrong_path)
+            .expect_status(StatusCode::BAD_REQUEST)
+            .await;
         let exchange = approved_code_request(&relay, &parameters).await;
         for (key, value) in [
             ("client_id", "another-client"),
@@ -1051,10 +909,8 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
                 .client
                 .post(format!("{}/oauth/token", relay.app.url))
                 .form(&wrong)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+                .expect_status(StatusCode::BAD_REQUEST)
+                .await;
             assert_eq!(
                 response.json::<Value>().await.unwrap()["error"],
                 "invalid_grant"
@@ -1065,12 +921,10 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
             .client
             .post(format!("{}/oauth/token", relay.app.url))
             .form(&exchange)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let tokens: Value = response.json().await.unwrap();
-        let tools = relay
+        relay
             .app
             .client
             .post(format!("{}/mcp", relay.app.url))
@@ -1080,10 +934,8 @@ async fn native_loopback_ports_vary_but_other_redirects_and_code_bindings_stay_e
                 "id": 1,
                 "method": "tools/list",
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(tools.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
     }
     relay.close().await;
 }
@@ -1101,10 +953,8 @@ async fn oauth_refresh_revocation_removes_access_and_rejects_further_refresh() {
         .client
         .post(&endpoint)
         .form(&exchange)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let tokens: Value = response.json().await.unwrap();
     let stored: Vec<(String, String)> =
         sqlx_core::query_as::query_as("SELECT kind, digest FROM mcp_tokens")
@@ -1134,7 +984,7 @@ async fn oauth_refresh_revocation_removes_access_and_rejects_further_refresh() {
                 "method": "tools/list",
             }))
     };
-    assert_eq!(access().send().await.unwrap().status(), StatusCode::OK);
+    access().expect_status(StatusCode::OK).await;
 
     let refresh = json!({
         "grant_type": "refresh_token",
@@ -1148,10 +998,8 @@ async fn oauth_refresh_revocation_removes_access_and_rejects_further_refresh() {
         .client
         .post(&endpoint)
         .form(&wrong_resource)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert_eq!(
         denied.json::<Value>().await.unwrap()["error"],
         "invalid_grant"
@@ -1162,28 +1010,21 @@ async fn oauth_refresh_revocation_removes_access_and_rejects_further_refresh() {
         "token": tokens["refresh_token"],
         "token_type_hint": "refresh_token",
     });
-    let response = relay
+    relay
         .app
         .client
         .post(format!("{}/oauth/revoke", relay.app.url))
         .form(&revoke)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(
-        access().send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+        .expect_status(StatusCode::OK)
+        .await;
+    access().expect_status(StatusCode::UNAUTHORIZED).await;
     let response = relay
         .app
         .client
         .post(&endpoint)
         .form(&refresh)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap()["error"],
         "invalid_grant"
@@ -1194,10 +1035,8 @@ async fn oauth_refresh_revocation_removes_access_and_rejects_further_refresh() {
         .client
         .post(&endpoint)
         .form(&json!({ "grant_type": "password" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unsupported.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert_eq!(
         unsupported.json::<Value>().await.unwrap()["error"],
         "unsupported_grant_type"
@@ -1220,10 +1059,8 @@ async fn replaying_an_authorization_code_revokes_its_access_and_rotated_refresh_
         .client
         .post(&endpoint)
         .form(&exchange)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
 
     let original: Value = response.json().await.unwrap();
     let response = relay
@@ -1235,10 +1072,8 @@ async fn replaying_an_authorization_code_revokes_its_access_and_rotated_refresh_
             "client_id": parameters["client_id"],
             "refresh_token": original["refresh_token"],
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
 
     let rotated: Value = response.json().await.unwrap();
     // Expired code tombstones must still detect a replay while their grant is
@@ -1258,10 +1093,8 @@ async fn replaying_an_authorization_code_revokes_its_access_and_rotated_refresh_
         .client
         .post(&endpoint)
         .form(&exchange)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert_eq!(
         replay.json::<Value>().await.unwrap()["error"],
         "invalid_grant"
@@ -1277,9 +1110,8 @@ async fn replaying_an_authorization_code_revokes_its_access_and_rotated_refresh_
                 "id": 1,
                 "method": "tools/list",
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::UNAUTHORIZED,
@@ -1287,7 +1119,7 @@ async fn replaying_an_authorization_code_revokes_its_access_and_rotated_refresh_
         );
     }
 
-    let refresh = relay
+    relay
         .app
         .client
         .post(&endpoint)
@@ -1296,10 +1128,8 @@ async fn replaying_an_authorization_code_revokes_its_access_and_rotated_refresh_
             "client_id": parameters["client_id"],
             "refresh_token": rotated["refresh_token"],
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refresh.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     relay.close().await;
 }
 
@@ -1317,10 +1147,8 @@ async fn an_expired_unused_authorization_code_cannot_issue_tokens() {
         .client
         .post(format!("{}/oauth/token", relay.app.url))
         .form(&exchange)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap()["error"],
         "invalid_grant"
@@ -1332,12 +1160,8 @@ async fn an_expired_unused_authorization_code_cannot_issue_tokens() {
         .client
         .get(format!("{}/api/installations/{id}/tokens", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(grants, json!([]));
     relay.close().await;
 }
@@ -1353,10 +1177,8 @@ async fn a_member_cannot_consent_to_mcp_or_create_a_personal_token_for_the_share
             "email": "mcp-member@example.test",
         }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(invitation.status(), StatusCode::CREATED);
+    .expect_status(StatusCode::CREATED)
+    .await;
 
     let invitation: Value = invitation.json().await.unwrap();
     let (cookie, session) = common::login(&relay.app, "mcp-member@example.test").await;
@@ -1370,30 +1192,26 @@ async fn a_member_cannot_consent_to_mcp_or_create_a_personal_token_for_the_share
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&value)
     };
-    let accepted = member_post(
+    member_post(
         &format!(
             "/api/account/invitations/{}/accept",
             invitation["id"].as_str().unwrap()
         ),
         json!({}),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
 
     let parameters = oauth_parameters(&relay, "https://client.example/callback").await;
     let preview = member_post("/api/mcp/oauth/preview", parameters.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(preview.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         preview.json::<Value>().await.unwrap()["installations"],
         json!([])
     );
 
-    let forced = member_post(
+    member_post(
         "/api/mcp/oauth/consent",
         json!({
             "parameters": parameters,
@@ -1401,34 +1219,26 @@ async fn a_member_cannot_consent_to_mcp_or_create_a_personal_token_for_the_share
             "approved": true,
         }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(forced.status(), StatusCode::NOT_FOUND);
+    .expect_status(StatusCode::NOT_FOUND)
+    .await;
 
-    let token = member_post(
+    member_post(
         &format!("/api/installations/{id}/tokens"),
         json!({
             "label": "Forced member token",
             "scopes": ["read", "run", "manage"],
         }),
     )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(token.status(), StatusCode::NOT_FOUND);
+    .expect_status(StatusCode::NOT_FOUND)
+    .await;
 
     let grants: Value = relay
         .app
         .client
         .get(format!("{}/api/installations/{id}/tokens", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(grants, json!([]));
     relay.close().await;
 }
@@ -1451,9 +1261,8 @@ async fn maintenance_forgets_old_unused_clients_but_preserves_recent_registratio
         .unwrap();
     for (parameters, expected) in [(&old, StatusCode::BAD_REQUEST), (&recent, StatusCode::OK)] {
         let preview = owner_post(&relay, "/api/mcp/oauth/preview", parameters)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(preview.status(), expected);
     }
     // Fresh registrations still complete the same PKCE flow through the relay.
@@ -1463,12 +1272,10 @@ async fn maintenance_forgets_old_unused_clients_but_preserves_recent_registratio
         .client
         .post(format!("{}/oauth/token", relay.app.url))
         .form(&exchange)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let tokens: Value = response.json().await.unwrap();
-    let response = relay
+    relay
         .app
         .client
         .post(format!("{}/mcp", relay.app.url))
@@ -1478,10 +1285,8 @@ async fn maintenance_forgets_old_unused_clients_but_preserves_recent_registratio
             "id": 1,
             "method": "tools/list",
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     relay.close().await;
 }
 
@@ -1516,7 +1321,7 @@ async fn consent_returns_a_client_error_if_maintenance_forgets_it_while_waiting_
             "approved": true,
         }),
     );
-    let consent = tokio::spawn(async move { request.send().await.unwrap() });
+    let consent = tokio::spawn(async move { request.response().await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let (blocked,): (bool,) = query_as("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))")
@@ -1540,10 +1345,7 @@ async fn consent_returns_a_client_error_if_maintenance_forgets_it_while_waiting_
         .unwrap();
     owner_lock.commit().await.unwrap();
     assert_eq!(consent.await.unwrap().status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -1560,10 +1362,8 @@ async fn expired_grants_and_unused_codes_release_old_registrations_without_touch
         .client
         .post(format!("{}/oauth/token", relay.app.url))
         .form(&exchange)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let tokens: Value = response.json().await.unwrap();
     let unused = oauth_parameters(&relay, "https://unused.example/callback").await;
     let _pending = approved_code_request(&relay, &unused).await;
@@ -1584,16 +1384,11 @@ async fn expired_grants_and_unused_codes_release_old_registrations_without_touch
         .await
         .unwrap();
     for parameters in [&used, &unused] {
-        assert_eq!(
-            owner_post(&relay, "/api/mcp/oauth/preview", parameters)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
+        owner_post(&relay, "/api/mcp/oauth/preview", parameters)
+            .expect_status(StatusCode::BAD_REQUEST)
+            .await;
     }
-    let response = relay
+    relay
         .app
         .client
         .post(format!("{}/mcp", relay.app.url))
@@ -1603,11 +1398,9 @@ async fn expired_grants_and_unused_codes_release_old_registrations_without_touch
             "id": 1,
             "method": "tools/list",
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let response = relay
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    relay
         .app
         .client
         .post(format!("{}/oauth/token", relay.app.url))
@@ -1616,14 +1409,9 @@ async fn expired_grants_and_unused_codes_release_old_registrations_without_touch
             "client_id": used["client_id"],
             "refresh_token": tokens["refresh_token"],
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -1652,27 +1440,17 @@ async fn maintenance_skips_a_busy_old_client_and_retries_after_it_is_released() 
     .await
     .expect("a busy registration must not stall maintenance")
     .unwrap();
-    assert_eq!(
-        owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
+        .expect_status(StatusCode::OK)
+        .await;
     client_lock.rollback().await.unwrap();
 
     cairn_beacon::cleanup_expired(&relay.app.pool)
         .await
         .unwrap();
-    assert_eq!(
-        owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
+    owner_post(&relay, "/api/mcp/oauth/preview", &parameters)
+        .expect_status(StatusCode::BAD_REQUEST)
+        .await;
     relay.close().await;
 }
 
@@ -1741,7 +1519,7 @@ async fn maintenance_and_concurrent_consent_have_a_consistent_client_lifetime() 
             "approved": true,
         }),
     );
-    let consent = tokio::spawn(async move { request.send().await.unwrap() });
+    let consent = tokio::spawn(async move { request.response().await });
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let (blocked,): (bool,) = query_as("SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))")
@@ -1782,7 +1560,7 @@ async fn maintenance_and_concurrent_consent_have_a_consistent_client_lifetime() 
             .unwrap()
             .1
             .into_owned();
-        let response = relay
+        relay
             .app
             .client
             .post(format!("{}/oauth/token", relay.app.url))
@@ -1793,10 +1571,8 @@ async fn maintenance_and_concurrent_consent_have_a_consistent_client_lifetime() 
                 "code": code,
                 "code_verifier": "a".repeat(43),
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
     } else {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
@@ -1874,9 +1650,8 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
             .header("cookie", cookie)
             .header("x-csrf-token", csrf)
             .json(&parameters)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), expected);
         assert!(
             read_pending(&relay.installation, &key)
@@ -1888,7 +1663,7 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
 
     let (foreign_cookie, foreign_session) =
         common::login(&relay.app, "foreign-mcp@example.test").await;
-    let response = relay
+    relay
         .app
         .client
         .post(&callback)
@@ -1896,10 +1671,8 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
         .header("cookie", foreign_cookie)
         .header("x-csrf-token", foreign_session["csrf"].as_str().unwrap())
         .json(&parameters)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     assert!(
         read_pending(&relay.installation, &key)
             .await
@@ -1915,10 +1688,8 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&parameters)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "result": "native" })
@@ -1931,7 +1702,7 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
     assert_eq!(captured.expires_at, expires);
 
     let replay = json!({ "state": nonce, "code": "replacement" });
-    let response = relay
+    relay
         .app
         .client
         .post(&callback)
@@ -1939,10 +1710,8 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&replay)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         serde_json::to_value(read_pending(&relay.installation, &key).await).unwrap(),
         serde_json::to_value(&captured).unwrap()
@@ -1955,13 +1724,12 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
         .header("origin", &relay.app.url)
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .send()
+        .response()
         .await
-        .unwrap()
         .error_for_status()
         .unwrap();
     let finish = format!("{}/mcps/{connection}/callback", relay.base);
-    let response = relay
+    relay
         .app
         .client
         .post(&finish)
@@ -1969,10 +1737,8 @@ async fn native_mcp_callback_uses_beacon_account_authentication_instead_of_local
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
 
     let mut expired = captured;
     expired.expires_at = now() - 1;
@@ -2013,10 +1779,8 @@ async fn public_plugin_upload_rechecks_its_grant_after_compilation() {
             &tokens,
             &json!({"label":"Plugin uploader","scopes":["manage"]}),
         )
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
         let grant: Value = response.json().await.unwrap();
         let token = grant["token"].as_str().unwrap().to_owned();
         let started = relay.root.path().join("public-plugin-started");
@@ -2051,7 +1815,7 @@ async fn public_plugin_upload_rechecks_its_grant_after_compilation() {
                     },
                 },
             }));
-        let pending = tokio::spawn(async move { request.send().await.unwrap() });
+        let pending = tokio::spawn(async move { request.response().await });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while !started.exists() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -2061,7 +1825,7 @@ async fn public_plugin_upload_rechecks_its_grant_after_compilation() {
         .unwrap();
         match invalidation {
             "revoke" => {
-                let response = relay
+                relay
                     .app
                     .client
                     .delete(format!(
@@ -2072,10 +1836,8 @@ async fn public_plugin_upload_rechecks_its_grant_after_compilation() {
                     .header("cookie", &relay.cookie)
                     .header("origin", &relay.app.url)
                     .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-                    .send()
-                    .await
-                    .unwrap();
-                assert_eq!(response.status(), StatusCode::OK);
+                    .expect_status(StatusCode::OK)
+                    .await;
             }
             "expire" => {
                 sqlx_core::query::query("UPDATE mcp_tokens SET expires_at = now() - interval '1 second' WHERE digest = $1")
@@ -2143,10 +1905,8 @@ async fn pending_revalidation_distinguishes_scopes_and_rejects_revoked_tokens() 
                 "label": "Resource discovery", "scopes": [granted],
             }),
         )
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
         let grant: Value = response.json().await.unwrap();
         let credential_digest =
             hex::encode(Sha256::digest(grant["token"].as_str().unwrap().as_bytes()));
@@ -2160,10 +1920,8 @@ async fn pending_revalidation_distinguishes_scopes_and_rejects_revoked_tokens() 
                 .post(&check_url)
                 .bearer_auth(identity["token"].as_str().unwrap())
                 .json(&input)
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+                .expect_status(StatusCode::OK)
+                .await;
             assert_eq!(
                 response.json::<bool>().await.unwrap(),
                 required.unwrap_or("manage") == granted
@@ -2178,9 +1936,8 @@ async fn pending_revalidation_distinguishes_scopes_and_rejects_revoked_tokens() 
             .header("cookie", &relay.cookie)
             .header("origin", &app.url)
             .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-            .send()
+            .response()
             .await
-            .unwrap()
             .error_for_status()
             .unwrap();
         let response = app
@@ -2188,9 +1945,8 @@ async fn pending_revalidation_distinguishes_scopes_and_rejects_revoked_tokens() 
             .post(&check_url)
             .bearer_auth(identity["token"].as_str().unwrap())
             .json(&json!({"credentialDigest":credential_digest,"scope":granted}))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert!(!response.json::<bool>().await.unwrap());
     }
     relay.close().await;

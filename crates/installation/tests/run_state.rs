@@ -33,10 +33,7 @@ async fn unchanged_lifecycle_assignments_do_not_wake_subscribers() {
             summary: Some(String::new()),
             ..Default::default()
         },
-        RunChanges {
-            status: Some(RunStatus::Queued),
-            ..Default::default()
-        },
+        RunChanges::status(RunStatus::Queued),
         RunChanges {
             resume_count: Some(0),
             ..Default::default()
@@ -180,24 +177,11 @@ async fn admission_uniqueness_survives_terminal_transitions() {
                 db.admit_run(&state("other", "chat"), None, &json!({}))
                     .is_err()
             );
-            db.change_run(
-                "first",
-                RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    finished_at: Some(Some(2)),
-                    ..Default::default()
-                },
-            )?;
+            db.change_run("first", RunChanges::finished(RunStatus::Succeeded, 2))?;
             db.admit_run(&state("next", "chat"), None, &json!({}))?;
             assert!(
-                db.change_run(
-                    "first",
-                    RunChanges {
-                        status: Some(RunStatus::Queued),
-                        ..Default::default()
-                    }
-                )
-                .is_err()
+                db.change_run("first", RunChanges::status(RunStatus::Queued))
+                    .is_err()
             );
             assert_eq!(db.run_state("first")?.unwrap().status, RunStatus::Succeeded);
             Ok(())
@@ -296,13 +280,7 @@ async fn summaries_keep_frozen_names_and_accept_runs_without_a_snapshot() {
             assert_eq!(summary["taskName"], "Frozen conversation");
             assert_eq!(summary["agentName"], "Frozen agent");
             snapshot.agent.settings.name = "Replacement snapshot".into();
-            db.change_run(
-                "with",
-                RunChanges {
-                    snapshot: Some(snapshot),
-                    ..Default::default()
-                },
-            )?;
+            db.change_run("with", RunChanges::snapshot(snapshot))?;
             let summaries = db.runs(None, Some("two"), 20, 0, false)?;
             assert_eq!(summaries[0]["agentName"], "Replacement snapshot");
             Ok(())

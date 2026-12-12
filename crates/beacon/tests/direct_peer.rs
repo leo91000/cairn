@@ -1,4 +1,7 @@
 mod common;
+
+use common::TestRequest;
+
 #[path = "common/delayed_dtls.rs"]
 mod delayed_dtls;
 
@@ -66,7 +69,7 @@ async fn configured_connector(
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if relay.get("/chats").send().await.unwrap().status() == StatusCode::OK {
+            if relay.get("/chats").response_status().await == StatusCode::OK {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -87,14 +90,12 @@ async fn signal_as(
         "/api/installations/{}/direct/{}/signal",
         grant.claims.installation_id, grant.claims.connection_id
     );
-    let response = relay
+    relay
         .app
         .authenticated(cookie, session, Method::POST, &path)
         .json(signal)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
 }
 
 async fn client(
@@ -212,10 +213,8 @@ async fn client_with_runtime(
             "fingerprint": fingerprint,
             "version": 4,
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let value: serde_json::Value = response.json().await.unwrap();
     let grant: DirectAuthorization = serde_json::from_value(value["grant"].clone()).unwrap();
     peer.set_local_description(local_offer).await.unwrap();
@@ -237,9 +236,8 @@ async fn client_with_runtime(
         .client
         .get(path)
         .header("cookie", cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(events.status(), StatusCode::OK);
     // Setup follows the installation handshake budget; later response, fairness
     // and revocation assertions retain their own stricter behavior deadlines.
@@ -330,15 +328,13 @@ async fn renew_delayed_peer(
         grant.claims.installation_id, grant.claims.connection_id
     );
     relay
-        .app
-        .authenticated(&relay.cookie, &relay.session, Method::POST, &path)
+        .owner_request(Method::POST, &path)
         .json(&json!({
             "fingerprint": grant.claims.fingerprint,
             "version": 4,
         }))
-        .send()
+        .response()
         .await
-        .unwrap()
 }
 
 #[tokio::test]
@@ -505,14 +501,7 @@ async fn direct_dispatches_the_same_response_as_relay_using_the_verified_identit
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
     production_connector(&mut relay).await;
     let (peer, channel, _grant) = client(&relay).await;
-    let expected = relay
-        .get("/chats")
-        .send()
-        .await
-        .unwrap()
-        .bytes()
-        .await
-        .unwrap();
+    let expected = relay.get("/chats").response().await.bytes().await.unwrap();
     send_frame(channel.as_ref(), 1, &request("read", "/api/chats")).await;
     let cairn_protocol::Frame::Response(reply) = response(channel.as_ref()).await else {
         panic!("API response expected")
@@ -537,9 +526,8 @@ async fn direct_stream_uses_the_same_body_with_credit_and_cancel_during_fragment
     let (peer, channel, _) = client(&relay).await;
     let expected = relay
         .get("/fixture/stream")
-        .send()
+        .response()
         .await
-        .unwrap()
         .bytes()
         .await
         .unwrap();
@@ -747,23 +735,16 @@ async fn logout_closes_the_real_peer_and_its_live_stream_without_stopping_the_in
         Frame::StreamStart(_)
     ));
     let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/account/logout",
-        )
-        .send()
-        .await
-        .unwrap();
+        .owner_request(Method::POST, "/api/account/logout")
+        .response()
+        .await;
     assert!(response.status().is_success());
     closed(channel.as_ref()).await;
     assert!(!relay.installation.shutdown.is_cancelled());
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     peer.close().await.unwrap();
     relay.close().await;
 }
@@ -833,10 +814,7 @@ async fn excessive_fragment_declaration_closes_only_direct_and_relay_remains_usa
         .await
         .unwrap();
     closed(channel.as_ref()).await;
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     let (fresh, fresh_channel, _) = client(&relay).await;
     send_frame(fresh_channel.as_ref(), 1, &request("fresh", "/api/chats")).await;
     assert!(
@@ -860,11 +838,8 @@ async fn disabling_direct_refuses_authorization_and_preserves_the_relay() {
     .await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let fingerprint = format!("sha-256 {}", vec!["AB"; 32].join(":"));
-    let response = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/direct/authorize"),
         )
@@ -872,14 +847,9 @@ async fn disabling_direct_refuses_authorization_and_preserves_the_relay() {
             "fingerprint": fingerprint,
             "version": 4,
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -966,7 +936,7 @@ async fn a_new_beacon_key_closes_real_peers_and_a_fresh_peer_still_works() {
     // A relayed response through the new Beacon proves the installation has
     // received its DirectKey, which precedes tunnel registration on the wire.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::OK {
+        while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -990,10 +960,7 @@ async fn a_grant_and_sdp_for_a_different_certificate_cannot_open_the_real_data_c
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
     production_connector(&mut relay).await;
     let (peer, _, _) = client_with_fingerprint(&relay, &relay.cookie, &relay.session, true).await;
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     peer.close().await.unwrap();
     relay.close().await;
 }
@@ -1017,12 +984,8 @@ async fn installation_stream_and_request_limits_span_real_peers_and_release_on_c
             .client
             .get(format!("{}/api/account/session", relay.app.url))
             .header("cookie", &cookie)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let (peer, channel, _) = client_with_fingerprint(&relay, &cookie, &session, false).await;
         for index in 0..if account < 3 { 8 } else { 0 } {
             send_frame(
@@ -1071,10 +1034,7 @@ async fn installation_stream_and_request_limits_span_real_peers_and_release_on_c
     )
     .await;
     assert!(matches!(response(extra).await, Frame::StreamStart(reply) if reply.status == 200));
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     for (peer, _) in peers {
         peer.close().await.unwrap();
     }
@@ -1166,10 +1126,7 @@ async fn signal_lag_keeps_the_peer_running_and_new_connections_work() {
     let fingerprint = format!("sha-256 {}", vec!["AB"; 32].join(":"));
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let grant: serde_json::Value = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/direct/authorize"),
         )
@@ -1177,12 +1134,8 @@ async fn signal_lag_keeps_the_peer_running_and_new_connections_work() {
             "fingerprint": fingerprint,
             "version": 4,
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let grant: DirectAuthorization = serde_json::from_value(grant["grant"].clone()).unwrap();
     for _ in 0..70 {
         signal_as(
@@ -1217,10 +1170,7 @@ async fn signal_lag_keeps_the_peer_running_and_new_connections_work() {
     }
     stop.cancel();
     running.await;
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -1350,12 +1300,8 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", member_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     diagnostics.mark("session_ready", 0, "member");
     diagnostics.mark("channel_connect_begin", 0, "member");
     let (member, member_channel, _) =
@@ -1368,12 +1314,8 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", waiting_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     diagnostics.mark("session_ready", 0, "waiting");
     diagnostics.mark("channel_connect_begin", 0, "waiting");
     let (waiting, waiting_channel, _) =
@@ -1472,10 +1414,7 @@ async fn a_member_trickling_every_twenty_nine_seconds_cannot_starve_small_reques
             diagnostics.mark("small_get_200_verified", offset, role);
         }
         diagnostics.mark("relay_get_begin", offset, "fixture");
-        assert_eq!(
-            relay.get("/chats").send().await.unwrap().status(),
-            StatusCode::OK
-        );
+        relay.get("/chats").expect_status(StatusCode::OK).await;
         diagnostics.mark("relay_get_verified", offset, "fixture");
     }
     diagnostics.mark("cleanup_begin", 0, "fixture");
@@ -1517,12 +1456,8 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", member_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let (member, member_channel, _) =
         client_with_fingerprint(&relay, member_cookie, &member_session, false).await;
     let waiting_cookie = &cookies[2];
@@ -1531,12 +1466,8 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", waiting_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let (waiting, waiting_channel, _) =
         client_with_fingerprint(&relay, waiting_cookie, &waiting_session, false).await;
     let (owner, owner_channel, _) = client(&relay).await;
@@ -1573,9 +1504,8 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
         .app
         .authenticated(waiting_cookie, &waiting_session, Method::POST, &echo_path)
         .body(vec![0xAB; 200_000])
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(replay.status(), StatusCode::OK);
     assert!(!replay.headers().contains_key("x-cairn-direct-rejection"));
     assert_eq!(replay.bytes().await.unwrap().as_ref(), vec![0xAB; 200_000]);
@@ -1604,10 +1534,7 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
             && !reply.headers.iter().any(|(name, _)| name == "x-cairn-direct-rejection"))
     );
     assert_eq!(dispatched.load(std::sync::atomic::Ordering::SeqCst), 2);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     assert!(!relay.installation.shutdown.is_cancelled());
     let logout = relay
         .app
@@ -1617,9 +1544,8 @@ async fn a_member_holding_reassembly_capacity_does_not_disconnect_the_owner() {
             Method::POST,
             "/api/account/logout",
         )
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert!(logout.status().is_success());
     closed(waiting_channel.as_ref()).await;
     send_frame(
@@ -1811,10 +1737,7 @@ async fn interleaved_uploads_on_one_peer_reject_only_the_excess_transfer() {
     assert!(
         matches!(response(channel.as_ref()).await, Frame::Response(reply) if reply.status == 200)
     );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     assert!(!relay.installation.shutdown.is_cancelled());
     peer.close().await.unwrap();
     relay.close().await;
@@ -2089,10 +2012,7 @@ async fn observed_certificate_is_compared_with_the_grant_without_an_sdp_check() 
     let fingerprint = "sha-256 2E:13:F5:6D:43:F6:75:E6:CA:09:EC:E3:F2:49:8E:47:F0:22:FE:83:FA:95:72:80:33:86:64:D1:6D:25:AF:A2";
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let grant: serde_json::Value = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{id}/direct/authorize"),
         )
@@ -2100,12 +2020,8 @@ async fn observed_certificate_is_compared_with_the_grant_without_an_sdp_check() 
             "fingerprint": fingerprint,
             "version": 4,
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let grant: DirectAuthorization = serde_json::from_value(grant["grant"].clone()).unwrap();
     let mut substituted = observed.to_vec();
     substituted[0] ^= 1;
@@ -2239,10 +2155,7 @@ async fn panicking_peer_task_child() {
     let fingerprint = format!("sha-256 {}", vec!["AB"; 32].join(":"));
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     let value: serde_json::Value = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{installation}/direct/authorize"),
         )
@@ -2250,12 +2163,8 @@ async fn panicking_peer_task_child() {
             "fingerprint": fingerprint,
             "version": 4,
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let grant: DirectAuthorization = serde_json::from_value(value["grant"].clone()).unwrap();
     // The lease token observes the same authorization cleanup as a live channel.
     let lease = relay
@@ -2297,10 +2206,7 @@ async fn panicking_peer_task_child() {
     assert!(
         matches!(response(fresh_channel.as_ref()).await, Frame::Response(reply) if reply.status == 200)
     );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     assert!(!relay.installation.shutdown.is_cancelled());
     survivor.close().await.unwrap();
     fresh.close().await.unwrap();
@@ -2337,10 +2243,7 @@ async fn public_alias_is_withheld_without_remote_candidates_and_does_not_escape_
         .unwrap();
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     let authorization: serde_json::Value = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+        .owner_request(
             Method::POST,
             &format!("/api/installations/{installation}/direct/authorize"),
         )
@@ -2348,12 +2251,8 @@ async fn public_alias_is_withheld_without_remote_candidates_and_does_not_escape_
             "fingerprint": fingerprint,
             "version": 4,
         }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let grant: DirectAuthorization =
         serde_json::from_value(authorization["grant"].clone()).unwrap();
     signal_as(
@@ -2373,9 +2272,8 @@ async fn public_alias_is_withheld_without_remote_candidates_and_does_not_escape_
         .client
         .get(path)
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(events.status(), StatusCode::OK);
     let mut buffered = String::new();
     let mut answer_received = false;
@@ -2483,8 +2381,10 @@ async fn incompatible_data_channels_receive_an_update_required_refusal() {
         peer.close().await.unwrap();
     }
 
-    let response = relay.get("/version-probe").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    relay
+        .get("/version-probe")
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(dispatched.load(Ordering::SeqCst), 1);
     relay.close().await;
 }

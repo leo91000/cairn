@@ -1,16 +1,14 @@
 import Ajv from 'ajv'
 import { expect, it } from 'vitest'
-import windowSchema from '../../../packages/contracts/generated/RunTimelineOutput.json'
-import changeSchema from '../../../packages/contracts/generated/TimelineChange.json'
-import entrySchema from '../../../packages/contracts/generated/TimelineEntry.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/timeline-contracts.json'
 import served from '../../../tests/fixtures/timeline-corpus.json'
 
 it('qualifies generated timeline cards, live changes and tool windows', () => {
   const ajv = new Ajv({ strict: false })
-  const entry = ajv.compile(entrySchema)
-  const change = ajv.compile(changeSchema)
-  const window = ajv.compile(windowSchema)
+  const entry = ajv.compile(contractSchema('TimelineEntry'))
+  const change = ajv.compile(contractSchema('TimelineChange'))
+  const window = ajv.compile(contractSchema('RunTimelineOutput'))
   for (const value of corpus.entries)
     expect(entry(value), JSON.stringify(entry.errors)).toBe(true)
   for (const value of corpus.changes)

@@ -3,7 +3,7 @@ import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
 import { askChatSideQuestion } from '../../packages/contracts/generated/askChatSideQuestion'
-import schema from '../../packages/contracts/generated/SideQuestionInput.json'
+import { contractSchema } from '../../packages/contracts/schema'
 
 it('accepts an unanchored question without optional context fields', async () => {
   const input = {
@@ -12,7 +12,7 @@ it('accepts an unanchored question without optional context fields', async () =>
   } satisfies SideQuestionInput
   const ajv = new Ajv({ strict: false })
   addFormats(ajv)
-  expect(ajv.compile(schema)(input)).toBe(true)
+  expect(ajv.compile(contractSchema('SideQuestionInput'))(input)).toBe(true)
   let sent = ''
   await askChatSideQuestion(async <T>(_path: string, options: RequestInit): Promise<T> => {
     sent = String(options.body)

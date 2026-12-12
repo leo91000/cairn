@@ -283,71 +283,48 @@ impl Db<'_> {
     }
 
     pub fn conversation(&self, id: &str) -> Result<Option<Conversation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).conversation(id)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut record = self
-            .0
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM conversations WHERE id=?"))?
-            .query_row([id], row)
-            .optional()?;
-        if let Some(record) = &mut record {
-            record.requested_by = self.lineage(id)?;
-            record.wakeup = self.wakeup(true, id)?;
-        }
-        Ok(record)
+        self.read_consistent(|db| {
+            let mut record =
+                db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations WHERE id=?"))?
+                    .query_row([id], row)
+                    .optional()?;
+            if let Some(record) = &mut record {
+                record.requested_by = db.lineage(id)?;
+                record.wakeup = db.wakeup(true, id)?;
+            }
+            Ok(record)
+        })
     }
 
     pub fn conversations(&self) -> Result<Vec<Conversation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).conversations()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut records = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM conversations ORDER BY persisted_at DESC,id"
-            ))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut wakeups = self.wakeups(true, None)?;
-        let mut lineages = self.lineages()?;
-        for record in &mut records {
-            record.wakeup = wakeups.remove(&record.id);
-            record.requested_by = lineages.remove(&record.id);
-        }
-        Ok(records)
+        self.read_consistent(|db| {
+            let mut records =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM conversations ORDER BY persisted_at DESC,id"
+                ))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut wakeups = db.wakeups(true, None)?;
+            let mut lineages = db.lineages()?;
+            for record in &mut records {
+                record.wakeup = wakeups.remove(&record.id);
+                record.requested_by = lineages.remove(&record.id);
+            }
+            Ok(records)
+        })
     }
 
     pub fn delegated_conversations(&self, requester: &str) -> Result<Vec<Conversation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).delegated_conversations(requester)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut records=self.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations JOIN conversation_lineage l ON l.chat_id=conversations.id WHERE l.requester_chat_id=? ORDER BY persisted_at DESC,id"))?.query_map([requester],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut wakeups = self.wakeups(true, None)?;
-        let mut lineages = self.lineages()?;
+        self.read_consistent(|db| {
+let mut records=db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM conversations JOIN conversation_lineage l ON l.chat_id=conversations.id WHERE l.requester_chat_id=? ORDER BY persisted_at DESC,id"))?.query_map([requester],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut wakeups = db.wakeups(true, None)?;
+        let mut lineages = db.lineages()?;
         for record in &mut records {
             record.wakeup = wakeups.remove(&record.id);
             record.requested_by = lineages.remove(&record.id);
         }
         Ok(records)
+        })
     }
 
     pub fn conversation_for_run(&self, run: &str) -> Result<Option<Conversation>> {
@@ -399,33 +376,7 @@ impl Db<'_> {
     }
 
     pub fn save_conversation(&self, conversation: &Conversation) -> Result<Conversation> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let result = Db(&tx).save_conversation(conversation)?;
-            crate::waits::record_changed_dependencies(&Db(&tx))?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        self.0.execute_batch("SAVEPOINT conversation_record")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = self.write_conversation(conversation);
-        match result {
-            Ok(conversation) => {
-                self.0.execute_batch("RELEASE conversation_record")?;
-                Ok(conversation)
-            }
-            Err(error) => {
-                self.0.execute_batch(
-                    "ROLLBACK TO conversation_record; RELEASE conversation_record",
-                )?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                Err(error)
-            }
-        }
+        self.write_tracked(|db| db.savepoint(|| db.write_conversation(conversation)))
     }
 
     fn write_conversation(&self, conversation: &Conversation) -> Result<Conversation> {
@@ -543,16 +494,8 @@ impl Db<'_> {
         message: Option<&str>,
         undelivered: bool,
     ) -> Result<Vec<Message>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).load_messages(chat, message, undelivered)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let filter = if message.is_some() {
+        self.read_consistent(|db| {
+let filter = if message.is_some() {
             "chat_id=?1 AND id=?2"
         } else if undelivered {
             "chat_id=?1 AND ?2 IS NULL AND status!='delivered'"
@@ -560,7 +503,7 @@ impl Db<'_> {
             "chat_id=?1 AND ?2 IS NULL"
         };
         // A message a failed or stopped turn returned names the person it went back to.
-        let mut statement = self.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
+        let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
         let rows = statement
             .query_map(params![chat, message], |r| {
                 Ok((
@@ -594,7 +537,7 @@ impl Db<'_> {
         } else {
             "m.chat_id=?1 AND ?2 IS NULL"
         };
-        let mut statement = self.0.prepare_cached(&format!("SELECT a.message_id,a.attachment_id,a.chat_id,a.name,a.size,a.media_type,a.kind,a.width,a.height,a.digest,a.created_at FROM message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE {attachment_filter} ORDER BY a.message_id,a.position"))?;
+        let mut statement = db.0.prepare_cached(&format!("SELECT a.message_id,a.attachment_id,a.chat_id,a.name,a.size,a.media_type,a.kind,a.width,a.height,a.digest,a.created_at FROM message_attachments a JOIN chat_messages m ON m.id=a.message_id WHERE {attachment_filter} ORDER BY a.message_id,a.position"))?;
         for item in statement.query_map(params![chat, message], |r| {
             Ok((
                 r.get::<_, String>(0)?,
@@ -615,7 +558,7 @@ impl Db<'_> {
             let (message, attachment) = item?;
             attachments.entry(message).or_default().push(attachment);
         }
-        let (mut answers, mut deliveries) = self.message_answers(chat, message)?;
+        let (mut answers, mut deliveries) = db.message_answers(chat, message)?;
         Ok(rows
             .into_iter()
             .map(|(mut content, _)| {
@@ -627,6 +570,7 @@ impl Db<'_> {
                 Message { content, answers }
             })
             .collect())
+        })
     }
 
     /// Whether the conversation has a message waiting to be sent, read from the pending index.
@@ -653,33 +597,7 @@ impl Db<'_> {
     }
 
     pub fn save_message(&self, message: &Message) -> Result<Message> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let result = Db(&tx).save_message(message)?;
-            crate::waits::record_changed_dependencies(&Db(&tx))?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        self.0.execute_batch("SAVEPOINT conversation_message")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = self.write_message(message);
-        match result {
-            Ok(message) => {
-                self.0.execute_batch("RELEASE conversation_message")?;
-                Ok(message)
-            }
-            Err(error) => {
-                self.0.execute_batch(
-                    "ROLLBACK TO conversation_message; RELEASE conversation_message",
-                )?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                Err(error)
-            }
-        }
+        self.write_tracked(|db| db.savepoint(|| db.write_message(message)))
     }
 
     fn write_message(&self, message: &Message) -> Result<Message> {

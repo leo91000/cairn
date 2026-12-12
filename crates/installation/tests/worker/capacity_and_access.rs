@@ -412,10 +412,9 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(hidden_snapshot).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(hidden_snapshot).unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -1924,10 +1923,9 @@ async fn quiet_chat_protocol_keeps_a_finite_checkpoint_deadline() {
     s.store
         .change_run(
             id,
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(snapshot).unwrap(),
+            ),
         )
         .await
         .unwrap();

@@ -614,10 +614,7 @@ async fn chat_tools_preserve_scopes_caller_defaults_and_revocation() {
     s.store
         .change_run(
             run["id"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(Some(1)),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(Some(1)),
         )
         .await
         .unwrap();
@@ -1017,10 +1014,7 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Failed),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Failed),
         )
         .await
         .unwrap();

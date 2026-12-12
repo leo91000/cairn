@@ -1490,10 +1490,7 @@ async fn stop_plugin_turn_for_wait(
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -2196,10 +2193,7 @@ async fn replies_answer_a_retried_turn_stopped_by_cairn_with_its_last_attempt() 
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Failed),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
         )
         .await
         .unwrap();
@@ -2327,10 +2321,7 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Failed),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
         )
         .await
         .unwrap();
@@ -2341,10 +2332,7 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Queued),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Queued),
         )
         .await
         .unwrap();

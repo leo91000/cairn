@@ -182,13 +182,7 @@ pub(crate) fn merge(
         if snapshot.task.agent_id == source_id {
             snapshot.task.agent_id = target_id.to_owned();
         }
-        db.change_run(
-            text(run, "id"),
-            crate::runs::RunChanges {
-                snapshot: Some(snapshot),
-                ..Default::default()
-            },
-        )?;
+        db.change_run(text(run, "id"), crate::runs::RunChanges::snapshot(snapshot))?;
     }
     crate::service::forget_agent(db, source_id)?;
     db.remove_agent(source_id)?;
@@ -281,21 +275,10 @@ mod tests {
     async fn a_prepared_edit_cannot_recreate_an_agent_removed_before_its_commit() {
         let root = tempfile::tempdir().unwrap();
         let s = Service::new(crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
             codex_bin: "codex".into(),
             claude_bin: "claude".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..crate::config::Config::for_test(root.path())
         })
         .await
         .unwrap();

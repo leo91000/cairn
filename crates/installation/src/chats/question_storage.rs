@@ -207,22 +207,14 @@ impl Db<'_> {
     }
 
     fn load_questions(&self, chat: &str) -> Result<Vec<ChatQuestion>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).load_questions(chat)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let filter = "q.chat_id=?1";
-        let mut questions=self.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.read_consistent(|db| {
+let filter = "q.chat_id=?1";
+        let mut questions=db.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         if questions.is_empty() {
             return Ok(questions);
         }
         let mut options = HashMap::<(String, String), Vec<QuestionOption>>::new();
-        let mut statement=self.0.prepare_cached(&format!("SELECT q.id,o.field_id,o.id,o.label,o.description,o.recommended FROM question_options o JOIN chat_questions q ON q.key=o.question_key WHERE {filter} ORDER BY q.id,o.field_id,o.position"))?;
+        let mut statement=db.0.prepare_cached(&format!("SELECT q.id,o.field_id,o.id,o.label,o.description,o.recommended FROM question_options o JOIN chat_questions q ON q.key=o.question_key WHERE {filter} ORDER BY q.id,o.field_id,o.position"))?;
         for value in statement.query_map([chat], |row| {
             Ok((
                 row.get(0)?,
@@ -239,7 +231,7 @@ impl Db<'_> {
             options.entry((question, field)).or_default().push(option);
         }
         let mut fields = HashMap::<String, Vec<QuestionField>>::new();
-        let mut statement=self.0.prepare_cached(&format!("SELECT q.id,f.id,f.title,f.secret,f.mode,f.min_choices,f.max_choices FROM question_fields f JOIN chat_questions q ON q.key=f.question_key WHERE {filter} ORDER BY q.id,f.position"))?;
+        let mut statement=db.0.prepare_cached(&format!("SELECT q.id,f.id,f.title,f.secret,f.mode,f.min_choices,f.max_choices FROM question_fields f JOIN chat_questions q ON q.key=f.question_key WHERE {filter} ORDER BY q.id,f.position"))?;
         for value in statement.query_map([chat], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -264,32 +256,11 @@ impl Db<'_> {
             question.fields = fields.remove(&question.id).unwrap_or_default();
         }
         Ok(questions)
+        })
     }
 
     pub fn save_question(&self, question: &ChatQuestion) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_question(question)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0.execute_batch("SAVEPOINT question_write")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = self.write_question(question, true);
-        match result {
-            Ok(()) => self.0.execute_batch("RELEASE question_write")?,
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO question_write; RELEASE question_write")?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                return Err(error);
-            }
-        }
-        Ok(())
+        self.write_atomic(|db| db.savepoint(|| db.write_question(question, true)))
     }
 
     fn write_question(&self, q: &ChatQuestion, validate_new: bool) -> Result<()> {

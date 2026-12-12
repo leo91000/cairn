@@ -12,79 +12,32 @@ use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-pub(crate) struct PluginPackageOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const PLUGIN_PACKAGE_OPERATIONS: &[PluginPackageOperation] = &[
-    PluginPackageOperation {
-        name: "list_plugins",
-        scope: "read",
-        description: "List plugin packages, exact versions, approvals, contributions and redacted instances.",
-    },
-    PluginPackageOperation {
-        name: "list_plugin_resources",
-        scope: "read",
-        description: "List a plugin instance\'s resources by declared type, page and query. Returns an operation id; poll get_plugin_resource_operation. With agentId, reads through that execution agent\'s grant on the instance. Installation agents read only through their own grant.",
-    },
-    PluginPackageOperation {
-        name: "resolve_plugin_resource",
-        scope: "read",
-        description: "Resolve an instance resource and each ancestor through its plugin. Returns an operation id; poll get_plugin_resource_operation. With agentId, reads through that execution agent\'s grant on the instance. Installation agents read only through their own grant.",
-    },
-    PluginPackageOperation {
-        name: "get_plugin_resource_operation",
-        scope: "read",
-        description: "Poll a resource read started by list_plugin_resources or resolve_plugin_resource. Current instance grants and initiating authority are rechecked; management preparations are not readable here.",
-    },
-    PluginPackageOperation {
-        name: "install_plugin_package",
-        scope: "manage",
-        description: "Upload an inert Luau package. Only the owner can approve its exact manifest and code.",
-    },
-    PluginPackageOperation {
-        name: "approve_plugin_package",
-        scope: "manage",
-        description: "Approve and activate exact reviewed code. Requires the authenticated installation owner; an agent must ask the owner in the apps.",
-    },
-    PluginPackageOperation {
-        name: "activate_plugin_package",
-        scope: "manage",
-        description: "Activate a previously owner-approved package version. Program preparation may return an operation to poll.",
-    },
-    PluginPackageOperation {
-        name: "delete_plugin_package",
-        scope: "manage",
-        description: "Remove an installed package after its instances have been removed.",
-    },
-    PluginPackageOperation {
-        name: "list_plugin_programs",
-        scope: "read",
-        description: "Read installed, previous and candidate program releases of an active package.",
-    },
-    PluginPackageOperation {
-        name: "prepare_plugin_program",
-        scope: "manage",
-        description: "Check, install the reviewed candidate digest, or restore a program. Explicit program changes require the authenticated owner; installation access confers no system authority.",
-    },
-    PluginPackageOperation {
-        name: "get_plugin_operation",
-        scope: "manage",
-        description: "Read a plugin preparation result. Resource results also require read access. Agent callers cannot read owner instance preparations.",
-    },
-    PluginPackageOperation {
-        name: "cancel_plugin_operation",
-        scope: "manage",
-        description: "Cancel a pending plugin preparation. Does not undo an already published result.",
-    },
-];
-
-pub(crate) fn plugin_package_operation(name: &str) -> Option<&'static PluginPackageOperation> {
-    PLUGIN_PACKAGE_OPERATIONS
-        .iter()
-        .find(|operation| operation.name == name)
+crate::capabilities::operations! {
+    PluginPackageOperation, PLUGIN_PACKAGE_OPERATIONS, plugin_package_operation;
+    "list_plugins", "read", ListPluginPackagesInput => PluginCatalog,
+        "List plugin packages, exact versions, approvals, contributions and redacted instances.";
+    "list_plugin_resources", "read", ListPluginResourcesInput => PluginOperationStarted,
+        "List a plugin instance's resources by declared type, page and query. Returns an operation id; poll get_plugin_resource_operation. With agentId, reads through that execution agent's grant on the instance. Installation agents read only through their own grant.";
+    "resolve_plugin_resource", "read", ResolvePluginResourceInput => PluginOperationStarted,
+        "Resolve an instance resource and each ancestor through its plugin. Returns an operation id; poll get_plugin_resource_operation. With agentId, reads through that execution agent's grant on the instance. Installation agents read only through their own grant.";
+    "get_plugin_resource_operation", "read", PluginOperationInput => PluginOperation,
+        "Poll a resource read started by list_plugin_resources or resolve_plugin_resource. Current instance grants and initiating authority are rechecked; management preparations are not readable here.";
+    "install_plugin_package", "manage", InstallPluginPackageInput => PackageVersion,
+        "Upload an inert Luau package. Only the owner can approve its exact manifest and code.";
+    "approve_plugin_package", "manage", ApprovePluginPackageInput => PluginOperationStarted,
+        "Approve and activate exact reviewed code. Requires the authenticated installation owner; an agent must ask the owner in the apps.";
+    "activate_plugin_package", "manage", ActivatePluginPackageInput => PluginOperationStarted,
+        "Activate a previously owner-approved package version. Program preparation may return an operation to poll.";
+    "delete_plugin_package", "manage", PluginPackageInput => DeletePluginPackageOutput,
+        "Remove an installed package after its instances have been removed.";
+    "list_plugin_programs", "read", ListPluginProgramsInput => ListPluginProgramsOutput,
+        "Read installed, previous and candidate program releases of an active package.";
+    "prepare_plugin_program", "manage", PluginProgramInput => PluginOperationStarted,
+        "Check, install the reviewed candidate digest, or restore a program. Explicit program changes require the authenticated owner; installation access confers no system authority.";
+    "get_plugin_operation", "manage", PluginOperationInput => PluginOperation,
+        "Read a plugin preparation result. Resource results also require read access. Agent callers cannot read owner instance preparations.";
+    "cancel_plugin_operation", "manage", PluginOperationInput => PluginOperation,
+        "Cancel a pending plugin preparation. Does not undo an already published result.";
 }
 
 /// Captured before async preparation and rechecked at publication.
@@ -464,51 +417,11 @@ impl Authority {
 }
 
 impl PluginPackageOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let input = match self.name {
-            "list_plugins" => schema_for::<ListPluginPackagesInput>(Contract::Deserialize),
-            "list_plugin_resources" => {
-                schema_for::<ListPluginResourcesInput>(Contract::Deserialize)
-            }
-            "resolve_plugin_resource" => {
-                schema_for::<ResolvePluginResourceInput>(Contract::Deserialize)
-            }
-            "install_plugin_package" => {
-                schema_for::<InstallPluginPackageInput>(Contract::Deserialize)
-            }
-            "approve_plugin_package" => {
-                schema_for::<ApprovePluginPackageInput>(Contract::Deserialize)
-            }
-            "activate_plugin_package" => {
-                schema_for::<ActivatePluginPackageInput>(Contract::Deserialize)
-            }
-            "list_plugin_programs" => schema_for::<ListPluginProgramsInput>(Contract::Deserialize),
-            "prepare_plugin_program" => schema_for::<PluginProgramInput>(Contract::Deserialize),
-            "get_plugin_operation"
-            | "get_plugin_resource_operation"
-            | "cancel_plugin_operation" => {
-                schema_for::<PluginOperationInput>(Contract::Deserialize)
-            }
-            _ => schema_for::<PluginPackageInput>(Contract::Deserialize),
-        };
-        let output = match self.name {
-            "list_plugins" => schema_for::<PluginCatalog>(Contract::Serialize),
-            "list_plugin_resources" | "resolve_plugin_resource" => {
-                schema_for::<PluginOperationStarted>(Contract::Serialize)
-            }
-            "list_plugin_programs" => schema_for::<ListPluginProgramsOutput>(Contract::Serialize),
-            "get_plugin_operation"
-            | "get_plugin_resource_operation"
-            | "cancel_plugin_operation" => schema_for::<PluginOperation>(Contract::Serialize),
-            "delete_plugin_package" => schema_for::<DeletePluginPackageOutput>(Contract::Serialize),
-            "install_plugin_package" => schema_for::<PackageVersion>(Contract::Serialize),
-            _ => schema_for::<PluginOperationStarted>(Contract::Serialize),
-        };
-        json!({
-            "name": self.name, "description": self.description,
-            "inputSchema": input, "outputSchema": output,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
-            "annotations": { "readOnlyHint": self.scope == "read" || self.name == "get_plugin_operation", "destructiveHint": self.name == "delete_plugin_package", "openWorldHint": true },
+    fn annotations(&self) -> Value {
+        serde_json::json!({
+            "readOnlyHint": self.scope == "read" || self.name == "get_plugin_operation",
+            "destructiveHint": self.name == "delete_plugin_package",
+            "openWorldHint": true,
         })
     }
 

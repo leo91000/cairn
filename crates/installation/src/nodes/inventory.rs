@@ -176,41 +176,29 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
 
 impl Db<'_> {
     pub fn nodes(&self) -> Result<Vec<ExecutionNode>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).nodes();
-        }
-        let mut nodes: Vec<ExecutionNode> = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM nodes ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<_>>()?;
-        self.node_relations(&mut nodes, None)?;
-        Ok(nodes)
+        self.snapshot(|db| {
+            let mut nodes: Vec<ExecutionNode> =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM nodes ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<_>>()?;
+            db.node_relations(&mut nodes, None)?;
+            Ok(nodes)
+        })
     }
 
     pub fn node(&self, id: &str) -> Result<Option<ExecutionNode>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).node(id);
-        }
-        let mut node = self
-            .0
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?
-            .query_row([id], row)
-            .optional()?;
-        if let Some(node) = &mut node {
-            self.node_relations(std::slice::from_mut(node), Some(id))?;
-        }
-        Ok(node)
+        self.snapshot(|db| {
+            let mut node =
+                db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?
+                    .query_row([id], row)
+                    .optional()?;
+            if let Some(node) = &mut node {
+                db.node_relations(std::slice::from_mut(node), Some(id))?;
+            }
+            Ok(node)
+        })
     }
 
     fn node_relations(&self, nodes: &mut [ExecutionNode], only: Option<&str>) -> Result<()> {
@@ -309,33 +297,7 @@ impl Db<'_> {
     /// Runtime observations retain the configuration revision. Configuration commands
     /// check and rotate it in their transaction, independently of heartbeat traffic.
     pub fn save_node(&self, node: &ExecutionNode) -> Result<ExecutionNode> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let result = Db(&tx).save_node(node)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        self.0.execute_batch("SAVEPOINT node_inventory")?;
-        let before = self.0.total_changes();
-        let result = self.write_node(node);
-        match result {
-            Ok(node) => {
-                self.0.execute_batch("RELEASE node_inventory")?;
-                Ok(node)
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO node_inventory; RELEASE node_inventory")?;
-                let discarded = self.0.total_changes() - before;
-                if discarded > 0 && self.0.query_row("SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')", [], |r| r.get::<_,bool>(0))? {
-                    self.0.query_row("SELECT cairn_discarded_changes(?)", [i64::try_from(discarded).unwrap_or(i64::MAX)], |_| Ok(()))?;
-                }
-                Err(error)
-            }
-        }
+        self.write_atomic(|db| db.savepoint(|| db.write_node(node)))
     }
 
     fn write_node(&self, node: &ExecutionNode) -> Result<ExecutionNode> {

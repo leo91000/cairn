@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{Fixture, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -63,35 +65,25 @@ async fn web_and_android_reports_share_private_account_storage_and_limits() {
     let window = web["measurements"]["windowId"].clone();
     for sequence in [4, 3, 5] {
         web["measurements"]["sequence"] = json!(sequence);
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&web)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
     }
     for _ in 0..3 {
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&report())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
     }
-    let limited = app
-        .authenticated(&cookie, &session, Method::POST, PATH)
+    app.authenticated(&cookie, &session, Method::POST, PATH)
         .json(&web)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
     let response = app
         .authenticated(&cookie, &session, Method::GET, PATH)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.headers()["cache-control"], "no-store");
     let stored: Value = response.json().await.unwrap();
     let rows = stored["reports"].as_array().unwrap();
@@ -102,12 +94,8 @@ async fn web_and_android_reports_share_private_account_storage_and_limits() {
     let (other_cookie, other_session) = login(&app, "web-other@example.test").await;
     let other: Value = app
         .authenticated(&other_cookie, &other_session, Method::GET, PATH)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(other["reports"], json!([]));
     app.close().await;
 }
@@ -117,13 +105,10 @@ async fn report_receipt_time_advances_only_with_new_web_or_android_measurements(
     let app = Fixture::new().await;
     let (cookie, session) = login(&app, "receipt-time@example.test").await;
     for mut data in [report(), web_report()] {
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&data)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
 
         let window = data["measurements"]["windowId"].as_str().unwrap();
         let (received_at,): (i64,) = query_as(
@@ -138,21 +123,14 @@ async fn report_receipt_time_advances_only_with_new_web_or_android_measurements(
         .await
         .unwrap();
 
-        let duplicate = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&data)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(duplicate.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         let stored: Value = app
             .authenticated(&cookie, &session, Method::GET, PATH)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let mut saved = stored["reports"]
             .as_array()
             .unwrap()
@@ -169,21 +147,14 @@ async fn report_receipt_time_advances_only_with_new_web_or_android_measurements(
 
         data["measurements"]["sequence"] =
             json!(data["measurements"]["sequence"].as_i64().unwrap() + 1);
-        let newer = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&data)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(newer.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         let stored: Value = app
             .authenticated(&cookie, &session, Method::GET, PATH)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let saved = stored["reports"]
             .as_array()
             .unwrap()
@@ -226,9 +197,8 @@ async fn web_schema_rejects_unbounded_labels_content_and_inconsistent_aggregates
         let response = app
             .authenticated(&cookie, &session, Method::POST, PATH)
             .json(&input)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert!(response.status().is_client_error(), "accepted {path}");
     }
     app.close().await;
@@ -239,44 +209,31 @@ async fn uploads_are_authenticated_private_and_idempotent_without_an_installatio
     let app = Fixture::new().await;
     let (cookie, session) = login(&app, "performance@example.test").await;
     let mut data = report();
-    let anonymous = app
-        .client
+    app.client
         .post(format!("{}{PATH}", app.url))
         .header("origin", &app.url)
         .json(&data)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
-    let csrf = app
-        .client
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    app.client
         .post(format!("{}{PATH}", app.url))
         .header("origin", &app.url)
         .header("cookie", &cookie)
         .json(&data)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     for sequence in [1, 2, 1, 2] {
         data["measurements"]["sequence"] = json!(sequence);
         data["measurements"]["frames"][0]["count"] = json!(100 * sequence);
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&data)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
     }
     let stored: Value = app
         .authenticated(&cookie, &session, Method::GET, PATH)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(stored["reports"].as_array().unwrap().len(), 1);
     assert_eq!(stored["reports"][0]["measurements"]["sequence"], 2);
     assert_eq!(
@@ -286,12 +243,8 @@ async fn uploads_are_authenticated_private_and_idempotent_without_an_installatio
     let (other_cookie, other_session) = login(&app, "other@example.test").await;
     let other: Value = app
         .authenticated(&other_cookie, &other_session, Method::GET, PATH)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(other["reports"], json!([]));
     for secret in [
         cookie.as_str(),
@@ -344,19 +297,15 @@ async fn schema_and_size_limits_reject_content_and_invalid_metrics() {
         let response = app
             .authenticated(&cookie, &session, Method::POST, PATH)
             .json(&input)
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert!(response.status().is_client_error());
     }
-    let oversized = app
-        .authenticated(&cookie, &session, Method::POST, PATH)
+    app.authenticated(&cookie, &session, Method::POST, PATH)
         .header("Content-Type", "application/json")
         .body(" ".repeat(65537))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        .expect_status(StatusCode::PAYLOAD_TOO_LARGE)
+        .await;
     let (count,): (i64,) = query_as("SELECT count(*) FROM client_performance")
         .fetch_one(&app.pool)
         .await
@@ -375,21 +324,15 @@ async fn retention_bounds_rate_limits_and_expiry_are_enforced() {
         .bind(account).bind(&encoded).execute(&app.pool).await.unwrap();
     let data = report();
     for _ in 0..6 {
-        let response = app
-            .authenticated(&cookie, &session, Method::POST, PATH)
+        app.authenticated(&cookie, &session, Method::POST, PATH)
             .json(&data)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
     }
-    let limited = app
-        .authenticated(&cookie, &session, Method::POST, PATH)
+    app.authenticated(&cookie, &session, Method::POST, PATH)
         .json(&data)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
     let (count,): (i64,) = query_as("SELECT count(*) FROM client_performance")
         .fetch_one(&app.pool)
         .await
@@ -401,12 +344,8 @@ async fn retention_bounds_rate_limits_and_expiry_are_enforced() {
         .unwrap();
     let expired: Value = app
         .authenticated(&cookie, &session, Method::GET, PATH)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(expired["reports"], json!([]));
     cairn_beacon::cleanup_expired(&app.pool).await.unwrap();
     let (count,): (i64,) = query_as("SELECT count(*) FROM client_performance")

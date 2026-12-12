@@ -187,26 +187,15 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
     let slots = fixture.service.config.concurrency + 1;
     fixture.stop(false).await;
     let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
         slots,
         hold: std::sync::atomic::AtomicBool::new(true),
+        ..Controller::new(&fixture)
     });
     let app = Router::new()
         .fallback(any(serve_controller))
         .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
-    let home = fixture.service.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
+    let server = fixture.serve_runner(app).await;
+    fixture.seed_codex_home().await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
@@ -271,13 +260,7 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
 async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_public_url() {
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: std::sync::atomic::AtomicBool::new(false),
-    });
+    let controller = Arc::new(Controller::new(&fixture));
     // A token granted to another run of the same installation.
     let other_run = json!({ "id": id(), "taskId": id(), "status": "succeeded", "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
     let admitted = other_run.clone();
@@ -309,11 +292,7 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
     })
     .await;
     let server = common::serve(listener, app);
-    let home = fixture.service.config.home.join(".codex");
-    tokio::fs::create_dir_all(&home).await.unwrap();
-    tokio::fs::write(home.join("auth.json"), "{}")
-        .await
-        .unwrap();
+    fixture.seed_codex_home().await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
@@ -346,22 +325,11 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
 async fn refused_local_budget_keeps_presence_and_exposes_the_reason() {
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
-    let controller = Arc::new(Controller {
-        data: fixture.service.config.data_dir.clone(),
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: std::sync::atomic::AtomicBool::new(false),
-    });
+    let controller = Arc::new(Controller::new(&fixture));
     let app = Router::new()
         .fallback(any(serve_controller))
         .with_state(controller);
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
-    let server = common::serve(listener, app);
+    let server = fixture.serve_runner(app).await;
     cairn_installation::nodes::refresh_local(&fixture.service)
         .await
         .unwrap();
@@ -418,13 +386,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
     for provider in [false, true] {
         let mut fixture = Fixture::new().await;
         fixture.stop(false).await;
-        let controller = Arc::new(Controller {
-            data: fixture.service.config.data_dir.clone(),
-            plans: tokio::sync::Mutex::new(Vec::new()),
-            failures: 0,
-            slots: 4,
-            hold: AtomicBool::new(false),
-        });
+        let controller = Arc::new(Controller::new(&fixture));
         let busy = Arc::new(AtomicBool::new(true));
         let rejections = Arc::new(AtomicUsize::new(0));
         let (reject, seen) = (busy.clone(), rejections.clone());
@@ -451,12 +413,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
                 },
             ))
             .with_state(controller.clone());
-        let (listener, address) = common::bind().await;
-        common::reconfigure(&mut fixture.service, |config| {
-            config.runner_url = format!("http://{address}");
-        })
-        .await;
-        let server = common::serve(listener, app);
+        let server = fixture.serve_runner(app).await;
         let service = fixture.service.clone();
         let home = service.config.home.join(".codex");
         tokio::fs::create_dir_all(&home).await.unwrap();
@@ -595,13 +552,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
     ] {
         let mut fixture = Fixture::new().await;
         fixture.stop(false).await;
-        let controller = Arc::new(Controller {
-            data: fixture.service.config.data_dir.clone(),
-            plans: tokio::sync::Mutex::new(Vec::new()),
-            failures: 0,
-            slots: 4,
-            hold: AtomicBool::new(false),
-        });
+        let controller = Arc::new(Controller::new(&fixture));
         let busy = Arc::new(AtomicBool::new(true));
         let rejections = Arc::new(AtomicUsize::new(0));
         let fence_blocked = Arc::new(AtomicBool::new(deferred_fence));
@@ -631,12 +582,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
                 },
             ))
             .with_state(controller.clone());
-        let (listener, address) = common::bind().await;
-        common::reconfigure(&mut fixture.service, |config| {
-            config.runner_url = format!("http://{address}");
-        })
-        .await;
-        let server = common::serve(listener, app);
+        let server = fixture.serve_runner(app).await;
         let s = fixture.service.clone();
         let home = s.config.home.join(".codex");
         tokio::fs::create_dir_all(&home).await.unwrap();

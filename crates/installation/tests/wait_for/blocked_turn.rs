@@ -700,11 +700,10 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
     f.s.store
         .change_run(
             target,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -739,11 +738,10 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
     f.s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Cancelled),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Cancelled,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -965,11 +963,10 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
     f.s.store
         .change_run(
             text(&target, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -1000,11 +997,10 @@ async fn verify_dependency_stopped_after_deadline(grouped: bool) {
     f.s.store
         .change_run(
             target_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now() - 60_000)),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now() - 60_000,
+            ),
         )
         .await
         .unwrap();
@@ -1024,11 +1020,10 @@ async fn verify_dependency_stopped_after_deadline(grouped: bool) {
         f.s.store
             .change_run(
                 text(&completed, "id"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Succeeded),
-                    finished_at: Some(Some(now() - 60_000)),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::finished(
+                    cairn_contracts::RunStatus::Succeeded,
+                    now() - 60_000,
+                ),
             )
             .await
             .unwrap();
@@ -1092,11 +1087,10 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
     f.s.store
         .change_run(
             text(&first, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -1396,11 +1390,10 @@ async fn verify_retired_group_receipt(accepted: bool) {
     f.s.store
         .change_run(
             text(&target, "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now() - 5_000)),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now() - 5_000,
+            ),
         )
         .await
         .unwrap();
@@ -1503,11 +1496,10 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
     f.s.store
         .change_run(
             target,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -2073,10 +2065,7 @@ async fn live_display_can_be_observed_again_without_changing_historys_source() {
     f.s.store
         .change_run(
             target,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -2165,11 +2154,10 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
     f.s.store
         .change_run(
             target,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -2261,10 +2249,9 @@ async fn history_uses_the_project_origin_observed_before_a_later_run_snapshot() 
     f.s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(refreshed["snapshot"].clone()).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(refreshed["snapshot"].clone()).unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -2305,11 +2292,10 @@ async fn resume_does_not_publish_revoked_member_results_in_the_response_or_event
     f.s.store
         .change_run(
             target,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -2806,11 +2792,10 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
     f.s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Cancelled),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Cancelled,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -2956,11 +2941,10 @@ async fn steering_an_edit_during_the_stop_keeps_the_unclaimed_queue() {
     f.s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Cancelled),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Cancelled,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -3071,10 +3055,7 @@ async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
     f.s.store
         .change_run(
             &target_run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -3245,10 +3226,7 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
     f.s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -3488,11 +3466,10 @@ async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay
     f.s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Cancelled),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Cancelled,
+                now(),
+            ),
         )
         .await
         .unwrap();

@@ -2,63 +2,29 @@ use crate::{
     capabilities::ResumeContext,
     error::{Error, Result},
     service::Service,
-    store::Db,
 };
 use cairn_contracts::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) struct RunOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const RUN_OPERATIONS: &[RunOperation] = &[
-    RunOperation {
-        name: "cancel_run",
-        scope: "run",
-        description: "Cancel queued, executing or waiting work, including pending recovery. Existing external effects are preserved.",
-    },
-    RunOperation {
-        name: "cleanup_run",
-        scope: "run",
-        description: "Remove a clean managed worktree of a stopped run. Refuses retained private disks and workspaces with changes; resume those runs to preserve their work.",
-    },
-    RunOperation {
-        name: "list_runs",
-        scope: "read",
-        description: "List recent run summaries with pagination, without bulky snapshots or logs.",
-    },
-    RunOperation {
-        name: "get_run",
-        scope: "read",
-        description: "Read byte-bounded run metadata and an event page. Follow nextAfter while hasMore is true. Pass history to read_run_history for backwards windows. Read records marked truncated with read_run_content.",
-    },
-    RunOperation {
-        name: "read_run_history",
-        scope: "read",
-        description: "Read a previous history window selected with a 256 KiB gzip budget, at most 1,000 events and a decoded-size ceiling. Tool responses retain bounded previews; read truncated events with read_run_content. Pass history from get_run and use oldest as the next before cursor while hasOlder is true. Reconnect when the history revision changes.",
-    },
-    RunOperation {
-        name: "read_run_activity",
-        scope: "read",
-        description: "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_run_content.",
-    },
-    RunOperation {
-        name: "read_run_timeline",
-        scope: "read",
-        description: "Read the run's timeline, newest page first. Save the first page's changeCursor and pass it as snapshot with oldest as before for older pages. Pages can include newer revisions while the run continues. Then pass the saved cursor as changes and follow changeCursor while hasMoreChanges is true to catch up. Restart if retained history changes. A newer card revision replaces an older one. For a truncated card, pass its entryId and preview.snapshot as timelineSnapshot to read_run_content.",
-    },
-    RunOperation {
-        name: "read_run_content",
-        scope: "read",
-        description: "Read complete run metadata, an event, or a timeline card by entryId in UTF-8 JSON chunks. Continue with nextOffset and sha256, restarting from zero if the content changes.",
-    },
-];
-
-pub(crate) fn run_operation(name: &str) -> Option<&'static RunOperation> {
-    RUN_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    RunOperation, RUN_OPERATIONS, run_operation;
+    "cancel_run", "run", RunInput => CancelRunOutput,
+        "Cancel queued, executing or waiting work, including pending recovery. Existing external effects are preserved.";
+    "cleanup_run", "run", RunInput => CleanupRunOutput,
+        "Remove a clean managed worktree of a stopped run. Refuses retained private disks and workspaces with changes; resume those runs to preserve their work.";
+    "list_runs", "read", ListRunsInput => Vec<Run>,
+        "List recent run summaries with pagination, without bulky snapshots or logs.";
+    "get_run", "read", GetRunInput => RunHistoryOutput,
+        "Read byte-bounded run metadata and an event page. Follow nextAfter while hasMore is true. Pass history to read_run_history for backwards windows. Read records marked truncated with read_run_content.";
+    "read_run_history", "read", ReadRunHistoryInput => RunHistoryWindowOutput,
+        "Read a previous history window selected with a 256 KiB gzip budget, at most 1,000 events and a decoded-size ceiling. Tool responses retain bounded previews; read truncated events with read_run_content. Pass history from get_run and use oldest as the next before cursor while hasOlder is true. Reconnect when the history revision changes.";
+    "read_run_activity", "read", ReadRunActivityInput => RunActivityPage,
+        "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_run_content.";
+    "read_run_timeline", "read", ReadRunTimelineInput => RunTimelineOutput,
+        "Read the run's timeline, newest page first. Save the first page's changeCursor and pass it as snapshot with oldest as before for older pages. Pages can include newer revisions while the run continues. Then pass the saved cursor as changes and follow changeCursor while hasMoreChanges is true to catch up. Restart if retained history changes. A newer card revision replaces an older one. For a truncated card, pass its entryId and preview.snapshot as timelineSnapshot to read_run_content.";
+    "read_run_content", "read", ReadRunContentInput => RunContentOutput,
+        "Read complete run metadata, an event, or a timeline card by entryId in UTF-8 JSON chunks. Continue with nextOffset and sha256, restarting from zero if the content changes.";
 }
 
 fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
@@ -66,39 +32,8 @@ fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
 }
 
 impl RunOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let input = match self.name {
-            "list_runs" => schema_for::<ListRunsInput>(Contract::Deserialize),
-            "get_run" => schema_for::<GetRunInput>(Contract::Deserialize),
-            "read_run_history" => schema_for::<ReadRunHistoryInput>(Contract::Deserialize),
-            "read_run_activity" => schema_for::<ReadRunActivityInput>(Contract::Deserialize),
-            "read_run_timeline" => schema_for::<ReadRunTimelineInput>(Contract::Deserialize),
-            "read_run_content" => schema_for::<ReadRunContentInput>(Contract::Deserialize),
-            _ => schema_for::<RunInput>(Contract::Deserialize),
-        };
-        let output = match self.name {
-            "cancel_run" => schema_for::<CancelRunOutput>(Contract::Serialize),
-            "cleanup_run" => schema_for::<CleanupRunOutput>(Contract::Serialize),
-            "list_runs" => schema_for::<Vec<Run>>(Contract::Serialize),
-            "get_run" => schema_for::<RunHistoryOutput>(Contract::Serialize),
-            "read_run_history" => schema_for::<RunHistoryWindowOutput>(Contract::Serialize),
-            "read_run_activity" => schema_for::<RunActivityPage>(Contract::Serialize),
-            "read_run_timeline" => schema_for::<RunTimelineOutput>(Contract::Serialize),
-            "read_run_content" => schema_for::<RunContentOutput>(Contract::Serialize),
-            _ => schema_for::<Run>(Contract::Serialize),
-        };
-        json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
-            "annotations": {
-                "readOnlyHint": self.scope == "read",
-                "destructiveHint": self.scope != "read",
-                "openWorldHint": self.scope != "read",
-            },
-        })
+    fn annotations(&self) -> Value {
+        crate::capabilities::standard_annotations(self.scope == "read")
     }
 
     pub(crate) async fn invoke(
@@ -157,13 +92,8 @@ impl RunOperation {
                 let input: ListRunsInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let task = input.chat_id.map(|id| id.to_string());
                         let runs = db.runs(
                             input.status.map(RunStatus::as_str),
@@ -176,7 +106,7 @@ impl RunOperation {
                             .into_iter()
                             .map(|mut run| {
                                 crate::chats::continuation::project_run_wait(
-                                    &db,
+                                    db,
                                     &mut run,
                                     crate::chats::continuation::RetiredWaitRead::Summary,
                                 )?;
@@ -193,14 +123,9 @@ impl RunOperation {
                     return Err(Error::bad("Invalid event cursor."));
                 }
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
-                        crate::mcp_server::run_history(&db, &input.run_id.to_string(), input.after)
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
+                        crate::mcp_server::run_history(db, &input.run_id.to_string(), input.after)
                     })
                     .await
             }
@@ -208,18 +133,13 @@ impl RunOperation {
                 let input: ReadRunHistoryInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let run = input.run_id.to_string();
                         db.require_run(&run)?;
-                        crate::conversation_lifecycle::require_active_run(&db, &run)?;
+                        crate::conversation_lifecycle::require_active_run(db, &run)?;
                         let page = crate::live::history_page(
-                            &db,
+                            db,
                             &run,
                             input.before,
                             &input.history,
@@ -235,18 +155,13 @@ impl RunOperation {
                 let input: ReadRunActivityInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let run = input.run_id.to_string();
                         db.require_run(&run)?;
-                        crate::conversation_lifecycle::require_active_run(&db, &run)?;
+                        crate::conversation_lifecycle::require_active_run(db, &run)?;
                         Ok(serde_json::to_value(crate::live::activity_page(
-                            &db, &input,
+                            db, &input,
                         )?)?)
                     })
                     .await
@@ -255,18 +170,13 @@ impl RunOperation {
                 let input: ReadRunTimelineInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let run = input.run_id.to_string();
                         db.require_run(&run)?;
-                        crate::conversation_lifecycle::require_active_run(&db, &run)?;
+                        crate::conversation_lifecycle::require_active_run(db, &run)?;
                         Ok(serde_json::to_value(crate::mcp_server::run_timeline(
-                            &db, &run, &input,
+                            db, &run, &input,
                         )?)?)
                     })
                     .await
@@ -293,17 +203,12 @@ impl RunOperation {
                     return Err(Error::bad("Invalid content cursor or checksum."));
                 }
                 s.store
-                    .read(move |db| {
-                        let tx = rusqlite::Transaction::new_unchecked(
-                            db.0,
-                            rusqlite::TransactionBehavior::Deferred,
-                        )?;
-                        let db = Db(&tx);
-                        authorize.authorize(&db)?;
+                    .read_snapshot(move |db| {
+                        authorize.authorize(db)?;
                         let run = input.run_id.to_string();
                         db.require_run(&run)?;
-                        crate::conversation_lifecycle::require_active_run(&db, &run)?;
-                        crate::mcp_server::read_run_content(&db, &input)
+                        crate::conversation_lifecycle::require_active_run(db, &run)?;
+                        crate::mcp_server::read_run_content(db, &input)
                     })
                     .await
             }

@@ -1990,10 +1990,7 @@ fn admit(
         snapshot["agent"]["access"]["nodes"] = request.access["nodes"].clone();
         db.change_run(
             request.run_id(),
-            crate::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(snapshot)?),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot)?),
         )?;
         db.update_run_placement(
             request.run_id(),
@@ -4177,11 +4174,7 @@ mod tests {
 
                 // When the middle proof is pending, the much larger newest
                 // candidate could otherwise hide the actual oldest prefix.
-                db.change_run(&busy, crate::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    finished_at: Some(Some(stamp - 1)),
-                    ..Default::default()
-                })?;
+                db.change_run(&busy, crate::runs::RunChanges::finished(RunStatus::Succeeded, stamp - 1))?;
                 observation.stamp = Some(pressure_sample.stamp.clone());
                 observation.staging = Some(staging);
                 observation.reclaimable = pressure_sample.reclaimable.clone();

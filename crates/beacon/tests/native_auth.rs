@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use axum::{Json, Router, routing::get};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{Fixture, login};
@@ -16,9 +18,8 @@ async fn passkey_app_links_advertise_only_the_configured_android_signing_certifi
     let response = app
         .client
         .get(format!("{}/.well-known/assetlinks.json", app.url))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.json::<Value>().await.unwrap(),
@@ -84,9 +85,8 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
         .post(format!("{}/api/account/oauth/google/start", app.url))
         .header("origin", &app.url)
         .json(&json!({"native": true}))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), 200);
     let cookie = response.headers()["set-cookie"]
         .to_str()
@@ -123,7 +123,7 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
                 "credential": credential,
             }))
     };
-    let response = request().send().await.unwrap();
+    let response = request().response().await;
     assert_eq!(response.status(), 200);
     assert!(
         response.headers()["set-cookie"]
@@ -135,7 +135,7 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
         response.json::<Value>().await.unwrap()["account"]["id"],
         original["account"]["id"]
     );
-    assert_eq!(request().send().await.unwrap().status(), 401);
+    assert_eq!(request().response_status().await, 401);
 
     let attacker = RS256KeyPair::generate(2048)
         .unwrap()
@@ -154,9 +154,8 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
             .post(format!("{}/api/account/oauth/google/start", app.url))
             .header("origin", &app.url)
             .json(&json!({"native": true}))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         let cookie = response.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -209,9 +208,8 @@ async fn credential_manager_google_uses_the_existing_verified_email_account_and_
                 "challenge": challenge["challenge"],
                 "credential": credential,
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), 401, "invalid {invalid}");
     }
     app.close().await;
@@ -245,9 +243,8 @@ async fn native_passkeys_accept_only_configured_certificate_origins_and_reuse_th
             .header("cookie", &cookie)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({}))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         let challenge: Value = start.json().await.unwrap();
         let mut options: CreationChallengeResponse =
             serde_json::from_value(challenge["options"].clone()).unwrap();
@@ -283,9 +280,8 @@ async fn native_passkeys_accept_only_configured_certificate_origins_and_reuse_th
                 "label": "Android",
                 "credential": credential,
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(finish.status(), status);
         if status == StatusCode::CREATED {
             saved = Some((id, handle));
@@ -339,10 +335,8 @@ async fn native_passkeys_accept_only_configured_certificate_origins_and_reuse_th
             "challenge": challenge["challenge"],
             "credential": credential,
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(finish.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let native_session: Value = finish.json().await.unwrap();
     assert_eq!(native_session["account"]["id"], session["account"]["id"]);
     app.close().await;
@@ -413,9 +407,8 @@ async fn native_google_linking_rechecks_proof_and_session_after_identity_verific
                 "/api/account/oauth/google/start",
             )
             .json(&json!({ "native": true }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         let browser = start.headers()["set-cookie"]
             .to_str()
             .unwrap()
@@ -450,7 +443,7 @@ async fn native_google_linking_rechecks_proof_and_session_after_identity_verific
                 "challenge": challenge["challenge"],
                 "credential": token,
             }));
-        let exchange = tokio::spawn(async move { exchange.send().await.unwrap() });
+        let exchange = tokio::spawn(async move { exchange.response().await });
         tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
             .await
             .unwrap();
@@ -463,9 +456,8 @@ async fn native_google_linking_rechecks_proof_and_session_after_identity_verific
                     "/api/account/logout",
                 )
                 .json(&json!({}))
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             assert_eq!(logout.status(), 204);
         } else {
             sqlx_core::query::query("UPDATE web_sessions SET last_proof_at = NULL")

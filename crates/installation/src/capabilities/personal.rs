@@ -6,26 +6,14 @@ use crate::{
     service::Service,
 };
 use cairn_contracts::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-pub(crate) struct PersonalOperation {
-    pub name: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const PERSONAL_OPERATIONS: &[PersonalOperation] = &[
-    PersonalOperation {
-        name: "mark_read",
-        description: "Acknowledge conversation questions, finished turns (including errors), or blocked outcomes for the Cairn account that authorized this connection. Pass the conversation readAt or finishedAt; later work stays unread. Reading does not answer a question or change execution status. Executions have no account delegation and are refused.",
-    },
-    PersonalOperation {
-        name: "snooze_chat",
-        description: "Snooze any conversation until a later time (up to 30 days) or restore it early, for the Cairn account that authorized this connection. For a new snooze, pass the later of lastActivityAt and readAt (falling back to the conversation finishedAt, then updatedAt) as finishedAt. Newer activity cancels the snooze. Executions have no account delegation and are refused.",
-    },
-];
-
-pub(crate) fn personal_operation(name: &str) -> Option<&'static PersonalOperation> {
-    PERSONAL_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    PersonalOperation, PERSONAL_OPERATIONS, personal_operation;
+    "mark_read", "manage", MarkReadInput => MarkReadOutput,
+        "Acknowledge conversation questions, finished turns (including errors), or blocked outcomes for the Cairn account that authorized this connection. Pass the conversation readAt or finishedAt; later work stays unread. Reading does not answer a question or change execution status. Executions have no account delegation and are refused.";
+    "snooze_chat", "manage", SetConversationSnoozeInput => SetConversationSnoozeOutput,
+        "Snooze any conversation until a later time (up to 30 days) or restore it early, for the Cairn account that authorized this connection. For a new snooze, pass the later of lastActivityAt and readAt (falling back to the conversation finishedAt, then updatedAt) as finishedAt. Newer activity cancels the snooze. Executions have no account delegation and are refused.";
 }
 
 /// The verified account whose personal state a request changes. A public grant
@@ -63,24 +51,12 @@ pub(crate) fn listing_reader(context: &ResumeContext) -> Option<String> {
 }
 
 impl PersonalOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let (input, output) = match self.name {
-            "mark_read" => (
-                schema_for::<MarkReadInput>(Contract::Deserialize),
-                schema_for::<MarkReadOutput>(Contract::Serialize),
-            ),
-            _ => (
-                schema_for::<SetConversationSnoozeInput>(Contract::Deserialize),
-                schema_for::<SetConversationSnoozeOutput>(Contract::Serialize),
-            ),
-        };
-        json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": ["manage"] }] },
-            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false },
+    fn annotations(&self) -> Value {
+        serde_json::json!({
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false,
         })
     }
 

@@ -770,10 +770,9 @@ impl Execution<'_> {
                 latest["snapshot"]["agent"]["access"]["nodes"] = nodes;
                 db.change_run(
                     &id,
-                    crate::runs::RunChanges {
-                        snapshot: Some(serde_json::from_value(latest["snapshot"].clone())?),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::snapshot(serde_json::from_value(
+                        latest["snapshot"].clone(),
+                    )?),
                 )?;
                 Ok(())
             })

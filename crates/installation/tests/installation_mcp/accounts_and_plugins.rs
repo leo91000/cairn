@@ -210,10 +210,7 @@ async fn expired_installation_authorization_cannot_publish_a_prepared_package() 
     s.store
         .change_run(
             run["id"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -1598,10 +1595,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Queued),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Queued),
         )
         .await
         .unwrap();
@@ -1610,10 +1604,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1622,10 +1613,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(Some(1)),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(Some(1)),
         )
         .await
         .unwrap();
@@ -1640,10 +1628,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(None),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(None),
         )
         .await
         .unwrap();
@@ -1789,10 +1774,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -1903,10 +1885,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     s.store
         .change_run(
             &deleted_run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Cancelled),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Cancelled),
         )
         .await
         .unwrap();

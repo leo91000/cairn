@@ -3,15 +3,14 @@ import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
 import wire from '../../packages/contracts/generated/agent-wire.json'
-import createSchema from '../../packages/contracts/generated/CreateAgentInput.json'
-import replaceSchema from '../../packages/contracts/generated/ReplaceAgentInput.json'
+import { contractSchema } from '../../packages/contracts/schema'
 import corpus from '../../tests/fixtures/agent-contracts.json'
 
 it('requires explicit permissions and revisions while sharing scalar defaults', () => {
   const ajv = new Ajv({ useDefaults: true, strict: false })
   addFormats(ajv)
-  const create = ajv.compile(createSchema)
-  const replace = ajv.compile(replaceSchema)
+  const create = ajv.compile(contractSchema('CreateAgentInput'))
+  const replace = ajv.compile(contractSchema('ReplaceAgentInput'))
   const settings = {
     name: 'Agent',
     exclusiveNodes: [],
@@ -35,7 +34,7 @@ it('requires explicit permissions and revisions while sharing scalar defaults', 
 it('qualifies the shared agent wire corpus using generated schemas', () => {
   const ajv = new Ajv({ useDefaults: true, strict: false })
   addFormats(ajv)
-  const create = ajv.compile(createSchema)
+  const create = ajv.compile(contractSchema('CreateAgentInput'))
   for (const [index, input] of corpus.creates.entries()) {
     const value = structuredClone(input)
     expect(create(value), JSON.stringify(create.errors)).toBe(true)
@@ -52,7 +51,7 @@ it('qualifies the shared agent wire corpus using generated schemas', () => {
 it('publishes resource, skill and MCP tool bounds from the Rust contract', () => {
   const ajv = new Ajv({ strict: false })
   addFormats(ajv)
-  const create = ajv.compile(createSchema)
+  const create = ajv.compile(contractSchema('CreateAgentInput'))
   const id = '00000000-0000-4000-8000-000000000003'
 
   for (const field of ['nodes', 'projects', 'mcps', 'skills'] as const) {

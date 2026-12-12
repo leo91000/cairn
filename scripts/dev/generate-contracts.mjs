@@ -1,5 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { readFileSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -9,19 +14,14 @@ const generated = path.join(root, 'packages/contracts/generated')
 const kotlin = path.join(root, 'apps/android/app/src/main/java/build/cairn/contracts')
 const run = (command, args, cwd = root) => execFileSync(command, args, { cwd, stdio: 'inherit' })
 
-const CLIENT_GROUPS = [
-  'skill-clients.json',
-  'account-clients.json',
-  'chat-clients.json',
-  'project-clients.json',
-  'agent-clients.json',
-  'rule-clients.json',
-  'mcp-clients.json',
-  'plugin-clients.json',
-  'run-clients.json',
-  'node-clients.json',
-  'settings-clients.json',
-]
+// The Rust exporter can also be used independently. Only the finished clients,
+// wire fixtures and shared validation schemas belong in the repository.
+function consumeIntermediate(file) {
+  const source = path.join(generated, file)
+  const value = JSON.parse(readFileSync(source, 'utf8'))
+  rmSync(source)
+  return value
+}
 
 function writeInstallationClient(client) {
   const tsOutput = client.array ? `${client.output}[]` : client.output
@@ -105,11 +105,11 @@ suspend fun CairnApi.${name}(): ${output} =
 
 rmSync(generated, { recursive: true, force: true })
 rmSync(kotlin, { recursive: true, force: true })
-run('cargo', ['run', '--locked', '-p', 'cairn-contracts', '--example', 'export', '--', generated])
+run('cargo', ['run', '--locked', '-p', 'cairn-contracts', '--example', 'export', '--', generated, '--bundled'])
 run(path.join(root, 'apps/android/gradlew'), ['-p', 'scripts/contracts-kotlin', 'run', `--args=${path.join(generated, 'models.json')} ${path.join(root, 'apps/android/app/src/main/java')}`, '--no-daemon'])
 
 // The Kotlin schema generator skips string enums with hyphenated values.
-const { definitions } = JSON.parse(readFileSync(path.join(generated, 'models.json'), 'utf8'))
+const { definitions } = consumeIntermediate('models.json')
 const sideQuestionCases = definitions.SideQuestionUnavailable.enum.map((value) => {
   const name = value.replaceAll('-', '_').toUpperCase()
   return `    @SerialName(${JSON.stringify(value)}) ${name},`
@@ -137,10 +137,15 @@ const clients = [
     output: 'ResumeRunOutput',
     idConst: { name: 'resumeRunId', value: resumeDefinition.id },
   },
-  ...CLIENT_GROUPS.flatMap(file => JSON.parse(readFileSync(path.join(generated, file), 'utf8'))),
+  ...readdirSync(generated).filter(file => file.endsWith('-clients.json')).sort().flatMap(consumeIntermediate),
 ]
-for (const client of clients)
+const names = new Set()
+for (const client of clients) {
+  if (names.has(client.name))
+    throw new Error(`Duplicate installation client: ${client.name}`)
+  names.add(client.name)
   writeInstallationClient(client)
+}
 
 const accountMethods = JSON.parse(readFileSync(path.join(generated, 'list-account-methods.json'), 'utf8'))
 writeBeaconAccountClient({

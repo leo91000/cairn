@@ -34,64 +34,23 @@ async fn recheck_read(
     Ok(())
 }
 
-pub(crate) struct ArtifactOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const ARTIFACT_OPERATIONS: &[ArtifactOperation] = &[
-    ArtifactOperation {
-        name: "list_run_artifacts",
-        scope: "read",
-        description: "List published file versions of a run. Paginated; files remain private unless explicitly shared.",
-    },
-    ArtifactOperation {
-        name: "read_run_artifact",
-        scope: "read",
-        description: "Read a run artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.",
-    },
-    ArtifactOperation {
-        name: "set_run_artifact_visibility",
-        scope: "manage",
-        description: "Enable or revoke a public link for one run artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.",
-    },
-];
-
-pub(crate) fn artifact_operation(name: &str) -> Option<&'static ArtifactOperation> {
-    ARTIFACT_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    ArtifactOperation, ARTIFACT_OPERATIONS, artifact_operation;
+    "list_run_artifacts", "read", ListRunArtifactsInput => ListRunArtifactsOutput,
+        "List published file versions of a run. Paginated; files remain private unless explicitly shared.";
+    "read_run_artifact", "read", ReadRunArtifactInput => ReadRunArtifactOutput,
+        "Read a run artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.";
+    "set_run_artifact_visibility", "manage", SetRunArtifactVisibilityInput => Deliverable,
+        "Enable or revoke a public link for one run artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.";
 }
 
 impl ArtifactOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let (input, output) = match self.name {
-            "list_run_artifacts" => (
-                schema_for::<ListRunArtifactsInput>(Contract::Deserialize),
-                schema_for::<ListRunArtifactsOutput>(Contract::Serialize),
-            ),
-            "read_run_artifact" => (
-                schema_for::<ReadRunArtifactInput>(Contract::Deserialize),
-                schema_for::<ReadRunArtifactOutput>(Contract::Serialize),
-            ),
-            _ => (
-                schema_for::<SetRunArtifactVisibilityInput>(Contract::Deserialize),
-                schema_for::<Deliverable>(Contract::Serialize),
-            ),
-        };
+    fn annotations(&self) -> Value {
         json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": {
-                "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }],
-            },
-            "annotations": {
-                "readOnlyHint": self.scope == "read",
-                "destructiveHint": self.scope == "manage",
-                "idempotentHint": true,
-                "openWorldHint": false,
-            },
+            "readOnlyHint": self.scope == "read",
+            "destructiveHint": self.scope == "manage",
+            "idempotentHint": true,
+            "openWorldHint": false,
         })
     }
 

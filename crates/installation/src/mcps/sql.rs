@@ -121,24 +121,17 @@ impl Db<'_> {
     }
 
     pub fn mcp_servers(&self) -> Result<Vec<McpServer>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).mcp_servers()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut servers = self
+        self.read_consistent(|db| {
+let mut servers = db
             .0
             .prepare_cached(&format!(
                 "SELECT {COLUMNS},COALESCE(cache.tools,'[]') FROM mcp_servers LEFT JOIN mcp_discovery_cache AS cache ON cache.server_id=mcp_servers.id ORDER BY updated_at DESC,id"
             ))?
             .query_map([], row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_mcps(&mut servers)?;
+        db.hydrate_mcps(&mut servers)?;
         Ok(servers)
+        })
     }
 
     fn hydrate_mcps(&self, servers: &mut [McpServer]) -> Result<()> {
@@ -256,16 +249,8 @@ impl Db<'_> {
     }
 
     pub fn mcp_run_grant(&self, digest: &str) -> Result<Option<RunGrant>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).mcp_run_grant(digest)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let grant = self.0.prepare_cached("SELECT run_id,message_id,workspace,installation FROM mcp_run_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
+        self.read_consistent(|db| {
+let grant = db.0.prepare_cached("SELECT run_id,message_id,workspace,installation FROM mcp_run_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
             .query_row(params![digest, now()], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -279,7 +264,7 @@ impl Db<'_> {
             return Ok(None);
         };
         let mut servers = BTreeMap::new();
-        let mut statement = self.0.prepare_cached(
+        let mut statement = db.0.prepare_cached(
             "SELECT server_id,revision,all_tools FROM mcp_grant_servers WHERE digest=?",
         )?;
         let scopes = statement.query_map([digest], |r| {
@@ -299,7 +284,7 @@ impl Db<'_> {
                 },
             );
         }
-        let mut statement = self.0.prepare_cached(
+        let mut statement = db.0.prepare_cached(
             "SELECT server_id,name FROM mcp_grant_tools WHERE digest=? ORDER BY server_id,position",
         )?;
         let tools = statement.query_map([digest], |r| {
@@ -318,6 +303,7 @@ impl Db<'_> {
             workspace,
             installation,
         }))
+        })
     }
 
     pub fn save_mcp_run_grant(

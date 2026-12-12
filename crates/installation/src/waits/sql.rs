@@ -212,16 +212,8 @@ impl Db<'_> {
                 .map(|w| (id.to_owned(), w))
                 .collect());
         }
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).wakeups(chat, None)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let (owner, join, filter) = if chat {
+        self.read_consistent(|db| {
+let (owner, join, filter) = if chat {
             ("w.chat_id", "", "")
         } else {
             (
@@ -232,7 +224,7 @@ impl Db<'_> {
         };
         let query =
             format!("SELECT {owner},{WAKEUP_COLUMNS} FROM durable_wakeups w {join} {filter}");
-        let mut rows = self
+        let mut rows = db
             .0
             .prepare_cached(&query)?
             .query_map([], wakeup_row)?
@@ -244,7 +236,7 @@ impl Db<'_> {
         let query = format!(
             "SELECT {owner},{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key {join} {filter} ORDER BY {owner},c.position"
         );
-        let mut statement = self.0.prepare_cached(&query)?;
+        let mut statement = db.0.prepare_cached(&query)?;
         for value in statement.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
         })? {
@@ -262,36 +254,16 @@ impl Db<'_> {
             .into_iter()
             .map(|(id, _, wakeup)| (id, wakeup))
             .collect())
+        })
     }
 
     pub fn save_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_wakeup(chat_id, wakeup)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0.execute_batch("SAVEPOINT durable_wait_write")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = self
-            .write_wakeup(chat_id, wakeup)
-            .and_then(|()| crate::chats::wait_activity::bind(self, chat_id, wakeup));
-        match result {
-            Ok(()) => {
-                self.0.execute_batch("RELEASE durable_wait_write")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO durable_wait_write; RELEASE durable_wait_write")?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                Err(error)
-            }
-        }
+        self.write_atomic(|db| {
+            db.savepoint(|| {
+                db.write_wakeup(chat_id, wakeup)
+                    .and_then(|()| crate::chats::wait_activity::bind(db, chat_id, wakeup))
+            })
+        })
     }
 
     fn write_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {

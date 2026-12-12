@@ -526,10 +526,9 @@ async fn automatic_profiles_offer_optional_conversion_to_the_other_environment()
             .store
             .change_run(
                 text(&run, "id"),
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(snapshot).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -663,10 +662,9 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(broader).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(broader).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -677,10 +675,9 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(before["snapshot"].clone()).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(before["snapshot"].clone()).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -868,10 +865,9 @@ async fn native_authority_outage_preserves_automatic_vm_admission_and_vm_continu
             .store
             .change_run(
                 text(&run, "id"),
-                cairn_installation::runs::RunChanges {
-                    snapshot: Some(serde_json::from_value(saved["snapshot"].clone()).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::snapshot(
+                    serde_json::from_value(saved["snapshot"].clone()).unwrap(),
+                ),
             )
             .await
             .unwrap();

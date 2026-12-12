@@ -347,10 +347,9 @@ async fn pending_recovery_can_be_inspected_and_cancelled_through_both_tool_inter
             s.store
                 .change_run(
                     run_id,
-                    cairn_installation::runs::RunChanges {
-                        retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::retry(Some(
+                        serde_json::from_value(retry.clone()).unwrap(),
+                    )),
                 )
                 .await
                 .unwrap();
@@ -1382,10 +1381,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     s.store
         .change_run(
             queued_id.as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Queued),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Queued),
         )
         .await
         .unwrap();
@@ -1563,10 +1559,7 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
     s.store
         .change_run(
             run["id"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -2275,10 +2268,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     s.store
         .change_run(
             id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -2304,10 +2294,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     s.store
         .change_run(
             id,
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(None),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(None),
         )
         .await
         .unwrap();

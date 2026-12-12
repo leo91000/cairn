@@ -235,10 +235,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
             let mut chat = conversation(db, "chat")?;
             chat.wakeup = preserved_wait.clone();
             db.save_conversation(&chat)?;
-            db.change_run("run", crate::runs::RunChanges {
-                status: Some(RunStatus::Succeeded), recovery_pending: Some(false), error: Some(None),
-                ..Default::default()
-            })?;
+            db.change_run("run", crate::runs::RunChanges { status: Some(RunStatus::Succeeded), recovery_pending: Some(false), error: Some(None), ..Default::default() })?;
             saved.retired_environment_deadline = Some(arrived);
             saved.settled = Some(Some(crate::worker::checkpoint::Settled::from_state(&db.run_state("run")?.unwrap())));
             if closing {
@@ -1270,11 +1267,7 @@ async fn check_recovered_native_steering(retained: bool) {
             saved.store_in(db, "run")?;
             db.change_run(
                 "run",
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Failed),
-                    finished_at: Some(Some(25)),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::finished(RunStatus::Failed, 25),
             )?;
             let failed = db.run("run")?.unwrap();
             if !retained {
@@ -1404,11 +1397,7 @@ async fn stopped_native_wake_keeps_the_steering_omitted_from_its_inbox() {
             );
             db.change_run(
                 "run",
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Cancelled),
-                    finished_at: Some(Some(25)),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::finished(RunStatus::Cancelled, 25),
             )?;
             settle_turn(db, "chat", &db.run("run")?.unwrap())?;
             assert_eq!(

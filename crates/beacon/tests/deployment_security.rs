@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::Fixture;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -92,8 +94,7 @@ async fn exhausting_an_attackers_challenge_preserves_the_recipients_attempts() {
     }
     // Replaying the dead challenge cannot spend the shared fifty-guess budget.
     for index in 0..50 {
-        let response = app
-            .client
+        app.client
             .post(format!("{}/api/account/verify", app.url))
             .header("origin", &app.url)
             .header("x-forwarded-for", format!("192.0.2.{}", index + 1))
@@ -101,10 +102,8 @@ async fn exhausting_an_attackers_challenge_preserves_the_recipients_attempts() {
                 "challenge": attacker["challenge"],
                 "code": "wrong",
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            .expect_status(StatusCode::UNAUTHORIZED)
+            .await;
     }
 
     let response = app
@@ -168,29 +167,22 @@ async fn a_globally_exhausted_code_is_replaced_within_the_address_delivery_caps(
             .header("origin", &app.url)
             .header("x-forwarded-for", &peer)
             .json(&json!({ "email": email }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::ACCEPTED);
+            .expect_status(StatusCode::ACCEPTED)
+            .await;
         let challenge: Value = response.json().await.unwrap();
         challenges.push(challenge["challenge"].clone());
         // Distinct real clients behind a trusted proxy still share the code ceiling.
         for _ in 0..5 {
-            assert_eq!(
-                app.client
-                    .post(format!("{}/api/account/verify", app.url))
-                    .header("origin", &app.url)
-                    .header("x-forwarded-for", &peer)
-                    .json(&json!({
-                        "challenge": challenge["challenge"],
-                        "code": "wrong",
-                    }))
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::UNAUTHORIZED
-            );
+            app.client
+                .post(format!("{}/api/account/verify", app.url))
+                .header("origin", &app.url)
+                .header("x-forwarded-for", &peer)
+                .json(&json!({
+                    "challenge": challenge["challenge"],
+                    "code": "wrong",
+                }))
+                .expect_status(StatusCode::UNAUTHORIZED)
+                .await;
         }
     }
     let old_code = app.mail.0.lock().unwrap()[0].1.clone();
@@ -417,9 +409,8 @@ async fn trusted_proxies_use_the_rightmost_untrusted_address_for_each_clients_qu
             .header("origin", &app.url)
             .header("x-forwarded-for", forwarded)
             .json(&json!({"email": "invalid"}))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             if index < 10 {
@@ -430,15 +421,12 @@ async fn trusted_proxies_use_the_rightmost_untrusted_address_for_each_clients_qu
         );
     }
     // This different client shares the TCP proxy, but not the first client's quota.
-    let response = app
-        .client
+    app.client
         .post(format!("{}/api/account/email-code", app.url))
         .header("origin", &app.url)
         .header("x-forwarded-for", "198.51.100.2,10.1.2.3,::1")
         .json(&json!({"email": "second@example.test"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::ACCEPTED);
+        .expect_status(StatusCode::ACCEPTED)
+        .await;
     app.close().await;
 }
