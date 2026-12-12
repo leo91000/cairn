@@ -112,7 +112,10 @@ internal fun ConversationList(
                                     onDelete = { deletion.delete(chat.id) },
                                 ) { swipe ->
                                     Surface(
-                                        modifier = swipe,
+                                        modifier =
+                                            swipe.onPressDown {
+                                                vm.readAheadOnPress(chat.id)
+                                            },
                                         onClick = { open(chat.id) },
                                         color =
                                             if (chat.id == selected)

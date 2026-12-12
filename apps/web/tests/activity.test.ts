@@ -463,13 +463,12 @@ describe('conversation activity', () => {
     ], true)
     expect(entries.filter(entry => entry.kind === 'proposal')).toMatchObject([{ text: 'Parent approach' }])
     const team = entries.find(entry => entry.kind === 'team')
-    expect(team?.kind === 'team' && team.agents[0]?.subagent?.steps).toMatchObject([
-      { title: 'Subagent proposed plan', blocks: [{ code: 'Partial child approach' }] },
-    ])
+    expect(team?.kind === 'team' && team.agents[0]?.subagent?.latestStep).toMatchObject({ title: 'Subagent proposed plan', blocks: [{ code: 'Partial child approach' }] })
     // A paginated window may omit the spawning event; it still must not grant approval.
     const orphan = activityEntries([event(4, child)], true)
     expect(orphan.some(entry => entry.kind === 'proposal')).toBe(false)
-    expect(JSON.stringify(orphan)).toContain('Partial child approach')
+    // It shows when its subagent opens, among the subagent's own steps.
+    expect(JSON.stringify(orphan)).not.toContain('Partial child approach')
   })
 
   it('shows a message at the time the person sent it', () => {
@@ -485,9 +484,19 @@ describe('conversation activity', () => {
     const groups = entries.filter(entry => entry.kind === 'group')
     expect(groups[0].artifacts.map(item => item.kind)).toEqual(['search', 'search', 'read', 'read', 'browse', 'command'])
     expect(groups[1].artifacts.map(item => item.kind)).toEqual(['files', 'command', 'tool'])
-    expect(groups[1].artifacts[1]).toMatchObject({ status: 'done', subtitle: 'pnpm test -- sibling-functions && pnpm typecheck' })
-    expect(groups[1].artifacts[0].blocks[0].language).toBe('diff')
-    expect(groups[1].artifacts[2].blocks.map(block => block.label)).toEqual(['Arguments', 'Result'])
+    // Calls arrive summarized: a row needs no output, and opening it reads the event whole.
+    expect(groups[1].artifacts[1]).toMatchObject({
+      status: 'done',
+      subtitle: 'pnpm test -- sibling-functions && pnpm typecheck',
+      outputTail: 'TypeScript: no errors found.',
+      outputBytes: 148,
+      time: 11,
+      durationMs: 1,
+      detail: { eventId: 61, type: 'item.completed', createdAt: 12 },
+    })
+    expect(groups[1].artifacts[1].blocks.map(block => block.label)).toEqual(['Command'])
+    expect(groups[1].artifacts[0]).toMatchObject({ files: [{ path: 'tests/css/sibling-functions.test.ts', kind: 'update' }, { path: '.changeset/quiet-leaves.md' }], blocks: [] })
+    expect(groups[1].artifacts[2]).toMatchObject({ blocks: [], detail: { eventId: 62 } })
   })
   it('shows pending, failed and unknown events without losing details', () => {
     const input = (id: number, item: Record<string, unknown>, type = 'item.completed'): RunEvent => ({

@@ -679,7 +679,10 @@ async fn shared_client_corpus_matches_the_server_timeline() {
         let id = run.to_owned();
         let (events, entries) = store
             .read(move |db| {
-                let events = crate::live::ui_events(db.event_page(&id, 0, 1000)?);
+                let events = crate::live::ui_events(
+                    db.event_page(&id, 0, 1000)?,
+                    crate::live::wire::Shape::Live,
+                );
                 Ok((events, window(db, &id, 0)?))
             })
             .await
