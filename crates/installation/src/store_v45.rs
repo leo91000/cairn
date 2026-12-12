@@ -226,11 +226,18 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         let existing = match boundary["environmentRetirementId"].as_str() {
             Some(id) if expired => db
                 .get_as::<Retirement>("environment-retirements", id)?
-                .filter(|entry| entry.run_id == *run_id),
+                .filter(|entry| entry.run_id == *run_id && !entry.local),
             _ => None,
         };
+        // A detached retirement cannot own a new preparation, even before
+        // admission clears environmentExpired.
+        let has_workspace = workspace.is_some()
+            || environment["workspaces"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+            || !checkpoint["process"].is_null();
         let already_expired = existing.is_some()
-            || (expired && nodes.is_empty() && workspace.is_none() && unreleased.is_empty());
+            || (expired && nodes.is_empty() && !has_workspace && unreleased.is_empty());
         if let Some(mut existing) = existing {
             add_targets(&mut existing, &nodes);
             db.put("environment-retirements", &serde_json::to_value(existing)?)?;
@@ -380,7 +387,7 @@ pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
     // cleanup only. Never create an execution or guess another chat.
     let mut query = db.0.prepare(
         "SELECT json_extract(r.data,'$.runId') AS old,
-                CASE WHEN count(DISTINCT e.chat_id)=1 THEN e.chat_id
+                CASE WHEN count(DISTINCT e.chat_id)=1 THEN max(e.chat_id)
                      ELSE json_extract(r.data,'$.runId') END
          FROM records r LEFT JOIN conversation_executions e
            ON r.id=json_extract(e.boundary,'$.environmentRetirementId')
@@ -424,8 +431,14 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
         // at most one still owns the undetached manager directory.
         group.sort_by_key(|(shipped, entry)| (*shipped, !entry.local));
         let mut owner: Option<Retirement> = None;
+        let mut detached = None;
         for (shipped, mut entry) in group {
-            entry.nodes.retain(|node| covered.insert(node.clone()));
+            // Only the unprocessed migration row can relinquish a target.
+            // Two genuine retries can each have an outstanding deletion fence.
+            if shipped {
+                entry.nodes.retain(|node| !covered.contains(node));
+            }
+            covered.extend(entry.nodes.iter().cloned());
             if shipped && let Some(previous) = &mut owner {
                 add_targets(previous, &entry.nodes);
                 db.0.execute(
@@ -438,15 +451,23 @@ fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
             } else if !entry.local && owner.is_none() {
                 owner = Some(entry);
             } else {
+                detached = Some(entry.id.clone());
                 db.put("environment-retirements", &serde_json::to_value(entry)?)?;
             }
         }
+        let missing: Vec<_> = purge
+            .into_iter()
+            .filter(|node| !covered.contains(node))
+            .collect();
+        // A detached receipt can still own purge-only disks.
+        if owner.is_none()
+            && !missing.is_empty()
+            && let Some(id) = detached
+        {
+            owner = db.get_as("environment-retirements", &id)?;
+        }
         if let Some(mut entry) = owner {
-            for node in purge {
-                if covered.insert(node.clone()) {
-                    entry.nodes.push(node);
-                }
-            }
+            add_targets(&mut entry, &missing);
             db.put("environment-retirements", &serde_json::to_value(entry)?)?;
         }
     }

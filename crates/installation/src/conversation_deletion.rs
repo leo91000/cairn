@@ -39,6 +39,7 @@ async fn disk_on(
     isolated: bool,
     retirement: Option<&Retirement>,
 ) -> Result<()> {
+    let orphan = retirement.is_some_and(|entry| entry.legacy_run_id.as_deref() == Some(run));
     let disk = retirement.map_or(run, Retirement::physical_id);
     let retirement = retirement.map(|entry| entry.id.as_str());
     let base = match destination {
@@ -115,6 +116,9 @@ async fn disk_on(
             forget_deleted_disk(db, &run, &node, &disk)?;
             if !acknowledged {
                 return Ok(());
+            }
+            if orphan {
+                crate::environment_expiration::finish_orphan_purge(db, &run, &node)?;
             }
             if purge {
                 crate::environment_expiration::finish_purge_release(db, &run, &node, stamp.as_ref())

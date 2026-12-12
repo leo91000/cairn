@@ -338,6 +338,13 @@ pub(crate) fn finish_purge_release(
     forget_purge_release(db, run, node)
 }
 
+/// No conversation remains to replay the purge. Acknowledgement of the
+/// orphan's entire disk supersedes only that disk's interrupted purge.
+pub(crate) fn finish_orphan_purge(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
+    db.remove(DISK_DELETIONS, &disk_deletion_key(run, node, None))?;
+    forget_purge_release(db, run, node)
+}
+
 pub(crate) fn forget_purge_release(db: &Db<'_>, run: &str, node: &str) -> Result<()> {
     db.remove(PURGE_RELEASES, &purge_release_key(run, node))
 }
