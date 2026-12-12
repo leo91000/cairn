@@ -2487,6 +2487,24 @@ async fn a_stale_preparation_cannot_overwrite_a_new_backend_selection() {
 
 #[tokio::test]
 async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone() {
+    check_remote_lookup(Lookup::Cancel).await;
+}
+
+#[tokio::test]
+async fn stale_preparation_rechecks_failed_git_lookup_after_agent_save() {
+    check_remote_lookup(Lookup::Save).await;
+    check_remote_lookup(Lookup::Unchanged).await;
+}
+
+#[derive(Clone, Copy)]
+enum Lookup {
+    Cancel,
+    Save,
+    Unchanged,
+}
+
+async fn check_remote_lookup(case: Lookup) {
+    use crate::agent_fixture::AgentFixture;
     use axum::{Router, routing::get};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
@@ -2512,6 +2530,14 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
                 let (s, id, count) = (revoked.clone(), run_id.clone(), count.clone());
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
+                    if !matches!(case, Lookup::Cancel) {
+                        if matches!(case, Lookup::Save) {
+                            s.agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
+                                .await
+                                .unwrap();
+                        }
+                        return (axum::http::StatusCode::FORBIDDEN, "");
+                    }
                     s.store
                         .change_run(
                             &id,
@@ -2522,7 +2548,10 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
                         )
                         .await
                         .unwrap();
-                    "0123456789012345678901234567890123456789\trefs/heads/main\n"
+                    (
+                        axum::http::StatusCode::OK,
+                        "0123456789012345678901234567890123456789\trefs/heads/main\n",
+                    )
                 }
             }),
         )
@@ -2565,7 +2594,14 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
     )
     .await
     .unwrap_err();
-    assert_eq!(error.status, 403, "{error:?}");
+    match case {
+        Lookup::Cancel => assert_eq!(error.status, 403, "{error:?}"),
+        Lookup::Save => assert!(error.stale_agent_revision, "{error:?}"),
+        Lookup::Unchanged => {
+            assert!(!error.stale_agent_revision);
+            assert!(error.message.contains("Could not fetch the project branch"));
+        }
+    }
     assert_eq!(
         requests.load(Ordering::SeqCst),
         1,
@@ -3571,6 +3607,11 @@ async fn agent_save_during_fetch_rebuilds_launch_authority_and_refuses_reduced_a
 
 #[tokio::test]
 async fn agent_save_during_remote_staging_retires_the_unsubmitted_copy_before_retry() {
+    check_stale_admission(false).await;
+    check_stale_admission(true).await;
+}
+
+async fn check_stale_admission(provider: bool) {
     use crate::agent_fixture::AgentFixture;
 
     let root = tempfile::tempdir().unwrap();
@@ -3636,9 +3677,38 @@ async fn agent_save_during_remote_staging_retires_the_unsubmitted_copy_before_re
         authority,
         &RunCredentials::default(),
     );
+    let mut state = service.store.run_state(&id).await.unwrap();
+    let cause = crate::run_retry::Cause::classify(
+        &json!({ "code": "server_overloaded", "message": "busy" }),
+    )
+    .unwrap();
+    if provider {
+        state.retry = Some(crate::run_retry::Retry::next(None, cause.clone(), now()).unwrap());
+        service
+            .store
+            .change_run(
+                &id,
+                crate::runs::RunChanges {
+                    retry: Some(state.retry.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
     checkpoint
         .update(|saved| {
-            saved.runner_id = Some(Some("staged".into()));
+            saved.runner_id = Some(Some("previous".into()));
+            if provider {
+                saved.retry_cause = Some(Some(cause));
+                saved.provider_retry_reservation = Some("previous".into());
+            } else {
+                saved.controller_recoveries =
+                    Some(super::super::execution::MAX_CONTROLLER_RECOVERIES);
+                saved.controller_recovery_reservation = Some("previous".into());
+            }
+            saved.bind_paid_admission("staged", &state);
+            assert!(saved.pending_paid_admission.is_some());
             saved.prepared = Some(Some(json!({ "backend": "firecracker", "isolated": true })));
         })
         .await
@@ -3656,6 +3726,14 @@ async fn agent_save_during_remote_staging_retires_the_unsubmitted_copy_before_re
     ));
     assert!(retired.load(std::sync::atomic::Ordering::SeqCst));
     server.abort();
+
+    let mut saved = checkpoint.snapshot().await;
+    saved.bind_paid_admission("replacement", &state);
+    saved.start_rejected = Some(true);
+    let restored = saved.restore_capacity_rejection(&state);
+    assert_eq!(saved.has_controller_recovery_reservation(), !provider);
+    assert_eq!(saved.has_provider_retry_reservation(), provider);
+    assert_eq!(restored.is_some(), provider);
 }
 
 #[tokio::test]

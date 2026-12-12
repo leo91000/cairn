@@ -578,14 +578,31 @@ impl Execution<'_> {
             // Reusing its attempt ID would reuse that preparation.
             let current = self.s.store.run(&self.id).await?;
             self.checkpoint.fence(self.s, &current).await?;
-            let saved = self.checkpoint.snapshot().await;
-            if saved.pending_native_cleanup().is_some()
-                || saved.finalization_failure_attempt.is_some()
-            {
-                return Err(Error::conflict(saved.finalization_error().unwrap_or(
-                    "The previous workspace preparation could not be retired.",
-                )));
-            }
+            self.checkpoint
+                .decide(|saved, _| {
+                    if saved.pending_native_cleanup().is_some()
+                        || saved.finalization_failure_attempt.is_some()
+                    {
+                        return Err(Error::conflict(saved.finalization_error().unwrap_or(
+                            "The previous workspace preparation could not be retired.",
+                        )));
+                    }
+
+                    // This candidate was fenced before dispatch. Carry the original
+                    // charge forward so a replacement can still prove a no-start.
+                    if let Some(paid) = saved.pending_paid_admission.as_ref()
+                        && saved.runner_id() == Some(paid.attempt.as_str())
+                    {
+                        if paid.controller {
+                            saved.controller_recovery_reservation = Some(paid.attempt.clone());
+                        }
+                        if paid.provider_cause.is_some() {
+                            saved.provider_retry_reservation = Some(paid.attempt.clone());
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         Ok(Attempt::Reprepare)
     }
