@@ -2208,3 +2208,46 @@ async fn installation_tools_manage_expiring_conversation_links() {
     let read = client.call("get_chat_share", input).await;
     assert!(result(&read)["publicUrl"].is_null());
 }
+
+#[tokio::test]
+async fn live_sessions_require_the_owner_or_management_authority_on_both_tools() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let input = json!({
+        "chatId": chat,
+        "action": "list",
+    });
+    let expected = json!({
+        "sessions": [],
+        "disabled": true,
+    });
+    let name = "manage_live_session";
+    let denied = public_call(&s, &["read"], name, input.clone()).await;
+    assert_eq!(denied["result"]["isError"], true);
+    let public = public_call(&s, &["read", "manage"], name, input.clone()).await;
+    assert_eq!(result(&public), &expected);
+    assert_eq!(result(&client.call(name, input.clone()).await), &expected);
+
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let member =
+        common::RelayContext::new(&common::relay_fixture::member_context(&s, "live-member").await);
+    let request = |caller: &common::RelayContext, body: &Value| {
+        caller
+            .authorize(common::request("POST", &format!("/api/chats/{chat}/live")))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = common::send(&app, request(&owner, &input)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(common::read_json(response).await, expected);
+    let denied = common::send(&app, request(&member, &input)).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    let mut mismatch = input;
+    mismatch["chatId"] = json!(uuid::Uuid::new_v4());
+    let refused = common::send(&app, request(&owner, &mismatch)).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+}

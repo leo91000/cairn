@@ -1,5 +1,16 @@
 # Android 0.6.0 / web parity
 
+## Sessions Live
+
+Le propriétaire ouvre les sessions depuis les options de la conversation sur
+les deux plateformes. La liste, l’ouverture, l’arrêt, le partage temporaire
+d’un aperçu web et la révocation sont disponibles dans les deux applications.
+Le web ouvre un onglet et Android ouvre le navigateur système pour conserver
+les origines isolées. Les gestes et la prise de contrôle se font dans ce
+lecteur commun. Android propose l’installation d’un APK depuis les options
+du fichier avec confirmation système. Le web propose son téléchargement.
+Voir [Cairn Live](../../../docs/LIVE.md).
+
 ## Médias dans les réponses des agents (2026-12-12)
 
 Les deux applications résolvent `![description](artifact:<id>)` parmi les

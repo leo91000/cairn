@@ -637,6 +637,9 @@ pub(crate) async fn operation(
 ) -> Result<Value> {
     use crate::capabilities::*;
 
+    if name == "manage_live_session" {
+        return crate::live_sessions::manage(s, context, args).await;
+    }
     if let Some(op) = artifact_operation(name) {
         return op.invoke(s, args, context).await;
     }

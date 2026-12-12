@@ -134,5 +134,44 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "manage_live_session",
+    "scope": "manage",
+    "description": "List, open, stop or revoke access to conversation Live sessions. Share a web preview for five minutes only on explicit request. Browser and Android control links are reserved for the human viewer. Use frame or input for permitted browser interaction outside human control.",
+    "destructive": true,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chatId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "action": {
+          "enum": [
+            "list",
+            "open",
+            "share",
+            "stop",
+            "revoke",
+            "frame",
+            "input"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "event": {
+          "type": "object",
+          "description": "Browser action: navigate (url), tap (x,y), swipe (x,y,endX,endY), key (key) or text (text)."
+        }
+      },
+      "required": [
+        "chatId",
+        "action"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

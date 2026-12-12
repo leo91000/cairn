@@ -541,7 +541,13 @@ private fun FilePreviewPage(
                 intent.type = mime
                 intent.putExtra(Intent.EXTRA_STREAM, uri)
                 intent.putExtra(Intent.EXTRA_TITLE, name)
-            } else intent.setDataAndType(uri, mime)
+            } else {
+                val type =
+                    if (name.endsWith(".apk", ignoreCase = true))
+                        "application/vnd.android.package-archive"
+                    else mime
+                intent.setDataAndType(uri, type)
+            }
             context.startActivity(Intent.createChooser(intent, name))
         } catch (e: Exception) {
             error = "Aucune application ne peut ouvrir ce fichier : ${e.message}"
@@ -587,7 +593,13 @@ private fun FilePreviewPage(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Ouvrir avec") },
+                                text = {
+                                    Text(
+                                        if (name.endsWith(".apk", ignoreCase = true))
+                                            "Installer l’APK"
+                                        else "Ouvrir avec"
+                                    )
+                                },
                                 enabled = currentFile != null,
                                 onClick = {
                                     menu = false

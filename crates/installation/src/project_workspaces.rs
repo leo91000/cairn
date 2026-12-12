@@ -310,6 +310,21 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             crate::nodes::exclusive::renew(s, bearer, args).await,
             summary,
         ),
+        "live_session" => {
+            let result = crate::live_sessions::workspace(s, bearer, args).await;
+            if let Ok(frame) = &result
+                && let Some(data) = frame["jpeg"].as_str()
+            {
+                return Ok(json!({
+                    "content": [{
+                        "type": "image",
+                        "mimeType": "image/jpeg",
+                        "data": data,
+                    }],
+                }));
+            }
+            ToolResult::from_result(result, summary)
+        }
         "start_job" => ToolResult::from_result(
             crate::worker::held::start_job(s, bearer, args).await,
             summary,
@@ -469,6 +484,7 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::nodes::exclusive::status_tool(),
         crate::nodes::exclusive::renew_tool(),
     ];
+    tools.extend(crate::live_sessions::tool());
     if delegates {
         tools.extend(crate::delegation::tools());
     }

@@ -14,6 +14,7 @@ allows it, through its relay otherwise, and does not keep the agents' work.
 
 ## What it does
 
+- [Cairn Live](docs/LIVE.md) optionally connects a conversation to a private web preview, a remote browser or a disposable Android emulator.
 - Choose Light, Dark, or System appearance, with a saved browser preference and automatic device changes.
 - Create agent profiles with model, reasoning, instructions and time limits.
 - Register project directories; run agents in private Firecracker microVMs with persistent workspaces.

@@ -433,3 +433,15 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message.getByText('Before & after · File unavailable')).toBeVisible()
   await expect(image).toHaveCount(0)
 })
+
+test('Live sessions explain an unconfigured installation without opening a preview', async ({ page, workspace }) => {
+  const { chat } = await deliverableChat(workspace)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const details = await openChatDetails(page)
+  await details.action('Live sessions').click()
+  const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
+  await expect(dialog).toContainText('Configure the Live gateway')
+  await expect(dialog.getByRole('button', { name: 'Open' })).toHaveCount(0)
+})

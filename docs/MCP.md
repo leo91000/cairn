@@ -641,3 +641,9 @@ and structured result share this envelope for legacy and current MCP versions.
 
 Native reservations freeze other Cairn workload cgroups and preserve storage
 suspensions. They do not release GPU allocations or stop external host applications.
+
+## Live sessions
+
+Use `manage_live_session` with the `manage` scope to list, open or stop
+sessions, issue or revoke temporary web preview links, and interact with a
+browser outside human control. See [Live permissions and inputs](LIVE.md#agents).
