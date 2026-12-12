@@ -474,6 +474,22 @@ async fn report_account_wait(
         .await
 }
 
+/// A controller can refuse an already placed start between heartbeats.
+/// Keep its canonical reason and identify the selected node for the reader.
+pub(super) fn controller_wait_detail(
+    db: &Db<'_>,
+    saved: &RunCheckpoint,
+    detail: &str,
+) -> Result<String> {
+    let Some(node) = saved.node_id.as_ref().and_then(Option::as_deref) else {
+        return Ok(detail.to_owned());
+    };
+    let name = db
+        .node(node)?
+        .map_or_else(|| node.to_owned(), |record| record.name);
+    Ok(format!("{detail} Selected node: {name}."))
+}
+
 /// Shows why `run` waits for a node. Updated figures replace the reason
 /// without adding another status event.
 pub(super) async fn report_capacity_wait(s: &Service, run: &RunState, detail: &str) -> Result<()> {
@@ -1823,7 +1839,8 @@ fn finish_recovery_in(
             saved
                 .capacity_retry_at
                 .get_or_insert(at + super::execution::CONTROLLER_CAPACITY_RETRY_MS);
-            let reason = format!("{CAPACITY_WAIT_REASON} {}", saved.last_error());
+            let detail = controller_wait_detail(db, &saved, saved.last_error())?;
+            let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
             saved.store_in(db, id)?;
             db.change_run(
                 id,

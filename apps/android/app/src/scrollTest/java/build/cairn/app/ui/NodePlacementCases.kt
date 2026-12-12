@@ -127,6 +127,48 @@ abstract class NodePlacementCases {
     }
 
     @Test
+    fun nativeSupervisorRecoveryIsVisibleWithoutOpeningDetails() {
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val body =
+                            when (request.path!!.substringBefore('?')) {
+                                "/api/account/session" -> beaconAccountFixture("fixture")
+                                "/api/installations" -> beaconInstallationsFixture()
+                                "/api/installations/fixture/api/overview" ->
+                                    installationOverviewFixture()
+                                "/api/installations/fixture/api/nodes" ->
+                                    """[{"id":"native","name":"Desktop","status":"online","executionReady":false,"capabilities":{"backend":"native"},"updateError":"The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle."}]"""
+                                "/api/installations/fixture/api/projects" -> """{"projects":[]}"""
+                                "/api/installations/fixture/api/agents" -> """{"agents":[]}"""
+                                "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
+                                else -> "[]"
+                            }
+                        return MockResponse().setBody(nodeWireFixture(request.path, body))
+                    }
+                }
+            server.start()
+            val vm = connectedViewModel()
+            compose.setContent {
+                val state by vm.state.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) {
+                    vm.state.first { it.ready }
+                    vm.connect(server.url("/").toString())
+                }
+                CairnTheme { if (state.session.authenticated) NodesScreen(vm, state) }
+            }
+            val recovery =
+                hasText("superviseur natif", substring = true) and
+                    hasText("redémarrez cairn-native-node", substring = true)
+            compose.waitUntil(20000) {
+                compose.onAllNodes(recovery).fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(recovery).performScrollTo().assertIsDisplayed()
+        }
+    }
+
+    @Test
     fun nativeAdministratorReviewShowsAffectedWorkAndRetainsFailedEffectiveMode() {
         MockWebServer().use { server ->
             val writes = CopyOnWriteArrayList<JsonObject>()

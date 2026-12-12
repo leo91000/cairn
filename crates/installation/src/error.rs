@@ -13,6 +13,9 @@ pub struct Error {
     pub code: Option<String>,
     /// Internal evidence from a revision guard, never supplied by a remote peer.
     pub(crate) stale_agent_revision: bool,
+    /// Measured at native startup. Keep the canonical refusal string stable
+    /// so that an older runner can still recognize a safe retry.
+    pub disk_shortfall_bytes: Option<u64>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -27,6 +30,7 @@ impl Error {
             oauth: None,
             code: None,
             stale_agent_revision: false,
+            disk_shortfall_bytes: None,
         }
     }
 
@@ -136,6 +140,9 @@ impl IntoResponse for Error {
             Some(code) => json!({ "error": code, "error_description": self.message }),
             None => json!({ "error": self.message }),
         };
+        if let Some(bytes) = self.disk_shortfall_bytes {
+            body["diskShortfallBytes"] = bytes.into();
+        }
         if let Some(code) = self.code
             && let Some(body) = body.as_object_mut()
         {

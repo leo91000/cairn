@@ -2757,10 +2757,48 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
         .await
         .unwrap_err();
     assert!(placement::is_no_capacity(&error), "{error:?}");
+    assert!(
+        error
+            .message
+            .contains("staging reserve and shared disk budget")
+    );
     let saved = checkpoint.snapshot().await;
     assert_eq!(saved.start_rejected, Some(true));
     assert!(saved.native_preparation_refused_at.is_some());
     assert!(!saved.launched());
+
+    // Recovery preserves a previous launch. A staging refusal still names
+    // the selected node without proving that the earlier launch never ran.
+    checkpoint
+        .decide(|saved, _| {
+            saved.launched = Some(true);
+            saved.start_rejected = None;
+            saved.native_preparation_refused_at = None;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let error = execution
+        .prepare_remote(
+            &format!("http://{address}"),
+            "attempt",
+            "remote",
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+    assert!(placement::is_no_capacity(&error));
+    let recovered = checkpoint.snapshot().await;
+    assert!(recovered.launched());
+    assert!(recovered.start_rejected.is_none());
+    assert!(recovered.native_preparation_refused_at.is_none());
+    crate::worker::execution::record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
+        .await
+        .unwrap();
+    let queued = service.store.run_state(&execution.id).await.unwrap();
+    assert_eq!(queued.status, crate::run_status::RunStatus::Queued);
+    let notice = queued.account_wait_reason.unwrap();
+    assert!(notice.contains("Selected node: remote."), "{notice}");
     server.abort();
     service.shutdown.cancel();
 }
