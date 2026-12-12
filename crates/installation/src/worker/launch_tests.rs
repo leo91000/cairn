@@ -3360,5 +3360,36 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
             })
             .await
             .unwrap();
+
+        let inbox = execution.directory.join("chat-input/messages.json");
+        std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let saved = RunCheckpoint::load(&service.store, &execution.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let retry = Checkpoint::new(service.store.clone(), execution.id.clone(), saved);
+        let mut queued = service.store.run(&execution.id).await.unwrap();
+        let retry = Execution {
+            run: &mut queued,
+            checkpoint: &retry,
+            cancel: &CancellationToken::new(),
+            ..execution
+        };
+        // Failure is local to this launch, before any provider may see stale steering.
+        assert!(retry.mark_running().await.is_err());
+        assert_eq!(
+            service.store.run_state(&retry.id).await.unwrap().status,
+            RunStatus::Queued
+        );
+        std::fs::remove_dir(&inbox).unwrap();
+        let steering = json!([{
+            "id": "stale",
+            "inboxTurn": "first",
+            "text": "Returned steering",
+        }]);
+        std::fs::write(&inbox, steering.to_string()).unwrap();
+        retry.mark_running().await.unwrap();
+        assert!(!inbox.exists());
     }
 }
