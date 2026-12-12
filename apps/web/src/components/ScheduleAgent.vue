@@ -33,7 +33,7 @@ const trigger = ref<Extract<HookRuleTrigger, { type: 'clock' }>>({
 const projects = computed(() => {
   const allowed = state.agents.find(item => item.id === agent.value)?.access.projects
   return [{ label: 'Agent workspace', value: '' }, ...state.projects
-    .filter(item => allowed == null || allowed.includes(item.id))
+    .filter(item => allowed === null || allowed?.includes(item.id))
     .map(item => ({ label: item.name, value: item.id }))]
 })
 

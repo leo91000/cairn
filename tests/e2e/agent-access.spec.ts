@@ -51,6 +51,23 @@ isolatedWorkspaceTest('agents distinguish a lost connection and a failed load fr
   await expect(failure).toHaveCount(0)
 })
 
+isolatedWorkspaceTest('a schedule offers no projects until the selected agent’s access is known', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Restricted scheduler', access: { projects: [], skills: null, mcps: null } })
+  const project = workspace.service.store.projects()[0]!
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/agents', route => route.fulfill({ status: 500, json: { error: 'Agents unavailable' } }))
+
+  await page.goto(workspacePath(`/rules?schedule=1&agent=${agent.id}`))
+  const projects = page.waitForResponse('**/api/projects')
+  await authenticateWorkspace(page)
+  await (await projects).finished()
+  const dialog = page.getByRole('dialog', { name: 'Schedule an agent' })
+  await expect(dialog.getByRole('combobox', { name: 'Agent', exact: true })).toHaveValue(agent.name)
+  await dialog.getByRole('combobox', { name: 'Project', exact: true }).click()
+  await expect(page.getByRole('option', { name: 'Agent workspace', exact: true })).toBeVisible()
+  await expect(page.getByRole('option', { name: project.name, exact: true })).toHaveCount(0)
+})
+
 isolatedWorkspaceTest('New conversation returns focus to an unsaved Agent field or opens the composer', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })
   await page.goto(workspacePath('/agents/new?section=identity'))

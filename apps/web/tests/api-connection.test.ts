@@ -639,3 +639,24 @@ it('bounds retries when two lists are unavailable at different speeds', async ()
   await vi.advanceTimersByTimeAsync(5000)
   expect(client.state.workspaceLoaded).toBe(true)
 })
+
+it('lets a post-save refresh follow the successful replacement after going back online', async () => {
+  let down = false
+  request.mockImplementation((url: string) => down
+    ? json({ error: 'Installation unavailable' }, 503)
+    : successful(url))
+  client.state.installationOnline = true
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+
+  down = true
+  const saved = expect(client.refresh()).resolves.toBeUndefined()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.connectionLost).toBe(true)
+  client.state.installationOnline = false
+  await vi.advanceTimersByTimeAsync(0)
+  down = false
+  client.state.installationOnline = true
+  await Promise.all([saved, vi.advanceTimersByTimeAsync(1000)])
+  expect(client.state.workspaceLoaded).toBe(true)
+})

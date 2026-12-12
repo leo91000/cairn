@@ -568,13 +568,10 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
   let started = 0
   let applied = 0
   let pending: Promise<void> | undefined
-  let latest: ListRead | undefined
+  let latest: { read: ListRead, result: Promise<void> } | undefined
 
-  async function load(request: number) {
-    // Older successes can still fill missing rows, but superseded reads
-    // must not enter another retry cycle.
-    const list: ListRead = { current: () => request === started }
-    latest = list
+  async function load(request: number, list: ListRead) {
+    const generation = workspaceGeneration.value
     const get: typeof api = (path, options) => requestApi(apiUrl(path), options, false, list)
 
     status.value = { phase: 'loading' }
@@ -588,7 +585,11 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
       }
     }
     catch (error) {
-      if (request === started)
+      // A save can be awaiting this read when reconnection replaces it.
+      // Report the replacement's outcome without retrying the obsolete GET.
+      if (!list.current() && latest && generation === workspaceGeneration.value)
+        return latest.result
+      if (list.current())
         status.value = { phase: 'error', message: (error as Error).message }
       throw error
     }
@@ -599,7 +600,10 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
   }
 
   function refresh() {
-    pending = load(++started)
+    const request = ++started
+    const read: ListRead = { current: () => request === started }
+    pending = load(request, read)
+    latest = { read, result: pending }
     return pending
   }
 
@@ -608,7 +612,7 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
     refresh,
     join: () => pending ?? refresh(),
     recover(probe: Promise<void>) {
-      if (latest?.retryAfter === probe) {
+      if (latest?.read.retryAfter === probe) {
         if (pending)
           return pending
         if (status.value.phase === 'ready')
