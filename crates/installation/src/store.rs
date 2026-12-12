@@ -38,7 +38,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 45;
+pub(crate) const DATABASE_VERSION: i64 = 46;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -203,6 +203,9 @@ CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'
                         "Installation database upgrade failed its foreign key check.",
                     ));
                 }
+                tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
+            } else if version == 45 {
+                crate::store_v45::repair(&Db(&tx))?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
             } else if version != DATABASE_VERSION {
                 return Err(Error::bad("Unsupported installation database version."));

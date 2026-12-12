@@ -126,7 +126,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 45,
+            "versionAfter": 46,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -140,8 +140,8 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
         (
-            "SELECT data FROM records WHERE kind='environment-retirements' AND id='retirement'",
-            r#"{"id":"retirement","runId":"run","nodes":[]}"#,
+            "SELECT (data ->> '$.runId') || ':' || (data ->> '$.legacyRunId') || ':' || (data ->> '$.local') FROM records WHERE kind='environment-retirements' AND id='retirement'",
+            "00000000-0000-4000-8000-000000000001:run:1",
         ),
         (
             "SELECT status FROM chat_questions WHERE blocking=0",
@@ -220,8 +220,8 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 45);
-    assert_eq!(reopened["versionAfter"], 45);
+    assert_eq!(reopened["versionBefore"], 46);
+    assert_eq!(reopened["versionAfter"], 46);
 }
 
 #[test]
@@ -232,7 +232,7 @@ fn every_supported_version_upgrades_to_the_fresh_schema() {
 
         let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
         assert_eq!(upgraded["versionBefore"], version);
-        assert_eq!(upgraded["versionAfter"], 45);
+        assert_eq!(upgraded["versionAfter"], 46);
 
         let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
         assert_eq!(schema(&migrated), fresh, "from v{version}");
@@ -374,7 +374,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 46] {
+    for version in [36, 37, 38, 47] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -418,7 +418,7 @@ fn upgrade_to_v45_retires_legacy_environments_and_rewrites_artifact_urls() {
 
     let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
     assert_eq!(upgraded["versionBefore"], 44);
-    assert_eq!(upgraded["versionAfter"], 45);
+    assert_eq!(upgraded["versionAfter"], 46);
 
     let db = Connection::open(&path).unwrap();
     assert_eq!(schema(&db), fresh_schema());
@@ -469,7 +469,7 @@ fn upgrade_to_v45_retires_legacy_environments_and_rewrites_artifact_urls() {
         read(
             &db,
             &format!(
-                "SELECT CAST(count(*) AS TEXT) FROM records WHERE kind='environment-retirements' AND json_extract(data,'$.runId')='{old_run}'"
+                "SELECT CAST(count(*) AS TEXT) FROM records WHERE kind='environment-retirements' AND json_extract(data,'$.runId')='{chat_id}' AND json_extract(data,'$.legacyRunId')='{old_run}' AND json_type(data,'$.fenced')='false' AND json_type(data,'$.local')='false'"
             )
         ),
         "1"

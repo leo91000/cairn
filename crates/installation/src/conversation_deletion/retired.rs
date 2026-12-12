@@ -84,7 +84,7 @@ const DETACHED: &str = "namespaces-detached";
 
 /// A durable phase precedes replacement-directory creation, so a crash before
 /// its manager marker never makes the two namespaces ambiguous on replay.
-async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<()> {
+pub(crate) async fn detach_namespaces(s: &Service, run: &str, retirement: &str) -> Result<()> {
     crate::validation::uuid(run)?;
     crate::validation::uuid(retirement)?;
     let retired = directory(s, retirement);

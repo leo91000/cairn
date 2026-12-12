@@ -721,48 +721,55 @@ fn unconfirmed_wait_start(
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct RetiredAttempt {
-    id: String,
-    node_id: String,
+pub(crate) struct RetiredAttempt {
+    pub(crate) id: String,
+    pub(crate) node_id: String,
 }
 
 /// What the retired environment still occupies, captured when it was detached.
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Retirement {
-    id: String,
-    run_id: String,
-    cause: Option<Cause>,
-    expired_at: i64,
+pub(crate) struct Retirement {
+    pub(crate) id: String,
+    pub(crate) run_id: String,
+    /// Pre-v45 manager directories and controller disks retain their physical name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) legacy_run_id: Option<String>,
+    pub(crate) cause: Option<Cause>,
+    pub(crate) expired_at: i64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    background: bool,
+    pub(crate) background: bool,
     /// Nodes that may still hold a disk of the retired environment.
-    nodes: Vec<String>,
-    attempt: Option<String>,
-    attempt_node: Option<String>,
+    pub(crate) nodes: Vec<String>,
+    pub(crate) attempt: Option<String>,
+    pub(crate) attempt_node: Option<String>,
     /// Includes admission that materialized before checkpoint publication failed.
     #[serde(default)]
-    attempts: Vec<RetiredAttempt>,
+    pub(crate) attempts: Vec<RetiredAttempt>,
     /// Older turns may have released capacity before their manager plan was erased.
     #[serde(default)]
-    manager_plans: Vec<String>,
-    process: Option<ProcessIdentity>,
-    isolated: bool,
-    account_id: Option<String>,
-    workspaces: Vec<Value>,
-    projects: Vec<Value>,
+    pub(crate) manager_plans: Vec<String>,
+    pub(crate) process: Option<ProcessIdentity>,
+    pub(crate) isolated: bool,
+    pub(crate) account_id: Option<String>,
+    pub(crate) workspaces: Vec<Value>,
+    pub(crate) projects: Vec<Value>,
     /// The previous execution is confirmed stopped, or its node lease lapsed.
-    fenced: bool,
+    pub(crate) fenced: bool,
     /// Manager namespaces and recovery/account references are logically detached.
-    local: bool,
+    pub(crate) local: bool,
     /// Physical erasure may keep retrying after the new environment is admitted.
     #[serde(default)]
-    cleaned: bool,
-    error: Option<String>,
-    retry_after: Option<i64>,
+    pub(crate) cleaned: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) retry_after: Option<i64>,
 }
 
 impl Retirement {
+    pub(crate) fn physical_id(&self) -> &str {
+        self.legacy_run_id.as_deref().unwrap_or(&self.run_id)
+    }
+
     fn plan_ids(&self) -> Vec<String> {
         let mut ids = self
             .attempt
@@ -1636,6 +1643,26 @@ impl Service {
         Ok(())
     }
 
+    /// Whole-conversation deletion targets the new disk name. Finish any
+    /// outstanding legacy names first, under the same cleanup lock.
+    pub(crate) async fn purge_legacy_environments(&self, run: &str) -> Result<()> {
+        let owned = run.to_owned();
+        for mut retirement in self.store.read(move |db| retirements(db, &owned)).await? {
+            if retirement.legacy_run_id.is_none() {
+                continue;
+            }
+            self.detach_retirement(&mut retirement).await?;
+            self.retire(&mut retirement).await?;
+            if !retirement.nodes.is_empty() {
+                return Err(Error::unavailable("Waiting for legacy disk retirement."));
+            }
+            self.store
+                .transaction(move |db| save_progress(db, retirement, None, true))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Explicit purge still waits for every detached namespace to be erased.
     /// The caller owns the retirement cleanup gate and has fenced all disks/ACKs.
     pub(crate) async fn purge_retired_resources(&self, run: &str) -> Result<()> {
@@ -1685,13 +1712,28 @@ impl Service {
         }
         if !retirement.local {
             let run = retirement.run_id.clone();
-            crate::conversation_deletion::retired::detach(self, &run, &retirement.id).await?;
+            if let Some(old) = &retirement.legacy_run_id {
+                // There must never be a replacement namespace under the old UUID.
+                crate::conversation_deletion::retired::detach_namespaces(self, old, &retirement.id)
+                    .await?;
+            } else {
+                crate::conversation_deletion::retired::detach(self, &run, &retirement.id).await?;
+            }
             let mut detached = retirement.clone();
             *retirement = self
                 .store
                 .transaction(move |db| {
-                    db.remove_account_lease(&run)?;
-                    db.update_run_boundary(&run, &json!({ "storage":null }))?;
+                    // A broken v45 retirement did not gate admission under the
+                    // chat ID. Never reset a replacement's account or storage.
+                    if detached.legacy_run_id.is_none()
+                        || db.run(&run)?.is_some_and(|current| {
+                            current["environmentExpired"] == true
+                                && current["environmentRetirementId"] == detached.id
+                        })
+                    {
+                        db.remove_account_lease(&run)?;
+                        db.update_run_boundary(&run, &json!({ "storage": null }))?;
+                    }
                     detached.local = true;
                     db.put(RETIREMENTS, &serde_json::to_value(&detached)?)?;
                     Ok(detached)
@@ -1708,14 +1750,8 @@ impl Service {
         let mut failure = None;
         let mut remaining = Vec::new();
         for node in std::mem::take(&mut retirement.nodes) {
-            if let Err(error) = crate::conversation_deletion::delete_retired_disk(
-                self,
-                &retirement.run_id,
-                &node,
-                retirement.isolated,
-                &retirement.id,
-            )
-            .await
+            if let Err(error) =
+                crate::conversation_deletion::delete_retired_disk(self, retirement, &node).await
             {
                 let (run, target, id) = (
                     retirement.run_id.clone(),
@@ -1755,7 +1791,7 @@ impl Service {
         if !retirement.cleaned {
             match crate::conversation_deletion::retired::erase(
                 self,
-                &retirement.run_id,
+                retirement.physical_id(),
                 &retirement.id,
                 &retirement.workspaces,
                 &retirement.projects,

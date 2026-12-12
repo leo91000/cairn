@@ -1,13 +1,13 @@
 //! Pre-schema v44 -> v45 migration step:
 //! 1. Enqueue physical environment retirements for pre-v45 runs whose UUID
 //!    differs from their conversation ID, and mark their conversations expired
-//!    so no legacy environment key is kept in the v45 schema.
+//!    so an old environment is never reused as a new one.
 //! 2. Rewrite stored `/api/runs/{run_id}/artifacts/` URLs in retained events,
 //!    timeline cards and messages to `/api/chats/{chat_id}/artifacts/`.
-//! 3. Rekey `turn-returned:{run_id}` and `turn-settled:{run_id}` KV entries to
-//!    `chat_id`.
+//! 3. Rekey manager records and KV markers, preserving physical disk names.
 use crate::{
     config::{id, now},
+    environment_expiration::{RetiredAttempt, Retirement},
     error::Result,
     store::Db,
 };
@@ -28,7 +28,7 @@ struct LegacyRunRow {
 
 pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
     let all_runs: Vec<(String, String)> =
-        db.0.prepare("SELECT id, chat_id FROM runs")?
+        db.0.prepare("SELECT r.id, r.chat_id FROM runs r JOIN conversations c ON c.id=r.chat_id ORDER BY r.created_at, r.id")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
     if all_runs.is_empty() {
@@ -69,11 +69,15 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
     }
 
     let expired_at = now();
-    let all_volumes: Vec<Value> = db.list("node-volumes")?;
+    // A purge may have lost its volume row before receiving a durable ACK.
     let mut volumes_by_run: HashMap<String, Vec<String>> = HashMap::new();
-    for volume in &all_volumes {
+    let volumes = db
+        .list("node-volumes")?
+        .into_iter()
+        .filter(|volume| volume["materialized"] == true || volume["stagingCleanup"] == true)
+        .chain(db.list("native-capacity-purge-releases")?);
+    for volume in volumes {
         if let (Some(run_id), Some(node_id)) = (volume["runId"].as_str(), volume["nodeId"].as_str())
-            && (volume["materialized"] == true || volume["stagingCleanup"] == true)
         {
             let nodes = volumes_by_run.entry(run_id.to_owned()).or_default();
             if !nodes.iter().any(|existing| existing == node_id) {
@@ -144,11 +148,23 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
                 if !nodes.iter().any(|existing| existing == &node_id) {
                     nodes.push(node_id.clone());
                 }
-                unreleased.push(json!({ "id": attempt_id, "nodeId": node_id }));
+                unreleased.push(RetiredAttempt {
+                    id: attempt_id,
+                    node_id,
+                });
             }
         }
 
-        let isolated = boundary["isolated"] == true || checkpoint["prepared"]["isolated"] == true;
+        // An expiration waiting for a worker has already cleared the run's
+        // placement and worktrees. Its pending record owns the original values.
+        let pending = db.get("environment-expirations", run_id)?;
+        let environment = pending
+            .as_ref()
+            .map_or(&boundary, |entry| &entry["environment"]);
+        let placement_node_id =
+            placement_node_id.or_else(|| environment["nodeId"].as_str().map(str::to_owned));
+        let isolated =
+            environment["isolated"] == true || checkpoint["prepared"]["isolated"] == true;
         let checkpoint_node = checkpoint["nodeId"].as_str().map(str::to_owned);
         let attempt_node = checkpoint_node
             .clone()
@@ -168,13 +184,14 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         }
 
         let already_expired = boundary["environmentExpired"] == true
+            && pending.is_none()
             && nodes.is_empty()
             && workspace.is_none()
             && unreleased.is_empty();
 
         if !already_expired {
             let retirement_id = id();
-            let workspaces: Vec<Value> = boundary["workspaces"]
+            let workspaces: Vec<Value> = environment["workspaces"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -187,23 +204,28 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
                 .flatten()
                 .map(|project| json!({ "id": project["id"], "path": project["path"] }))
                 .collect();
-            let retirement = json!({
-                "id": retirement_id,
-                "runId": run_id,
-                "cause": EnvironmentExpirationCause::Inactivity,
-                "expiredAt": expired_at,
-                "nodes": nodes,
-                "attempt": checkpoint["runnerId"].as_str(),
-                "attemptNode": attempt_node,
-                "attempts": unreleased,
-                "managerPlans": manager_plans,
-                "process": checkpoint.get("process").cloned().unwrap_or(Value::Null),
-                "isolated": isolated,
-                "accountId": account_id,
-                "workspaces": workspaces,
-                "projects": projects,
-            });
-            db.put("environment-retirements", &retirement)?;
+            let retirement = Retirement {
+                id: retirement_id.clone(),
+                run_id: chat_id.clone(),
+                legacy_run_id: Some(run_id.clone()),
+                cause: Some(EnvironmentExpirationCause::Inactivity),
+                expired_at,
+                nodes,
+                attempt: checkpoint["runnerId"].as_str().map(str::to_owned),
+                attempt_node,
+                attempts: unreleased,
+                manager_plans,
+                process: serde_json::from_value(checkpoint["process"].clone())?,
+                isolated,
+                account_id,
+                workspaces,
+                projects,
+                ..Default::default()
+            };
+            db.put(
+                "environment-retirements",
+                &serde_json::to_value(retirement)?,
+            )?;
             boundary["environmentRetirementId"] = json!(retirement_id);
         }
 
@@ -282,27 +304,231 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
             "DELETE FROM exclusive_paused_runs WHERE run_id = ?",
             [run_id],
         )?;
+    }
 
-        // Rekey KV markers owned by this run.
-        for prefix in ["turn-returned:", "turn-settled:"] {
-            let old_key = format!("{prefix}{run_id}");
-            let new_key = format!("{prefix}{chat_id}");
-            if let Some((data, expires)) =
-                db.0.prepare_cached("SELECT data, expires FROM kv WHERE key = ?")?
-                    .query_row([&old_key], |row| {
-                        Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
-                    })
-                    .optional()?
-            {
+    rekey(db, &mappings.into_iter().collect())
+}
+
+type RunMap = HashMap<String, String>;
+
+/// v45 dropped the runs table, but the expiration boundary still names its
+/// retirement. Never infer ownership from a node or a timestamp.
+pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
+    let mappings =
+        db.0.prepare(
+            "SELECT json_extract(r.data,'$.runId'), e.chat_id
+             FROM conversation_executions e JOIN records r
+               ON r.id=json_extract(e.boundary,'$.environmentRetirementId')
+             WHERE r.kind='environment-retirements'
+               AND json_type(r.data,'$.runId')='text'
+               AND NOT EXISTS (SELECT 1 FROM conversation_executions live
+                               WHERE live.chat_id=json_extract(r.data,'$.runId'))
+             GROUP BY json_extract(r.data,'$.runId')
+             HAVING count(DISTINCT e.chat_id)=1",
+        )?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<RunMap>>()?;
+    rekey(db, &mappings)
+}
+
+fn rekey(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
+    for (old, chat) in mappings {
+        for prefix in [
+            "turn-returned:",
+            "turn-settled:",
+            "turn-speed:",
+            "environment-control-failure:",
+        ] {
+            db.0.execute(
+                "UPDATE OR IGNORE kv SET key=?2 WHERE key=?1",
+                params![format!("{prefix}{old}"), format!("{prefix}{chat}")],
+            )?;
+            db.delete(&format!("{prefix}{old}"))?;
+        }
+        let prefix = format!("node-alert-last:{old}:");
+        db.0.execute(
+            "UPDATE OR IGNORE kv SET key=?3 || substr(key,length(?1)+1) WHERE key>=?1 AND key<?2",
+            params![
+                prefix,
+                format!("{prefix}\u{10ffff}"),
+                format!("node-alert-last:{chat}:")
+            ],
+        )?;
+        db.0.execute(
+            "DELETE FROM kv WHERE key>=?1 AND key<?2",
+            params![prefix, format!("{prefix}\u{10ffff}")],
+        )?;
+    }
+
+    // Disk releases are keyed only by node. A pending native start is computed
+    // from attempts, whose IDs (including ownedBytes keys) do not change.
+    let mut query = db.0.prepare(
+        "SELECT id,kind,data FROM records WHERE kind IN (
+             'environment-retirements','node-volumes','node-alerts',
+             'native-capacity-reclaims','native-capacity-purge-releases','native-capacity-disk-deletions',
+             'native-capacity-samples','native-capacity-retirement-baselines',
+             'native-headroom-measurements','native-capacity-measurements')",
+    )?;
+    let records = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    for (key, kind, raw) in records {
+        let mut data: Value = serde_json::from_str(&raw)?;
+        let original = data.clone();
+        let mut new_key = key.clone();
+        match kind.as_str() {
+            "environment-retirements" => {
+                if let Some(chat) = data["runId"].as_str().and_then(|run| mappings.get(run)) {
+                    data["legacyRunId"] = data["runId"].take();
+                    data["runId"] = json!(chat);
+                }
+                for field in ["fenced", "local"] {
+                    if data.get(field).is_none() {
+                        data[field] = json!(false);
+                    }
+                }
+            }
+            "native-capacity-reclaims" => {
+                for field in ["victim", "requestingRun"] {
+                    if let Some(chat) = data[field].as_str().and_then(|run| mappings.get(run)) {
+                        data[field] = json!(chat);
+                    }
+                }
+            }
+            "native-capacity-disk-deletions" => {
+                if let Some((head, tail)) = key.rsplit_once(':')
+                    && let Some((prefix, old)) = head.rsplit_once(':')
+                    && let Some(chat) = mappings.get(old)
+                {
+                    new_key = format!("{prefix}:{chat}:{tail}");
+                }
+            }
+            "native-capacity-samples" => {
+                invalidate_retained(&mut data, mappings);
+            }
+            "native-capacity-retirement-baselines" => {
+                for field in ["diskCapacity", "details"] {
+                    if let Some(sample) = data.get_mut(field) {
+                        invalidate_retained(sample, mappings);
+                    }
+                }
+            }
+            "native-headroom-measurements" => invalidate_targets(&mut data, mappings),
+            "native-capacity-measurements" => {
+                if let Some(requests) = data["requests"].as_object_mut() {
+                    requests.retain(|_, request| {
+                        invalidate_targets(request, mappings);
+                        !request["runId"]
+                            .as_str()
+                            .is_some_and(|id| mappings.contains_key(id))
+                    });
+                }
+            }
+            _ => {
+                if let Some(chat) = data["runId"].as_str().and_then(|run| mappings.get(run)) {
+                    if kind == "node-volumes" {
+                        data["legacyRunId"] = data["runId"].take();
+                    }
+                    data["runId"] = json!(chat);
+                    if let Some(node) = data["nodeId"].as_str() {
+                        match kind.as_str() {
+                            "node-volumes" => new_key = format!("{chat}:{node}"),
+                            "native-capacity-purge-releases" => {
+                                new_key = format!("{kind}:{chat}:{node}");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        if new_key != key {
+            data["id"] = json!(new_key);
+        }
+        if data != original {
+            // Several historical runs can share a conversation. Keep a current
+            // record on collision. Each physical disk has its own retirement.
+            if new_key != key && db.get(&kind, &new_key)?.is_some() {
+                db.remove(&kind, &key)?;
+            } else {
                 db.0.execute(
-                    "INSERT INTO kv(key, data, expires) VALUES(?1, ?2, ?3)
-                     ON CONFLICT(key) DO UPDATE SET data = excluded.data, expires = excluded.expires",
-                    params![new_key, data, expires],
+                    "UPDATE records SET id=?2,data=?3 WHERE id=?1",
+                    params![key, new_key, data.to_string()],
                 )?;
-                db.0.execute("DELETE FROM kv WHERE key = ?", [&old_key])?;
             }
         }
     }
 
+    let samples =
+        db.0.prepare(
+            "SELECT id,disk_capacity,retained_runs FROM nodes
+                      WHERE disk_capacity IS NOT NULL OR retained_runs IS NOT NULL",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (node, raw, retained) in samples {
+        if let Some(retained) = retained {
+            let mut ids: Vec<String> = serde_json::from_str(&retained)?;
+            let previous = ids.len();
+            ids.retain(|id| !mappings.contains_key(id));
+            if ids.len() != previous {
+                db.0.execute(
+                    "UPDATE nodes SET retained_runs=?2 WHERE id=?1",
+                    params![node, serde_json::to_string(&ids)?],
+                )?;
+            }
+        }
+        if let Some(raw) = raw {
+            let mut sample = serde_json::from_str(&raw)?;
+            if !invalidate_retained(&mut sample, mappings) {
+                continue;
+            }
+            db.0.execute(
+                "UPDATE nodes SET disk_capacity=?2 WHERE id=?1",
+                params![node, sample.to_string()],
+            )?;
+        }
+    }
     Ok(())
 }
+
+// The old physical disk cannot supply reusable bytes to a fresh environment.
+// Drop just its credits and scan hints, retaining total usage and attempt IDs.
+fn invalidate_retained(sample: &mut Value, mappings: &RunMap) -> bool {
+    let mut changed = false;
+    for field in [
+        "retainedBytes",
+        "retainedQuota",
+        "reclaimable",
+        "measurementEstimates",
+    ] {
+        if let Some(entries) = sample.get_mut(field).and_then(Value::as_object_mut) {
+            let count = entries.len();
+            entries.retain(|run, _| !mappings.contains_key(run));
+            changed |= entries.len() != count;
+        }
+    }
+    changed
+}
+
+fn invalidate_targets(record: &mut Value, mappings: &RunMap) {
+    if let Some(runs) = record.get_mut("runs").and_then(Value::as_array_mut) {
+        runs.retain(|run| !run.as_str().is_some_and(|id| mappings.contains_key(id)));
+    }
+}
+
+#[cfg(test)]
+mod tests;

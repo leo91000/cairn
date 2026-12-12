@@ -1,0 +1,345 @@
+use super::*;
+use crate::{config::MAIN_AGENT_ID, environment_expiration, nodes::placement, service::Service};
+use rusqlite::Connection;
+
+const ACTIVE: &str = "00000000-0000-4000-8000-000000000011";
+const RETAINED: &str = "00000000-0000-4000-8000-000000000012";
+const ACTIVE_RUN: &str = "00000000-0000-4000-8000-000000000021";
+const RETAINED_RUN: &str = "00000000-0000-4000-8000-000000000022";
+const ATTEMPT: &str = "00000000-0000-4000-8000-000000000041";
+const NODE: &str = "00000000-0000-4000-8000-000000000031";
+
+fn legacy_database(config: &crate::config::Config) -> Connection {
+    std::fs::create_dir_all(&config.data_dir).unwrap();
+    let db = Connection::open(config.data_dir.join("manager.db")).unwrap();
+    db.execute_batch("PRAGMA foreign_keys=OFF; BEGIN").unwrap();
+    db.execute_batch(include_str!("../../tests/fixtures/v39-schema.sql"))
+        .unwrap();
+    for step in [
+        include_str!("../schema_v40.sql"),
+        include_str!("../schema_v41.sql"),
+        include_str!("../schema_v42.sql"),
+        include_str!("../schema_v43.sql"),
+        include_str!("../schema_v44.sql"),
+    ] {
+        db.execute_batch(step).unwrap();
+    }
+    db.pragma_update(None, "user_version", 44).unwrap();
+    for (chat, run, status) in [
+        (ACTIVE, ACTIVE_RUN, "running"),
+        (RETAINED, RETAINED_RUN, "succeeded"),
+    ] {
+        db.execute(
+            "INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,snapshot,boundary)
+             VALUES (?1,?2,?3,1,0,0,0,?4,'{}')",
+            params![run,chat,status,json!({"agent":{"id":MAIN_AGENT_ID,"provider":"codex"}}).to_string()],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at)
+             VALUES (?1,?1,'Chat',?2,?3,0,'active',1,1,'r1',0,0,1)",
+            params![chat, MAIN_AGENT_ID, run],
+        ).unwrap();
+        let root = config.data_dir.join("runs").join(run);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("old"), "old files").unwrap();
+    }
+    Db(&db)
+        .put(
+            "node-volumes",
+            &json!({
+                "id": format!("{RETAINED_RUN}:{NODE}"),
+                "runId": RETAINED_RUN,
+                "nodeId": NODE,
+                "materialized": true,
+                "diskMiB": 256,
+            }),
+        )
+        .unwrap();
+    db.execute_batch("COMMIT").unwrap();
+    db
+}
+
+fn controller() -> axum::Router {
+    let delete = axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+        axum::Json(json!({"deleted": true, "retirementId": body["retirementId"]}))
+    });
+    axum::Router::new()
+        .route(
+            &format!("/internal/execution/{NODE}/runs/{ATTEMPT}"),
+            axum::routing::delete(|| async { axum::http::StatusCode::NO_CONTENT }),
+        )
+        .route(
+            &format!("/internal/execution/{NODE}/disks/{ACTIVE_RUN}/delete"),
+            delete.clone(),
+        )
+        .route(
+            &format!("/internal/execution/{NODE}/disks/{RETAINED_RUN}/delete"),
+            delete,
+        )
+}
+
+#[tokio::test]
+async fn migrated_environments_detach_clean_up_and_admit_again() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::common::config(root.path());
+    {
+        let db = legacy_database(&config);
+        let node = crate::node_fixture::node(json!({"id": NODE})).unwrap();
+        Db(&db).save_node(&node).unwrap();
+        db.execute(
+            "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+             VALUES (?1,?2,?3,1,128,256,'runtime',1)",
+            params![ATTEMPT,ACTIVE_RUN,NODE],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+             VALUES (?1,0,256,1,1)", [ATTEMPT],
+        ).unwrap();
+        db.execute(
+            "INSERT INTO run_checkpoints VALUES (?1,?2)",
+            params![
+                ACTIVE_RUN,
+                json!({
+                    "nodeId": NODE, "runnerId": ATTEMPT, "prepared": {"isolated":true},
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let (origin, server) = crate::common::serve_locally(controller()).await;
+    config.public_url = origin;
+    let service = Service::new(config).await.unwrap();
+    service
+        .store
+        .read(|db| {
+            assert!(environment_expiration::admission_blocked(db, ACTIVE)?);
+            assert!(environment_expiration::admission_blocked(db, RETAINED)?);
+            assert_eq!(db.run(ACTIVE)?.unwrap()["status"], "cancelled");
+            assert_eq!(db.attempt(ATTEMPT)?.unwrap().run_id, ACTIVE);
+            assert_eq!(
+                db.get("node-volumes", &format!("{RETAINED}:{NODE}"))?
+                    .unwrap()["runId"],
+                RETAINED
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    service.detach_retired_environments().await.unwrap();
+    assert!(
+        service
+            .store
+            .attempt(ATTEMPT)
+            .await
+            .unwrap()
+            .unwrap()
+            .released
+    );
+    service.cleanup_retired_environments().await.unwrap();
+    let remaining = service.store.list("environment-retirements").await.unwrap();
+    assert!(remaining.is_empty(), "{remaining:?}");
+    assert!(service.store.list("node-volumes").await.unwrap().is_empty());
+    for (chat, old) in [(ACTIVE, ACTIVE_RUN), (RETAINED, RETAINED_RUN)] {
+        assert!(
+            !service
+                .config
+                .data_dir
+                .join("runs")
+                .join(old)
+                .join("old")
+                .exists()
+        );
+        assert!(
+            !service
+                .store
+                .read(move |db| environment_expiration::admission_blocked(db, chat))
+                .await
+                .unwrap()
+        );
+        let run = service.store.run(chat).await.unwrap();
+        let attempt = id();
+        placement::reserve(&service, &run, &attempt).await.unwrap();
+        assert_eq!(
+            service
+                .store
+                .attempt(&attempt)
+                .await
+                .unwrap()
+                .unwrap()
+                .run_id,
+            chat
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = crate::common::config(root.path());
+    let active_id = id();
+    let retained_id = id();
+    let replacement = json!({
+        "id": format!("{RETAINED}:{NODE}"),
+        "runId": RETAINED,
+        "nodeId": NODE,
+        "materialized": true,
+        "diskMiB": 512,
+    });
+    {
+        let conn = legacy_database(&config);
+        let db = Db(&conn);
+        conn.execute_batch("BEGIN").unwrap();
+        // Reproduce the shipped v45 records independently of the corrected writer.
+        for (run, retirement) in [(ACTIVE_RUN, &active_id), (RETAINED_RUN, &retained_id)] {
+            conn.execute(
+                "UPDATE runs SET status='cancelled',boundary=json_object(
+                 'environmentExpired',json('true'),'environmentRetirementId',?2) WHERE id=?1",
+                params![run, retirement],
+            )
+            .unwrap();
+            let mut record = json!({
+                "id": retirement, "runId":run, "expiredAt": 10, "nodes": [NODE],
+                "isolated": true, "workspaces": [], "projects": [],
+            });
+            if run == ACTIVE_RUN {
+                record["fenced"] = json!(true);
+                record["local"] = json!(false);
+            }
+            db.put("environment-retirements", &record).unwrap();
+        }
+        conn.execute_batch(include_str!("../schema_v45.sql"))
+            .unwrap();
+        // The stale run ID failed to gate a replacement on this node.
+        conn.execute(
+            "UPDATE conversation_executions SET boundary=json_set(boundary,
+             '$.environmentExpired',json('false'),'$.storage.mode','native') WHERE chat_id=?1",
+            [RETAINED],
+        )
+        .unwrap();
+        db.put("node-volumes", &replacement).unwrap();
+        conn.execute_batch("COMMIT").unwrap();
+    }
+    let store = crate::store::Store::open(&config.data_dir).unwrap();
+    let repaired = store.list("environment-retirements").await.unwrap();
+    let active: Retirement = store
+        .get_as("environment-retirements", &active_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.run_id, ACTIVE);
+    assert!(active.fenced && !active.local);
+    let retained: Retirement = store
+        .get_as("environment-retirements", &retained_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retained.run_id, RETAINED);
+    assert!(!retained.fenced && !retained.local);
+    drop(store);
+
+    let (origin, server) = crate::common::serve_locally(controller()).await;
+    config.public_url = origin;
+    let service = Service::new(config).await.unwrap();
+    assert_eq!(
+        service.store.list("environment-retirements").await.unwrap(),
+        repaired
+    );
+    service.retire_environments().await.unwrap();
+    assert!(
+        service
+            .store
+            .list("environment-retirements")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        service.store.list("node-volumes").await.unwrap(),
+        [replacement]
+    );
+    assert_eq!(
+        service.store.run(RETAINED).await.unwrap()["storage"]["mode"],
+        "native"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn capacity_records_follow_conversations_without_crediting_a_new_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    let deletion = "native-capacity-disk-deletions";
+    let purge = "native-capacity-purge-releases";
+    let reclaim = "native-capacity-reclaims";
+    {
+        let conn = legacy_database(&config);
+        let db = Db(&conn);
+        let node = crate::node_fixture::node(json!({"id": NODE})).unwrap();
+        db.save_node(&node).unwrap();
+        let capacity = json!({
+            "capturedAt": 1, "usedBytes": 100, "freeBytes": 200, "requests": [],
+            "ownedBytes": {(ATTEMPT): 32}, "retainedBytes": {(RETAINED_RUN): 64, "other": 4},
+        });
+        conn.execute(
+            "UPDATE nodes SET disk_capacity=?1, retained_runs=json_array(?2,'other')",
+            params![capacity.to_string(), RETAINED_RUN],
+        )
+        .unwrap();
+        db.put(
+            reclaim,
+            &json!({
+                "id":format!("{reclaim}:{NODE}"), "victim":RETAINED_RUN, "requestingRun":ACTIVE_RUN,
+                "requestingExecution": ATTEMPT,
+            }),
+        )
+        .unwrap();
+        db.put(
+            deletion,
+            &json!({
+                "id":format!("{deletion}:{NODE}:{RETAINED_RUN}:purge"), "nodeId":NODE,
+            }),
+        )
+        .unwrap();
+        db.put(
+            purge,
+            &json!({
+                "id":format!("{purge}:{RETAINED_RUN}:{NODE}"), "runId":RETAINED_RUN,"nodeId":NODE,
+            }),
+        )
+        .unwrap();
+        db.set(&format!("turn-speed:{ACTIVE_RUN}"), &json!(42), None)
+            .unwrap();
+    }
+    let store = crate::store::Store::open(&config.data_dir).unwrap();
+    store
+        .read(move |db| {
+            let claim = db.get(reclaim, &format!("{reclaim}:{NODE}"))?.unwrap();
+            assert_eq!(claim["victim"], RETAINED);
+            assert_eq!(claim["requestingRun"], ACTIVE);
+            assert_eq!(claim["requestingExecution"], ATTEMPT);
+            let key = format!("{deletion}:{NODE}:{RETAINED}:purge");
+            assert_eq!(db.get(deletion, &key)?.unwrap()["id"], key);
+            assert_eq!(
+                environment_expiration::pending_purge_nodes(db, RETAINED)?,
+                [NODE]
+            );
+            assert_eq!(
+                db.get(purge, &format!("{purge}:{RETAINED}:{NODE}"))?
+                    .unwrap()["runId"],
+                RETAINED
+            );
+            let node = db.node_boundary(NODE)?.unwrap();
+            assert_eq!(node["retainedRuns"], json!(["other"]));
+            let capacity = &node["diskCapacity"];
+            assert_eq!(capacity["ownedBytes"], json!({ (ATTEMPT):32 }));
+            assert_eq!(capacity["retainedBytes"], json!({"other":4}));
+            assert_eq!(db.kv(&format!("turn-speed:{ACTIVE}"))?, Some(json!(42)));
+            assert!(db.kv(&format!("turn-speed:{ACTIVE_RUN}"))?.is_none());
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

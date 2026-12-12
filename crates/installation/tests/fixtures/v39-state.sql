@@ -13,7 +13,7 @@ INSERT INTO records VALUES ('volume','node-volumes','{"nodeId":"00000000-0000-40
                            ('native-volume','node-volumes','{"nodeId":"00000000-0000-4000-8000-000000000004","storageMode":"on-demand"}',100),
                            ('backup','node-backups','{"runId":"run"}',100),
                            ('grant','node-disk-grants','{"runId":"run"}',100),
-                           ('retirement','environment-retirements','{"id":"retirement","runId":"run","nodes":[],"diskAttempts":[{"id":"attempt","nodeId":"node"}]}',100),
+                           ('retirement','environment-retirements','{"id":"retirement","runId":"run","nodes":[],"expiredAt":90,"isolated":false,"workspaces":[],"projects":[],"fenced":true,"local":true,"diskAttempts":[{"id":"attempt","nodeId":"node"}]}',100),
                            ('baseline','native-capacity-retirement-baselines','{"id":"baseline","diskCapacity":{"protocol":1,"capturedAt":100}}',100);
 -- A native node whose saved disk observation names its protocol version.
 INSERT INTO nodes(id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,ublk,native_mode_protocol,
