@@ -1946,6 +1946,66 @@ async fn an_unresolved_antigravity_retry_that_expires_requests_fresh_input() {
 }
 
 #[tokio::test]
+async fn native_quota_rotation_survives_restart_before_replacement_placement() {
+    let (_root, service, _chat, id, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            let deadline = now() + 120_000;
+            let cause = crate::run_retry::Cause::classify(&json!({
+                "code": "server_error", "message": "Provider unavailable",
+            }))
+            .unwrap();
+            let mut retry = crate::run_retry::Retry::next(
+                None,
+                cause,
+                now() - crate::run_retry::MAX_RECOVERY_MS - 1,
+            )
+            .unwrap();
+            retry.next_attempt_at = None;
+            db.change_run(
+                &id,
+                crate::runs::RunChanges {
+                    session_id: Some(Some("saved-session".into())),
+                    retry: Some(Some(retry.clone())),
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )?;
+            let saved = RunCheckpoint::from_value(json!({
+                "prepared": { "backend": "native", "isolated": true },
+                "runnerId": "attempt",
+                "providerFailureAttempt": "attempt",
+                "controllerTurnId": "turn",
+                "providerFailed": true,
+                "codexQuota": true,
+                "turnFailureConfirmed": true,
+                "terminalCode": 0,
+                "remainingMs": 120_000,
+                "recoveryDeadlineMs": deadline,
+                "nativeResume": { "state": "dispatched", "deadline": deadline },
+                "nativeRecoveryTurn": "turn",
+            }))?;
+            saved.store_in(db, &id)?;
+            assert!(finish_recovery(db, &id, Some(&saved))?);
+
+            // A restart while the replacement is still preparing its placement
+            // must not interpret the previous Close as a missing completion.
+            let next = RunCheckpoint::load_in(db, &id)?.unwrap();
+            assert_eq!(next.account_wait_deadline(), Some(deadline));
+            assert!(next.terminal_code().is_none());
+            assert!(!super::super::retry::expire_in(db, &id)?);
+            assert_eq!(db.run_state(&id)?.unwrap().retry, Some(retry));
+            assert!(!next.native_replay_refused());
+            assert!(finish_recovery(db, &id, Some(&next))?);
+            assert_eq!(db.run_state(&id)?.unwrap().status, RunStatus::Queued);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn confirmed_terminal_provider_failure_never_becomes_success_from_controller_zero() {
     let (_root, service, _chat, run, _workspace) = fixture().await;
     for code in [None, Some(0)] {
@@ -3535,6 +3595,7 @@ async fn intact_provider_failure_is_paid_after_restart_without_controller_charge
                 super::super::checkpoint::EventChanges {
                     run: None,
                     failure: Some(("Provider busy".into(), Some(cause), true)),
+                    quota_failure: false,
                     antigravity_quota_refusal: false,
                     antigravity_retry: None,
                     antigravity_requires_fresh_input: false,

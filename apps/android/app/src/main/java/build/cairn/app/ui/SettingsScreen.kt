@@ -64,6 +64,8 @@ fun SettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> U
     Page {
         Heading("Configuration", "Réglages de l’installation active.")
 
+        InstallationSubdomain(state, vm::setInstallationSubdomain)
+
         SettingsSection("Comportement des agents") {
             SettingsRow(
                 title = "Configuration des agents de code",
@@ -215,8 +217,9 @@ fun AccessSettingsScreen(vm: CairnViewModel, state: Workspace, navigate: (String
                 Text(
                     "Ajoutez cette adresse comme serveur MCP dans votre assistant, puis choisissez l’authentification OAuth."
                 )
-                Code(info.mcpUrl)
-                CopyButton("Copier l’adresse MCP", info.mcpUrl)
+                val mcpUrl = state.origin.trimEnd('/') + "/mcp"
+                Code(mcpUrl)
+                CopyButton("Copier l’adresse MCP", mcpUrl)
                 Text("Protocole : ${info.protocol}")
             }
             Panel {

@@ -9,6 +9,7 @@ data class Session(
     val csrf: String? = null,
     val account: CairnAccount? = null,
     val installations: List<Installation> = emptyList(),
+    val installationSubdomains: Boolean = false,
 )
 
 @Serializable data class EmailChallenge(val challenge: String)
@@ -28,6 +29,7 @@ data class Installation(
     val role: InstallationRole = InstallationRole.Member,
     val online: Boolean = false,
     val updateRequired: Boolean = false,
+    val slug: String? = null,
 )
 
 const val DRAFT_AGENT_ID = "00000000-0000-4000-8000-000000000000"

@@ -134,10 +134,11 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                 }
                 compose.waitUntil(15000) {
                     compose
-                        .onAllNodes(hasText("Programmer un agent") and isEnabled())
+                        .onAllNodes(hasText("Créer") and isEnabled())
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
+                compose.onNodeWithText("Créer").performClick()
                 compose.onNodeWithText("Programmer un agent").performClick()
                 val name = "Revue du matin".padEnd(99, 'a') + "📚"
                 compose.onNodeWithText("Nom").performTextInput(name)

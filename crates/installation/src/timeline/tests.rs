@@ -883,6 +883,40 @@ fn usage_limits_and_replies_repeating_a_failure_stay_in_the_run_log() {
 }
 
 #[test]
+fn worker_and_timeline_agree_on_terminal_quota_failures() {
+    use serde_json::json;
+    let message = "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.";
+    let error = json!({ "message": message, "codexErrorInfo": "usageLimitExceeded" });
+    for (event, expected) in [
+        (json!({ "type": "turn.failed", "error": error }), true),
+        (
+            json!({ "type": "turn.failed", "error": error, "willRetry": true }),
+            false,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": error, "runtimeDiskFailure": true }),
+            false,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": { "message": "  Usage limit reached." } }),
+            true,
+        ),
+        (
+            json!({ "type": "turn.failed", "error": { "message": "Rate limit exceeded" } }),
+            false,
+        ),
+    ] {
+        let cards = replay(&[(EventKind::TurnFailed, "", event.clone())]);
+        let quota = cards.iter().find_map(|card| match &card.content {
+            TimelineContent::Notice { notice } => notice.quota.as_ref(),
+            _ => None,
+        });
+        assert_eq!(quota.is_some(), expected, "{event}");
+        assert_eq!(crate::run_output::exhausted(&event), expected, "{event}");
+    }
+}
+
+#[test]
 fn structured_usage_codes_hide_their_echo_unless_the_engine_retries() {
     use serde_json::json;
     let text = "Account usage is exhausted.";

@@ -2776,6 +2776,90 @@ async fn antigravity_recovery_honors_the_provider_delay() {
 }
 
 #[tokio::test]
+async fn native_codex_quota_parks_the_lease_and_requires_a_confirmed_turn_and_clean_close() {
+    let mut f = Fixture::new().await;
+    f.bind_progress().await;
+    f.checkpoint
+        .update(|saved| {
+            saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+            saved.native_codex_turn = Some("native-turn".into());
+        })
+        .await
+        .unwrap();
+    let account_id =
+        crate::accounts::broker::tests::add_account(&f.service, Provider::Codex, "Codex").await;
+    let lease = crate::accounts::Lease {
+        account_id: account_id.clone(),
+        provider: Provider::Codex,
+        run_id: f.id.clone(),
+        model: "fixture-model".into(),
+        home: f.service.config.home.join("quota-fixture"),
+    };
+    f.service
+        .store
+        .transaction(move |db| db.reserve_account_lease(&lease))
+        .await
+        .unwrap();
+    let stale = f
+        .service
+        .accounts
+        .account(&f.service, &account_id)
+        .await
+        .unwrap();
+    f.event(json!({
+        "type": "turn.failed",
+        "error": {
+            "codexErrorInfo": "usageLimitExceeded",
+            "message": "Your workspace is out of credits. Ask your workspace owner to refill in order to continue.",
+        },
+    })).await;
+
+    // A concurrent refresh that started before the failure cannot clear it.
+    f.service.store.save_coding_account(&stale).await.unwrap();
+    let account = f
+        .service
+        .accounts
+        .account(&f.service, &account_id)
+        .await
+        .unwrap();
+    assert_eq!(account.exhausted.unwrap().model, "fixture-model");
+    let mut saved = RunCheckpoint::load(&f.service.store, &f.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(saved.needs_codex_close_recovery());
+    assert_eq!(saved.provider_receipt_to_observe(), Some("native-turn"));
+    assert!(!saved.confirmed_codex_quota());
+    let mut receipt = crate::background_jobs::controller::TurnReceipt {
+        attempt_id: "progress-attempt".into(),
+        generation: "generation".into(),
+        turn_id: "stale-turn".into(),
+        code: 1,
+        log_start: 0,
+        log_end: 1,
+    };
+    assert!(!saved.record_provider_retry_receipt(&receipt));
+    receipt.turn_id = "native-turn".into();
+    assert!(saved.record_provider_retry_receipt(&receipt));
+    assert_eq!(
+        saved.codex_failure_close_attempt(),
+        Some("progress-attempt")
+    );
+    assert!(!saved.confirmed_codex_quota());
+    saved.terminal_code = Some(Some(1));
+    assert!(!saved.confirmed_codex_quota());
+    saved.terminal_code = Some(Some(0));
+    assert!(saved.confirmed_codex_quota());
+    saved.native_resume = Some(crate::worker::checkpoint::NativeResume::Dispatched {
+        deadline: crate::config::now() + 60_000,
+    });
+    saved.native_recovery_turn = Some("previous-turn".into());
+    assert!(!saved.confirmed_codex_quota());
+    saved.native_recovery_turn = Some("native-turn".into());
+    assert!(saved.confirmed_codex_quota());
+}
+
+#[tokio::test]
 async fn managed_quota_frame_can_publish_while_account_refresh_holds_its_lock() {
     use crate::accounts::usage::Usage;
 

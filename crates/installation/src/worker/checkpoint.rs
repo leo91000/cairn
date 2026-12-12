@@ -206,7 +206,12 @@ pub struct RunCheckpoint {
     /// The execution observed when the adapter authorized replay of its input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) antigravity_retry_execution: Option<String>,
-    /// The managed Firecracker Codex turn whose receipt can authorize closure.
+    /// Native Codex only uses the managed close protocol for quota rotation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_codex_turn: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) codex_quota: Option<bool>,
+    /// The managed Codex turn whose receipt can authorize closure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) controller_turn_id: Option<String>,
     /// The controller's unique turn id, distinct from the Cairn message id.
@@ -1192,6 +1197,21 @@ impl RunCheckpoint {
         true
     }
 
+    /// Changing accounts requires the failed turn's own receipt and a clean
+    /// environment close. A transient retry budget is unrelated to capacity.
+    pub(super) fn confirmed_codex_quota(&self) -> bool {
+        self.codex_quota == Some(true)
+            && self.retry_receipt_attempt().is_some()
+            && self.retry_receipt_turn().is_some()
+            && self.turn_failure_confirmed == Some(true)
+            && self.terminal_code() == Some(0)
+            && self.finalization_error().is_none()
+            && (self.native_resume.is_none()
+                || (self.native_recovery_turn.is_some()
+                    && self.native_recovery_turn == self.controller_turn_id
+                    && matches!(self.native_resume, Some(NativeResume::Dispatched { .. }))))
+    }
+
     fn retry_receipt_attempt(&self) -> Option<&str> {
         let attempt = self.runner_id()?;
         (self.managed()
@@ -1199,7 +1219,8 @@ impl RunCheckpoint {
             && self.settled().is_none()
             && self.turn_pending != Some(true)
             && self.provider_failure_attempt.as_deref() == Some(attempt)
-            && self.retry_cause.as_ref().and_then(Option::as_ref).is_some())
+            && (self.codex_quota == Some(true)
+                || self.retry_cause.as_ref().and_then(Option::as_ref).is_some()))
         .then_some(attempt)
     }
 
@@ -1214,9 +1235,10 @@ impl RunCheckpoint {
 
     pub(super) fn needs_codex_close_recovery(&self) -> bool {
         self.controller_turn_id.is_some()
-            && self
-                .prepared()
-                .is_some_and(|plan| plan["backend"] == "firecracker")
+            && self.prepared().is_some_and(|plan| {
+                plan["backend"] == "firecracker"
+                    || (plan["backend"] == "native" && self.codex_quota == Some(true))
+            })
             && (self.codex_failure_close_attempt().is_some()
                 || self.provider_receipt_to_observe().is_some())
     }
@@ -1698,6 +1720,8 @@ impl RunCheckpoint {
         self.retired_environment_deadline = None;
         self.closing_held_generation = None;
         self.provider_failure_attempt = None;
+        self.codex_quota = None;
+        self.native_codex_turn = None;
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();
         self.controller_recovery_reservation = None;
@@ -1718,8 +1742,17 @@ impl RunCheckpoint {
         self.settled.as_ref()?.as_ref()
     }
 
+    /// Time spent waiting for a replacement account consumes the same run budget.
+    pub(super) fn account_wait_deadline(&self) -> Option<i64> {
+        self.recovery_deadline_ms
+            .filter(|_| self.codex_quota == Some(true))
+    }
+
     /// Absolute deadline for a checkpoint resumed now.
     fn deadline(&self) -> Option<i64> {
+        if let Some(deadline) = self.account_wait_deadline() {
+            return Some(deadline);
+        }
         if let Some(held) = &self.held_environment {
             return Some(held.expires_at);
         }
@@ -1736,6 +1769,7 @@ impl RunCheckpoint {
 pub struct EventChanges {
     pub run: Option<crate::runs::RunChanges>,
     pub failure: Option<(String, Option<crate::run_retry::Cause>, bool)>,
+    pub quota_failure: bool,
     pub antigravity_quota_refusal: bool,
     /// An eligible Antigravity failure, with its optional provider delay.
     pub antigravity_retry: Option<Option<i64>>,
@@ -2029,12 +2063,19 @@ impl Checkpoint {
                 if antigravity_quota_refusal {
                     saved.antigravity_account_refusal = refusal_id;
                 }
+                let codex_quota = changes.quota_failure
+                    && provider_failure
+                    && (saved.controller_turn_id.is_some() || saved.native_codex_turn.is_some());
+                saved.codex_quota = codex_quota.then_some(true);
+                if codex_quota && saved.controller_turn_id.is_none() {
+                    saved.controller_turn_id = saved.native_codex_turn.take();
+                }
                 if terminal_disk_failure {
                     if saved.terminal_disk_failure_in_budget != Some(true) {
                         saved.terminal_disk_failure_in_budget = disk_failure_in_budget;
                     }
                     saved.provider_failure_attempt = None;
-                } else if provider_failure && cause.is_some() {
+                } else if provider_failure && (cause.is_some() || codex_quota) {
                     saved.provider_failure_attempt = saved.runner_id().map(str::to_owned);
                 }
                 saved.last_error = Some(Some(message));
@@ -2049,7 +2090,7 @@ impl Checkpoint {
                         .as_ref()
                         .map(|progress| progress.execution_id.clone())
                 });
-                saved.retry_cause = Some(cause);
+                saved.retry_cause = Some(if codex_quota { None } else { cause });
                 if changes.antigravity_requires_fresh_input {
                     saved.antigravity_fresh_input_for = saved.launched_turn.clone();
                     saved.antigravity_unobserved_stop_for = None;
@@ -2114,11 +2155,17 @@ impl Checkpoint {
                     // reattach a session to the environment already detached.
                     db.change_run(&id, changes)?;
                 }
-                if let Some(saved) = &saved {
+                if let Some(saved) = &mut saved {
+                    if saved.codex_quota == Some(true)
+                        && !changes.completed
+                        && !db.record_lease_exhaustion(&id, crate::provider::Provider::Codex)?
+                    {
+                        saved.codex_quota = None;
+                    }
                     saved.store_in(db, &id)?;
                 }
                 if antigravity_quota_refusal {
-                    db.record_antigravity_exhaustion(&id)?;
+                    db.record_lease_exhaustion(&id, crate::provider::Provider::Antigravity)?;
                 }
                 db.event(&id, &kind, &text, Some(&payload))?;
                 Ok(saved)

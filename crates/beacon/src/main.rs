@@ -196,7 +196,7 @@ async fn run() -> Result<(), String> {
         Ok("false") | Err(_) => false,
         _ => return Err("CAIRN_BEACON_INSTALLATION_SUBDOMAINS must be true or false".into()),
     };
-    let hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
+    let mut hosts = cairn_beacon::InstallationHosts::new(&origin, subdomains)?;
 
     let endpoint = env::var("CAIRN_BEACON_EMAIL_ENDPOINT")
         .unwrap_or_else(|_| "https://api.resend.com/emails".into());
@@ -205,6 +205,11 @@ async fn run() -> Result<(), String> {
         return Err("CAIRN_BEACON_EMAIL_ENDPOINT requires HTTPS outside development".into());
     }
 
+    if let Some(domain) = email_url.domain() {
+        hosts.reserve_service_host(domain);
+    }
+    let from = required("CAIRN_BEACON_EMAIL_FROM")?;
+    hosts.reserve_sender(&from);
     let sender = HttpEmailSender {
         client: Client::builder()
             .timeout(Duration::from_secs(10))
@@ -213,7 +218,7 @@ async fn run() -> Result<(), String> {
             .map_err(|_| "Could not configure email delivery")?,
         endpoint,
         key: required("CAIRN_BEACON_EMAIL_KEY")?,
-        from: required("CAIRN_BEACON_EMAIL_FROM")?,
+        from,
         origin: origin.clone(),
     };
 
@@ -263,7 +268,10 @@ async fn run() -> Result<(), String> {
             .filter(|value| !value.is_empty()),
     ) {
         (None, None) => None,
-        (Some(private), Some(subject)) => Some(WebPushSender::new(&private, subject)?),
+        (Some(private), Some(subject)) => {
+            hosts.reserve_endpoint(&subject);
+            Some(WebPushSender::new(&private, subject)?)
+        }
         _ => {
             return Err(
                 "Set both CAIRN_BEACON_VAPID_PRIVATE_KEY and CAIRN_BEACON_VAPID_SUBJECT".into(),
@@ -315,6 +323,7 @@ async fn run() -> Result<(), String> {
             "0.0.0.0:3478".into()
         }
     });
+    hosts.reserve_endpoint(&format!("stun:{stun_address}"));
     let stun_socket = tokio::net::UdpSocket::bind(&stun_address)
         .await
         .map_err(|_| "Could not bind beacon STUN listener")?;

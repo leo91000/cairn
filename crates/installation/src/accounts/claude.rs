@@ -33,6 +33,8 @@ const USAGE_TTL: i64 = 300_000;
 /// The CLI files that follow an account into a run's home. Credentials never do.
 const STATE: &str = ".claude.json";
 const CREDENTIALS: &str = ".credentials.json";
+/// Claude Code caches feature flags in its state file, so it outgrows credential limits.
+const STATE_LIMIT: usize = 16 * 1024 * 1024;
 /// The longest lifetime accepted for a rotated token.
 const MAX_LIFETIME_SECONDS: i64 = 366 * 86400;
 
@@ -57,13 +59,17 @@ fn unavailable() -> Error {
 }
 
 async fn read_private(path: &Path) -> Result<Option<Vec<u8>>> {
+    read_private_bounded(path, LIMIT).await
+}
+
+async fn read_private_bounded(path: &Path, limit: usize) -> Result<Option<Vec<u8>>> {
     match tokio::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
         .open(path)
         .await
     {
-        Ok(file) => Ok(Some(read_bounded(file, LIMIT).await?)),
+        Ok(file) => Ok(Some(read_bounded(file, limit).await?)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
@@ -511,8 +517,14 @@ fn login_url(output: &str) -> Option<String> {
         .map(|u| u.to_string())
 }
 
+/// Copies one CLI file; only the state file may exceed the credential limit.
 async fn copy_private(source: &Path, target: &Path) -> Result<()> {
-    if let Some(bytes) = read_private(source).await? {
+    let limit = if source.file_name() == Some(std::ffi::OsStr::new(STATE)) {
+        STATE_LIMIT
+    } else {
+        LIMIT
+    };
+    if let Some(bytes) = read_private_bounded(source, limit).await? {
         atomic_write(target, &bytes).await?;
     }
     Ok(())
@@ -956,6 +968,37 @@ mod tests {
             "new-private-refresh"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn state_with_large_feature_caches_follows_the_account_but_credentials_stay_bounded() {
+        let source = tempfile::TempDir::new().unwrap();
+        let target = tempfile::TempDir::new().unwrap();
+        let caches = "x".repeat(LIMIT);
+        let state = serde_json::to_vec(&json!({
+            "cachedGrowthBookFeatures": caches,
+            "cachedFeatureFlags": caches,
+        }))
+        .unwrap();
+        atomic_write(&source.path().join(STATE), &state)
+            .await
+            .unwrap();
+        copy_private(&source.path().join(STATE), &target.path().join(STATE))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(target.path().join(STATE)).unwrap(), state);
+
+        atomic_write(&source.path().join(CREDENTIALS), &state)
+            .await
+            .unwrap();
+        let error = copy_private(
+            &source.path().join(CREDENTIALS),
+            &target.path().join(CREDENTIALS),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 502);
+        assert!(!target.path().join(CREDENTIALS).exists());
     }
 
     #[tokio::test]

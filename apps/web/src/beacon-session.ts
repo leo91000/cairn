@@ -93,7 +93,7 @@ export async function beaconAccountRequest(route: string, csrf: string, body?: u
   }
 }
 
-export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'DELETE' = 'POST') {
+export async function beaconInstallationRequest(route: string, csrf: string, body?: unknown, method: 'POST' | 'PUT' | 'DELETE' = 'POST') {
   const response = await fetch(`/api/installations/${route}`, {
     method,
     credentials: 'same-origin',
@@ -104,6 +104,6 @@ export async function beaconInstallationRequest(route: string, csrf: string, bod
     return
   const value = await response.json()
   if (!response.ok)
-    throw new Error(value.error || 'Unable to update the installation.')
+    throw new Error(value.error || 'Unable to update the installation.', { cause: response.status })
   return value
 }

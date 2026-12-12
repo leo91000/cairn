@@ -502,6 +502,19 @@ impl Accounts {
         model: &str,
         speed: &str,
     ) -> Result<Option<Lease>> {
+        self.acquire_for_resume(s, run_id, provider, model, speed, None)
+            .await
+    }
+
+    pub(crate) async fn acquire_for_resume(
+        &self,
+        s: &Service,
+        run_id: &str,
+        provider: Provider,
+        model: &str,
+        speed: &str,
+        previous: Option<&str>,
+    ) -> Result<Option<Lease>> {
         let mut timing =
             crate::performance::Operation::new("account_admission", run_id, "initialize");
         self.initialize(s).await?;
@@ -535,8 +548,11 @@ impl Accounts {
         if leases.iter().any(|lease| lease.run_id == run_id) {
             return Err(Error::conflict("This run already holds an account."));
         }
-        let candidates = self.eligible(s, provider, model, speed, &leases).await?;
+        let mut candidates = self.eligible(s, provider, model, speed, &leases).await?;
         drop(leases);
+        if let Some(previous) = previous {
+            candidates.sort_by_key(|account| account.id == previous);
+        }
         for candidate in candidates {
             let _guard = self.lock(&candidate.id).await;
             // Refresh or edits can finish while admission waits for the lock.

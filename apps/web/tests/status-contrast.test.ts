@@ -6,7 +6,7 @@ const theme = readFileSync(new URL('../src/styles/theme.css', import.meta.url), 
 const base = readFileSync(new URL('../src/styles/base.css', import.meta.url), 'utf8')
 const select = readFileSync(new URL('../src/styles/select.css', import.meta.url), 'utf8')
 const ruleDetail = readFileSync(new URL('../src/components/RuleDetail.vue', import.meta.url), 'utf8')
-const ruleList = readFileSync(new URL('../src/views/Rules.vue', import.meta.url), 'utf8')
+const ruleList = readFileSync(new URL('../src/components/RuleAgenda.vue', import.meta.url), 'utf8')
 const chats = readFileSync(new URL('../src/views/Chats.vue', import.meta.url), 'utf8')
 const controlSurfaces = ['canvas', 'sidebar', 'surface', 'raised', 'inset', 'hover', 'soft', 'variant', 'danger-surface']
 
@@ -75,15 +75,20 @@ it.each(['light', 'dark'] as const)('keeps the conversation composer focus borde
 
 it.each(['light', 'dark'] as const)('keeps stopped rule labels readable on the badge and list backgrounds in %s mode', (scheme) => {
   const detail = /active \? 'bg-success\/12 text-success' : 'bg-([\w-]+) text-([\w-]+)'/.exec(ruleDetail)
-  const list = /rule\.blocks\.length \? 'font-semibold text-([\w-]+)' : ''/.exec(ruleList)
+  const list = /'font-semibold text-([\w-]+)': rule\.blocks\[0\]\.kind !== 'disabled'/.exec(ruleList)
+  const metadata = /\.meta\s*\{[^}]*color: var\(--color-([\w-]+)\)/.exec(ruleList)
   expect(detail).not.toBeNull()
   expect(list).not.toBeNull()
+  expect(metadata).not.toBeNull()
   const [, fill, detailText] = detail!
   const [, listText] = list!
+  const [, disabledText] = metadata!
 
   expect(textContrast(color(`color-${detailText}`, scheme), color(`color-${fill}`, scheme))).toBeGreaterThanOrEqual(4.5)
-  for (const surface of ['canvas', 'soft'])
-    expect(textContrast(color(`color-${listText}`, scheme), color(`color-${surface}`, scheme)), surface).toBeGreaterThanOrEqual(4.5)
+  for (const surface of ['canvas', 'surface', 'soft', 'hover']) {
+    for (const label of [listText, disabledText])
+      expect(textContrast(color(`color-${label}`, scheme), color(`color-${surface}`, scheme)), `${label} on ${surface}`).toBeGreaterThanOrEqual(4.5)
+  }
 })
 
 it.each(['light', 'dark'] as const)('keeps editor and Settings section heading tokens readable in %s mode', (scheme) => {

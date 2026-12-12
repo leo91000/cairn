@@ -24,6 +24,141 @@ abstract class CairnAccountCases {
 
     protected open fun captureRevokedAccess() {}
 
+    fun ownerChangesTheWebAddressThroughBeacon() {
+        MockWebServer().use { server ->
+            val saves = java.util.concurrent.CopyOnWriteArrayList<RecordedRequest>()
+            val holdPoll = java.util.concurrent.atomic.AtomicBoolean(false)
+            val polling = java.util.concurrent.CountDownLatch(1)
+            val releasePoll = java.util.concurrent.CountDownLatch(1)
+            val installations =
+                java.util.concurrent.atomic.AtomicReference(
+                    """[{"id":"home","slug":"original","name":"Maison","role":"owner"}]"""
+                )
+            server.dispatcher =
+                object : Dispatcher() {
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        return when (request.requestUrl!!.encodedPath) {
+                            "/api/account/session" ->
+                                MockResponse()
+                                    .setBody(
+                                        """{"authenticated":true,"csrf":"address-csrf","installationSubdomains":true,"account":{"id":"person","email":"owner@example.test"},"installations":${installations.get()}}"""
+                                    )
+                            "/api/installations" -> {
+                                val snapshot = installations.get()
+                                if (holdPoll.get()) {
+                                    polling.countDown()
+                                    check(
+                                        releasePoll.await(30, java.util.concurrent.TimeUnit.SECONDS)
+                                    )
+                                }
+                                MockResponse().setBody(snapshot)
+                            }
+                            "/api/installations/home/subdomain" -> {
+                                saves += request
+                                if (saves.size == 1)
+                                    return MockResponse()
+                                        .setResponseCode(409)
+                                        .setBody("""{"error":"Unavailable"}""")
+                                if (saves.size == 3)
+                                    return MockResponse()
+                                        .setResponseCode(401)
+                                        .setBody("""{"error":"Session expired"}""")
+                                installations.set(installations.get().replace("original", "leo"))
+                                MockResponse().setBody("""{"slug":"leo"}""")
+                            }
+                            else -> MockResponse().setBody("{}")
+                        }
+                    }
+                }
+            server.start()
+            val application = ApplicationProvider.getApplicationContext<Application>()
+            val origin = server.url("/").toString()
+            val vm = CairnViewModel(application, sessionVault(application), beaconOrigin = "")
+            val models = androidx.lifecycle.ViewModelStore().apply { put("fixture", vm) }
+            val mounted = mutableStateOf(true)
+            try {
+                compose.setContent {
+                    if (mounted.value) {
+                        LaunchedEffect(Unit) {
+                            vm.state.first { it.ready }
+                            vm.perform { connect(origin) }
+                        }
+                        CairnTheme { CairnApp(vm = vm) }
+                    }
+                }
+                compose.waitUntil(30000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                val input = compose.onNode(hasSetTextAction())
+                val save = compose.onNodeWithText("Enregistrer le sous-domaine")
+                input
+                    .performScrollTo()
+                    .assertTextContains("original")
+                    .performTextReplacement("taken")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText("Ce sous-domaine est indisponible.")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.runOnIdle { vm.api.transport.rejectProtocol() }
+                compose.onNodeWithText("Mise à jour requise").assertExists()
+                holdPoll.set(true)
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) { polling.count == 0L }
+                input.performScrollTo().assertTextContains("taken").performTextReplacement("leo")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithText(origin.replace("://", "://leo."))
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                releasePoll.countDown()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                assertEquals("leo", vm.state.value.session.installations.single().slug)
+                save.assertIsNotEnabled()
+                assertEquals("PUT", saves.last().method)
+                assertEquals(origin.removeSuffix("/"), saves.last().getHeader("Origin"))
+                assertEquals("address-csrf", saves.last().getHeader("X-CSRF-Token"))
+                assertEquals("""{"slug":"leo"}""", saves.last().body.readUtf8())
+                installations.set(installations.get().replace("owner", "member"))
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isEmpty() &&
+                        vm.state.value.installation?.role == InstallationRole.Member
+                }
+                input.assertDoesNotExist()
+
+                installations.set(installations.get().replace("member", "owner"))
+                compose.onNodeWithText("Actualiser").performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Sous-domaine").fetchSemanticsNodes().isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                input.performScrollTo().performTextReplacement("expired")
+                save.performScrollTo().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Adresse e-mail").fetchSemanticsNodes().isNotEmpty()
+                }
+                assertFalse(vm.state.value.session.authenticated)
+                assertNull(vm.state.value.installation)
+            } finally {
+                releasePoll.countDown()
+                compose.runOnIdle {
+                    mounted.value = false
+                    models.clear()
+                }
+                compose.waitForIdle()
+            }
+        }
+    }
+
     fun revokedLastInstallationShowsTheAccountPageAndExplainsTheChange() {
         MockWebServer().use { server ->
             val revoked = java.util.concurrent.atomic.AtomicBoolean(false)

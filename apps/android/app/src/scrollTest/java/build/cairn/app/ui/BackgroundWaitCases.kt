@@ -358,6 +358,9 @@ abstract class BackgroundWaitCases {
     fun savedCodexQuotaResumeSubmitsChangedModelDefaultEffort() =
         conversation("failed", quota = true, resumeChangedModel = true) { server, _ ->
             compose.onNodeWithTag("chat-quota").assertIsDisplayed()
+            compose
+                .onNodeWithText("Reprenez avec un autre compte Codex si disponible.")
+                .assertExists()
             compose.waitUntil(10000) {
                 compose.onAllNodesWithText("GPT-6 Sol").fetchSemanticsNodes().isNotEmpty()
             }

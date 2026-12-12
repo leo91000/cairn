@@ -33,6 +33,66 @@ import org.junit.Test
 abstract class RulesCreationCases {
     @get:Rule val compose = createComposeRule()
 
+    @Test
+    fun agendaFiltersClockDatesWithoutHidingEventsOrOfferingBlockedSwitches() {
+        val monday = java.time.LocalDate.of(2026, 12, 14)
+        fun clock(name: String, date: java.time.LocalDate): JsonObject {
+            val next =
+                date
+                    .atTime(9, 0)
+                    .atZone(java.time.ZoneId.systemDefault())
+                    .toInstant()
+                    .toEpochMilli()
+            return wireJson
+                .parseToJsonElement(
+                    """{"name":"$name","id":"$name","trigger":{"type":"clock","cron":"0 9 * * 1"},"nextRun":$next}"""
+                )
+                .jsonObject
+        }
+        val rules =
+            listOf(
+                clock("Après", monday.plusWeeks(1)),
+                clock("Avant", monday),
+                wireJson
+                    .parseToJsonElement(
+                        """{"name":"Messages","id":"event","trigger":{"type":"plugin","hook":"message"},"allowed":{"disable":true}}"""
+                    )
+                    .jsonObject,
+                wireJson
+                    .parseToJsonElement(
+                        """{"name":"Revue","id":"budget","trigger":{"type":"clock"},"nextRun":0,"blocks":[{"kind":"budgetExhausted"}],"allowed":{"enable":true}}"""
+                    )
+                    .jsonObject,
+            )
+        val toggled = AtomicReference<String>()
+        val opened = AtomicReference<String>()
+        compose.setContent {
+            CairnTheme {
+                RuleAgenda(
+                    Modifier,
+                    rules,
+                    null,
+                    "",
+                    false,
+                    opened::set,
+                    { toggled.set(it.text("id")) },
+                ) {}
+            }
+        }
+        compose.onNodeWithText("À venir").assertExists()
+        compose.onNodeWithText("Avant").performClick()
+        assertEquals("Avant", opened.get())
+        compose.onNodeWithContentDescription("Semaine suivante").performClick()
+        compose.onNodeWithText("Avant").assertDoesNotExist()
+        compose.onNodeWithText("Après").assertExists()
+        compose.onNodeWithText("Toutes les dates").performClick()
+        compose.onNodeWithText("Avant").assertExists()
+        compose.onNodeWithContentDescription("Activer Messages").performScrollTo().performClick()
+        assertEquals("event", toggled.get())
+        compose.onNodeWithText("Limite horaire atteinte").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithContentDescription("Activer Revue").assertDoesNotExist()
+    }
+
     // The editor keeps its save button enabled so assistive technologies can activate it
     // and hear what is missing: a rule is ready once it no longer reads as incomplete.
     private val ruleReady = !hasStateDescription("Règle incomplète")
