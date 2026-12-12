@@ -2441,7 +2441,7 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
 
 #[tokio::test]
 async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_direct_resume() {
-    for rejected in [false, true] {
+    for (rejected, switching) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -2450,6 +2450,7 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                     "id": "run",
                     "taskId": "chat",
                     "status": "failed",
+                    "sessionId": switching.then_some("previous-session"),
                     "snapshot": {
                         "agent": { "provider": "codex", "access": { "backend": "native" } },
                     },
@@ -2468,7 +2469,12 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                     "createdAt": 1,
                 }))?;
                 RunCheckpoint::fresh(None).store_in(db, "run")?;
-                launch_turn(db, "chat", Some(run.clone()), message, run)?;
+                let mut snapshot = run.clone();
+                if switching {
+                    snapshot["snapshot"]["agent"]["provider"] = "claude".into();
+                }
+                launch_turn(db, "chat", Some(run), message, snapshot)?;
+                assert!(db.run("run")?.unwrap()["sessionId"].is_null());
                 let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
                 // An explicit POST rejection restores the claim without requiring
                 // a second refusal receipt from an environment that never started.
