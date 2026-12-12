@@ -212,7 +212,7 @@ async fn workspace_returns_copyable_media_references_for_the_published_version()
         if let Some(label) = label {
             let markdown = format!("![{label}](artifact:{id})");
             assert_eq!(file["inlineMarkdown"], markdown);
-            assert!(text(&rpc["content"][0], "text").contains(&markdown));
+            assert!(text(&rpc["content"][0], "text").contains(&format!("`{markdown}`")));
         } else {
             assert!(file.get("inlineMarkdown").is_none());
         }

@@ -381,7 +381,7 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
                     .unwrap_or_else(|| text(result, "url"));
                 let mut summary = format!("Published {}: {url}", text(result, "title"));
                 if let Some(markdown) = result["inlineMarkdown"].as_str() {
-                    summary.push_str(&format!("\nEmbed in this conversation with {markdown}"));
+                    summary.push_str(&format!("\nEmbed in this conversation with `{markdown}`"));
                 }
                 summary
             })
