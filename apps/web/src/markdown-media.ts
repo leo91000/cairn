@@ -84,15 +84,23 @@ function unavailable(alt: string) {
 export function prepareImages(container: HTMLElement) {
   for (const image of container.querySelectorAll<HTMLImageElement>('img[src]')) {
     const src = apiResourceUrl(image.getAttribute('src')!)
-    const url = URL.parse(src, window.location.href)
+    let url: URL
+    try {
+      url = new URL(src, window.location.href)
+    }
+    catch {
+      image.replaceWith(unavailable(image.alt))
+      continue
+    }
+
     // An ordinary image URL must not bypass the conversation's artifact list.
-    if (url && /^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)) {
+    if (/^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)) {
       image.replaceWith(unavailable(image.alt))
       continue
     }
 
     image.src = src
-    if (!url || url.origin === window.location.origin || !['https:', 'http:'].includes(url.protocol) || url.username || url.password)
+    if (url.origin === window.location.origin || !['https:', 'http:'].includes(url.protocol) || url.username || url.password)
       continue
     image.addEventListener('error', () => {
       const label = image.alt || 'Open image'
