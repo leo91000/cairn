@@ -1067,3 +1067,42 @@ async fn failed_file_cleanup_retries_without_republishing_or_waiting_for_orphan_
     );
     f.server.abort();
 }
+
+#[tokio::test]
+async fn owner_can_remove_files_after_native_execution_access_ends() {
+    use common::{AgentFixture, run_fixture::RunFixture};
+
+    let f = Fixture::new().await;
+    let app = router(f.s.clone()).await.unwrap();
+    let owner = RelayContext::new(&common::relay_fixture::context(&f.s).await);
+    let file = f
+        .publish(&json!({
+            "path": "/tmp/report.md",
+            "key": "report",
+            "title": "Report",
+        }))
+        .await
+        .unwrap();
+
+    let native = json!({
+        "backend": "native",
+        "nodes": [],
+    });
+    f.s.agent_fixture(json!({ "access": native }), Some(MAIN_AGENT_ID))
+        .await
+        .unwrap();
+    f.s.store
+        .change_run_fixture(
+            &f.run,
+            json!({
+                "snapshot": { "agent": { "access": native } },
+            }),
+        )
+        .await
+        .unwrap();
+
+    let response = delete_files(&app, &owner, &f.run, json!([file["id"]])).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(f.listed().await.is_empty());
+    f.server.abort();
+}

@@ -743,6 +743,21 @@ async fn raw_route(app: &App, path: &str, request: Request) -> Result<Route> {
             let chat = resolve_chat_id(s, chat).await?;
             s.attachment_http(&chat, id, request).await?
         }
+        // Like visibility, deletion manages stored files even when the
+        // conversation's agent or native execution node is no longer available.
+        ["", "api", "chats", chat, "delete-artifacts"] if request.method() == Method::POST => {
+            let input = Input::read(request).await?;
+            let chat = resolve_chat_id(s, chat).await?;
+            if input.body["chatId"] != chat {
+                return Err(Error::bad("The conversation ID must match the path."));
+            }
+            let context = crate::capabilities::ResumeContext::http(&input)?;
+            let result = crate::capabilities::artifact_operation("delete_chat_artifacts")
+                .unwrap()
+                .invoke(s, input.body, context)
+                .await?;
+            Json(result).into_response()
+        }
         [
             "",
             "api",
