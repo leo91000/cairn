@@ -1,5 +1,6 @@
 package build.cairn.app.data
 
+import build.cairn.app.ui.withOpenedSteps
 import build.cairn.contracts.TimelineChange
 import java.io.File
 import java.util.concurrent.TimeUnit
@@ -234,7 +235,9 @@ class LiveTest {
                 val worker =
                     build.cairn.app.ui.fixtureEntries(final.events).single().agents.single()
                 assertEquals(build.cairn.app.ui.SubagentState.DONE, worker.state)
-                assertEquals(1, worker.steps.size)
+                // The history says what it did last; its steps load when the reader opens it.
+                assertEquals("pwd", worker.latest?.command)
+                assertEquals(1, worker.withOpenedSteps(final.events).steps.size)
                 assertTrue(final.events.all { it.chatId == "c1" })
             }
         }

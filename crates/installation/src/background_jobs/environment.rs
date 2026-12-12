@@ -29,6 +29,11 @@ use crate::{
     validation::text,
 };
 
+/// Only a native adapter that handled cancellation and flushed its output
+/// may return this status. The supervisor must independently confirm the stop.
+pub const NATIVE_TURN_PAUSED: i32 = 76;
+pub const ADAPTER_STOPPED: &str = "adapter_stopped";
+
 pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
@@ -43,6 +48,7 @@ type Preparation = Pin<Box<dyn Future<Output = Result<Launch>> + Send>>;
 struct TurnStop {
     cancel: CancellationToken,
     graceful: CancellationToken,
+    pause: CancellationToken,
     unstarted_output: Option<String>,
 }
 
@@ -318,6 +324,7 @@ pub async fn serve(
                                         turn_stop = TurnStop {
                                             cancel: lifetime.child_token(),
                                             graceful: CancellationToken::new(),
+                                            pause: CancellationToken::new(),
                                             unstarted_output: unstarted_turn_output(&plan),
                                         };
                                         let startup_project = (start_before_boot_ms.is_some()
@@ -335,6 +342,19 @@ pub async fn serve(
                                         Event::Accepted { request_id }
                                     }
                                 }
+                            }
+                        }
+                        Ok(Request::PauseTurn { request_id, turn_id }) => {
+                            if initial["backend"] == "native"
+                                && !turn_stop.cancel.is_cancelled()
+                                && turn.as_ref().is_some_and(|(active, _)| *active == turn_id)
+                            {
+                                job_admission = false;
+                                turn_stop.pause.cancel();
+                                turn_stop.cancel.cancel();
+                                Event::Accepted { request_id }
+                            } else {
+                                Event::Refused { request_id, message: "No active native turn to pause.".into() }
                             }
                         }
                         Ok(Request::CancelTurn { request_id, turn_id }) => {
@@ -544,7 +564,9 @@ fn spawn_turn(
         let result = tokio::select! {
             result = &mut receiving => result,
             () = stop.cancel.cancelled() => {
-                if stop.graceful.is_cancelled() {
+                if stop.pause.is_cancelled() {
+                    let _ = write.write_all(super::process::PAUSE_PROVIDER).await;
+                } else if stop.graceful.is_cancelled() {
                     let _ = write.write_all(super::process::GRACEFUL_PROVIDER_STOP).await;
                 }
                 let _ = write.shutdown().await;
@@ -560,6 +582,19 @@ fn spawn_turn(
             .as_ref()
             .and_then(|receipt| receipt.exit_code)
             .unwrap_or(143);
+        // An ordinary exit, lost supervisor or expired lease cannot certify a pause.
+        let code = if code == NATIVE_TURN_PAUSED
+            && !(stop.pause.is_cancelled()
+                && receipt
+                    .as_ref()
+                    .is_some_and(|r| r.stopped && !r.timed_out && r.signal.is_none()))
+        {
+            // The chat wrapper also handles ordinary Stop. Keep its failure
+            // status on that path without issuing a pause receipt.
+            1
+        } else {
+            code
+        };
         let confirmed = receipt.is_some() && status.is_ok_and(|status| status.success());
         let readers = async {
             out.await.map_err(Error::internal)??;

@@ -49,7 +49,7 @@ class HistoryCacheTest {
         for ((path, state) in states) {
             val oldShape =
                 wireJson
-                    .encodeToString(record().copy(version = 3, state = state))
+                    .encodeToString(record().copy(version = SAVED_HISTORY_SHAPE - 1, state = state))
                     .replace("\"execution\":", "\"run\":")
             val key = cache.key("origin", "session", path)
             val file = File(directory.root, key)
@@ -57,6 +57,24 @@ class HistoryCacheTest {
             assertNull(cache.read(key))
             assertFalse(file.exists())
         }
+    }
+
+    @Test
+    fun `copies saved with whole events before summarized activity are rejected`() = runBlocking {
+        assertEquals(5, SAVED_HISTORY_SHAPE)
+        for (oldVersion in listOf(3, SAVED_HISTORY_SHAPE - 1)) {
+            val previous = record().copy(version = oldVersion)
+            val key = cache().key("origin", "session", "/chats/c/stream")
+            val file = File(directory.root, key)
+            file.writeText(wireJson.encodeToString(previous))
+            assertNull(cache().read(key))
+            assertFalse(file.exists())
+        }
+
+        // The current format reads back.
+        val key = cache().key("origin", "session", "/chats/c/stream")
+        cache().save(key, record(), true)
+        assertEquals(SAVED_HISTORY_SHAPE, cache().read(key)?.version)
     }
 
     @Test

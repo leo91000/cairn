@@ -11,6 +11,9 @@ pub struct Error {
     pub message: String,
     pub oauth: Option<String>,
     pub code: Option<String>,
+    /// Measured at native startup. Keep the canonical refusal string stable
+    /// so that an older runner can still recognize a safe retry.
+    pub disk_shortfall_bytes: Option<u64>,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -24,6 +27,7 @@ impl Error {
             message: message.into(),
             oauth: None,
             code: None,
+            disk_shortfall_bytes: None,
         }
     }
 
@@ -107,6 +111,7 @@ impl Error {
             message: message.into(),
             oauth: Some(code.into()),
             code: None,
+            disk_shortfall_bytes: None,
         }
     }
 
@@ -130,6 +135,9 @@ impl IntoResponse for Error {
             Some(code) => json!({ "error": code, "error_description": self.message }),
             None => json!({ "error": self.message }),
         };
+        if let Some(bytes) = self.disk_shortfall_bytes {
+            body["diskShortfallBytes"] = bytes.into();
+        }
         if let Some(code) = self.code
             && let Some(body) = body.as_object_mut()
         {

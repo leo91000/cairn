@@ -115,19 +115,26 @@ async fn execute_inner(
         timing.finish();
         let mut log_total = 0;
         let mut replacing_account = false;
+        let mut native_owner = None;
         loop {
             let next = Box::pin(execution.attempt(
                 &mut workspace,
                 resume.as_deref(),
                 &mut log_total,
                 replacing_account,
+                native_owner.take(),
             ))
             .await?;
             replacing_account = matches!(next, Attempt::Resume(_));
             match next {
                 Attempt::Finished => return Ok(()),
-                Attempt::Held => {
-                    if !Box::pin(execution.wait_for_next_turn(&mut workspace)).await? {
+                Attempt::Held(native) => {
+                    // One receiver follows the environment through idle,
+                    // account selection, preparation and the next admission.
+                    native_owner = native;
+                    if !Box::pin(execution.wait_for_next_turn(&mut workspace, &mut native_owner))
+                        .await?
+                    {
                         return Ok(());
                     }
                     resume = execution.resume_session(&workspace).await?;
@@ -228,7 +235,36 @@ impl Workspace {
     }
 }
 
+struct NativeTurn {
+    runner: String,
+    maintenance: tokio::sync::watch::Receiver<()>,
+}
+
+impl NativeTurn {
+    fn draining(&self) -> bool {
+        self.maintenance.has_changed().unwrap_or(true)
+    }
+
+    async fn register(s: &Service, runner: &str) -> Self {
+        let (pause, maintenance) = tokio::sync::watch::channel(());
+        let mut turns = s.worker.native_turns.lock().await;
+        turns.retain(|_, turn| !turn.is_closed());
+        turns.insert(runner.to_owned(), pause);
+        Self {
+            runner: runner.to_owned(),
+            maintenance,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RelayControl {
+    native: Option<NativeTurn>,
+    retained_stop: Option<reqwest::RequestBuilder>,
+}
+
 struct Launch {
+    native: Option<NativeTurn>,
     binary: String,
     args: Vec<String>,
     prompt: String,
@@ -237,6 +273,9 @@ struct Launch {
 
 #[derive(Default)]
 struct Exit {
+    // Successful completion still needs the controller receipt before
+    // maintenance may retire this generation.
+    native: Option<NativeTurn>,
     code: Option<i32>,
     timed_out: bool,
     exhausted: bool,
@@ -244,7 +283,7 @@ struct Exit {
 
 enum Attempt {
     Finished,
-    Held,
+    Held(Option<NativeTurn>),
     /// Usage ran out; continue the saved session, possibly on another account.
     Resume(String),
 }
@@ -511,6 +550,7 @@ impl Execution<'_> {
         self.checkpoint
             .update_and_publish(
                 |state| {
+                    state.paused_native_turn = None;
                     state.capacity_retry_at = None;
                     state.provider_failed = None;
                 },
@@ -962,6 +1002,7 @@ impl Execution<'_> {
         resume: Option<&str>,
         log_total: &mut usize,
         replacing_account: bool,
+        native: Option<NativeTurn>,
     ) -> Result<Attempt> {
         let s = self.s;
         self.attempt_id = crate::config::id();
@@ -1002,6 +1043,7 @@ impl Execution<'_> {
             home,
         );
         let mut launch = Launch {
+            native,
             binary: adapter.binary(&s.config).to_owned(),
             args: Vec::new(),
             prompt: self.prompt(resume).await?,
@@ -1021,6 +1063,15 @@ impl Execution<'_> {
             None => None,
         };
         let broker_result = match self.account.as_ref() {
+            Some(account) if self.retained && workspace.prepared["backend"] == "native" => {
+                broker::serve_retained_native(
+                    s,
+                    account,
+                    self.observation.as_ref().map(Observation::handle),
+                )
+                .await
+                .map(Some)
+            }
             Some(account) => match &self.observation {
                 Some(observation) => broker::serve_observed(s, account, observation.handle())
                     .await
@@ -1157,6 +1208,13 @@ impl Execution<'_> {
                     }
                 })
                 .await?;
+            if self
+                .checkpoint
+                .read(RunCheckpoint::native_turn_paused)
+                .await
+            {
+                return Err(Error::unavailable("Native turn paused."));
+            }
             if exit.code != Some(0) && !exit.timed_out {
                 super::execution::reconcile(s, self.checkpoint, self.cancel).await?;
                 if let Some(code) = self.checkpoint.snapshot().await.terminal_code() {
@@ -1330,7 +1388,7 @@ impl Execution<'_> {
         self.finish(workspace, &exit, &saved, session.is_some())
             .await?;
         if exit.code == Some(0) && saved.completed() && saved.held_environment.is_some() {
-            return Ok(Attempt::Held);
+            return Ok(Attempt::Held(exit.native));
         }
         Ok(Attempt::Finished)
     }
@@ -1380,7 +1438,11 @@ impl Execution<'_> {
             .await
     }
 
-    async fn wait_for_next_turn(&mut self, workspace: &mut Workspace) -> Result<bool> {
+    async fn wait_for_next_turn(
+        &mut self,
+        workspace: &mut Workspace,
+        slot: &mut Option<NativeTurn>,
+    ) -> Result<bool> {
         let s = self.s;
         let saved = self.checkpoint.snapshot().await;
         let native = saved.native_execution(self.run);
@@ -1408,16 +1470,22 @@ impl Execution<'_> {
             loop {
                 tokio::select! {
                     () = self.cancel.cancelled() => return Ok(HeldTurn::Close),
-                    () = s.shutdown.cancelled() => return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close }),
+                    () = super::held::wait_for_pause(
+                        s, slot.as_mut().map(|turn| &mut turn.maintenance),
+                    ) => return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close }),
                     _ = timer.tick() => {}
                 }
                 if expired() {
                     return Ok(HeldTurn::Expired);
                 }
                 let current = s.store.run(&self.id).await?;
-                if !current["cancelRequestedAt"].is_null() { return Ok(HeldTurn::Close); }
+                if !current["cancelRequestedAt"].is_null() {
+                    return Ok(HeldTurn::Close);
+                }
                 let run_id = self.id.clone();
-                s.store.read(move |db| crate::conversation_lifecycle::require_active_run(db, &run_id)).await?;
+                s.store
+                    .read(move |db| crate::conversation_lifecycle::require_active_run(db, &run_id))
+                    .await?;
                 *self.run = current;
                 let expected_execution = crate::waits::execution_id(self.run).clone();
                 let owner = super::held::Observation::for_held(self.run, &held);
@@ -1433,9 +1501,22 @@ impl Execution<'_> {
                     }
                     Err(error) => Err(error),
                     Ok(()) => {
-                        if expired() { return Ok(HeldTurn::Expired); }
-                        let observed = super::jobs::refresh_redacted(s, self.run, &self.sensitive.snapshot(), Some(&retry)).await;
-                        if expired() && observed.as_ref().err().is_none_or(super::held::observation_ended) {
+                        if expired() {
+                            return Ok(HeldTurn::Expired);
+                        }
+                        let observed = super::jobs::refresh_redacted(
+                            s,
+                            self.run,
+                            &self.sensitive.snapshot(),
+                            Some(&retry),
+                        )
+                        .await;
+                        if expired()
+                            && observed
+                                .as_ref()
+                                .err()
+                                .is_none_or(super::held::observation_ended)
+                        {
                             return Ok(HeldTurn::Expired);
                         }
                         observed
@@ -1443,9 +1524,16 @@ impl Execution<'_> {
                 };
                 if let Err(error) = refreshed {
                     if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
-                        return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
+                        return Ok(if expired() {
+                            HeldTurn::Expired
+                        } else {
+                            HeldTurn::Close
+                        });
                     }
-                    if self.held_observation_handed_off(&expected_execution, &error).await? {
+                    if self
+                        .held_observation_handed_off(&expected_execution, &error)
+                        .await?
+                    {
                         continue;
                     }
                     return Err(error);
@@ -1454,9 +1542,12 @@ impl Execution<'_> {
                     // The scheduler has queued a fresh turn. Keep the existing
                     // owner and lease; acquiring another placement would deadlock
                     // against our still-live environment.
-                    let saved = RunCheckpoint::load(&s.store, &self.id).await?
+                    let saved = RunCheckpoint::load(&s.store, &self.id)
+                        .await?
                         .ok_or_else(|| Error::conflict("Continuation checkpoint missing."))?;
-                    if saved.held_environment.as_ref().is_none_or(|value| value.attempt != held.attempt || value.generation != held.generation) {
+                    if saved.held_environment.as_ref().is_none_or(|value| {
+                        value.attempt != held.attempt || value.generation != held.generation
+                    }) {
                         return Err(Error::conflict("Continuation environment changed."));
                     }
                     self.checkpoint.adopt_continuation().await?;
@@ -1470,16 +1561,19 @@ impl Execution<'_> {
                         let owner = owner.clone();
                         let revision = admission_revision.clone();
                         let deadline = expires_at();
-                        self.checkpoint.decide(move |saved, db| {
-                            owner.authorize_current(db, Some(&revision))?;
-                            let deadline = saved.native_resume
-                                .and_then(NativeResume::preparing_until)
-                                .map_or(deadline, |queued| queued.min(deadline));
-                            saved.native_resume = Some(NativeResume::Preparing { deadline });
-                            Ok(())
-                        }).await?;
+                        self.checkpoint
+                            .decide(move |saved, db| {
+                                owner.authorize_current(db, Some(&revision))?;
+                                let deadline = saved
+                                    .native_resume
+                                    .and_then(NativeResume::preparing_until)
+                                    .map_or(deadline, |queued| queued.min(deadline));
+                                saved.native_resume = Some(NativeResume::Preparing { deadline });
+                                Ok(())
+                            })
+                            .await?;
                     }
-                    match self.wait_for_account(&model).await {
+                    match self.wait_for_account(&model, slot.as_ref()).await {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
                         }
@@ -1488,7 +1582,9 @@ impl Execution<'_> {
                     if expired() {
                         return Ok(HeldTurn::Expired);
                     }
-                    if self.stopping() { return Ok(HeldTurn::Close); }
+                    if self.stopping() || slot.as_ref().is_some_and(NativeTurn::draining) {
+                        return Ok(HeldTurn::Close);
+                    }
                     match self.prepare_retained_turn(workspace).await {
                         Err(error) if error.code.as_deref() == Some(HELD_DEADLINE_CODE) => {
                             return Ok(HeldTurn::Expired);
@@ -1502,9 +1598,15 @@ impl Execution<'_> {
                     return Ok(HeldTurn::Resume);
                 }
                 let id = self.id.clone();
-                let (pending, recovering) = s.store.read(move |db| {
-                    Ok((super::jobs::has_pending_job(db, &id, None)?, super::jobs::has_recovering_job(db, &id)?))
-                }).await?;
+                let (pending, recovering) = s
+                    .store
+                    .read(move |db| {
+                        Ok((
+                            super::jobs::has_pending_job(db, &id, None)?,
+                            super::jobs::has_recovering_job(db, &id)?,
+                        ))
+                    })
+                    .await?;
                 if recovering {
                     // The node already received a settled receipt. Its guest may
                     // be frozen at the shared disk reserve during classification.
@@ -1516,18 +1618,33 @@ impl Execution<'_> {
                     &held.attempt,
                     ObservationRequest::Activity,
                     Some(&retry),
-                ).await;
+                )
+                .await;
                 if expired()
-                    && (matches!(activity, Ok(crate::background_jobs::protocol::Event::Activity { .. }))
-                        || activity.as_ref().is_err_and(super::held::observation_ended))
+                    && (matches!(
+                        activity,
+                        Ok(crate::background_jobs::protocol::Event::Activity { .. })
+                    ) || activity.as_ref().is_err_and(super::held::observation_ended))
                 {
                     return Ok(HeldTurn::Expired);
                 }
                 match activity {
-                    Ok(crate::background_jobs::protocol::Event::Activity { jobs, containers, disk, .. }) => {
+                    Ok(crate::background_jobs::protocol::Event::Activity {
+                        jobs,
+                        containers,
+                        disk,
+                        ..
+                    }) => {
                         if let Some(disk) = disk {
                             let pending = disk.pending;
-                            super::held::record_disk_activity(s, &self.id, &held.attempt, &mut disk_results_seen, disk).await?;
+                            super::held::record_disk_activity(
+                                s,
+                                &self.id,
+                                &held.attempt,
+                                &mut disk_results_seen,
+                                disk,
+                            )
+                            .await?;
                             if pending {
                                 continue;
                             }
@@ -1539,17 +1656,29 @@ impl Execution<'_> {
                             s.worker.notify();
                         }
                     }
-                    Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => return Err(Error::unavailable(message)),
-                    Ok(_) => return Err(Error::bad_gateway("Invalid environment activity observation.")),
+                    Ok(crate::background_jobs::protocol::Event::Refused { message, .. }) => {
+                        return Err(Error::unavailable(message));
+                    }
+                    Ok(_) => {
+                        return Err(Error::bad_gateway(
+                            "Invalid environment activity observation.",
+                        ));
+                    }
                     Err(error) => {
                         if error.code.as_deref() == Some(OBSERVATION_STOPPED) {
-                            return Ok(if expired() { HeldTurn::Expired } else { HeldTurn::Close });
+                            return Ok(if expired() {
+                                HeldTurn::Expired
+                            } else {
+                                HeldTurn::Close
+                            });
                         }
                         if error.code.as_deref() == Some(OBSERVATION_HANDED_OFF) {
                             continue;
                         }
                         if super::held::observation_transport_failed(&error)
-                            && self.held_observation_handed_off(&expected_execution, &error).await?
+                            && self
+                                .held_observation_handed_off(&expected_execution, &error)
+                                .await?
                         {
                             continue;
                         }
@@ -1557,7 +1686,8 @@ impl Execution<'_> {
                     }
                 }
             }
-        }.await;
+        }
+        .await;
         if matches!(result, Ok(HeldTurn::Resume)) {
             s.worker.held.lock().await.remove(&self.id);
             return Ok(true);

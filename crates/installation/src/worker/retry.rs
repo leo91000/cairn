@@ -86,9 +86,9 @@ pub(super) fn schedule_in(
         return Ok(false);
     }
     let native_preparation = match current.native_resume {
-        Some(super::checkpoint::NativeResume::Dispatched { deadline }) if cause.startup => {
-            Some(super::checkpoint::NativeResume::Preparing { deadline })
-        }
+        Some(super::checkpoint::NativeResume::Dispatched {
+            deadline: Some(deadline),
+        }) if cause.startup => Some(super::checkpoint::NativeResume::Preparing { deadline }),
         _ => None,
     };
     let at = now();

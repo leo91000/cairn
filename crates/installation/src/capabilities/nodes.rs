@@ -48,7 +48,7 @@ pub(crate) const NODE_OPERATIONS: &[NodeOperation] = &[
     NodeOperation {
         name: "list_nodes",
         scope: "read",
-        description: "List node inventory, detected capacity, availability and current agent grants. Tags and hardware do not grant authority.",
+        description: "List node inventory, detected capacity, availability and current agent grants. Check updateError for native supervisor recovery instructions. Tags and hardware do not grant authority.",
     },
     NodeOperation {
         name: "list_native_callers",

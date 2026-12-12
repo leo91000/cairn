@@ -611,7 +611,8 @@ async fn following_viewer_resumes_a_long_backlog_on_the_recent_window() {
     assert_eq!(window["hasOlder"], true);
     assert_eq!(window["state"]["chat"]["id"], chat_id.as_str());
     let events = event_ids(&window["events"]);
-    assert_eq!(events, backlog[backlog.len() - 100..]);
+    // The window opens on up to 300 summarized events.
+    assert_eq!(events, backlog[backlog.len() - 300..]);
     assert_eq!(window["oldest"], events[0]);
 
     // Older messages remain available from the window's boundary.
@@ -628,7 +629,7 @@ async fn following_viewer_resumes_a_long_backlog_on_the_recent_window() {
         .await
         .unwrap();
     let previous = event_ids(&older["events"]);
-    assert_eq!(previous, backlog[backlog.len() - 1100..backlog.len() - 100]);
+    assert_eq!(previous, backlog[backlog.len() - 1300..backlog.len() - 300]);
 
     // The viewer then follows live output without another reset.
     f.append(1).await;
@@ -1321,7 +1322,7 @@ async fn recent_window_pages_backwards_without_gaps_and_keeps_live_cursor() {
     assert_eq!(batch["more"], false);
     assert_eq!(batch["hasOlder"], true);
     assert_eq!(batch["state"]["chat"]["id"], f.chat);
-    assert_eq!(batch["events"].as_array().unwrap().len(), 100);
+    assert_eq!(batch["events"].as_array().unwrap().len(), 300);
     let history = batch["history"].as_str().unwrap();
     let mut before = batch["oldest"].as_i64().unwrap();
     let mut collected = event_ids(&batch["events"]);

@@ -558,6 +558,7 @@ fun FilScreen(
                         now = now,
                         nested = nested,
                         onPeek = item.preview?.ifBlank { null }?.let { { peeked = item } },
+                        onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
                     ) {
                         FilRowActions(
                             item,
@@ -897,6 +898,8 @@ internal fun FeedRow(
     nested: Boolean = false,
     /** Previews a finished result without opening it. */
     onPeek: (() -> Unit)? = null,
+    /** A finger landed on the row: it may open soon. */
+    onPress: (() -> Unit)? = null,
     trailing: @Composable () -> Unit,
 ) {
     val thread = MaterialTheme.colorScheme.outlineVariant
@@ -919,6 +922,7 @@ internal fun FeedRow(
                         if (descriptions.isNotEmpty())
                             stateDescription = descriptions.joinToString(". ")
                     }
+                    .onPressDown(onPress)
                     .combinedClickable(
                         onClick = onClick,
                         onLongClickLabel = onPeek?.let { "Aperçu" },

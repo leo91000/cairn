@@ -1039,9 +1039,11 @@ internal fun ChatPage(
                 }
             }
         }
+    val activityReader = rememberActivityReader(vm, state, id?.let(::savedChatPath), live)
     CompositionLocalProvider(
         LocalSkillNames provides skillNames,
         LocalAttachmentReuse provides reuse,
+        LocalActivityReader provides activityReader,
     ) {
         ArtifactLinkHost(vm, live.state?.artifacts.orEmpty()) {
             Column(Modifier.fillMaxSize()) {

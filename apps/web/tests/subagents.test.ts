@@ -88,7 +88,7 @@ describe('subagents', () => {
     })
   })
 
-  it('folds early lifecycle activity into its spawn without losing metadata or steps', () => {
+  it('folds early lifecycle activity into its spawn without losing metadata or its latest step', () => {
     const entries = fixtureEntries([
       subagent('item.started', 'spawn'),
       item('item.started', {
@@ -112,7 +112,9 @@ describe('subagents', () => {
     expect(team.kind === 'team' && team.agents).toHaveLength(1)
     const agent = team.kind === 'team' ? team.agents[0]! : undefined
     expect(agent?.subagent).toMatchObject({ prompt: 'Prompt for spawn', result: 'Done', type: 'Explore' })
-    expect(agent?.subagent?.steps.map(step => step.command)).toEqual(['pwd'])
+    expect(agent?.subagent?.latestStep?.command).toBe('pwd')
+    // Its steps are read under its own ID and the one it replaced.
+    expect(agent?.subagent).toMatchObject({ chatId: 'chat', itemIds: ['spawn', 'early'] })
   })
 
   it('keeps child step identities stable across parent turns and separate between siblings', () => {
@@ -144,9 +146,9 @@ describe('subagents', () => {
       }),
     ], true)
     const team = entries[0]!
-    expect(team.kind === 'team' && team.agents.map(agent => agent.subagent?.steps.map(step => [step.command, step.status]))).toEqual([
-      [['pwd', 'done']],
-      [['ls', 'done']],
+    expect(team.kind === 'team' && team.agents.map(agent => [agent.subagent?.latestStep?.command, agent.subagent?.latestStep?.status])).toEqual([
+      ['pwd', 'done'],
+      ['ls', 'done'],
     ])
   })
 
@@ -166,7 +168,7 @@ describe('subagents', () => {
     ], true)
     const agents = entries.flatMap(entry => entry.kind === 'team' ? entry.agents : [])
     expect(agents.map(agent => agent.subagent?.state)).toEqual(['stopped', 'running'])
-    expect(agents[0]?.subagent?.steps[0]).toMatchObject({ status: 'info', statusLabel: 'Stopped' })
+    expect(agents[0]?.subagent?.latestStep).toMatchObject({ status: 'info', statusLabel: 'Stopped' })
   })
 
   it('groups subagents started together and keeps their steps and messages out of the reply', () => {
@@ -211,7 +213,9 @@ describe('subagents', () => {
       activity: 'Reading webhook.rs',
       message: 'Found three handlers.',
     })
-    expect(webhooks!.subagent!.steps.map(step => [step.kind, step.command])).toEqual([['search', 'rg -n webhook']])
+    // The conversation keeps only a subagent's latest step: its steps load when it is opened.
+    expect(webhooks!.subagent!.latestStep).toMatchObject({ kind: 'search', command: 'rg -n webhook' })
+    expect(subagentSummary(webhooks!, true)).toBe('Reading webhook.rs')
     expect(tests!.subagent).toMatchObject({ result: 'All billing tests pass.', tokens: 1510 })
     expect(tests!.durationMs).toBe(4200)
     expect(entries.filter(entry => entry.kind === 'message').map(entry => entry.text)).not.toContain('Found three handlers.')
@@ -315,7 +319,7 @@ describe('subagents', () => {
     expect(earlier[0]?.kind === 'team' && subagentSummary(earlier[0].agents[0]!, false)).toBe('Findings')
   })
 
-  it('keeps earlier workers and nested children reachable after another user message', () => {
+  it('keeps earlier workers reachable after another user message, nested ones once their parent is opened', () => {
     const entries = fixtureEntries([
       user('First'),
       subagent('item.started', 'Earlier'),
@@ -324,10 +328,9 @@ describe('subagents', () => {
       user('Keep going'),
       subagent('item.started', 'New'),
     ], true)
-    expect(currentSubagents(entries).map(agent => agent.title)).toEqual(['Earlier', 'Nested', 'New'])
+    expect(currentSubagents(entries).map(agent => agent.title)).toEqual(['Earlier', 'New'])
     expect(subagentTeams(entries).map(team => team.map(agent => agent.title))).toEqual([
       ['Earlier', 'Done'],
-      ['Nested'],
       ['New'],
     ])
   })

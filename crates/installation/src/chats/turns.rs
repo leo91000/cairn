@@ -69,7 +69,8 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     let unchanged = current
         .as_ref()
         .is_some_and(|current| same_turn(expected, current));
-    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
+    let message = crate::waits::execution_id(expected).as_str();
+    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, message, now())? {
         return Ok(None);
     }
     // A stop to resume a wait keeps its delivery fence even if a pause or new
@@ -332,6 +333,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         .is_some_and(|saved| saved.wait_launch_claimed(run));
     let preserve_queued = checkpoint.as_ref().is_some_and(|saved| {
         wait_uncertain
+            || saved.preparing_paused_native_input(run)
             || saved.native_resume_quota_required == Some(true)
             || (saved.native_steering_ready != Some(true)
                 && native_uncertain
@@ -617,6 +619,11 @@ pub(super) fn continue_run(
             checkpoint.workspace_initialized = Some(true);
         }
         execution.context = Some(handoff_context(db, run_id)?);
+        // A handoff can reuse the message ID, but the new provider cannot
+        // resume the previous session or use its single-use authorization.
+        checkpoint.paused_native_input = None;
+        checkpoint.paused_native_turn = None;
+        checkpoint.antigravity_manual_resume = None;
         checkpoint.launched = Some(false);
         // The same turn relaunched with another coding agent keeps its earlier launch: the
         // first agent may already have its message.

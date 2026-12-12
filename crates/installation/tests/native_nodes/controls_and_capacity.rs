@@ -2023,35 +2023,60 @@ async fn an_outdated_native_supervisor_is_reported_until_it_is_refreshed() {
             .update_error
     };
 
-    // A supervisor from before the single tool bundle names no host protocol.
-    release(json!({})).await;
-    assert_eq!(
-        update_error().await.as_deref(),
-        Some(
-            "The native supervisor on this node cannot install this Cairn release. Rerun the node's install command, then restart cairn-native-node when it is idle."
+    let heartbeat = || {
+        common::send(
+            &f.router,
+            Request::builder()
+                .method("POST")
+                .uri("/internal/nodes/heartbeat")
+                .header("host", common::HOST)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({ "runtimeId": "previous-release" }).to_string(),
+                ))
+                .unwrap(),
         )
-    );
-    release(json!({ "nativeHostProtocol": 3 })).await;
+    };
+    let recovery = "The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.";
+
+    // A runtime mismatch alone says nothing about the supervisor.
+    assert_eq!(heartbeat().await.status(), StatusCode::CONFLICT);
     assert_eq!(update_error().await, None);
 
-    // A runtime mismatch keeps the node visible as reachable but not ready.
-    let heartbeat = common::send(
-        &f.router,
-        Request::builder()
-            .method("POST")
-            .uri("/internal/nodes/heartbeat")
-            .header("host", common::HOST)
-            .header("authorization", format!("Bearer {token}"))
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({ "runtimeId": "previous-release" }).to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(heartbeat.status(), StatusCode::CONFLICT);
-    let stored = f.service.store.node(&node).await.unwrap().unwrap();
-    assert!(!stored.execution_ready);
-    assert_eq!(stored.runtime_id, "previous-release");
-    assert!(stored.last_seen.is_some_and(|seen| now() - seen < 60_000));
+    // The deployed protocol 2 host actually sends {}. Reject before reading artifacts.
+    for body in [json!({}), json!({ "nativeHostProtocol": 2 })] {
+        let response = release(body).await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let refusal = read_json(response).await;
+        assert_eq!(
+            refusal,
+            json!({
+                "code": "native_supervisor_incompatible",
+                "error": recovery,
+            })
+        );
+
+        let rejected = heartbeat().await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(read_json(rejected).await, refusal);
+        let stored = f.service.store.node(&node).await.unwrap().unwrap();
+        assert_eq!(stored.update_error.as_deref(), Some(recovery));
+        assert!(!stored.execution_ready);
+        assert_eq!(stored.runtime_id, "previous-release");
+        assert!(stored.last_seen.is_some_and(|seen| now() - seen < 60_000));
+
+        release(json!({ "nativeHostProtocol": 3 })).await;
+        assert_eq!(update_error().await, None);
+        assert_eq!(heartbeat().await.status(), StatusCode::CONFLICT);
+        assert!(
+            !f.service
+                .store
+                .node(&node)
+                .await
+                .unwrap()
+                .unwrap()
+                .execution_ready
+        );
+    }
 }

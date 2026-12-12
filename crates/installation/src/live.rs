@@ -22,6 +22,10 @@ use std::{
 const PAGE_EVENTS: i64 = 100;
 const PAGE_BYTES: usize = 256 * 1024;
 const MAX_HISTORY_VERSION: usize = 200;
+/// An opened activity event past this size is read whole with event-content.
+const ACTIVITY_EVENT_BYTES: usize = 64 * 1024;
+/// At most this many batches of a window are read ahead of opening it.
+const OPENING_BATCHES: usize = 16;
 /// Every commit wakes every stream. The list stream rebuilds the conversation list at
 /// most this often, so an agent writing output does not rebuild it per event.
 const LIST_INTERVAL: Duration = Duration::from_millis(250);
@@ -225,6 +229,8 @@ fn serialize_chats<S: serde::Serializer>(
 struct Page {
     state: State,
     events: Vec<crate::store::Event>,
+    /// An opening window folds runs of finished calls; live pages never do.
+    fold: bool,
     /// Timeline cards: the window's snapshot, or the cards its events changed.
     entries: Vec<TimelineEntry>,
     cards: Option<CardRange>,
@@ -384,6 +390,7 @@ use cairn_contracts::{
 
 #[cfg(test)]
 mod read_tests;
+pub mod wire;
 
 struct Request {
     after: i64,
@@ -481,12 +488,15 @@ fn read_page(
     // entire page of large historical outputs for every subscriber.
     let start = if reset { 0 } else { after };
     let mut tail = window && (after == 0 || reset);
-    let (mut events, mut has_older) = if tail {
-        db.live_events_between(chat_id, 0, i64::MAX)?
+    // A window's boundary is the oldest row it read, below any subagent steps it skipped.
+    let (mut events, mut has_older, mut boundary) = if tail {
+        let window = db.live_window(chat_id)?;
+        (window.events, window.more, Some(window.oldest))
     } else {
         (
-            db.event_batch(chat_id, start, PAGE_EVENTS, PAGE_BYTES)?,
+            db.ui_event_batch(chat_id, start, PAGE_EVENTS, PAGE_BYTES)?,
             false,
+            None,
         )
     };
 
@@ -495,18 +505,23 @@ fn read_page(
     // catch-up: the reader keeps its history and only receives what it lacks.
     let long_backlog = !tail && events.last().is_some_and(|event| event.id < max);
     if window && resume && long_backlog {
-        let (missing, gap) = db.live_events_between(chat_id, start, i64::MAX)?;
-        if !gap {
-            events = missing;
+        let missing = db.live_events_between(chat_id, start, i64::MAX)?;
+        if !missing.more {
+            events = missing.events;
         } else if recent {
             // A viewer at the latest output skips the rest: it reopens on the recent
             // window, and older messages load from the window's boundary.
-            (events, has_older) = db.live_events_between(chat_id, 0, i64::MAX)?;
+            let window = db.live_window(chat_id)?;
+            (events, has_older, boundary) = (window.events, window.more, Some(window.oldest));
             reset = true;
             tail = true;
         }
     }
-    let oldest = tail.then(|| events.first().map_or(0, |e| e.id));
+    let oldest = tail.then(|| {
+        events
+            .first()
+            .map_or(0, |e| boundary.unwrap_or(e.id).min(e.id))
+    });
     let cursor = events.last().map_or(start, |e| e.id);
     // A window carries a snapshot of its cards; a continuation carries the cards its
     // events changed. The change cursor is the same event sequence as the stream's.
@@ -549,6 +564,7 @@ fn read_page(
     Ok(Page {
         state,
         events,
+        fold: tail,
         entries,
         cards: more_cards.then_some(range),
         draining_cards: separate_cards,
@@ -713,7 +729,12 @@ impl Subscription {
                 self.changes.borrow_and_update();
             }
             let opening = self.pending.is_some();
-            if let Some((event, has_backlog)) = self.poll().await? {
+            if let Some((batch, has_backlog)) = self.poll().await? {
+                let event = Event::default()
+                    .event("batch")
+                    .id(self.cursor.to_string())
+                    .json_data(batch)
+                    .map_err(Error::internal)?;
                 // Coalesce live updates without delaying the opening page or
                 // throttling pages already stored for replay.
                 if !opening && !has_backlog {
@@ -751,7 +772,7 @@ impl Subscription {
     }
 
     /// Reads the next page; returns a batch when it carries anything new.
-    async fn poll(&mut self) -> Result<Option<(Event, bool)>> {
+    async fn poll(&mut self) -> Result<Option<(Batch, bool)>> {
         let mut current = match self.pending.take() {
             Some(first) => first,
             None => self.read(self.cursor, self.history.clone()).await?,
@@ -840,19 +861,21 @@ impl Subscription {
             current.draining_cards = current.cards.is_some();
             self.previous = Some(current.state.clone());
             self.pending = Some(current);
-            let event = Event::default()
-                .event("batch")
-                .id(self.cursor.to_string())
-                .json_data(batch)
-                .map_err(Error::internal)?;
-            return Ok(Some((event, true)));
+            return Ok(Some((batch, true)));
         }
         let has_events = !current.events.is_empty() || !current.entries.is_empty();
         self.cursor = current.events.last().map_or(self.cursor, |e| e.id);
         let (entries, large_entries) = split_large(current.entries)?;
         self.replies.forget(&large_entries);
         let batch = Batch {
-            events: ui_events(current.events),
+            events: ui_events(
+                current.events,
+                if current.fold {
+                    wire::Shape::Window
+                } else {
+                    wire::Shape::Live
+                },
+            ),
             entries: self.replies.encode(entries, reset),
             large_entries,
             reset,
@@ -868,13 +891,125 @@ impl Subscription {
             return Ok(None);
         }
         let has_backlog = batch.more;
-        let event = Event::default()
-            .event("batch")
-            .id(self.cursor.to_string())
-            .json_data(batch)
-            .map_err(Error::internal)?;
-        Ok(Some((event, has_backlog)))
+        Ok(Some((batch, has_backlog)))
     }
+}
+
+/// Activity a reader opens: a folded run of finished calls or a subagent's steps.
+pub async fn activity(s: &Service, id: &str, input: &Input) -> Result<Value> {
+    uuid(id)?;
+    let args: cairn_contracts::ReadChatActivityInput =
+        serde_json::from_value(input.body.clone()).map_err(|e| Error::bad(e.to_string()))?;
+    args.validate().map_err(Error::bad)?;
+    let id = id.to_owned();
+    s.store
+        .read(move |db| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                db.0,
+                rusqlite::TransactionBehavior::Deferred,
+            )?;
+            let db = Db(&tx);
+            let chat = crate::chats::history_run(&db, &id)?;
+            if chat != args.chat_id.to_string() {
+                return Err(Error::conflict(
+                    "Conversation history changed. Reconnect before reading activity.",
+                ));
+            }
+            crate::conversation_lifecycle::require_active_run(&db, &chat)?;
+            Ok(serde_json::to_value(activity_page(&db, &args)?)?)
+        })
+        .await
+}
+
+/// The activity page that the UI, public MCP and agent tool read alike.
+pub(crate) fn activity_page(
+    db: &Db<'_>,
+    args: &cairn_contracts::ReadChatActivityInput,
+) -> Result<cairn_contracts::ChatActivityPage> {
+    let chat = args.chat_id.to_string();
+    let (events, mut next_after, mut has_more) =
+        db.activity_events(&chat, args.after, args.before, &args.parent_ids)?;
+    let mut events = ui_events(events, wire::Shape::Opened);
+    if let Some(first) = args.finished_from {
+        events = wire::finished_calls(events, first);
+        // A call whose start an earlier page of the range read keeps that start.
+        let starts = db.call_starts(&chat, first, next_after.max(first))?;
+        for event in &mut events {
+            wire::start_at_earliest(event, &starts);
+        }
+    }
+
+    // Stub very large events, read whole with event-content, and keep each page within
+    // the size that agent tools return.
+    let mut bytes = 0;
+    let mut kept = Vec::with_capacity(events.len());
+    for mut event in events {
+        if crate::validation::encoded_size(&event)? > ACTIVITY_EVENT_BYTES {
+            event.text.clear();
+            event.payload = Some(
+                serde_json::value::to_raw_value(&serde_json::json!({"_cairnEventContent": true}))
+                    .expect("static event reference"),
+            );
+        }
+        let size = crate::validation::encoded_size(&event)?;
+        if !kept.is_empty() && bytes + size > PAGE_BYTES {
+            next_after = kept
+                .last()
+                .map_or(next_after, |kept: &crate::store::Event| kept.id);
+            has_more = true;
+            break;
+        }
+        bytes += size;
+        kept.push(event);
+    }
+    Ok(cairn_contracts::ChatActivityPage {
+        events: kept,
+        next_after,
+        has_more,
+    })
+}
+
+/// A conversation's opening batches, read ahead of opening it, as a hovered Fil row
+/// does. The reader saves them as its copy and resumes the stream from `cursor`.
+pub async fn opening(s: Arc<Service>, id: &str, input: &Input) -> Result<Value> {
+    uuid(id)?;
+    let account = crate::reads::account(input)?;
+    crate::reads::begin(&s, account).await?;
+    let scope = Scope::new(id, account);
+    let request = Request {
+        after: 0,
+        expected: None,
+        window: true,
+        recent: false,
+        resume: false,
+    };
+    let first = page(&s, scope.clone(), request).await?;
+    let mut subscription = Subscription {
+        changes: s.store.subscribe(),
+        s,
+        scope,
+        window: true,
+        cursor: 0,
+        pending: Some(first),
+        previous: None,
+        list: None,
+        history: None,
+        replies: Replies::default(),
+        read_at: Instant::now(),
+        list_refresh_at: None,
+    };
+    let mut batches = Vec::new();
+    // Oversized windows drain their cards over several batches.
+    while batches.len() < OPENING_BATCHES {
+        let Some((batch, backlog)) = subscription.poll().await? else {
+            break;
+        };
+        batches.push(serde_json::to_value(batch)?);
+        if !backlog {
+            break;
+        }
+    }
+    Ok(serde_json::json!({ "batches": batches, "cursor": subscription.cursor }))
 }
 
 /// Backwards pages use full persisted snapshots, never connection-local deltas.
@@ -899,7 +1034,7 @@ pub async fn history(s: &Service, id: &str, input: &Input) -> Result<Value> {
             )?;
             let db = Db(&tx);
             let chat = crate::chats::history_run(&db, &id)?;
-            let mut page = history_page(&db, &chat, before, expected.as_deref().unwrap())?;
+            let mut page = history_page(&db, &chat, before, expected.as_deref().unwrap(), true)?;
             let from = if page.has_older { page.oldest } else { 0 };
             let (entries, limited) = crate::timeline::between_bounded(&db, &chat, from, before)?;
             if limited {
@@ -911,7 +1046,7 @@ pub async fn history(s: &Service, id: &str, input: &Input) -> Result<Value> {
                 page.events.retain(|event| event.id >= page.oldest);
             }
             (page.entries, page.large_entries) = split_large(entries)?;
-            page.events = ui_events(std::mem::take(&mut page.events));
+            page.events = ui_events(std::mem::take(&mut page.events), wire::Shape::Window);
             Ok(page)
         })
         .await?;
@@ -1001,8 +1136,9 @@ pub async fn event_content(s: &Service, id: &str, input: &Input) -> Result<Value
 
 /// The UI receives a reply through its timeline card, never as raw snapshots;
 /// other events the timeline presents remain boundaries of unconverted families.
-pub fn ui_events(events: Vec<crate::store::Event>) -> Vec<crate::store::Event> {
-    events
+/// Calls arrive summarized (see [`wire`]), shaped for the page's purpose.
+pub fn ui_events(events: Vec<crate::store::Event>, shape: wire::Shape) -> Vec<crate::store::Event> {
+    wire::page(events, shape)
         .into_iter()
         .filter_map(|mut event| {
             let (reply, covered) = crate::timeline::presentation(&event);
@@ -1170,6 +1306,7 @@ pub(crate) fn history_page(
     run: &str,
     before: i64,
     expected: &str,
+    summarized: bool,
 ) -> Result<HistoryPage> {
     let (first, _) = event_bounds(db, run)?;
     let history = history_token(db, run, first)?;
@@ -1178,9 +1315,18 @@ pub(crate) fn history_page(
             "History changed. Reconnect before loading older messages.",
         ));
     }
-    let (events, has_older) = db.events_before(run, before)?;
+    // A summarized page continues below the subagent steps it skipped.
+    let (events, has_older, oldest) = if summarized {
+        let window = db.ui_events_before(run, before)?;
+        let oldest = window.events.first().map_or(before, |event| event.id);
+        (window.events, window.more, oldest.min(window.oldest))
+    } else {
+        let (events, has_older) = db.events_before(run, before)?;
+        let oldest = events.first().map_or(before, |event| event.id);
+        (events, has_older, oldest)
+    };
     Ok(HistoryPage {
-        oldest: events.first().map_or(before, |event| event.id),
+        oldest,
         events,
         entries: Vec::new(),
         large_entries: Vec::new(),

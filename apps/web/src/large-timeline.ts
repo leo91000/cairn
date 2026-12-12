@@ -47,49 +47,50 @@ export async function readLargeTimeline(path: string, previews: LargeTimelineRef
 
 /** Fetch raw proposal envelopes before exposing their content or advancing a cursor. */
 export async function readLargeEvents(path: string, events: ChatEvent[], signal?: AbortSignal): Promise<ChatEvent[]> {
-  return Promise.all(events.map(async (preview) => {
-    if (preview.payload?._cairnEventContent !== true)
-      return preview
-    const chunks: string[] = []
-    let offset = 0
-    let sha256: string | undefined
-    let total: number | undefined
-    for (;;) {
-      const part = await api<ChatContentOutput>(`${path.replace(/\/stream$/, '')}/event-content`, {
-        method: 'POST',
-        body: JSON.stringify({
-          chatId: preview.chatId,
-          eventId: preview.id,
-          offset,
-          sha256: sha256 ?? null,
-        }),
-        signal,
-      })
-      if (part.eventId !== preview.id || part.chatId !== preview.chatId || part.offset !== offset
-        || part.totalBytes > 256 * 1024 * 1024 || part.totalBytes < 0
-        || (sha256 && part.sha256 !== sha256) || (total !== undefined && part.totalBytes !== total)) {
-        throw new Error('Event content changed while loading')
-      }
+  return Promise.all(events.map(preview => preview.payload?._cairnEventContent === true ? readEventContent(path, preview, signal) : preview))
+}
 
-      sha256 = part.sha256
-      total = part.totalBytes
-      chunks.push(part.data)
-      const end = offset + new TextEncoder().encode(part.data).length
-      if (end > total || (part.nextOffset === null ? end !== total : part.nextOffset !== end))
-        throw new Error('Invalid event content length')
-      if (part.nextOffset === null)
-        break
-      if (part.nextOffset <= offset)
-        throw new Error('Invalid event content cursor')
-      offset = part.nextOffset
+/** Reads one stored event whole, in chunks: an envelope's content, or a summarized call's details. */
+export async function readEventContent(path: string, preview: Pick<ChatEvent, 'id' | 'chatId' | 'type' | 'createdAt'>, signal?: AbortSignal): Promise<ChatEvent> {
+  const chunks: string[] = []
+  let offset = 0
+  let sha256: string | undefined
+  let total: number | undefined
+  for (;;) {
+    const part = await api<ChatContentOutput>(`${path.replace(/\/stream$/, '')}/event-content`, {
+      method: 'POST',
+      body: JSON.stringify({
+        chatId: preview.chatId,
+        eventId: preview.id,
+        offset,
+        sha256: sha256 ?? null,
+      }),
+      signal,
+    })
+    if (part.eventId !== preview.id || part.chatId !== preview.chatId || part.offset !== offset
+      || part.totalBytes > 256 * 1024 * 1024 || part.totalBytes < 0
+      || (sha256 && part.sha256 !== sha256) || (total !== undefined && part.totalBytes !== total)) {
+      throw new Error('Event content changed while loading')
     }
 
-    const event = JSON.parse(chunks.join('')) as ChatEvent
-    if (event.id !== preview.id || event.chatId !== preview.chatId || event.type !== preview.type
-      || event.createdAt !== preview.createdAt || event.payload?._cairnEventContent === true) {
-      throw new Error('Event identity changed while loading')
-    }
+    sha256 = part.sha256
+    total = part.totalBytes
+    chunks.push(part.data)
+    const end = offset + new TextEncoder().encode(part.data).length
+    if (end > total || (part.nextOffset === null ? end !== total : part.nextOffset !== end))
+      throw new Error('Invalid event content length')
+    if (part.nextOffset === null)
+      break
+    if (part.nextOffset <= offset)
+      throw new Error('Invalid event content cursor')
+    offset = part.nextOffset
+  }
 
-    return event
-  }))
+  const event = JSON.parse(chunks.join('')) as ChatEvent
+  if (event.id !== preview.id || event.chatId !== preview.chatId || event.type !== preview.type
+    || event.createdAt !== preview.createdAt || event.payload?._cairnEventContent === true) {
+    throw new Error('Event identity changed while loading')
+  }
+
+  return event
 }

@@ -234,6 +234,64 @@ fn history_end() -> i64 {
     9_007_199_254_740_991
 }
 
+/// Activity a conversation reader opens: a folded run of finished calls (events
+/// strictly between two IDs) or the steps of subagents (their item IDs).
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReadChatActivityInput {
+    pub chat_id: ConversationId,
+    #[serde(default, deserialize_with = "crate::wire_integer")]
+    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub after: i64,
+    #[serde(default = "history_end", deserialize_with = "crate::wire_integer")]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number")]
+    pub before: i64,
+    /// The subagent's item ID, and the IDs it replaced. Without them, the agent's own activity.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = 16))]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub parent_ids: Vec<String>,
+    /// A folded run's `first`: only the calls that finished from it on, which are the run's
+    /// own. The range itself starts earlier, at its calls' starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number", optional)]
+    pub finished_from: Option<i64>,
+}
+
+impl ReadChatActivityInput {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.after < 0
+            || self.before < 1
+            || self.after >= self.before
+            || self.parent_ids.len() > 16
+            || self
+                .finished_from
+                .is_some_and(|from| from < 1 || from >= self.before)
+            || self
+                .parent_ids
+                .iter()
+                .any(|id| id.is_empty() || id.chars().count() > 1024)
+        {
+            return Err("Invalid activity range or subagent.".into());
+        }
+        Ok(())
+    }
+}
+
+/// Summarized activity in event order. Continue from `nextAfter` while `hasMore`;
+/// read an event's full details with read_chat_content.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatActivityPage {
+    pub events: Vec<ChatEvent>,
+    #[ts(type = "number")]
+    pub next_after: i64,
+    pub has_more: bool,
+}
+
 impl ReadChatHistoryInput {
     pub fn validate(&self) -> Result<(), String> {
         if self.before < 1 || self.history.is_empty() || self.history.len() > 200 {

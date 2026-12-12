@@ -478,41 +478,64 @@ impl Controller {
                 disk::committed_usage(&data, &state, Some(&capacity))?
             };
             let pending_pool = usage.uncovered_pool_preparations;
-            let raw_headroom = disk::physical_headroom_after_preparations(
+            let free = disk::physical_headroom_after_preparations(
                 &state,
                 &filesystem,
                 &storage::policy::Policy::default(),
-                pending_pool,
+                0,
             )?
             .saturating_sub(disk::METADATA_RESERVE);
+            let raw_headroom = i128::from(free) - i128::from(pending_pool);
             let charged = usage.used_with_uncovered_preparations();
             let basis = usage.dedicated_pool.and_then(|pool_used| {
                 let owners = capacity
                     .attempts
                     .iter()
                     .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                super::super::quota::exclusive_usage_with_storage(&state, owners, pool_used)
-                    .ok()
-                    .flatten()
-                    .map(|basis| (basis, charged.saturating_sub(pool_used)))
+                super::super::quota::exclusive_usage_with_storage(
+                    &state,
+                    owners,
+                    pool_used,
+                    |_, _| {},
+                )
+                .ok()
+                .flatten()
+                .map(|basis| (basis, charged.saturating_sub(pool_used)))
             });
             let promised = capacity.promised_bytes();
-            let partitioned = basis.is_some();
-            let (logical, physical) = if let Some((basis, outside)) = basis {
-                let work = basis.unowned_pool_bytes.saturating_add(promised);
-                (
-                    limit.saturating_sub(work.saturating_add(outside)),
-                    raw_headroom.min(
-                        basis
-                            .usable_pool_bytes
-                            .saturating_sub(work.saturating_add(pending_pool)),
-                    ),
-                )
-            } else {
-                (
-                    limit.saturating_sub(charged.saturating_add(promised)),
-                    raw_headroom.saturating_sub(promised),
-                )
+            let reflink = basis.is_some()
+                && std::fs::File::open(&filesystem)
+                    .ok()
+                    .and_then(|pool| super::super::quota::reflink(&pool).ok())
+                    .unwrap_or(true);
+            let partitioned = basis.is_some() && !reflink;
+            let (logical, physical) = match basis {
+                Some((mut basis, outside)) if reflink => {
+                    // Both observations exclude pending preparations. Charging those
+                    // before bounding the credit would let staging back a live grant.
+                    basis.outside_pool_bytes = outside;
+                    let backed = basis.backed_bytes(charged, free);
+                    let remaining = promised.saturating_sub(backed);
+                    (
+                        i128::from(limit) - i128::from(charged) - i128::from(remaining),
+                        raw_headroom - i128::from(remaining),
+                    )
+                }
+                Some((basis, outside)) => {
+                    let work = basis.unowned_pool_bytes.saturating_add(promised);
+                    (
+                        i128::from(limit) - i128::from(work) - i128::from(outside),
+                        raw_headroom.min(
+                            i128::from(basis.usable_pool_bytes)
+                                - i128::from(work)
+                                - i128::from(pending_pool),
+                        ),
+                    )
+                }
+                None => (
+                    i128::from(limit) - i128::from(charged) - i128::from(promised),
+                    raw_headroom - i128::from(promised),
+                ),
             };
             let mut headroom = AllowanceHeadroom {
                 logical,
@@ -557,16 +580,14 @@ impl Controller {
             )
             .await?;
         let additional = granted.saturating_sub(headroom.reuse).max(incoming);
-        if additional > headroom.logical {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
-            ));
-        }
-        if additional > headroom.physical {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
+        if !headroom.fits(additional) {
+            let deficit = |available: i128| {
+                let missing = (i128::from(additional) - available).max(0);
+                u64::try_from(missing).unwrap_or(u64::MAX)
+            };
+            return Err(crate::nodes::disk_capacity::preparation_refusal(
+                deficit(headroom.logical),
+                deficit(headroom.physical),
             ));
         }
         Ok(())
@@ -609,13 +630,13 @@ impl Controller {
                 headroom.pending_pool,
             )?
             .saturating_sub(disk::METADATA_RESERVE)
-            .min(headroom.physical)
+            .min(headroom.physical.max(0) as u64)
         } else {
             disk::physical_headroom(&self.state, filesystem, policy, None)?
                 .saturating_sub(disk::METADATA_RESERVE)
         };
         Ok((
-            headroom.logical.saturating_sub(disk::METADATA_RESERVE),
+            (headroom.logical.max(0) as u64).saturating_sub(disk::METADATA_RESERVE),
             physical,
             headroom.used,
         ))
@@ -721,21 +742,23 @@ impl Controller {
         let mut usage = load_usage().await?;
         let growth = disk::available(limit, usage.used_with_uncovered_preparations());
         let policy = storage::policy::for_node(&plan["storage"]["policy"])?;
-        let headroom = |usage: disk::Usage| {
+        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
+        let shortfall = |usage: disk::Usage| {
             let (state, policy) = (self.state.clone(), policy.clone());
             let pending = active.as_ref().map(|_| usage.uncovered_pool_preparations);
             async move {
                 let sample = tokio::task::spawn_blocking(move || {
                     let pool = workspace::data_root(&state);
                     if !pool.try_exists()? {
-                        return Ok(u64::MAX);
+                        return Ok::<_, Error>(0);
                     }
-                    if let Some(pending) = pending {
-                        return disk::physical_headroom_after_preparations(
-                            &state, &pool, &policy, pending,
-                        );
-                    }
-                    disk::data_pool_headroom(&state, &policy, None)
+                    let peers = match pending {
+                        Some(bytes) => bytes,
+                        None => disk::physical_preparations(&state, &pool, None)?,
+                    };
+                    let (free, deficit, _) =
+                        disk::physical_headroom_and_deficit(&state, &pool, &policy, peers)?;
+                    Ok(physical_need.saturating_add(deficit).saturating_sub(free))
                 });
                 tokio::time::timeout(Duration::from_secs(5), sample)
                     .await
@@ -745,32 +768,26 @@ impl Controller {
                     .map_err(Error::internal)?
             }
         };
-        let physical_need = incoming.saturating_add(disk::METADATA_RESERVE);
-        let mut physical = headroom(usage).await?;
-        if (incoming > growth || physical_need > physical)
+        let mut missing = shortfall(usage).await?;
+        if (incoming > growth || missing > 0)
             && super::super::spares::discard_unclaimed(&self.state, spare_key.as_deref()).await?
         {
             usage = load_usage().await?;
-            physical = headroom(usage).await?;
+            missing = shortfall(usage).await?;
         }
-        if physical_need > physical {
+        if missing > 0 {
             // Cache allocation can be shared with retained reflink clones.
             // Recheck actual free space before relying on an eviction's credit.
             let bases = self.bases();
             loop {
-                let credited = bases
-                    .trim(u64::MAX, physical_need - physical, base_key.as_deref())
-                    .await?;
-                physical = headroom(usage).await?;
-                if physical >= physical_need || credited == 0 {
+                let credited = bases.trim(u64::MAX, missing, base_key.as_deref()).await?;
+                missing = shortfall(usage).await?;
+                if missing == 0 || credited == 0 {
                     break;
                 }
             }
-            if physical < physical_need {
-                return Err(Error::new(
-                    507,
-                    crate::nodes::disk_capacity::NATIVE_PREPARATION_HEADROOM,
-                ));
+            if missing > 0 {
+                return Err(crate::nodes::disk_capacity::preparation_refusal(0, missing));
             }
             usage = load_usage().await?;
         }
@@ -786,9 +803,13 @@ impl Controller {
         if incoming > disk::available(limit, usage.used_with_uncovered_preparations())
             || usage.used_with_uncovered_preparations() > limit
         {
-            return Err(Error::new(
-                507,
-                crate::nodes::disk_capacity::NATIVE_PREPARATION_SHARED_BUDGET,
+            let required = usage
+                .used_with_uncovered_preparations()
+                .saturating_add(incoming)
+                .saturating_add(disk::METADATA_RESERVE);
+            return Err(crate::nodes::disk_capacity::preparation_refusal(
+                required.saturating_sub(limit),
+                0,
             ));
         }
         if let Some(active) = active {
@@ -1281,8 +1302,9 @@ struct StartupCommitment {
 }
 
 struct AllowanceHeadroom {
-    logical: u64,
-    physical: u64,
+    // Keep deficits below zero until the incoming demand has been included.
+    logical: i128,
+    physical: i128,
     used: u64,
     reuse: u64,
     work_device: u64,
@@ -1291,7 +1313,7 @@ struct AllowanceHeadroom {
 
 impl AllowanceHeadroom {
     fn fits(&self, additional: u64) -> bool {
-        additional <= self.logical.min(self.physical)
+        i128::from(additional) <= self.logical.min(self.physical)
     }
 }
 

@@ -1750,6 +1750,30 @@
       ],
       "type": "object"
     },
+    "ChatActivityPage": {
+      "description": "Summarized activity in event order. Continue from `nextAfter` while `hasMore`;\nread an event's full details with read_chat_content.",
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/definitions/ChatEvent"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextAfter": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "nextAfter",
+        "hasMore"
+      ],
+      "type": "object"
+    },
     "ChatAttachment": {
       "properties": {
         "chatId": {
@@ -12690,6 +12714,54 @@
         "message",
         "resetsAt",
         "current"
+      ],
+      "type": "object"
+    },
+    "ReadChatActivityInput": {
+      "additionalProperties": false,
+      "description": "Activity a conversation reader opens: a folded run of finished calls (events\nstrictly between two IDs) or the steps of subagents (their item IDs).",
+      "properties": {
+        "after": {
+          "default": 0,
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "before": {
+          "default": 9007199254740991,
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "finishedFrom": {
+          "description": "A folded run's `first`: only the calls that finished from it on, which are the run's\nown. The range itself starts earlier, at its calls' starts.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parentIds": {
+          "description": "The subagent's item ID, and the IDs it replaced. Without them, the agent's own activity.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "required": [
+        "chatId",
+        "after",
+        "before"
       ],
       "type": "object"
     },

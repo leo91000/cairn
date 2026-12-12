@@ -270,6 +270,16 @@ private fun runnerSilence(node: ExecutionNode, clock: Long?): String? {
     return if (lag >= HEARTBEAT_TIMEOUT_MS) relativeAge(node.lastSeen!!, clock!!) else null
 }
 
+// The first sentence also identifies the warning saved by the previous manager.
+private fun supervisorOutdated(node: ExecutionNode) =
+    node.capabilities.backend == NATIVE_BACKEND &&
+        node.updateError?.startsWith(
+            "The native supervisor on this node cannot install this Cairn release."
+        ) == true
+
+private const val SUPERVISOR_RECOVERY =
+    "Le superviseur natif ne peut pas installer cette version de Cairn. Relancez la commande d’installation affichée par le manager, puis redémarrez cairn-native-node lorsque le node est inactif."
+
 /**
  * Whether a node can take work, as one state and a short sentence; the first blocker wins. Online
  * follows the server's 60-second heartbeat timeout; placement wants a heartbeat within 30 seconds,
@@ -300,6 +310,8 @@ fun nodeHealth(
                 ?: "Aucun rapport exploitable depuis plus d’une minute",
         )
     val native = node.capabilities.backend == NATIVE_BACKEND
+    if (supervisorOutdated(node))
+        return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", SUPERVISOR_RECOVERY)
     if (!native && !node.capabilities.kvm)
         return NodeHealth(NodeHealthState.ATTENTION, "À vérifier", "KVM indisponible")
     // A privilege change blocks placements until the supervisor confirms it. The server reports
@@ -494,10 +506,13 @@ fun nodeDiagnostics(
             privilegeReason(node)
                 ?: node.budgetError?.let { "Le budget partagé n’a pas pu être appliqué : $it" }
         readiness?.let { reasons += it }
-        if (node.updateError != null) reasons += "Le runtime n’est pas prêt : ${node.updateError}"
-        else if (readiness == null)
+        if (node.updateError != null && !supervisorOutdated(node))
+            reasons += "Le runtime n’est pas prêt : ${node.updateError}"
+        else if (readiness == null && node.updateError == null)
             reasons +=
                 "Le runtime n’est pas encore prêt ou ne correspond pas à la version approuvée par le master."
+    } else if (node.status == "offline" && supervisorOutdated(node)) {
+        reasons += SUPERVISOR_RECOVERY
     }
     if (node.maintenance != null)
         reasons += "Maintenance en cours : les nouveaux travaux attendent la fin de la mise à jour."

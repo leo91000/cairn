@@ -456,15 +456,33 @@ test('verbose tool calls keep their action steps with abbreviated details', asyn
   await authenticateWorkspace(page)
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
   const actions = page.getByTestId('agent-actions').filter({ hasText: /ran \d+ commands?/i })
-  // The fixture also searches once: all 61 actions remain available in bounded groups,
-  // the earlier ones arriving with the older pages loaded once the conversation shows.
   await expect(actions.first()).toBeVisible()
+  const expandAll = async () => {
+    for (const group of await actions.all()) {
+      const header = group.locator(':scope > button')
+      if (await header.getAttribute('aria-expanded') === 'false')
+        await header.click()
+    }
+  }
+
+  // The finished turn opens with its calls folded into one row per run; opening a folded
+  // run reads its calls, which take its place.
+  const folded = page.locator('[data-testid="agent-step"][aria-expanded="false"]')
+  for (let attempt = 0; attempt < 10; attempt++) {
+    await expandAll()
+    const remaining = await folded.count()
+    if (!remaining)
+      break
+    await folded.first().click()
+    await expect(folded).not.toHaveCount(remaining)
+  }
+
+  // The fixture also searches once: all 61 actions remain available in bounded groups.
   await expect.poll(() => actions.count()).toBeGreaterThanOrEqual(3)
+  await expandAll()
   const count = await actions.count()
   for (let index = 0; index < count; index++) {
-    const group = actions.nth(index)
-    await group.locator(':scope > button').click()
-    const size = await group.getByTestId('agent-step').count()
+    const size = await actions.nth(index).getByTestId('agent-step').count()
     expect(size).toBeGreaterThan(0)
     expect(size).toBeLessThanOrEqual(30)
   }
@@ -476,6 +494,7 @@ test('verbose tool calls keep their action steps with abbreviated details', asyn
   await steps.last().click()
   const sheet = page.getByTestId('agent-step-sheet')
   await expect(sheet).toContainText('Completed')
+  // The row arrived summarized: opening it reads the stored event, itself already abbreviated.
   await expect(sheet).toContainText('Details shortened: arguments and output were omitted.')
   await expect(sheet).not.toContainText('x'.repeat(100))
   for (const width of [1280, 390]) {

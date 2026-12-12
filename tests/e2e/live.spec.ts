@@ -17,8 +17,8 @@ import {
 } from './fixtures'
 import { sidebar, signOutFromMenu } from './navigation'
 
-// Keep these chaining fixtures byte-limited even with a 1,000-event page cap.
-// Output stays inside collapsed tools, so the visible rows still fold tightly.
+// Readers receive calls summarized, so output no longer limits a page: these fixtures
+// exceed the 300-event opening window instead. The output still exercises summaries.
 function historyNoise(id: string) {
   return Array.from({ length: 128 }, (_, index) => createHash('sha256').update(`${id}:${index}`).digest('hex')).join('')
 }
@@ -169,8 +169,8 @@ for (const viewport of ['phone', 'desktop'] as const) {
       workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: `buffer-${i}`, type: 'agent_message', text } })
     }
 
-    // Reads fold into bounded groups; short output should still prefetch older pages.
-    for (let i = 0; i < 250; i++) {
+    // Reads fold into bounded groups; a window of short rows still prefetches older pages.
+    for (let i = 0; i < 600; i++) {
       workspace.service.store.event(chat.id, 'item.completed', 'Checked a file', {
         item: {
           id: `fold-${i}`,
@@ -192,7 +192,7 @@ for (const viewport of ['phone', 'desktop'] as const) {
     await authenticateWorkspace(page)
     await expect(page.locator('.activity-message').filter({ hasText: 'Latest short answer' })).toBeVisible()
     await expect(page.locator('.activity-message').filter({ hasText: 'Buffered message 99:' })).toBeAttached()
-    expect(requests.length).toBeGreaterThanOrEqual(2)
+    expect(requests.length).toBeGreaterThanOrEqual(1)
     expect(new Set(requests).size).toBe(requests.length)
     const summaries = await page.getByTestId('agent-actions').allTextContents()
     const readCounts = summaries.flatMap(text => [...text.matchAll(/Read (\d+) files/g)].map(match => Number(match[1])))
@@ -210,7 +210,7 @@ test('an older page preserves expanded newer tools and their open detail sheet',
   await useRelayForHttpMocks(page)
   const { chat } = await timelineChat(workspace, 'Earlier timeline page')
   workspace.service.store.event(chat.id, 'turn.started', '')
-  for (let i = 0; i < 260; i++) {
+  for (let i = 0; i < 420; i++) {
     workspace.service.store.event(chat.id, 'item.completed', '', {
       item: {
         id: `inspect-${i}`,
@@ -263,7 +263,8 @@ test('an older page preserves expanded newer tools and their open detail sheet',
 test('automatic history pauses on errors and resumes only after retry', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   const { chat } = await timelineChat(workspace, 'Retrying history')
-  for (let i = 0; i < 220; i++) {
+  // More than the opening window and one older page, so a third request follows the retry.
+  for (let i = 0; i < 1400; i++) {
     workspace.service.store.event(chat.id, 'item.completed', 'Checked a file', {
       item: {
         id: `retry-${i}`,
@@ -704,14 +705,23 @@ test('following the latest output resumes a long backlog on the recent window, w
 
   // Following viewers skip the backlog: the cached lines give way to the latest window.
   await page.goto(workspacePath(`${workspace.url}/agents`))
-  write(40, 300)
+  // Exceed the 300-event opening window, leaving line 150 on the older page.
+  write(40, 500)
   streams.length = 0
   await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
-  await expect(line(299)).toBeVisible()
+  await expect(line(499)).toBeVisible()
   expect(new URL(streams[0]).searchParams.get('recent')).toBe('1')
   await expect(line(39)).toHaveCount(0)
   await expectFollowing(page)
   const scroller = page.getByRole('region', { name: 'Activity output' })
+  const distanceFromEnd = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+
+  // Pausing to read keeps the last rows in place as older entries acquire their real heights.
+  await scroller.hover()
+  await page.mouse.wheel(0, -160)
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toHaveCSS('opacity', '1')
+  await expect.poll(async () => Math.abs(await distanceFromEnd() - 160)).toBeLessThan(2)
+
   // Older messages load from the window's boundary.
   await expect.poll(async () => {
     await scroller.evaluate(el => el.scrollTop = 0)
@@ -734,10 +744,10 @@ test('following the latest output resumes a long backlog on the recent window, w
   const anchorTop = async () => (await line(anchor).boundingBox())?.y ?? Number.NaN
   const before = await anchorTop()
   await page.goto(workspacePath(`${workspace.url}/agents`))
-  write(300, 560)
+  write(500, 960)
   streams.length = 0
   await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
-  await expect(line(559)).toBeAttached()
+  await expect(line(959)).toBeAttached()
   expect(new URL(streams[0]).searchParams.get('recent')).toBeNull()
   await expect.poll(async () => Math.abs(await anchorTop() - before)).toBeLessThan(2)
   await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
@@ -752,14 +762,15 @@ test('recent history loads older pages without moving the reader and survives a 
   const previousEventId = workspace.service.store.events(other.chat.id).at(-1)?.id ?? 0
   const { chat } = await timelineChat(workspace, 'Paged history')
   const chatKey = chat.slug || chat.id
-  const events = Array.from({ length: 350 }, (_, i) => {
+  // Keep the first 250 messages outside the 300-event opening window.
+  const events = Array.from({ length: 550 }, (_, i) => {
     const text = `Paged line ${String(i).padStart(3, '0')}. A paragraph to retain a stable reading position.`
     return { type: 'item.completed', text, payload: { item: { id: `page-${i}`, type: 'agent_message', text } } }
   })
   workspace.service.store.seedEvents(chat.id, events)
 
   const savedEvents = workspace.service.store.events(chat.id)
-  expect(savedEvents).toHaveLength(350)
+  expect(savedEvents).toHaveLength(550)
   expect(savedEvents.map(({
     chatId,
     type,
@@ -774,12 +785,12 @@ test('recent history loads older pages without moving the reader and survives a 
     events.map(event => ({ chatId: chat.id, ...event })),
   )
   expect(savedEvents[0].id).toBeGreaterThan(previousEventId)
-  expect(new Set(savedEvents.map(event => event.id)).size).toBe(350)
+  expect(new Set(savedEvents.map(event => event.id)).size).toBe(550)
   expect(savedEvents.every((event, index) => index === 0 || event.id > savedEvents[index - 1].id)).toBe(true)
 
   await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await authenticateWorkspace(page)
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 249' })).toHaveCount(0)
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
@@ -821,7 +832,7 @@ test('recent history loads older pages without moving the reader and survives a 
         const request = tx.objectStore('entries').getAll()
         request.onsuccess = () => resolve(request.result.some((entry) => {
           const saved = JSON.parse(entry.text)
-          return saved.state?.execution?.chatId === chatId && saved.entries.length >= 350 && saved.hasOlder === false
+          return saved.state?.execution?.chatId === chatId && saved.entries.length >= 550 && saved.hasOlder === false
         }))
         tx.oncomplete = () => db.close()
       }
@@ -829,7 +840,7 @@ test('recent history loads older pages without moving the reader and survives a 
   }).toBe(true)
   // Move back to the latest content and let its bounded disk snapshot commit.
   await page.getByRole('button', { name: 'Latest messages', exact: true }).click()
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
     const open = indexedDB.open('cairn-history-v5')
     open.onsuccess = () => {
@@ -839,7 +850,7 @@ test('recent history loads older pages without moving the reader and survives a 
       request.onsuccess = () => resolve(Math.max(0, ...request.result.map(e => JSON.parse(e.text).entries?.length ?? 0)))
       tx.oncomplete = () => db.close()
     }
-  }))).toBeGreaterThanOrEqual(350)
+  }))).toBeGreaterThanOrEqual(550)
   let repeatedHistoryReads = 0
   page.on('request', (request) => {
     if (request.url().includes(`/chats/${chat.id}/history?`) || request.url().includes(`/chats/${chat.slug}/history?`))
@@ -848,7 +859,7 @@ test('recent history loads older pages without moving the reader and survives a 
   const streamRoute = new RegExp(`/api/chats/(?:${chat.id}|${chat.slug})/stream\\?`)
   await page.route(streamRoute, route => route.abort())
   await page.reload()
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 000' })).toBeAttached()
   await scroller.evaluate(el => el.scrollTop = 0)
   await page.waitForTimeout(750)

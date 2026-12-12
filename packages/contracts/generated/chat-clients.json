@@ -148,6 +148,13 @@
     ]
   },
   {
+    "input": "ReadChatActivityInput",
+    "method": "POST",
+    "name": "readChatActivity",
+    "output": "ChatActivityPage",
+    "path": "/chats/{chatId}/activity"
+  },
+  {
     "input": "ResumeChatWaitInput",
     "method": "POST",
     "name": "resumeChatWait",

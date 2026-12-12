@@ -1,7 +1,7 @@
 //! Expensive diagnostics never own the controller liveness path.
 use super::super::capacity::NATIVE_CAPACITY_SAMPLE_PERIOD;
 use super::*;
-use crate::nodes::disk_capacity::StagingCapacity;
+use crate::nodes::disk_capacity::{STAGING_PRESSURE, StagingCapacity};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     os::unix::fs::MetadataExt,
@@ -12,8 +12,6 @@ const MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
 
 const FOCUSED_DELIVERY_AGE: Duration = NATIVE_CAPACITY_SAMPLE_PERIOD.saturating_mul(3);
 const MAX_FOCUSED_SAMPLES: usize = 3;
-
-const STAGING_PRESSURE: &str = "controller staging filesystem capacity";
 
 fn controller_staging_capacity(
     state: &Path,

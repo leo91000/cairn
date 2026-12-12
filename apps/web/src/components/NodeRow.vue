@@ -60,7 +60,15 @@ const label = computed(() => {
         <span class="max-w-full truncate text-[14px] font-semibold" :title="node.name">{{ node.name }}</span>
         <NodeHealthBadge :health="health" />
       </span>
-      <span class="block truncate text-xs" :class="['offline', 'attention'].includes(health.state) ? 'text-danger' : 'text-muted'">{{ node.local ? `Built-in runner · ${health.detail}` : health.detail }}</span>
+      <span
+        class="block text-xs"
+        :class="[
+          ['offline', 'attention'].includes(health.state) ? 'text-danger' : 'text-muted',
+          { truncate: health.state !== 'attention' },
+        ]"
+      >
+        {{ node.local ? `Built-in runner · ${health.detail}` : health.detail }}
+      </span>
     </span>
     <span class="node-runtime">
       <span class="inline-flex h-[22px] items-center rounded-full px-2.5 text-[11.5px] font-semibold whitespace-nowrap" :class="runtime === 'Native · admin' ? 'bg-power-surface text-power' : 'bg-hover text-muted'">{{ runtime }}</span>

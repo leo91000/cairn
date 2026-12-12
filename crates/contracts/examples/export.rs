@@ -475,6 +475,13 @@ fn main() {
                 "query": ["before", "history"]
             },
             {
+                "name": "readChatActivity",
+                "input": "ReadChatActivityInput",
+                "output": "ChatActivityPage",
+                "method": "POST",
+                "path": "/chats/{chatId}/activity"
+            },
+            {
                 "name": "resumeChatWait",
                 "input": "ResumeChatWaitInput",
                 "output": "Chat",
@@ -538,6 +545,8 @@ fn main() {
     export::<ChatHistoryWindowOutput>(root, &mut generator, Contract::Serialize);
     export::<ReadChatHistoryInput>(root, &mut generator, Contract::Deserialize);
     export::<HistoryPage>(root, &mut generator, Contract::Deserialize);
+    export::<ReadChatActivityInput>(root, &mut generator, Contract::Deserialize);
+    export::<ChatActivityPage>(root, &mut generator, Contract::Deserialize);
     export::<TimelineEntry>(root, &mut generator, Contract::Serialize);
     export::<LargeTimelineReference>(root, &mut generator, Contract::Serialize);
     export::<ReadLargeTimelineInput>(root, &mut generator, Contract::Deserialize);

@@ -156,6 +156,11 @@ pub(crate) const CHAT_OPERATIONS: &[ChatOperation] = &[
         description: "Read a bounded older window of raw conversation events backwards from before, bound to the retained history token returned by get_chat or read_chat_timeline. Continue with before: oldest while hasOlder is true. Use read_chat_content with eventId for truncated events.",
     },
     ChatOperation {
+        name: "read_chat_activity",
+        scope: "read",
+        description: "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_chat_content.",
+    },
+    ChatOperation {
         name: "read_chat_timeline",
         scope: "read",
         description: "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use read_chat_content with entryId or timelineSnapshot for truncated cards.",
@@ -282,6 +287,10 @@ impl ChatOperation {
             "read_chat_history" => (
                 schema_for::<ReadChatHistoryInput>(Contract::Deserialize),
                 schema_for::<ChatHistoryWindowOutput>(Contract::Serialize),
+            ),
+            "read_chat_activity" => (
+                schema_for::<ReadChatActivityInput>(Contract::Deserialize),
+                schema_for::<ChatActivityPage>(Contract::Serialize),
             ),
             "read_chat_timeline" => (
                 schema_for::<ReadChatTimelineInput>(Contract::Deserialize),
@@ -497,6 +506,11 @@ impl ChatOperation {
             }
             "read_chat_history" => {
                 let input: ReadChatHistoryInput = decode(input)?;
+                input.validate().map_err(Error::bad)?;
+                serde_json::to_value(input)?
+            }
+            "read_chat_activity" => {
+                let input: ReadChatActivityInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
                 serde_json::to_value(input)?
             }

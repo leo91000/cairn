@@ -184,8 +184,18 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       // The history arrives after navigation: wait for it before expanding every summary.
       await expect(scope.getByTestId('agent-actions').first()).toBeVisible()
       const collapsed = scope.getByTestId('agent-actions').locator(':scope > button[aria-expanded="false"]')
-      while (await collapsed.count())
-        await collapsed.first().click()
+      // A finished turn's runs of calls open folded: opening one reads the calls it stands for.
+      const folded = scope.locator('[data-testid="agent-step"][aria-expanded="false"]')
+      for (;;) {
+        while (await collapsed.count())
+          await collapsed.first().click()
+        const remaining = await folded.count()
+        if (!remaining)
+          break
+        await folded.first().click()
+        await expect(folded).not.toHaveCount(remaining)
+      }
+
       const step = scope.getByTestId('agent-step').filter({ hasText: text }).first()
       await expect(sheet).toHaveCount(0)
       await expect(async () => {

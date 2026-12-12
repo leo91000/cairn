@@ -28,8 +28,10 @@ data class ReadingPosition(
     val firstEvent: Long? = null,
 )
 
-// Schema 4 merges runs into conversations (`LiveState.execution` and `ChatEvent`).
-private const val SAVED_HISTORY_SHAPE = 4
+// Schema 4 holds calls as summaries, with folded runs and each subagent's latest step only;
+// schema 5 merges runs into conversations (`LiveState.execution` and `ChatEvent`). Copies saved
+// under earlier schemas are dropped.
+internal const val SAVED_HISTORY_SHAPE = 5
 
 @Serializable
 data class CachedHistory(

@@ -38,6 +38,11 @@ every stored update. Older messages then load from the window's boundary. A
 viewer reading older messages omits the flag and keeps the replay, so its reading
 position stays valid. Servers without this behavior ignore the flag.
 
+Tool activity arrives summarized: a page or batch carries each call's latest
+snapshot without its output, diffs or arguments, and only the latest step of
+each subagent. Readers read the rest when it is opened
+(see [summarized activity](CONVERSATION-OPENING.md#summarized-activity)).
+
 Text uses a complete baseline followed by append-only `payload.item.delta`
 updates. Every reconnect establishes its own baseline; replacements send a new
 complete value. This encoding happens **after redaction**, only on the SSE wire.

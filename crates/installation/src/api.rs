@@ -232,6 +232,8 @@ async fn record_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Res
 async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let result = match route {
         ("GET", ["chats", id, "history"]) => crate::live::history(s, id, input).await?,
+        ("POST", ["chats", id, "activity"]) => crate::live::activity(s, id, input).await?,
+        ("GET", ["chats", id, "opening"]) => crate::live::opening(s.clone(), id, input).await?,
         ("POST", ["chats", id, "event-content"]) => {
             crate::live::event_content(s, id, input).await?
         }

@@ -729,7 +729,7 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
         std::fs::write(&file, history.to_string()).unwrap();
 
         let (events, mut receiver) = tokio::sync::mpsc::channel(64);
-        let plan = json!({
+        let mut plan = json!({
             "args": [],
             "cwd": root.path(),
             "model": "fixture",
@@ -746,15 +746,69 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
                 "recovery": recovery,
             },
         });
+        if message_id == "new-message" {
+            // Identical history is safe for a new message, but not for a
+            // message that was already acknowledged before a planned pause.
+            let mut paused = plan.clone();
+            paused["backend"] = "native".into();
+            paused["execution"]["recovery"] = true.into();
+            paused["codexRequireSavedInput"] = true.into();
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let error = chat_process::run(&config, &home, paused, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("does not confirm the paused input"));
+            let unchanged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(unchanged["turns"], history["turns"]);
+        }
+        if listed_status == "inProgress" && recovery {
+            // A rejected replacement must not open the native steering gate
+            // merely because the previous turn acknowledged the same input.
+            let mut refused = plan.clone();
+            refused["backend"] = "native".into();
+            refused["execution"]["text"] = "fixture:early-plan-rejected".into();
+            std::fs::write(home.join("fixture-early-plan-release"), "release").unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            let error = chat_process::run(&config, &home, refused, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(error.status, 502);
+            let rejected: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(
+                rejected["turns"].as_array().unwrap().last().unwrap()["status"],
+                "failed"
+            );
+            let mut historical = false;
+            while let Some(event) = rx.recv().await {
+                if event["type"] == "chat.delivered" {
+                    assert_ne!(event["messageId"], message_id);
+                    historical |= event["messageId"] == "steered";
+                }
+            }
+            assert!(historical);
+            std::fs::write(&file, history.to_string()).unwrap();
+            plan["backend"] = "native".into();
+            plan["planning"] = true.into();
+            plan["codexRequireSavedInput"] = true.into();
+            plan["execution"]["text"] = "fixture:plan-item Pending request".into();
+        }
+
         chat_process::run(&config, &home, plan, events, CancellationToken::new())
             .await
             .unwrap();
 
+        let mut proposal = None;
         let mut receipts = Vec::new();
         while let Some(event) = receiver.recv().await {
+            if event["item"]["type"] == "proposed_plan" && event["type"] == "item.completed" {
+                proposal = Some(event["item"]["request_id"].clone());
+            }
             if event["type"] == "chat.delivered" {
                 receipts.push(event["messageId"].as_str().unwrap().to_owned());
             }
+        }
+        if listed_status == "inProgress" && recovery {
+            assert_eq!(proposal, Some(json!("steered")));
         }
         for id in ["original", "steered", message_id] {
             assert_eq!(receipts.iter().filter(|receipt| *receipt == id).count(), 1);
@@ -771,7 +825,13 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
             continue;
         }
 
-        let input = &turns.last().unwrap()["items"][0];
+        // A plan item can precede the input in native history.
+        let input = turns.last().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["type"] == "userMessage")
+            .unwrap();
         if message_id == "new-message" {
             assert_eq!(input["clientId"], message_id);
             assert_eq!(input["content"][0]["text"], "Pending request");

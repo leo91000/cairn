@@ -381,8 +381,20 @@ fn history(db: &Db<'_>, args: &Value) -> Result<Value> {
     let chat_id = input.chat_id.to_string();
     let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
     require_active(&chat)?;
-    let page = crate::live::history_page(db, &chat_id, input.before, &input.history)?;
+    let page = crate::live::history_page(db, &chat_id, input.before, &input.history, false)?;
     Ok(serde_json::to_value(super::bounded_history_window(page)?)?)
+}
+
+fn activity(db: &Db<'_>, args: &Value) -> Result<Value> {
+    let input: cairn_contracts::ReadChatActivityInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    input.validate().map_err(Error::bad)?;
+    let chat_id = input.chat_id.to_string();
+    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+    require_active(&chat)?;
+    Ok(serde_json::to_value(crate::live::activity_page(
+        db, &input,
+    )?)?)
 }
 
 fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
@@ -500,6 +512,7 @@ pub(crate) async fn invoke(
             | "list_chat_questions"
             | "list_chat_side_questions"
             | "read_chat_history"
+            | "read_chat_activity"
             | "read_chat_timeline"
             | "read_chat_content"
     ) {
@@ -520,6 +533,7 @@ pub(crate) async fn invoke(
                     "list_chats" => list(db, &args, reader.as_deref())?,
                     "get_chat" => detail(db, &args, reader.as_deref())?,
                     "read_chat_history" => history(db, &args)?,
+                    "read_chat_activity" => activity(db, &args)?,
                     "read_chat_timeline" => timeline(db, &args)?,
                     "read_chat_content" => content(db, &args)?,
                     "list_chat_side_questions" => {

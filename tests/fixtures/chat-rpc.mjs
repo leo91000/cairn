@@ -327,6 +327,22 @@ export function chatFixture() {
       active.items.push(item)
       save()
       notify('item/completed', { threadId: thread.id, item })
+      if (method === 'turn/start' && params.input[0].text.includes('fixture:pause-before-start-reply')) {
+        // The user item is durable before the RPC settles. Keep the reply
+        // outstanding until the supervisor has accepted the pause request.
+        const release = path.join(process.env.CODEX_HOME, 'fixture-pause-accepted')
+        const timer = setInterval(() => {
+          if (!existsSync(release))
+            return
+          clearInterval(timer)
+          const reply = params.input[0].text.includes('reject-start')
+            ? { id: request.id, error: { code: -32000, message: 'Turn refused' } }
+            : { id: request.id, result: { turn: active, turnId: active.id } }
+          setTimeout(emit, 200, reply)
+        }, 10)
+        return true
+      }
+
       emit({ id: request.id, result: { turn: active, turnId: active.id } })
       if (method === 'turn/start') {
         const commentary = { id: `intro-${active.id}`, type: 'agentMessage', text: 'I’ll trace the component boundaries and keyboard handling, then propose a focused change.' }

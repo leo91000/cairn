@@ -35,6 +35,7 @@ import { sendChatMessage } from '../../../../packages/contracts/generated/sendCh
 import { setChatPaused } from '../../../../packages/contracts/generated/setChatPaused'
 import { stopChat } from '../../../../packages/contracts/generated/stopChat'
 import { sameReason } from '../activity'
+import { activityPathKey, expandFoldedKey } from '../activity-details'
 import {
   canDirectChat,
   canUseAgent,
@@ -111,6 +112,7 @@ import UiNotice from '../components/UiNotice.vue'
 import { contextNeedsAttention, contextSummary } from '../context-usage'
 import { takeTransferredConversationText } from '../draft-transfer'
 import { launchFirstMessage } from '../first-send'
+import { savedIsCurrent } from '../history-cache'
 import {
   ArrowUp,
   ArrowUpRight,
@@ -200,22 +202,8 @@ const resolvedChatSlug = computed(() => resolvedChat.value?.slug)
 const listed = computed(() => chats.value.find(chat => chat.id === selectedChatId.value))
 const heading = computed(() => detail.value ?? listed.value)
 
-// A saved conversation is current when the Fil shows nothing new since it was saved:
-// the same finished turn, no work in progress and no later change. One the Fil does not list
-// may have been deleted meanwhile: it says it is updating until its stream answers.
-function savedIsCurrent(saved: CachedHistory) {
-  const chat = saved.state.chat
-  if (!chat || !chats.value.length)
-    return true
-  const known = chats.value.find(item => item.id === chat.id)
-  if (!known)
-    return false
-  const execution = saved.state.execution
-  return known.status === (execution?.status ?? 'idle')
-    && known.status !== 'queued' && known.status !== 'running'
-    && (known.finishedAt ?? null) === (execution?.finishedAt ?? null)
-    && known.updatedAt <= chat.updatedAt
-}
+// A saved conversation is current when the Fil shows nothing new since it was saved.
+const currentCopy = (saved: CachedHistory) => savedIsCurrent(saved, chats.value)
 
 // The view shows the selected conversation only. A saved copy shows at once, saying it is
 // updating when outdated; otherwise an outline stands in until its first snapshot.
@@ -227,7 +215,7 @@ watch(chatId, (key) => {
   streamPath.value = key ? `/chats/${known ? known.slug || known.id : key}/stream` : undefined
 }, { immediate: true, flush: 'sync' })
 const live = useLiveRun(() => streamPath.value, {
-  current: savedIsCurrent,
+  current: currentCopy,
   list: true,
   // Also saved under its slug when a link by identifier opened it: the Fil links to slugs.
   savedAs: state => state.chat ? `/chats/${state.chat.slug || state.chat.id}/stream` : undefined,
@@ -371,6 +359,9 @@ async function closeSubagent() {
 }
 
 provide(openSubagentKey, openSubagent)
+// Calls, folded runs and subagent steps open from the conversation's own history.
+provide(activityPathKey, () => streamPath.value)
+provide(expandFoldedKey, live.expandFolded)
 const delegatedChats = computed(() => new Map(chats.value.map(chat => [chat.id, chat])))
 provide(delegatedChatsKey, delegatedChats)
 const runActive = computed(() => detail.value?.execution?.status === 'running')

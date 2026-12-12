@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { ChatView } from '../../../../packages/contracts/chats'
+import type { ReadAheadRow } from '../fil-read-ahead'
 import type { FilItem } from '../signal'
 import {
   computed,
@@ -15,6 +16,7 @@ import { useRouter } from 'vue-router'
 import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
+import { filReadAhead } from '../fil-read-ahead'
 import {
   canReadOpenConversation,
   captureFilScrollAnchor,
@@ -71,7 +73,7 @@ import {
   isUnread,
   shortAge,
 } from '../signal'
-import { warmHistory } from '../use-live-run'
+import { readAhead, warmHistory } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
 import HarnessMark from './HarnessMark.vue'
@@ -326,23 +328,19 @@ function label(item: FilItem) {
   return item.subtitle
 }
 
-// A conversation about to open is read from storage first, so it shows with the click. A
-// pointer resting on a row reads it; one sweeping across the Fil does not.
-let warmTimer: ReturnType<typeof setTimeout> | undefined
+// Conversations about to open are read ahead: see `filReadAhead`.
+const readsAhead = filReadAhead({
+  warm: path => void warmHistory(path).catch(() => {}),
+  ahead: (path, chatId) => void readAhead(path, chatId).catch(() => {}),
+  opened: key => sections.value.some(section => section.items.some(item => item.key === key && opened(item))),
+})
 
-function warm(item: FilItem, delay = 0) {
-  clearTimeout(warmTimer)
-  if (!item.chatId || !item.to.startsWith('/chats/'))
-    return
-  const path = `${decodeURIComponent(item.to)}/stream`
-  warmTimer = setTimeout(() => void warmHistory(path).catch(() => {}), delay)
+function aheadRow(item: FilItem): ReadAheadRow {
+  const chat = !!item.chatId && item.to.startsWith('/chats/')
+  return chat ? { key: item.key, path: `${decodeURIComponent(item.to)}/stream`, chatId: item.chatId } : { key: item.key }
 }
 
-function unwarm() {
-  clearTimeout(warmTimer)
-}
-
-onBeforeUnmount(unwarm)
+onBeforeUnmount(() => readsAhead.dispose())
 
 function open(item: FilItem, keyboard: boolean) {
   unpeek()
@@ -1061,11 +1059,11 @@ onBeforeUnmount(() => {
               @click="open(item, $event.detail === 0)"
               @mouseenter="peek(item, $event)"
               @mouseleave="leavePeek"
-              @pointerenter="warm(item, 120)"
-              @pointerleave="unwarm"
-              @pointerdown="warm(item)"
-              @focus="cursor = item.key; peek(item, $event); warm(item)"
-              @blur="leavePeek"
+              @pointerenter="readsAhead.enter(aheadRow(item))"
+              @pointerleave="readsAhead.leave(aheadRow(item))"
+              @pointerdown="readsAhead.press(aheadRow(item))"
+              @focus="cursor = item.key; peek(item, $event); readsAhead.focus(aheadRow(item))"
+              @blur="leavePeek(); readsAhead.blur(aheadRow(item))"
             >
               <span class="mt-[11px] w-1.5 shrink-0"><span
                 v-if="isUnread(item)"

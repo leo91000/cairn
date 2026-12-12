@@ -821,3 +821,153 @@ async fn controller_disconnect_interrupts_preparation() {
         .unwrap_err();
     assert!(error.message.contains("disconnected"));
 }
+
+#[tokio::test]
+async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
+    use base64::engine::general_purpose::STANDARD;
+    use cairn_installation::background_jobs::{
+        channel::Channel,
+        environment,
+        protocol::{Event, Request},
+    };
+    use serde_json::json;
+
+    for (provider, text, expected_code) in [
+        ("codex", "fixture:pause-before-start-reply", 76),
+        ("codex", "fixture:pause-before-start-reply reject-start", 1),
+        ("codex", "fixture:hang", 76),
+        ("claude", "fixture:hang", 76),
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        std::fs::create_dir(home.join(".codex")).unwrap();
+        std::fs::create_dir(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), "yes").unwrap();
+        std::fs::create_dir(home.join("inbox")).unwrap();
+        let plan = json!({
+            "id": "attempt", "runId": "run", "cwd": home, "backend": "native",
+            "chat": {
+                "provider": provider, "backend": "native", "cwd": home,
+                "execution": { "messageId": "original", "text": text, "attachments": [] },
+                "instructions": "Follow the task scope",
+                "inputDirectory": home.join("inbox"), "output": home.join("result.md"),
+                "model": "sonnet", "reasoning": "high", "sandbox": "yolo",
+                "writableRoots": [home], "claudeMcps": { "mcpServers": {} }, "claudeDeniedTools": [],
+            },
+        });
+        let binary = env!("CARGO_BIN_EXE_cairn");
+        let jobs = Registry::new(
+            Path::new(binary),
+            home,
+            Environment::new(),
+            deadline() + 15_000,
+        );
+        let (controller, workload) = tokio::net::UnixStream::pair().unwrap();
+        let initial = plan.clone();
+        let serving = tokio::spawn(async move {
+            environment::serve(
+                workload,
+                initial,
+                jobs,
+                tokio_util::sync::CancellationToken::new(),
+                move |plan| {
+                    let cwd = Path::new(plan["cwd"].as_str().unwrap()).to_owned();
+                    let prompt = plan["chat"].to_string();
+                    let cli = format!(
+                        "{}/../../tests/fixtures/{provider}.mjs",
+                        env!("CARGO_MANIFEST_DIR")
+                    );
+                    Box::pin(async move {
+                        Ok(environment::Launch {
+                            program: binary.into(),
+                            args: vec!["chat".into(), cli],
+                            environment: Environment::from([
+                                ("HOME".into(), cwd.to_string_lossy().into_owned()),
+                                (
+                                    "CODEX_HOME".into(),
+                                    cwd.join(".codex").to_string_lossy().into_owned(),
+                                ),
+                                ("PATH".into(), std::env::var("PATH").unwrap()),
+                            ]),
+                            cwd,
+                            prompt,
+                        })
+                    })
+                },
+            )
+            .await
+        });
+        let (channel, mut events) = Channel::attach(controller);
+        assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+        let reply = channel
+            .request(Request::ResumeTurn {
+                request_id: "start".into(),
+                turn_id: "turn".into(),
+                plan,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reply, Event::Accepted { .. }), "{reply:?}");
+        let mut output = Vec::new();
+        let mut stopping = false;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    Event::TurnStarted { .. } => {}
+                    Event::Output {
+                        data,
+                        stderr: false,
+                        ..
+                    } => {
+                        output.extend(STANDARD.decode(data).unwrap());
+                        if !stopping && String::from_utf8_lossy(&output).contains("chat.delivered")
+                        {
+                            stopping = true;
+                            let reply = channel
+                                .request(Request::PauseTurn {
+                                    request_id: "pause".into(),
+                                    turn_id: "turn".into(),
+                                })
+                                .await
+                                .unwrap();
+                            assert!(
+                                matches!(reply, Event::Accepted { .. }),
+                                "{provider}: {reply:?}"
+                            );
+                            if provider == "codex" {
+                                std::fs::write(home.join(".codex/fixture-pause-accepted"), "")
+                                    .unwrap();
+                            }
+                        }
+                    }
+                    Event::Output { .. } => {}
+                    Event::TurnFinished {
+                        code,
+                        provider_never_started,
+                        ..
+                    } => {
+                        assert!(stopping, "{provider}: {}", String::from_utf8_lossy(&output));
+                        assert!(!provider_never_started);
+                        assert_eq!(code, expected_code, "{provider} {text}");
+                        break;
+                    }
+                    event => panic!("unexpected {provider} event {event:?}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "missing {provider} pause: {}",
+                String::from_utf8_lossy(&output)
+            )
+        });
+        channel
+            .request(Request::Close {
+                request_id: "close".into(),
+            })
+            .await
+            .unwrap();
+        serving.await.unwrap().unwrap();
+    }
+}

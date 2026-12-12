@@ -1,7 +1,7 @@
-//! Pre-schema v43 -> v44 migration step:
-//! 1. Enqueue physical environment retirements for pre-v44 runs whose UUID
+//! Pre-schema v44 -> v45 migration step:
+//! 1. Enqueue physical environment retirements for pre-v45 runs whose UUID
 //!    differs from their conversation ID, and mark their conversations expired
-//!    so no legacy environment key is kept in the v44 schema.
+//!    so no legacy environment key is kept in the v45 schema.
 //! 2. Rewrite stored `/api/runs/{run_id}/artifacts/` URLs in retained events,
 //!    timeline cards and messages to `/api/chats/{chat_id}/artifacts/`.
 //! 3. Rekey `turn-returned:{run_id}` and `turn-settled:{run_id}` KV entries to

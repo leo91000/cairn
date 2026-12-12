@@ -23,7 +23,10 @@ internal enum class SubagentState(val label: String) {
     STOPPED("Arrêté"),
 }
 
-/** A subagent the agent delegated work to, with the steps it took on its own. */
+/**
+ * A subagent the agent delegated work to. Its steps load when the reader opens it ([steps] is empty
+ * until then); the history carries only its latest step and message.
+ */
 internal data class Subagent(
     /** Stable presentation identity: one row per subagent, across the turns of its run. */
     val id: String,
@@ -46,10 +49,25 @@ internal data class Subagent(
     val durationMs: Long?,
     val tokens: Long?,
     val toolUses: Long?,
+    /** The steps it took on its own, once loaded. */
     val steps: List<SubagentStep>,
     /** A task Cairn delegated to another conversation, followed through that conversation. */
     val delegation: SubagentDelegation? = null,
-)
+    /**
+     * The conversation and item IDs its steps are recorded under: its own and those it replaced.
+     */
+    val chatId: String = "",
+    val itemIds: List<String> = emptyList(),
+    /** Its latest step, as the history delivered it. */
+    val latest: ActivityPresentation? = null,
+    /** The events whose prompt and report the summary shortened, read whole when it opens. */
+    val promptEvent: Long = 0,
+    val resultEvent: Long = 0,
+) {
+    /** Whether its steps can be read: a delegated task works in a conversation of its own. */
+    val opensSteps
+        get() = delegation == null && chatId.isNotBlank() && itemIds.isNotEmpty()
+}
 
 /** Where a delegated task works, and what its conversation shows now. */
 internal data class SubagentDelegation(
@@ -78,6 +96,9 @@ internal sealed interface SubagentStep {
 internal class SubagentTimeline(val captured: Set<Long>, val anchors: Map<Long, Subagent>)
 
 private class SubagentBuilder(val id: String, val startedAt: Long) {
+    var chatId = ""
+    val itemIds = linkedSetOf<String>()
+    var latest: ActivityPresentation? = null
     var name = ""
     var type = ""
     var prompt = ""
@@ -94,8 +115,8 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
     var toolUses: Long? = null
     var delegation: SubagentDelegation? = null
     var updated = false
-    // Child builders for nested subagents, presentations for the subagent's own steps.
-    val steps = linkedMapOf<String, Any>()
+    var promptEvent = 0L
+    var resultEvent = 0L
 
     fun update(item: JsonObject?, event: ChatEvent) {
         val running = state == SubagentState.RUNNING
@@ -108,9 +129,20 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         name = item.string("name").ifBlank { "Sous-agent" }
         type = item.string("agent_type").ifBlank { type }
         taskId = item.string("task_id").ifBlank { taskId }
-        prompt = item.string("prompt").ifBlank { prompt }
+        val omitted = (item?.get("detail_omitted") as? JsonPrimitive)?.booleanOrNull == true
+        // The event holding the whole text changes only with the text, so an open sheet reads
+        // it once rather than at every update of a working subagent.
+        if (item.string("prompt").isNotBlank()) {
+            if (item.string("prompt") != prompt || promptEvent == 0L)
+                promptEvent = if (omitted) event.id else 0
+            prompt = item.string("prompt")
+        }
         val report = item?.get("result") as? JsonPrimitive
-        if (report?.isString == true) result = report.content
+        if (report?.isString == true) {
+            if (report.content != result || resultEvent == 0L)
+                resultEvent = if (omitted) event.id else 0
+            result = report.content
+        }
         // A follow-up starts over: the previous message belongs to the previous task.
         if (state == SubagentState.RUNNING && (!running || !updated)) message = ""
         activity = item.string("activity")
@@ -136,10 +168,8 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
         if (state != SubagentState.RUNNING || delegation != null) return
         state = SubagentState.STOPPED
         durationMs = (at - startedAt).coerceAtLeast(0)
-        for ((key, step) in steps) {
-            if (step is ActivityPresentation && step.isRunning())
-                steps[key] = step.copy(state = SubagentState.STOPPED.label)
-        }
+        latest =
+            latest?.takeIf { !it.isRunning() } ?: latest?.copy(state = SubagentState.STOPPED.label)
     }
 
     fun build(): Subagent =
@@ -160,17 +190,28 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
             durationMs,
             tokens,
             toolUses,
-            steps.map { (key, step) ->
-                if (step is SubagentBuilder) SubagentStep.Agent(step.build())
-                else SubagentStep.Action(key, step as ActivityPresentation)
-            },
+            // Its steps load when the reader opens it.
+            emptyList(),
             delegation,
+            chatId,
+            itemIds.toList(),
+            latest,
+            promptEvent,
+            resultEvent,
         )
 }
 
 private val endedStatuses = listOf("succeeded", "failed", "cancelled", "interrupted")
 
-/** Fold subagent lifecycles, their steps and their messages, like the web activity feed. */
+/** When a call started: its first snapshot, which a summary may have replaced. */
+private fun ChatEvent.startedAt(item: JsonObject?) =
+    (item?.get("started_at") as? JsonPrimitive)?.longOrNull ?: createdAt
+
+/**
+ * Fold subagent lifecycles and their messages, like the web activity feed. The history carries a
+ * subagent's latest step only, which says what it does; its steps load when the reader opens it
+ * ([withOpenedSteps]).
+ */
 internal fun subagentTimeline(events: List<ChatEvent>): SubagentTimeline {
     // Claude Code may report a subagent before its spawn; the spawn then replaces that early ID.
     val aliases = mutableMapOf<String, String>()
@@ -233,23 +274,90 @@ internal fun subagentTimeline(events: List<ChatEvent>): SubagentTimeline {
             val key = agentKey(event, itemId)
             val builder =
                 builders.getOrPut(key) {
-                    SubagentBuilder(key, event.createdAt).also {
-                        if (parent != null) parent.steps[it.id] = it else anchors[event.id] = it
+                    SubagentBuilder(key, event.startedAt(item)).also {
+                        // A nested subagent appears among its parent's steps once they load.
+                        if (parentId.isBlank()) anchors[event.id] = it
                     }
                 }
+            builder.chatId = event.chatId
+            builder.itemIds += itemId
+            item.string("replaces_id").takeIf { it.isNotBlank() }?.let { builder.itemIds += it }
             builder.update(item, event)
+            if (parent != null)
+                parent.latest =
+                    ActivityPresentation(ActivityKind.TOOL, "Sous-agent", subtitle = builder.name)
             captured += event.id
             continue
         }
 
-        if (parent != null && event.timeline != true) {
-            val key = "${parent.id}:${itemId.ifBlank { "event:${event.id}" }}"
-            parent.steps[key] = presentActivity(event)
+        // A subagent's step only says what it does now, even when its subagent is outside the
+        // loaded history or is itself a step of another subagent.
+        if (parentId.isNotBlank() && type != "subagent_message" && event.timeline != true) {
+            parent?.latest = presentActivity(event)
             captured += event.id
         }
     }
 
     return SubagentTimeline(captured, anchors.mapValues { it.value.build() })
+}
+
+/** Whether an event of a subagent's opened activity is one of its own steps. */
+private fun Subagent.ownsStep(event: ChatEvent, item: JsonObject?) =
+    event.chatId == chatId && item.string("parent_id") in itemIds
+
+/**
+ * This subagent with the steps the reader opened, built like the agent's own activity: [opened]
+ * holds the events whose parent is the subagent, in event order, a later event of a step replacing
+ * its earlier state. Nested subagents are among them and open the same way.
+ */
+internal fun Subagent.withOpenedSteps(opened: List<ChatEvent>): Subagent {
+    if (!opensSteps) return this
+    val aliases = mutableMapOf<String, String>()
+    for (event in opened) {
+        val item = event.item()
+        if (item.string("type") == "subagent" && item.string("replaces_id").isNotBlank())
+            aliases[item.string("replaces_id")] = item.string("id")
+    }
+    val steps = linkedMapOf<String, Any>()
+    for (event in opened.sortedBy { it.id }) {
+        val item = event.item()
+        if (!ownsStep(event, item)) continue
+        val type = item.string("type")
+        val itemId = item.string("id")
+        when {
+            // Its messages and reports come with the history.
+            type == "subagent_message" -> continue
+            type == "subagent" && itemId.isNotBlank() -> {
+                val key = "$chatId:${aliases[itemId] ?: itemId}"
+                val builder =
+                    steps.getOrPut(key) {
+                        SubagentBuilder(key, event.startedAt(item)).also { it.chatId = chatId }
+                    } as SubagentBuilder
+                builder.itemIds += itemId
+                item.string("replaces_id").takeIf { it.isNotBlank() }?.let { builder.itemIds += it }
+                builder.update(item, event)
+            }
+            event.timeline != true ->
+                steps["$id:${itemId.ifBlank { "event:${event.id}" }}"] = presentActivity(event)
+        }
+    }
+    // A subagent that stopped will not finish the step it was taking.
+    val stopped = state != SubagentState.RUNNING
+    return copy(
+        steps =
+            steps.map { (key, step) ->
+                if (step is SubagentBuilder) SubagentStep.Agent(step.build())
+                else {
+                    val action = step as ActivityPresentation
+                    SubagentStep.Action(
+                        key,
+                        if (stopped && action.isRunning())
+                            action.copy(state = SubagentState.STOPPED.label)
+                        else action,
+                    )
+                }
+            }
+    )
 }
 
 /** A subagent still marked as working once the run has ended will not report anymore. */
@@ -325,13 +433,12 @@ internal fun Subagent.summary(active: Boolean): String {
     return when (state(active)) {
         SubagentState.RUNNING -> {
             val latest =
-                steps
-                    .asReversed()
-                    .firstNotNullOfOrNull {
-                        (it as? SubagentStep.Action)?.activity?.takeIf { step ->
-                            step.kind != ActivityKind.NOTICE
-                        }
-                    }
+                (latest?.takeIf { it.kind != ActivityKind.NOTICE }
+                        ?: steps.asReversed().firstNotNullOfOrNull {
+                            (it as? SubagentStep.Action)?.activity?.takeIf { step ->
+                                step.kind != ActivityKind.NOTICE
+                            }
+                        })
                     ?.let { step ->
                         listOf(step.title, step.command.ifBlank { step.subtitle })
                             .filter { it.isNotBlank() }

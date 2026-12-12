@@ -305,6 +305,12 @@ async function runInstallationSubdomainJourney(
       await useRelayForHttpMocks(page)
       await page.goto(current + path)
       await field.fill('expired')
+
+      // These settings load after the address form. A 401 on any of their reads
+      // would sign out the owner before the subdomain PUT reaches Beacon.
+      await expect(page.getByRole('spinbutton', { name: 'Maximum disk per task (GiB)' })).toBeVisible()
+      await expect(page.getByRole('switch', { name: /chat Plan mode/ })).toBeVisible()
+      await expect(page.getByRole('spinbutton', { name: 'Days of inactivity' })).toBeVisible()
       await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
       await page.context().clearCookies({ name: 'cairn_session' })
 

@@ -258,12 +258,30 @@ fn general_limit(subject: &RateLimitSubject, method: &str, path: &str) -> (&'sta
     } else if matches!(subject, RateLimitSubject::Account(_)) {
         if matches!(method, "GET" | "HEAD") {
             ("reads", 300)
+        } else if content_read(path) {
+            // Opened activity polls while it runs; it must not use up the account's writes.
+            ("content", 1200)
         } else {
             ("writes", 300)
         }
     } else {
         ("", 300)
     }
+}
+
+/// A read-only POST of a conversation's content, which a reader opens.
+fn content_read(path: &str) -> bool {
+    let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    matches!(
+        parts.as_slice(),
+        [
+            "",
+            "api",
+            "chats",
+            _,
+            "activity" | "event-content" | "timeline-content"
+        ]
+    )
 }
 
 fn too_many_requests() -> Error {
@@ -810,4 +828,28 @@ async fn api(State(app): State<App>, request: Request) -> Result<Response> {
     }
 
     Ok(Json(crate::api::dispatch(s, &input).await?).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opened_content_reads_do_not_use_the_accounts_writes() {
+        let account = RateLimitSubject::Account("account".into());
+        for path in [
+            "/api/chats/c/activity",
+            "/api/chats/c/event-content",
+            "/api/chats/c/timeline-content",
+        ] {
+            assert_eq!(general_limit(&account, "POST", path), ("content", 1200));
+        }
+        for path in [
+            "/api/chats/c/messages",
+            "/api/chats/c/activity/x",
+            "/api/x/c/activity",
+        ] {
+            assert_eq!(general_limit(&account, "POST", path), ("writes", 300));
+        }
+    }
 }

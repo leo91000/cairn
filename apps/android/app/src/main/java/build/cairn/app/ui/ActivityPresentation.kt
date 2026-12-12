@@ -14,7 +14,21 @@ internal enum class ActivityKind(val label: String) {
     THINKING("Réflexion"),
     NOTICE("Session"),
     OUTPUT("Résultat"),
+    /** Finished calls the server folded into one row; they load when the reader opens it. */
+    FOLDED("Actions"),
 }
+
+/** A run of finished calls folded into one event: the calls between [from] and [to]. */
+internal data class FoldedRun(
+    /** Where its calls started, and its first finished call: opening it reads only its own. */
+    val from: Long,
+    val to: Long,
+    val count: Long,
+    val startedAt: Long?,
+    /** How many calls of each item type, as `command_execution` → 3. */
+    val kinds: Map<String, Long>,
+    val first: Long = from,
+)
 
 internal data class ActivityPresentation(
     val kind: ActivityKind,
@@ -32,6 +46,19 @@ internal data class ActivityPresentation(
     val exitCode: Int? = null,
     /** Process output, shown as written rather than as prose. */
     val verbatim: Boolean = false,
+    /** The event presented: its details load from it when they arrived summarized. */
+    val chatId: String = "",
+    val eventId: Long = 0,
+    /** The call arrived as a summary: its output, diff, arguments or result load when opened. */
+    val omitted: Boolean = false,
+    /** A summarized command's last line of output. */
+    val outputTail: String = "",
+    /** When the call started: its first snapshot, which a summary may have replaced. */
+    val startedAt: Long? = null,
+    /** How long a finished call took, from [startedAt] to its latest snapshot. */
+    val durationMs: Long? = null,
+    /** The finished calls this row stands for, until the reader opens it. */
+    val folded: FoldedRun? = null,
 ) {
     /**
      * The recorded source, formatted only when the reader opens it. Timelines present every event
@@ -232,12 +259,73 @@ internal fun expectedOutcome(view: CommandView, code: Int?): String? {
     }
 }
 
-internal fun presentActivity(event: ChatEvent): ActivityPresentation =
-    if (event.type == "diagnostic")
-        presentEvent(event).copy(title = "Diagnostic de l’agent", verbatim = true)
-    else presentEvent(event)
+/** "3 commandes · 1 modification de fichier": what a folded run of calls did. */
+internal fun foldedKinds(kinds: Map<String, Long>): String =
+    kinds.entries
+        .sortedByDescending { it.value }
+        .joinToString(" · ") { (kind, count) ->
+            val (one, many) =
+                when (kind) {
+                    "command_execution" -> "commande" to "commandes"
+                    "file_change" -> "modification de fichier" to "modifications de fichiers"
+                    "mcp_tool_call" -> "appel d’outil" to "appels d’outils"
+                    "web_search" -> "recherche web" to "recherches web"
+                    "reasoning" -> "réflexion" to "réflexions"
+                    "collab_tool_call" ->
+                        "échange avec un sous-agent" to "échanges avec un sous-agent"
+                    else -> "action" to "actions"
+                }
+            "$count ${if (count == 1L) one else many}"
+        }
+
+internal fun foldedRun(event: ChatEvent): FoldedRun? {
+    if (event.type != FOLDED_ACTIVITY) return null
+    val data = event.payload ?: return null
+    fun long(key: String) = (data[key] as? JsonPrimitive)?.longOrNull
+    val kinds =
+        data["kinds"].asObject().orEmpty().mapNotNull { (kind, count) ->
+            (count as? JsonPrimitive)?.longOrNull?.let { kind to it }
+        }
+    return FoldedRun(
+        from = long("from") ?: return null,
+        to = long("to") ?: event.id,
+        count = long("count") ?: kinds.sumOf { it.second },
+        startedAt = long("startedAt"),
+        kinds = kinds.toMap(),
+        first = long("first") ?: long("from") ?: event.id,
+    )
+}
+
+internal fun presentActivity(event: ChatEvent): ActivityPresentation {
+    val presentation =
+        if (event.type == "diagnostic")
+            presentEvent(event).copy(title = "Diagnostic de l’agent", verbatim = true)
+        else presentEvent(event)
+    // A summary replacing earlier snapshots of its call says when the call started.
+    val startedAt =
+        (presentation.item?.get("started_at") as? JsonPrimitive)?.longOrNull
+            ?: presentation.folded?.startedAt
+            ?: event.createdAt
+    return presentation.copy(
+        chatId = event.chatId,
+        eventId = event.id,
+        startedAt = startedAt,
+        durationMs =
+            if (presentation.isRunning()) null else (event.createdAt - startedAt).coerceAtLeast(0),
+    )
+}
 
 private fun presentEvent(event: ChatEvent): ActivityPresentation {
+    foldedRun(event)?.let { run ->
+        return ActivityPresentation(
+            ActivityKind.FOLDED,
+            if (run.count == 1L) "1 action" else "${run.count} actions",
+            subtitle = foldedKinds(run.kinds),
+            folded = run,
+            text = event.text,
+            data = event.payload,
+        )
+    }
     val data = event.activityData()
     val item = data?.get("item").asObject()
     val type = item.string("type")
@@ -272,6 +360,7 @@ private fun presentEvent(event: ChatEvent): ActivityPresentation {
             data = data,
             text = event.text,
             exitCode = exit,
+            omitted = item?.get("detail_omitted") == JsonPrimitive(true),
         )
     return when (type) {
         "command_execution" ->
@@ -282,13 +371,22 @@ private fun presentEvent(event: ChatEvent): ActivityPresentation {
                 command = command.source,
                 paths = command.paths,
                 output = item.string("aggregated_output").ifBlank { item.string("output") },
+                outputTail = item.string("output_tail"),
             )
-        "file_change" ->
+        "file_change" -> {
+            val changes = item?.get("changes").asArray().orEmpty().mapNotNull { it.asObject() }
+            // A summarized change counts its lines; its diff is read when it opens.
+            val count = { key: String -> changes.sumOf { it[key].plain().toIntOrNull() ?: 0 } }
+            val lines =
+                if (changes.any { it.containsKey("added") })
+                    " · +${count("added")} −${count("removed")}"
+                else ""
             base.copy(
                 kind = ActivityKind.FILES,
                 title = "Fichiers modifiés",
-                subtitle = "${item?.get("changes").asArray()?.size ?: 0} fichier(s)",
+                subtitle = "${changes.size} fichier(s)$lines",
             )
+        }
         "todo_list" -> base.copy(kind = ActivityKind.PLAN, title = "Plan de travail")
         "proposed_plan" ->
             base.copy(

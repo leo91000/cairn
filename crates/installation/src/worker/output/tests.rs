@@ -366,7 +366,7 @@ async fn controller_unstarted_proof_only_restores_the_matching_turn() {
             saved.antigravity_controller_turn = Some("controller-turn".into());
             saved.antigravity_paid_turn = Some("progress-turn".into());
             saved.native_resume = Some(crate::worker::checkpoint::NativeResume::Dispatched {
-                deadline: now() + 30_000,
+                deadline: Some(now() + 30_000),
             });
         })
         .await
@@ -712,7 +712,9 @@ async fn workspace_refusal_restores_the_prior_launch_once() {
                 if recovered {
                     saved.antigravity_controller_turn = Some("recovered-turn".into());
                     saved.native_recovery_turn = Some("recovered-turn".into());
-                    saved.native_resume = Some(NativeResume::Dispatched { deadline });
+                    saved.native_resume = Some(NativeResume::Dispatched {
+                        deadline: Some(deadline),
+                    });
                 }
             })
             .await
@@ -2851,7 +2853,7 @@ async fn native_codex_quota_parks_the_lease_and_requires_a_confirmed_turn_and_cl
     saved.terminal_code = Some(Some(0));
     assert!(saved.confirmed_codex_quota());
     saved.native_resume = Some(crate::worker::checkpoint::NativeResume::Dispatched {
-        deadline: crate::config::now() + 60_000,
+        deadline: Some(crate::config::now() + 60_000),
     });
     saved.native_recovery_turn = Some("previous-turn".into());
     assert!(!saved.confirmed_codex_quota());
