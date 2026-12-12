@@ -1174,6 +1174,14 @@ async fn v45_manager_seed_repair_preserves_a_real_offline_disk() {
     let local = crate::nodes::LOCAL_NODE_ID;
     {
         let conn = legacy_database(&config);
+        Db(&conn)
+            .save_node(
+                &crate::node_fixture::node(json!({
+                    "id":crate::nodes::LOCAL_NODE_ID, "local":true, "retainedRuns":["unrelated"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         let db = Db(&conn);
         db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
             .unwrap();
@@ -1185,6 +1193,15 @@ async fn v45_manager_seed_repair_preserves_a_real_offline_disk() {
             }),
         )
         .unwrap();
+        conn.execute(
+            "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+             VALUES (?1,?2,?3,1,128,256,'local',1)",
+            params![ATTEMPT, ACTIVE_RUN, local],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+             VALUES (?1,1,256,0,0)", [ATTEMPT],
+        ).unwrap();
         for run in [ACTIVE_RUN, RETAINED_RUN] {
             let receipt = id();
             conn.execute(
@@ -1194,7 +1211,7 @@ async fn v45_manager_seed_repair_preserves_a_real_offline_disk() {
             ).unwrap();
             db.put("environment-retirements",&json!({
                 "id":receipt, "runId":run, "expiredAt":1, "attemptNode":local, "nodes":[local],
-                "isolated":true, "workspaces":[], "projects":[], "attempts":[], "managerPlans":[],
+                "isolated":true, "workspaces":[], "projects":[], "attempts":[], "managerPlans": if run == ACTIVE_RUN { vec![ATTEMPT] } else { vec![] },
             })).unwrap();
         }
         conn.execute_batch(include_str!("../schema_v45.sql"))
@@ -1222,6 +1239,14 @@ async fn v44_fixed_backend_seed_before_placement_has_no_synthetic_local_disk() {
     let config = crate::common::config(root.path());
     {
         let conn = legacy_database(&config);
+        Db(&conn)
+            .save_node(
+                &crate::node_fixture::node(json!({
+                    "id":crate::nodes::LOCAL_NODE_ID, "local":true, "retainedRuns":["unrelated"],
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         Db(&conn)
             .remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
             .unwrap();

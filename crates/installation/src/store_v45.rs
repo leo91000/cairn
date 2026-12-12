@@ -685,16 +685,29 @@ fn synthetic_local_target(db: &Db<'_>, entry: &Retirement, chat: &str) -> Result
         return Ok(false);
     }
     let placed =
-        db.0.prepare_cached("SELECT 1 FROM placements WHERE node_id=?1 AND chat_id IN (?2,?3)")?
-            .exists(params![local, entry.run_id, chat])?;
+        db.0.prepare_cached(
+            "SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
+         WHERE p.node_id=?1 AND p.chat_id IN (?2,?3)
+           AND p.id IN (SELECT value FROM json_each(?4))
+           AND (a.disk_materialized OR a.lease_required)",
+        )?
+        .exists(params![
+            local,
+            entry.run_id,
+            chat,
+            serde_json::to_string(&entry.manager_plans)?
+        ])?;
     Ok(!placed && !local_disk_evidence(db, &entry.run_id)?)
 }
 
 fn local_disk_evidence(db: &Db<'_>, old: &str) -> Result<bool> {
     let mut query = db.0.prepare_cached(
         "SELECT 1 FROM nodes WHERE id=?1
+             AND (EXISTS (SELECT 1 FROM json_each(retained_runs) WHERE value=?2)
+               OR EXISTS (SELECT 1 FROM json_each(disk_capacity,'$.retainedBytes') WHERE key=?2))
          UNION ALL SELECT 1 FROM records WHERE kind='node-volumes'
              AND json_extract(data,'$.runId')=?2 AND json_extract(data,'$.nodeId')=?1
+             AND (json_extract(data,'$.materialized') OR json_extract(data,'$.stagingCleanup'))
          UNION ALL SELECT 1 FROM records WHERE kind='native-capacity-disk-deletions'
              AND id GLOB 'native-capacity-disk-deletions:' || ?1 || ':' || ?2 || ':*'",
     )?;
