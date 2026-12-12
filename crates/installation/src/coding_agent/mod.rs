@@ -27,6 +27,14 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+fn stopped(status: u16, message: &str) -> Error {
+    Error::coded(
+        status,
+        crate::background_jobs::environment::ADAPTER_STOPPED,
+        message,
+    )
+}
+
 pub(crate) async fn read_model_catalog(
     s: &Service,
     provider: Provider,

@@ -232,6 +232,43 @@ async fn uncovered_providers_never_enable_codex_prefix_aggregation() {
 }
 
 #[tokio::test]
+async fn planned_native_drain_preserves_only_the_current_broker_scope() {
+    use crate::accounts::{broker, codex};
+    let (_root, s, lease) = fixture().await;
+    codex::replace_credentials_fixture(&s, &lease.account_id, Some(&auth("fixture-A")))
+        .await
+        .unwrap();
+    let observer = s
+        .accounts
+        .observe_output_credentials(&s, &lease, "attempt", History::default())
+        .await
+        .unwrap()
+        .unwrap();
+    let owner = broker::serve_retained_native(&s, &lease, Some(observer.handle()))
+        .await
+        .unwrap();
+    let socket = lease.home.join(broker::SOCKET);
+    s.shutdown.cancel();
+    let read = async || {
+        broker::request(
+            &socket,
+            &broker::Request::default(),
+            std::time::Duration::from_secs(2),
+        )
+        .await
+    };
+    assert!(
+        read()
+            .await
+            .is_ok_and(|value| value["accessToken"] == "fixture-A")
+    );
+    observer.revoke();
+    assert!(read().await.is_err());
+    owner.close().await;
+    assert!(!socket.exists());
+}
+
+#[tokio::test]
 async fn exact_selected_broker_response_is_observed_even_after_vault_moves_on() {
     use crate::accounts::{broker, codex};
     let (_root, s, lease) = fixture().await;

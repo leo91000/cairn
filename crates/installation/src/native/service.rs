@@ -271,6 +271,18 @@ async fn settle_client(child: &mut tokio::process::Child, attempt: &str) {
     }
 }
 
+// systemd-run can exit before the socket reader delivers its final frame.
+// The supervisor owns the resulting metadata write after the reader stops.
+async fn drain_environment(mut reader: tokio::task::JoinHandle<()>) {
+    if tokio::time::timeout(Duration::from_secs(2), &mut reader)
+        .await
+        .is_err()
+    {
+        reader.abort();
+        let _ = reader.await;
+    }
+}
+
 async fn settle_output(
     task: &mut tokio::task::JoinHandle<Result<()>>,
     bound: Duration,
@@ -303,13 +315,14 @@ fn exit_record(
     terminal_reason: Option<crate::runner::TerminalReason>,
 ) -> String {
     if finalization_failed {
-        return json!({ "StatusCode": code, "FinalizationFailed": true }).to_string();
+        return crate::runner::flush_failure(code, terminal_reason).to_string();
     }
     // This function is called for a healthy final write only after the
     // workload, mount ownership and suspension accounting have drained.
     let mut record = json!({ "StatusCode": code, "PhysicalFinalized": true });
-    if code == crate::runner::CONTROLLER_FAILED
-        && let Some(reason) = terminal_reason
+    if let Some(reason) = terminal_reason
+        && (code == crate::runner::CONTROLLER_FAILED
+            || (code != 0 && matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))))
     {
         record["TerminalReason"] = json!(reason);
     }
@@ -318,12 +331,20 @@ fn exit_record(
 
 async fn preserve_interrupted_exit(marker: &std::path::Path) -> Result<()> {
     let exit = marker.with_extension("exit");
-    if !exit.exists() {
-        atomic_write(
-            &exit,
-            crate::runner::CONTROLLER_INTERRUPTED.to_string().as_bytes(),
-        )
-        .await?;
+    if !exit.try_exists()? {
+        // A restart can separate the supervisor's failure record from the
+        // final exit write. Recovery proves neither success nor a clean flush.
+        let code = crate::runner::CONTROLLER_INTERRUPTED;
+        let receipt =
+            match Controller::read_terminal_reason(&marker.with_extension("terminal")).await {
+                Some(reason @ crate::runner::TerminalReason::UnstoppedProcess(_)) => json!({
+                    "StatusCode": code,
+                    "TerminalReason": reason,
+                })
+                .to_string(),
+                _ => code.to_string(),
+            };
+        atomic_write(&exit, receipt.as_bytes()).await?;
     }
     Ok(())
 }
@@ -393,7 +414,7 @@ impl Controller {
                 "Environment process is outside its attempt cgroup.",
             ));
         }
-        let (channel, mut events) = Channel::attach(stream);
+        let (channel, mut events, _event_reader) = Channel::attach_native(stream);
         let ready = tokio::time::timeout(Duration::from_secs(30), events.recv())
             .await
             .map_err(|_| Error::timeout("Execution environment did not become ready."))?;
@@ -500,6 +521,9 @@ impl Controller {
                         self.record_native_no_start(id, &turn_id).await?;
                     }
                     self.turn_finished(id, &control, &turn_id, code).await?;
+                }
+                Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
+                    return Err(self.process_failure(id, &control, uid).await);
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -1065,6 +1089,9 @@ impl Controller {
             tokio::fs::File::open(&self.state).await?.sync_all().await?;
         }
         let control = crate::background_jobs::controller::Control::for_plan(plan.clone());
+        // The outer owner survives execution errors and retries of the
+        // systemd fence, including a failed first stop inside execute().
+        let unstopped_uid = control.unstopped_uid.clone();
         self.environments.lock().await.insert(id.into(), control);
         active.insert(
             id.into(),
@@ -1177,7 +1204,13 @@ impl Controller {
                 .await
                 .get_mut(&id)
                 .and_then(|attempt| attempt.protection.take());
+            let reason = controller
+                .preserve_process_failure(&id, &unstopped_uid)
+                .await;
             let mut code = controller.execution_status(&id, result).await;
+            if reason.is_some() && code == 0 {
+                code = crate::runner::CONTROLLER_FAILED;
+            }
             let finalization_failed;
             let mounted = controller
                 .mounted
@@ -1276,7 +1309,10 @@ impl Controller {
             }
             // The active marker must survive until suspension accounting is
             // finalized, so recovery can close it after any controller crash.
-            let terminal_reason = controller.terminal_reason(&id).await;
+            let terminal_reason = match reason {
+                Some(reason) => Some(reason),
+                None => controller.terminal_reason(&id).await,
+            };
             let exit = exit_record(code, finalization_failed, terminal_reason);
             let mut retry_delay = Duration::from_secs(1);
             loop {
@@ -1343,13 +1379,50 @@ impl Controller {
         }
     }
 
+    async fn process_failure(
+        &self,
+        id: &str,
+        control: &crate::background_jobs::controller::Control,
+        uid: u32,
+    ) -> Error {
+        let _ = control.unstopped_uid.set(uid);
+        // Persist before the first stop can stall. The outer owner retains
+        // the UID and retries after fencing if this bounded write is lost.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.preserve_process_failure(id, &control.unstopped_uid),
+        )
+        .await;
+        Error::coded(
+            502,
+            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+            crate::runner::TerminalReason::UnstoppedProcess(uid).message(),
+        )
+    }
+
+    async fn preserve_process_failure(
+        &self,
+        id: &str,
+        uid: &std::sync::OnceLock<u32>,
+    ) -> Option<crate::runner::TerminalReason> {
+        let reason = crate::runner::TerminalReason::UnstoppedProcess(*uid.get()?);
+        if let Err(error) = self.record_terminal_reason(id, reason).await {
+            tracing::warn!(attempt = id, %error, "Could not persist native process diagnostic before cleanup");
+        }
+        Some(reason)
+    }
+
     /// This file belongs to the root-private controller state, outside the
     /// child's log and filesystem. Never decode an arbitrary error or payload.
     async fn terminal_reason(&self, id: &str) -> Option<crate::runner::TerminalReason> {
+        Self::read_terminal_reason(&self.file(id, "terminal")).await
+    }
+
+    async fn read_terminal_reason(path: &Path) -> Option<crate::runner::TerminalReason> {
         let file = tokio::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(self.file(id, "terminal"))
+            .open(path)
             .await
             .ok()?;
         let metadata = file.metadata().await.ok()?;
@@ -2428,9 +2501,8 @@ impl Controller {
         };
         self.capacity.lock().await.finish_process(id);
         systemd::stop(id).await?;
+        drain_environment(environment_task).await;
         stop.cancel();
-        environment_task.abort();
-        let _ = environment_task.await;
         let control = self.environments.lock().await.remove(id);
         if let Some(control) = control {
             control.fail("Execution environment stopped.".into()).await;

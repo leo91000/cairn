@@ -44,7 +44,7 @@ pub(crate) const NATIVE_START_OBSERVE_UNTIL_ENV: &str = "CAIRN_NATIVE_START_OBSE
 pub(crate) const MANAGED_CODEX_RUN_ENV: &str = "CAIRN_MANAGED_CODEX_RUN";
 pub(crate) const MANAGED_CODEX_RECOVERY_DIR_ENV: &str = "CAIRN_MANAGED_CODEX_RECOVERY_DIR";
 pub(crate) const MANAGED_ANTIGRAVITY_STOP_DRAIN_ENV: &str = "CAIRN_MANAGED_ANTIGRAVITY_STOP_DRAIN";
-pub(crate) const RETAINED_ANTIGRAVITY_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
+pub(crate) const RETAINED_TURN_RELAY_ENV: &str = "CAIRN_RETAINED_ANTIGRAVITY_RELAY";
 // Stay inside the supervisor's two-second child grace period.
 pub(crate) const ANTIGRAVITY_STOP_DRAIN: Duration = Duration::from_millis(1700);
 
@@ -768,19 +768,25 @@ async fn collect_completion<T>(
     }
 }
 
-/// Closed, payload-free reasons issued only by an authenticated controller.
+/// Closed reasons issued only by an authenticated controller. No free text.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalReason {
     NativeOutputLimit,
     NativeWorkspaceBusy,
+    UnstoppedProcess(u32),
 }
 
 impl TerminalReason {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) fn message(self) -> String {
         match self {
-            Self::NativeOutputLimit => "Native output exceeded its bounded log budget.",
-            Self::NativeWorkspaceBusy => crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE,
+            Self::NativeOutputLimit => "Native output exceeded its bounded log budget.".into(),
+            Self::NativeWorkspaceBusy => {
+                crate::nodes::disk_capacity::NATIVE_WORKSPACE_BUSY_MESSAGE.into()
+            }
+            Self::UnstoppedProcess(uid) => format!(
+                "Cairn could not confirm termination of a command or descendant associated with UID {uid}. Stop the service explicitly before ending the turn or job, then retry."
+            ),
         }
     }
 }
@@ -806,11 +812,18 @@ pub(crate) fn native_cleanup_failure(value: &Value, attempt: &str) -> Option<Con
     let message = value["NativeCleanup"]["message"]
         .as_str()
         .filter(|text| text.len() <= 8192)?;
+    let terminal_reason = serde_json::from_value(value["TerminalReason"].clone())
+        .ok()
+        .filter(|reason| matches!(reason, TerminalReason::UnstoppedProcess(_)));
+    let message = terminal_reason.map_or_else(
+        || message.to_owned(),
+        |reason| format!("{} {message}", reason.message()),
+    );
     Some(ControllerResult {
         code: super::CONTROLLER_FAILED,
         finalization_failed: true,
         physical_finalized: false,
-        terminal_reason: None,
+        terminal_reason,
         native_cleanup: Some(
             message
                 .chars()
@@ -852,15 +865,19 @@ pub(crate) async fn observe_cleanup_retirement(
     wait_result(http, url, token, NATIVE_CLEANUP_RETIREMENT_QUERY, None).await
 }
 
-/// Plain, attempt-scoped flush failure. A structured Native receipt must be
+/// Attempt-scoped flush or supervision failure. A structured Native receipt must be
 /// evaluated against current cleanup state by the controller's DELETE path.
-pub(crate) fn plain_finalization_failure(value: &Value) -> Option<ControllerResult> {
+pub(crate) fn fence_failure(value: &Value) -> Option<ControllerResult> {
     if !value["NativeCleanup"].is_null() {
         return None;
     }
-    terminal_result(value, "")
-        .ok()
-        .filter(|result| result.finalization_failed)
+    terminal_result(value, "").ok().filter(|result| {
+        result.finalization_failed
+            || matches!(
+                result.terminal_reason,
+                Some(TerminalReason::UnstoppedProcess(_))
+            )
+    })
 }
 
 pub(crate) async fn observe_fence_outcome(
@@ -870,7 +887,7 @@ pub(crate) async fn observe_fence_outcome(
 ) -> Result<Option<ControllerResult>> {
     let value = wait_value(http, url, token, "", None).await?;
     let attempt = url.rsplit('/').next().unwrap_or_default();
-    Ok(native_start_refusal(&value, attempt).or_else(|| plain_finalization_failure(&value)))
+    Ok(native_start_refusal(&value, attempt).or_else(|| fence_failure(&value)))
 }
 
 async fn wait_result(
@@ -956,7 +973,10 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
         if value["NativeCleanup"]["retired"] == true {
             cleanup.finalization_failed = false;
             cleanup.physical_finalized = true;
-            cleanup.native_cleanup = Some("Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into());
+            cleanup.native_cleanup = Some(cleanup.terminal_reason.map_or_else(
+                || "Native disk cleanup completed. The attempt's exit status is unknown, and automatic replay was stopped.".into(),
+                |reason| format!("Native disk cleanup completed. {}", reason.message()),
+            ));
         }
         return Ok(cleanup);
     }
@@ -969,13 +989,15 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
         value["FinalizationFailed"] == true && code == super::CONTROLLER_FAILED;
     let physical_finalized =
         value["PhysicalFinalized"] == true && value["FinalizationFailed"] != true;
-    let terminal_reason = if code == super::CONTROLLER_FAILED && physical_finalized {
-        serde_json::from_value(value["TerminalReason"].clone())
-            .ok()
-            .filter(|reason| *reason == TerminalReason::NativeOutputLimit)
-    } else {
-        None
-    };
+    let terminal_reason = serde_json::from_value(value["TerminalReason"].clone())
+        .ok()
+        .filter(|reason| match reason {
+            TerminalReason::NativeOutputLimit => {
+                code == super::CONTROLLER_FAILED && physical_finalized
+            }
+            TerminalReason::NativeWorkspaceBusy => false,
+            TerminalReason::UnstoppedProcess(_) => code != 0,
+        });
     Ok(ControllerResult {
         native_cleanup: None,
         code,
@@ -1074,10 +1096,10 @@ pub async fn client(id: &str, stop: CancellationToken) -> Result<i32> {
         token,
     };
     let turn = std::env::var("CAIRN_PROVIDER_TURN").ok();
-    let result = if std::env::var_os(RETAINED_ANTIGRAVITY_RELAY_ENV).is_some() {
+    let result = if std::env::var_os(RETAINED_TURN_RELAY_ENV).is_some() {
         let turn = turn
             .as_deref()
-            .ok_or_else(|| Error::bad("Missing retained Antigravity turn."))?;
+            .ok_or_else(|| Error::bad("Missing retained provider turn."))?;
         tokio::select! {
             () = stop.cancelled() => Ok(STOPPED),
             result = controller.observe_turn(turn) => result,
@@ -1176,18 +1198,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn plain_finalization_failure_rejects_structured_cleanup_receipts() {
+    fn fence_failure_rejects_structured_cleanup_receipts() {
         let mut receipt = json!({
             "StatusCode": super::super::CONTROLLER_FAILED,
             "FinalizationFailed": true,
         });
-        assert!(plain_finalization_failure(&receipt).is_some());
+        assert!(fence_failure(&receipt).is_some());
         receipt["NativeCleanup"] = json!({
             "attemptId": "different-attempt",
             "workloadFenced": true,
             "message": "Pending Native cleanup",
         });
-        assert!(plain_finalization_failure(&receipt).is_none());
+        assert!(fence_failure(&receipt).is_none());
     }
 
     #[tokio::test]

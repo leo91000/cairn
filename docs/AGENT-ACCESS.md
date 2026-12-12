@@ -84,13 +84,13 @@ grants and credential suppliers. It never submits that turn a second time.
 A policy reduction that no longer covers the run still blocks execution.
 
 An OAuth provider can rotate a single-use refresh token while a profile is
-being saved. If the stale revision prevents publication, the manager keeps
-the encrypted replacement in memory for up to ten minutes. A fresh request
-must still authorize the same instance, package and unchanged vault entry
-before the replacement can be saved. Disconnecting during that interval
-uses the matching replacement for provider revocation and clears the pending
-rotation. A manager restart loses this temporary
-result and the account may need to be reconnected.
+being saved. If a revision change or loss of access prevents publication,
+the manager keeps the encrypted replacement in memory for up to ten minutes.
+A fresh request must still authorize the same instance, package and unchanged
+vault entry before the replacement can be saved. Disconnecting during that
+interval uses the matching replacement for provider revocation and clears
+the pending rotation. A manager restart loses this temporary result and
+the account may need to be reconnected.
 
 ## Execution modes
 

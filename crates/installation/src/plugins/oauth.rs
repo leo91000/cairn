@@ -655,9 +655,6 @@ async fn access_token_with(
         )
     });
     let authorize_refresh = Arc::new(move |db: &crate::store::Db<'_>| -> Result<()> {
-        if let Some(authority) = &local_authority {
-            authority.authorize(db)?;
-        }
         authorize_token(db, &expected, editing)?;
         if let Some((id, version, digest)) = &selected_package {
             let current = db.plugin_package(id)?;
@@ -678,7 +675,16 @@ async fn access_token_with(
         authority.recheck_member(s).await?;
     }
     let before_send = authorize_refresh.clone();
-    s.store.read(move |db| before_send(db)).await?;
+    let sending = local_authority.clone();
+    s.store
+        .read(move |db| {
+            before_send(db)?;
+            if let Some(authority) = sending {
+                authority.authorize(db)?;
+            }
+            Ok(())
+        })
+        .await?;
     let refreshed = if pending.is_some()
         && metadata["expiresAt"]
             .as_i64()
@@ -715,38 +721,41 @@ async fn access_token_with(
     if let Some(authority) = management {
         authority.recheck_member(s).await?;
     }
-    let expected = previous.clone();
-    let replacement = encrypted.clone();
-    let publication = s
-        .store
+    let plugins = s.plugins.clone();
+    let instance = connection.id.clone();
+    let revision = connection.revision.clone();
+    let rotated = !editing && refreshed["oauth"]["refreshToken"] != metadata["refreshToken"];
+    s.store
         .transaction(move |db| {
             authorize_refresh(db)?;
-            if db.kv(&storage_key)?.as_ref() != Some(&expected) {
+            if db.kv(&storage_key)?.as_ref() != Some(&previous) {
                 return Err(Error::conflict(
                     "The account credential changed during OAuth refresh.",
                 ));
             }
+            if let Some(authority) = local_authority
+                && let Err(error) = authority.authorize(db)
+            {
+                // The account still matches, but the caller may have lost
+                // access before its revision guard ran. Deny that caller and
+                // reserve the sealed rotation for a new authorization or revoke.
+                if rotated && (error.stale_agent_revision || error.status == 403) {
+                    plugins.oauth_flows.rotations.lock().unwrap().insert(
+                        instance,
+                        PendingRotation {
+                            instance_revision: revision,
+                            package_digest: package.digest,
+                            previous,
+                            replacement: encrypted,
+                            expires: now() + TTL,
+                        },
+                    );
+                }
+                return Err(error);
+            }
             db.set(&storage_key, &encrypted, None)
         })
-        .await;
-    if let Err(error) = publication {
-        if error.stale_agent_revision
-            && !editing
-            && refreshed["oauth"]["refreshToken"] != metadata["refreshToken"]
-        {
-            s.plugins.oauth_flows.rotations.lock().unwrap().insert(
-                connection.id.clone(),
-                PendingRotation {
-                    instance_revision: connection.revision.clone(),
-                    package_digest: package.digest,
-                    previous,
-                    replacement,
-                    expires: now() + TTL,
-                },
-            );
-        }
-        return Err(error);
-    }
+        .await?;
     s.plugins.oauth_flows.forget_rotation(&connection.id);
     Ok(refreshed["token"].as_str().map(str::to_owned))
 }

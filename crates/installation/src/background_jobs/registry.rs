@@ -90,6 +90,23 @@ impl DiskRecovery {
     }
 }
 
+/// Keep a bounded, typed diagnostic separate from untrusted workload output.
+/// Publication precedes cancellation, including when a job interrupts a turn.
+#[derive(Clone, Default)]
+pub(super) struct Poison {
+    pub stop: CancellationToken,
+    pub uid: std::sync::Arc<std::sync::OnceLock<u32>>,
+}
+
+impl Poison {
+    pub fn report(&self, bytes: &[u8]) {
+        if let Ok(failure) = serde_json::from_slice::<super::process::Unstopped>(bytes) {
+            let _ = self.uid.set(failure.uid);
+        }
+        self.stop.cancel();
+    }
+}
+
 struct Job {
     id: String,
     name: String,
@@ -102,12 +119,13 @@ struct Job {
 /// This value must be retained through provider detach and environment fencing.
 pub struct Registry {
     executable: PathBuf,
+    pub(super) allow_sudo: bool,
     cwd: PathBuf,
     environment: Environment,
     deadline_boot_ms: u64,
     jobs: HashMap<String, Job>,
     stopped: CancellationToken,
-    poisoned: CancellationToken,
+    poisoned: Poison,
 }
 
 impl Registry {
@@ -119,12 +137,13 @@ impl Registry {
     ) -> Self {
         Self {
             executable: executable.to_owned(),
+            allow_sudo: false,
             cwd: cwd.to_owned(),
             environment,
             deadline_boot_ms,
             jobs: HashMap::new(),
             stopped: CancellationToken::new(),
-            poisoned: CancellationToken::new(),
+            poisoned: Poison::default(),
         }
     }
 
@@ -191,6 +210,9 @@ impl Registry {
             ]),
             Some(&self.cwd),
         );
+        if self.allow_sudo {
+            process.env(super::process::SUDO_FALLBACK, "1");
+        }
         process
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -224,7 +246,7 @@ impl Registry {
         let admission = self.stopped.clone();
         let poisoned = self.poisoned.clone();
         tokio::spawn(async move {
-            let observed = observe(child, &mut control, &request, stop).await;
+            let observed = observe(child, &mut control, &request, stop, &poisoned).await;
             let outcome = match observed {
                 Ok(ProcessReceipt {
                     receipt,
@@ -240,7 +262,7 @@ impl Registry {
             };
             if matches!(outcome, Outcome::Unknown { .. }) {
                 admission.cancel();
-                poisoned.cancel();
+                poisoned.stop.cancel();
             }
             let _ = sender.send(outcome);
         });
@@ -273,7 +295,7 @@ impl Registry {
         &self.executable
     }
 
-    pub(crate) fn poisoned(&self) -> CancellationToken {
+    pub(super) fn poisoned(&self) -> Poison {
         self.poisoned.clone()
     }
 
@@ -333,6 +355,7 @@ async fn observe(
     control: &mut UnixStream,
     request: &[u8],
     stop: CancellationToken,
+    poisoned: &Poison,
 ) -> Result<ProcessReceipt> {
     if stop.is_cancelled() {
         control.shutdown().await?;
@@ -377,6 +400,12 @@ async fn observe(
     }
     let status = child.wait().await?;
     if !status.success() || bytes.len() as u64 > RECEIPT_LIMIT {
+        poisoned.report(&bytes);
+        if let Some(&uid) = poisoned.uid.get() {
+            return Err(Error::unavailable(
+                super::process::Unstopped { uid }.to_string(),
+            ));
+        }
         return Err(Error::unavailable(
             "The job supervisor did not confirm process termination.",
         ));
@@ -438,7 +467,7 @@ mod tests {
         stop.cancel();
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(3),
-            observe(child, &mut parent, b"execute", stop),
+            observe(child, &mut parent, b"execute", stop, &Poison::default()),
         )
         .await
         .unwrap()
