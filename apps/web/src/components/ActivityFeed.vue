@@ -21,6 +21,7 @@ import {
   shallowRef,
   watch,
 } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
 import { currentPlan } from '../agent-plan'
@@ -286,6 +287,7 @@ watch(latestRequest, async (id) => {
 
 const atStart = ref(true)
 const scrolling = ref(false)
+const pausePending = ref(false)
 const atEnd = ref(true)
 // The way back stays mounted while paused, so a scroll (including an older page
 // anchoring the reader) only fades it out and never takes its keyboard focus.
@@ -388,6 +390,7 @@ function observeArrivals(content: HTMLElement) {
 }
 
 onBeforeUnmount(() => {
+  void finishPause()
   savePosition()
   resizeObserver?.disconnect()
   arrivals?.disconnect()
@@ -410,6 +413,7 @@ function savePosition() {
 }
 
 function followLatest() {
+  pausePending.value = false
   follow.value = true
   stick()
   savePosition()
@@ -422,11 +426,14 @@ function loadOlder() {
   emit('load')
 }
 
-watch([() => props.events, () => props.loadingOlder], async () => {
-  if (props.loadingOlder || !prependPending)
-    return
-  // A large prepend can suppress native scroll anchoring. Retain a visible row's
-  // actual offset, correcting only the movement the browser did not absorb.
+watch([() => props.events, () => props.loadingOlder], () => {
+  if (!props.loadingOlder && prependPending)
+    return retainReadingPosition('prepend')
+})
+
+async function retainReadingPosition(change: 'pause' | 'prepend') {
+  // Pausing replaces estimated row heights above the reader. A large prepend can
+  // also suppress native anchoring. Correct only the movement the browser missed.
   // Measure just before rendering: the reader may have scrolled during the request.
   const el = scroller.value
   let anchor: {
@@ -458,18 +465,24 @@ watch([() => props.events, () => props.loadingOlder], async () => {
     }
   }
 
-  await nextTick()
-  if (el && anchor && !props.olderError) {
+  // A tab switch can unmount the feed in this tick. Measure its rows while
+  // they are still connected. A prepend needs Vue to render the new rows first.
+  if (change === 'pause')
+    conversation.value?.classList.remove('defer-layout')
+  else
+    await nextTick()
+  if (el && anchor && (change === 'pause' || !props.olderError)) {
     const top = anchor.element?.isConnected
       ? el.scrollTop + anchor.element.getBoundingClientRect().top - anchor.offset
       : anchor.top + el.scrollHeight - anchor.height
     setScroll(el, top)
   }
 
-  prependPending = false
+  if (change === 'prepend')
+    prependPending = false
   savePosition()
   schedulePaging()
-})
+}
 
 function schedulePaging() {
   if (pagingFrame !== undefined)
@@ -482,7 +495,7 @@ function schedulePaging() {
     atStart.value = el.scrollTop < 1
     // Pages can fold into only a few rows. Following new output is independent from history.
     const buffer = settled.value || reading.value ? 3 * el.clientHeight : el.clientHeight
-    if (el.scrollTop < buffer && !props.olderError)
+    if (!pausePending.value && el.scrollTop < buffer && !props.olderError)
       loadOlder()
   })
 }
@@ -555,6 +568,34 @@ onBeforeUnmount(() => {
 })
 watch(() => props.canAsk, () => selectionChanged())
 
+function finishPause() {
+  if (!pausePending.value)
+    return
+  pausePending.value = false
+  if (!follow.value)
+    return retainReadingPosition('pause')
+}
+
+// A route change saves the reading offset synchronously. Finish measuring before
+// switching away even if the reader scrolled just before selecting another chat.
+onBeforeRouteUpdate(finishPause)
+onBeforeRouteLeave(finishPause)
+
+// Capture before the live history listeners persist the position on page hide.
+function finishHiddenPause() {
+  if (document.hidden)
+    void finishPause()
+}
+
+onMounted(() => {
+  window.addEventListener('pagehide', finishPause, true)
+  document.addEventListener('visibilitychange', finishHiddenPause, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', finishPause, true)
+  document.removeEventListener('visibilitychange', finishHiddenPause, true)
+})
+
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
 function scrolled() {
@@ -569,10 +610,18 @@ function scrolled() {
   if (!own) {
     const distance = el.scrollHeight - top - el.clientHeight
     if (distance <= 60) {
-      follow.value = true
+      // A smooth jump to an older reply starts near the end and moves away from it.
+      if (top >= lastTop) {
+        pausePending.value = false
+        follow.value = true
+      }
     }
     else if (top < lastTop - 1) {
-      follow.value = false
+      if (follow.value) {
+        follow.value = false
+        pausePending.value = true
+      }
+
       reading.value = true
     }
   }
@@ -581,7 +630,12 @@ function scrolled() {
   measureEnd()
   scrolling.value = true
   clearTimeout(scrollEnd)
-  scrollEnd = setTimeout(() => scrolling.value = false, 150)
+  // Writing scrollTop during a wheel or keyboard animation stops WebKit's scroll.
+  // Wait for the gesture to finish before measuring and correcting its anchor.
+  scrollEnd = setTimeout(() => {
+    scrolling.value = false
+    void finishPause()
+  }, 150)
   schedulePaging()
   savePosition()
 }
@@ -621,9 +675,17 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   if (!reply)
     return false
   follow.value = false
+  pausePending.value = false
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
+    // Laying out older replies can move the browser's anchor. Start the smooth
+    // jump from that measured position so its first scroll never resumes following.
+    if (scroller.value) {
+      assigned = scroller.value.scrollTop
+      lastTop = assigned
+    }
+
     reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
   })
   reply.classList.add('side-question-target')
@@ -713,7 +775,7 @@ defineExpose({
           >
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a
                  run's short activity sits at the bottom, next to the latest step. -->
-            <div ref="conversation" :class="chat ? '' : 'mt-auto'" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
+            <div ref="conversation" :class="{ 'mt-auto': !chat, 'defer-layout': follow || pausePending }" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
