@@ -1027,6 +1027,50 @@ async fn retained_resume_requires_quota_readback_before_guest_dispatch() {
 }
 
 #[tokio::test]
+async fn submitted_unit_exit_before_dispatch_preserves_only_the_unsent_turn_receipt() {
+    use crate::background_jobs::{
+        channel::Channel,
+        controller::{Control, NATIVE_RECOVERY_REFUSAL_FILE, native_recovery_refusal},
+    };
+
+    let (_root, controller) = fixture().await;
+    for started in [false, true] {
+        let attempt = crate::config::id();
+        let turn = crate::config::id();
+        let plan = json!({ "turnId": turn });
+        let control = Control::for_plan(plan.clone());
+        let (host, _guest) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(host);
+        if started {
+            control.attach(channel, "generation".into()).await.unwrap();
+            control.begin(&turn, 0).await.unwrap();
+        }
+        controller
+            .environments
+            .lock()
+            .await
+            .insert(attempt.clone(), control);
+        controller.retire_environment(&attempt, &plan, None).await;
+        // Outer cleanup runs after the unit exit path and cannot change its evidence.
+        controller.retire_environment(&attempt, &plan, None).await;
+        let path = controller.file(&attempt, NATIVE_RECOVERY_REFUSAL_FILE);
+        assert_eq!(
+            native_recovery_refusal(&path, &attempt, &turn)
+                .await
+                .unwrap()
+                .is_some(),
+            !started
+        );
+        assert!(
+            native_recovery_refusal(&path, &attempt, &crate::config::id())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[tokio::test]
 async fn recovered_admission_refusal_survives_removal_of_the_live_controller() {
     use crate::background_jobs::controller::{
         NATIVE_RECOVERY_REFUSAL_FILE, record_native_recovery_refusal,

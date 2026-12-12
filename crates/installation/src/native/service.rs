@@ -923,6 +923,26 @@ impl Controller {
         ))
     }
 
+    /// The submitted unit can exit before connecting. Both its normal
+    /// teardown and early preparation failures retire the same control.
+    async fn retire_environment(&self, id: &str, plan: &Value, failure: Option<&Error>) {
+        let control = self.environments.lock().await.remove(id);
+        let Some(control) = control else { return };
+        // Seal under the same mutex as dispatch. The separate recovery
+        // protocol retains its own refusal and original quota cutoff.
+        if plan["nativeRecoveryBeforeBootMs"].is_null()
+            && let Some(turn) = plan["turnId"].as_str()
+            && control.seal_native_admission(Some(turn)).await
+        {
+            let _ = self.record_native_no_start(id, turn).await;
+        }
+        let message = failure.map_or_else(
+            || "Execution environment stopped.".to_owned(),
+            |error| error.message.clone(),
+        );
+        control.fail(message).await;
+    }
+
     async fn record_native_no_start(&self, id: &str, turn: &str) -> Result<()> {
         self.record_native_refusal(
             id,
@@ -1139,22 +1159,9 @@ impl Controller {
                 }
                 Err(error) => Err(error),
             };
-            let environment = controller.environments.lock().await.remove(&id);
-            if let Some(environment) = environment {
-                // Seal under the same mutex as dispatch. Even a submitted
-                // systemd unit may never have connected to request its input.
-                if plan["nativeRecoveryBeforeBootMs"].is_null()
-                    && let Some(turn) = plan["turnId"].as_str()
-                    && environment.seal_native_admission(Some(turn)).await
-                {
-                    let _ = controller.record_native_no_start(&id, turn).await;
-                }
-                let message = result.as_ref().err().map_or_else(
-                    || "Execution environment stopped.".to_owned(),
-                    |error| error.message.clone(),
-                );
-                environment.fail(message).await;
-            }
+            controller
+                .retire_environment(&id, &plan, result.as_ref().err())
+                .await;
 
             if result.is_err() {
                 observation.rejected();
@@ -2446,10 +2453,7 @@ impl Controller {
         stop.cancel();
         environment_task.abort();
         let _ = environment_task.await;
-        let control = self.environments.lock().await.remove(id);
-        if let Some(control) = control {
-            control.fail("Execution environment stopped.".into()).await;
-        }
+        self.retire_environment(id, &plan, None).await;
         let mounted = { self.mounted.lock().await.get(text(&plan, "runId")).cloned() };
         let consumer_result = if let Some(mounted) = mounted {
             mounted.fence_consumers().await
