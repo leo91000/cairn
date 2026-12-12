@@ -746,6 +746,21 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
                 "recovery": recovery,
             },
         });
+        if message_id == "new-message" {
+            // Identical history is safe for a new message, but not for a
+            // message that was already acknowledged before a planned pause.
+            let mut paused = plan.clone();
+            paused["backend"] = "native".into();
+            paused["execution"]["recovery"] = true.into();
+            paused["codexRequireSavedInput"] = true.into();
+            let (tx, _rx) = tokio::sync::mpsc::channel(64);
+            let error = chat_process::run(&config, &home, paused, tx, CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("does not confirm the paused input"));
+            let unchanged: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(unchanged["turns"], history["turns"]);
+        }
         if listed_status == "inProgress" && recovery {
             // A rejected replacement must not open the native steering gate
             // merely because the previous turn acknowledged the same input.
@@ -774,6 +789,7 @@ async fn resume_recovers_items_whose_turn_metadata_is_missing() {
             std::fs::write(&file, history.to_string()).unwrap();
             plan["backend"] = "native".into();
             plan["planning"] = true.into();
+            plan["codexRequireSavedInput"] = true.into();
             plan["execution"]["text"] = "fixture:plan-item Pending request".into();
         }
 

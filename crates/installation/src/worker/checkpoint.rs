@@ -166,6 +166,10 @@ pub struct RunCheckpoint {
     /// An exact, fully drained stop. Consumed on the next execution.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) paused_native_turn: Option<crate::background_jobs::controller::TurnReceipt>,
+    /// The paused input stays bound across replacement preparation, even
+    /// after the old runner's receipt has been consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_native_message: Option<String>,
     /// The current native adapter acknowledged this continuation's input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_steering_ready: Option<bool>,
@@ -860,10 +864,20 @@ impl RunCheckpoint {
                 attempt_id: None,
             });
         }
+        self.paused_native_message = Some(message.to_owned());
         self.paused_native_turn = Some(receipt);
     }
 
+    pub(super) fn resumes_paused_native_input(&self, run: &Value) -> bool {
+        self.paused_native_message
+            .as_deref()
+            .is_some_and(|id| run["chatExecution"]["messageId"] == id)
+    }
+
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        if self.paused_native_message != turn {
+            self.paused_native_message = None;
+        }
         self.launched_before = Some(self.launched());
         self.terminal_disk_failure_in_budget = None;
         self.native_resume = None;

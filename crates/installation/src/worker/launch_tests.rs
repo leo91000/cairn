@@ -2791,11 +2791,12 @@ async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
     let root = tempfile::tempdir().unwrap();
     let (service, run) = preparation_fixture(root.path()).await;
     let id = text(&run, "id").to_owned();
-    for (maintenance, released, ready) in [
-        (None, false, true),
-        (Some("draining"), false, false),
-        (Some("ready-to-update"), false, false),
-        (None, true, false),
+    for (maintenance, released, ready, first) in [
+        (None, false, true, false),
+        (Some("draining"), false, false, false),
+        (Some("draining"), false, false, true),
+        (Some("ready-to-update"), false, false, true),
+        (None, true, false, false),
     ] {
         let run = id.clone();
         let node = crate::config::id();
@@ -2809,10 +2810,11 @@ async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
             db.put_attempt_fixture(&json!({
                 "id": runner, "runId": run, "nodeId": node, "released": released,
             }))?;
-            let preparing = Some(NativeResume::Preparing { deadline });
+            let preparing = (!first).then_some(NativeResume::Preparing { deadline });
             let mut saved = RunCheckpoint::from_value(json!({
                 "runnerId": runner, "nodeId": node, "nativeResume": preparing,
                 "launchedTurn": "original", "nativeResumeQuotaRequired": true,
+                "pausedNativeMessage": "original",
                 "antigravityManualResume": { "messageId": "original", "attemptId": "candidate" },
             }))?;
             saved.progress = Some(crate::worker::progress::Progress::launched(

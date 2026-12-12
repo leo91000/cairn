@@ -613,7 +613,8 @@ async fn record_failure_for_revision(
             }
             let paused = saved.native_turn_paused() || (paused_before_dispatch
                 && saved.turn_pending == Some(true)
-                && matches!(saved.native_resume, Some(super::checkpoint::NativeResume::Preparing { .. })));
+                && (matches!(saved.native_resume, Some(super::checkpoint::NativeResume::Preparing { .. }))
+                    || (saved.start_rejected == Some(true) && saved.resumes_paused_native_input(&run.boundary))));
             let status = if cancelled {
                 RunStatus::Cancelled
             } else if expired {

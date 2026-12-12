@@ -1078,6 +1078,10 @@ impl Chat<'_> {
         self.planning = plan["planning"] == true;
         let effort = self.effort(plan).await;
         let resume = plan["sessionId"].is_string();
+        let require_saved_input = plan["codexRequireSavedInput"] == true;
+        if require_saved_input && !resume {
+            return Err(Error::conflict("The paused Codex session is unavailable."));
+        }
         if compacting(plan) && !resume {
             return Err(Error::conflict(
                 "This conversation has no saved Codex session to compact.",
@@ -1116,6 +1120,11 @@ impl Chat<'_> {
                 .as_array()
                 .is_some_and(|items| items.iter().any(|i| i["clientId"] == *message_id))
         });
+        if require_saved_input && accepted.is_none() {
+            return Err(Error::conflict(
+                "The saved Codex session does not confirm the paused input. Check its partial output and send a new message to continue.",
+            ));
+        }
         let previous = if accepted.is_some() && plan["execution"]["recovery"] == true {
             if paginated {
                 turns.first()

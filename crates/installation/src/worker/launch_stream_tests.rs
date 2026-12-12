@@ -1038,6 +1038,7 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                 assert_eq!(saved.launched_turn.as_deref(), Some(expected));
                 let published = RunCheckpoint::load_in(db, &run_id)?.unwrap();
                 assert_eq!(published.controller_recoveries(), 0);
+                assert!(published.resumes_paused_native_input(&db.run(&run_id)?.unwrap()));
                 assert!(saved.pending_native_start_error.is_none());
                 if agy {
                     let mut plan =

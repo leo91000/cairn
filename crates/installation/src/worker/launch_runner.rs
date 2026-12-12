@@ -642,6 +642,14 @@ impl Execution<'_> {
         )?;
         chat["runId"] = self.id.clone().into();
         chat["attemptId"] = self.attempt_id.clone().into();
+        if self.provider == Provider::Codex
+            && self
+                .checkpoint
+                .read(|saved| saved.resumes_paused_native_input(&run))
+                .await
+        {
+            chat["codexRequireSavedInput"] = true.into();
+        }
         if self.provider == Provider::Antigravity {
             self.checkpoint
                 .read(|saved| saved.authorize_antigravity_input(&mut chat, resume.is_some()))
@@ -1104,13 +1112,20 @@ impl Execution<'_> {
             // adapter's normalized events for Antigravity executions.
             antigravity_adapter: self.provider == Provider::Antigravity,
         };
-        let recovery_deadline = if !self.retained && workspace.prepared["backend"] == "native" {
-            self.checkpoint
-                .read(|saved| saved.native_resume.and_then(NativeResume::preparing_until))
-                .await
-        } else {
-            None
-        };
+        let (recovery_deadline, paused_input) =
+            if !self.retained && workspace.prepared["backend"] == "native" {
+                self.checkpoint
+                    .read(|saved| {
+                        (
+                            saved.native_resume.and_then(NativeResume::preparing_until),
+                            saved.resumes_paused_native_input(self.run),
+                        )
+                    })
+                    .await
+            } else {
+                (None, false)
+            };
+        let replacement = recovery_deadline.is_some() || paused_input;
         let controller_turn = workspace.env.get("CAIRN_PROVIDER_TURN");
         let native = launch.native;
         let observe_retained_native = self.retained && native.is_some();
@@ -1197,7 +1212,7 @@ impl Execution<'_> {
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
-                    if !self.retained && recovery_deadline.is_none() && !wait_at_start {
+                    if !self.retained && !replacement && !wait_at_start {
                         c.record_launch(launched_turn.clone());
                     }
                     c.start_rejected = Some(false);
@@ -1248,14 +1263,14 @@ impl Execution<'_> {
         let drain_pause = observe_retained_native && !self.cancel.is_cancelled();
         if self.stopping() && !drain_stop && !drain_pause {
             child.stop().await;
-            if recovery_deadline.is_none() && !wait_at_start {
+            if !replacement && !wait_at_start {
                 self.record_unstarted_relay(attempt).await?;
             }
             return Err(Error::conflict("Execution stopped before launch."));
         }
         if let Err(error) = workspace.authorization.recheck().await {
             child.stop().await;
-            if recovery_deadline.is_none() && !wait_at_start {
+            if !replacement && !wait_at_start {
                 self.record_unstarted_relay(attempt).await?;
             }
             return Err(error);
@@ -1278,7 +1293,7 @@ impl Execution<'_> {
                 output::read_output(stderr, true, tx, Vec::new()).await;
             }
         }));
-        let mut wait_start_claimed = false;
+        let mut start_claimed = false;
         let start = async {
             if manual_antigravity_resume {
                 let message = text(&self.run["chatExecution"], "messageId");
@@ -1299,43 +1314,56 @@ impl Execution<'_> {
             if paid_retry && !self.retained {
                 self.mark_paid_retry_started().await?;
             }
-            if recovery_deadline.is_some() || wait_at_start {
+            if replacement || wait_at_start {
                 let id = self.id.clone();
                 let revision = self.admission_revision.clone();
                 let authorization = workspace.authorization.clone();
                 let turn = self.turn.clone();
                 let wait_input = launch.wait_input;
                 let runner = native.as_ref().map(|turn| turn.runner.clone());
-                let ready = self.checkpoint.decide(move |saved, db| {
-                    let current = crate::error::required(db.run(&id)?, "Run not found")?;
-                    crate::environment_expiration::require_admission_revision(&current, &revision)?;
-                    authorization.authorize_in(db)?;
-                    if !current["cancelRequestedAt"].is_null() {
-                        return Err(Error::conflict("Execution stopped before launch."));
-                    }
-                    if let Some(wait_input) = wait_input {
-                        wait_input.authorize(db, &current)?;
-                    }
-                    if let Some(deadline) = recovery_deadline {
-                        if !matches!(saved.native_resume, Some(NativeResume::Preparing { deadline: expected }) if expected == deadline)
-                            || now() >= deadline
+                let ready = self
+                    .checkpoint
+                    .decide(move |saved, db| {
+                        let current = crate::error::required(db.run(&id)?, "Run not found")?;
+                        crate::environment_expiration::require_admission_revision(
+                            &current, &revision,
+                        )?;
+                        authorization.authorize_in(db)?;
+                        if !current["cancelRequestedAt"].is_null() {
+                            return Err(Error::conflict("Execution stopped before launch."));
+                        }
+                        if let Some(wait_input) = wait_input {
+                            wait_input.authorize(db, &current)?;
+                        }
+                        if let Some(deadline) = recovery_deadline
+                            && (saved.native_resume.and_then(NativeResume::preparing_until)
+                                != Some(deadline)
+                                || now() >= deadline)
                         {
-                            return Err(Error::conflict("Recovered native continuation is no longer available for launch."));
+                            return Err(Error::conflict(
+                                "Recovered native continuation is no longer available for launch.",
+                            ));
                         }
-                        let runner = runner.as_deref().ok_or_else(|| Error::conflict("Missing native runner."))?;
-                        if !replacement_ready(db, &id, saved, runner)? {
-                            return Ok(false);
+                        if replacement {
+                            let runner = runner
+                                .as_deref()
+                                .ok_or_else(|| Error::conflict("Missing native runner."))?;
+                            if !replacement_ready(db, &id, saved, runner)? {
+                                return Ok(false);
+                            }
                         }
-                        saved.record_launch(launched_turn);
-                        saved.native_resume = Some(NativeResume::Dispatched { deadline });
-                        saved.native_recovery_turn = Some(turn);
-                    } else {
-                        // The supervisor was idle up to this commit. Retirement
-                        // before publication can still retain the accepted wait.
-                        saved.record_launch(launched_turn);
-                    }
-                    Ok(true)
-                }).await?;
+                        if let Some(deadline) = recovery_deadline {
+                            saved.record_launch(launched_turn);
+                            saved.native_resume = Some(NativeResume::Dispatched { deadline });
+                            saved.native_recovery_turn = Some(turn);
+                        } else {
+                            // The supervisor was idle up to this commit. Retirement
+                            // before publication can still retain the accepted wait.
+                            saved.record_launch(launched_turn);
+                        }
+                        Ok(true)
+                    })
+                    .await?;
                 if !ready {
                     return Err(Error::coded(
                         409,
@@ -1343,13 +1371,17 @@ impl Execution<'_> {
                         "Node maintenance interrupted native admission.",
                     ));
                 }
-                wait_start_claimed = wait_at_start;
+                start_claimed = wait_at_start || replacement;
             }
-            if wait_start_claimed {
+            if start_claimed {
+                let mut maintenance = native.as_ref().map(|turn| turn.maintenance.clone());
                 return tokio::select! {
                     biased;
                     () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
-                    () = self.s.shutdown.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+                    () = super::super::held::wait_for_pause(self.s, maintenance.as_mut()) => {
+                        Err(Error::coded(409, super::super::held::PAUSE_DURING_ADMISSION,
+                            "Execution stopped before launch."))
+                    }
                     result = child.start(launch.prompt) => result,
                 };
             }
@@ -1359,13 +1391,18 @@ impl Execution<'_> {
             self.revoke_output_scope();
             child.stop().await;
             close_output_readers(out, err, true).await;
-            if wait_start_claimed {
+            if start_claimed {
                 // A failed control write never delivered the terminating
                 // newline of the start command to the supervisor.
                 self.checkpoint
                     .update(|saved| {
                         saved.launched = Some(attempt.previously_launched);
                         saved.launched_turn = saved.launched_turn_before.take();
+                        if replacement {
+                            saved.start_rejected = Some(true);
+                            saved.turn_pending = Some(true);
+                            saved.restore_rejected_manual_antigravity_resume();
+                        }
                         if let Some(deadline) = recovery_deadline {
                             saved.native_resume = Some(NativeResume::Preparing { deadline });
                             saved.native_recovery_turn = None;
