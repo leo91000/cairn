@@ -302,7 +302,7 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
             db.put_attempt_fixture(&json!({ "id": attempt, "runId": run }))?;
         } else {
             saved.held_environment = Some(held);
-            saved.native_resume = Some(NativeResume::Dispatched { deadline: time + 30_000 });
+            saved.native_resume = Some(NativeResume::Dispatched { deadline: Some(time + 30_000) });
             saved.native_recovery_turn = Some(wire_turn.clone());
         }
         saved.store_in(db, run)?;
@@ -2832,18 +2832,12 @@ async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
 }
 
 #[tokio::test]
-async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline() {
+async fn planned_native_replacement_staging_stops_on_maintenance_cancel_or_deadline() {
     use axum::{Router, routing::post};
     use tokio::sync::Notify;
 
-    let root = tempfile::tempdir().unwrap();
-    let (service, mut run) = preparation_fixture(root.path()).await;
-    let authority = Authority::for_run(&service, &run).await.unwrap();
-    let authorization = crate::plugins::run_credentials::Authorization::new(
-        &service,
-        authority,
-        &RunCredentials::default(),
-    );
+    use crate::worker::execution::{MAX_CONTROLLER_RECOVERIES, record_failure_fixture};
+
     let stage_started = Arc::new(Notify::new());
     let stage = stage_started.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2857,12 +2851,38 @@ async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline(
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    for stop in [true, false] {
+    for (stop, maintenance, retained) in [
+        (true, false, true),
+        (false, false, true),
+        (false, true, true),
+        (false, true, false),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, run) = preparation_fixture(root.path()).await;
         let id = text(&run, "id").to_owned();
-        let mut saved = RunCheckpoint::fresh(Some(60_000));
-        saved.native_resume = Some(NativeResume::Preparing {
-            deadline: now() + if stop { 60_000 } else { 2_000 },
+        let mut run = service
+            .store
+            .update_run_boundary(&id, json!({ "chatExecution": { "messageId": "input" } }))
+            .await
+            .unwrap();
+        let authority = Authority::for_run(&service, &run).await.unwrap();
+        let authorization = crate::plugins::run_credentials::Authorization::new(
+            &service,
+            authority,
+            &RunCredentials::default(),
+        );
+        let native = NativeTurn::register(&service, "attempt").await;
+        let preparing = retained.then_some(NativeResume::Preparing {
+            deadline: now() + if stop || maintenance { 60_000 } else { 2_000 },
         });
+        let saved = RunCheckpoint::from_value(json!({
+            "prepared": { "backend": "native", "isolated": true },
+            "runnerId": "attempt", "launchedTurn": "input", "remainingMs": 60_000,
+            "controllerRecoveries": MAX_CONTROLLER_RECOVERIES,
+            "pausedNativeInput": { "messageId": "input", "awaitingDispatch": true },
+            "nativeResume": preparing,
+        }))
+        .unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
         let cancel = CancellationToken::new();
         let mut account = None;
@@ -2886,25 +2906,59 @@ async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline(
             turn: String::new(),
             output_probe: None,
         };
-        let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
-            tokio::join!(
-                execution.prepare_remote(&url, "attempt", "remote", &authorization),
-                async {
-                    stage_started.notified().await;
-                    if stop {
-                        cancel.cancel();
-                    }
-                },
-            )
-        })
-        .await
-        .expect("staging must reach the node and return promptly");
-        let expected = if stop {
-            "Execution stopped before launch."
+        let preparation = execution.guard_replacement_preparation(
+            Some(&native),
+            execution.prepare_remote(&url, "attempt", "remote", &authorization),
+        );
+        tokio::pin!(preparation);
+        tokio::select! {
+            result = &mut preparation => panic!("staging ended before the transfer began: {result:?}"),
+            () = stage_started.notified() => {}
+            () = tokio::time::sleep(Duration::from_secs(30)) => panic!("transfer never began"),
+        }
+        if stop {
+            cancel.cancel();
+        } else if maintenance {
+            service.worker.pause_native_turn("attempt").await.unwrap();
+        }
+        let error = tokio::time::timeout(Duration::from_secs(8), preparation)
+            .await
+            .expect("staging must return promptly")
+            .unwrap_err();
+        if maintenance {
+            assert_eq!(
+                error.code.as_deref(),
+                Some(crate::worker::held::PAUSE_DURING_ADMISSION)
+            );
+            record_failure_fixture(&service, &checkpoint, &cancel, &error, &[])
+                .await
+                .unwrap();
+            let id = execution.id.clone();
+            service
+                .store
+                .transaction(move |db| {
+                    let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                    assert_eq!(saved.native_resume, preparing);
+                    assert_eq!(saved.controller_recoveries(), MAX_CONTROLLER_RECOVERIES);
+                    assert_eq!(
+                        db.run_state(&id)?.unwrap().status,
+                        crate::run_status::RunStatus::Queued
+                    );
+                    assert!(crate::worker::schedule::finish_recovery(
+                        db,
+                        &id,
+                        Some(&saved)
+                    )?);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        } else if stop {
+            assert_eq!(error.message, "Execution stopped before launch.");
         } else {
-            NativeResume::PREPARATION_EXPIRED
-        };
-        assert_eq!(result.unwrap_err().message, expected);
+            assert_eq!(error.message, NativeResume::PREPARATION_EXPIRED);
+        }
+        service.shutdown.cancel();
     }
 
     server.abort();

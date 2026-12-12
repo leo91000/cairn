@@ -708,18 +708,31 @@ async fn planned_native_maintenance_signals_all_slots_before_waiting_for_one() {
     nodes::maintenance::request(&service, &node, &json!({ "action": "drain" }))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        // Neither receiver closes until both pause requests have arrived.
-        for slot in &mut slots {
-            slot.maintenance.changed().await.unwrap();
+    // Start the assertion window at the first signal. Neither receiver
+    // closes before the second signal, and the fallback waits ten seconds.
+    let [first, second] = slots.as_mut_slice() else {
+        unreachable!()
+    };
+    let other = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result = first.maintenance.changed() => { result.unwrap(); second }
+            result = second.maintenance.changed() => { result.unwrap(); first }
         }
-        drop(slots);
+    })
+    .await
+    .expect("maintenance did not begin");
+    tokio::time::timeout(Duration::from_secs(5), other.maintenance.changed())
+        .await
+        .expect("maintenance waited for one slot before signaling the other")
+        .unwrap();
+    drop(slots);
+    tokio::time::timeout(Duration::from_secs(30), async {
         while service.node_maintenance_tasks.lock().await.contains(&node) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .unwrap();
+    .expect("maintenance did not finish");
     server.abort();
     service.shutdown.cancel();
 }
@@ -821,7 +834,9 @@ async fn planned_pause(provider: Provider, maintenance: bool, case: PauseCase) {
                     attempt_id: Some("execution".into()),
                 });
         }
-        saved.native_resume = Some(NativeResume::Dispatched { deadline });
+        saved.native_resume = Some(NativeResume::Dispatched {
+            deadline: Some(deadline),
+        });
         saved.native_recovery_turn = Some(turn.clone());
         saved.native_steering_ready = Some(true);
         saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {

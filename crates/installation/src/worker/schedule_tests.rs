@@ -3194,12 +3194,13 @@ async fn planned_native_replacement_interrupted_before_dispatch_preserves_retry_
                     );
 
                     // A new dispatch without a receipt must still refuse replay.
-                    recovered.record_launch(Some("input".into()));
                     recovered.start_rejected = Some(false);
                     recovered.turn_pending = None;
-                    recovered.native_resume = Some(NativeResume::Dispatched {
-                        deadline: now() + 60_000,
-                    });
+                    recovered.record_native_dispatch(
+                        Some("input".into()),
+                        "replacement-turn".into(),
+                        None,
+                    );
                     recovered.store_in(db, &id)?;
                     assert!(!finish_recovery(db, &id, Some(&recovered))?);
                     assert_eq!(

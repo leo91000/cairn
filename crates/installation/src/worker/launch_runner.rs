@@ -356,12 +356,14 @@ impl Execution<'_> {
                                             )?;
                                             wait_input.authorize(db, &run)?;
                                         }
-                                        c.record_launch(turn);
                                         if native {
-                                            c.native_resume = Some(NativeResume::Dispatched {
-                                                deadline: wait_until,
-                                            });
-                                            c.native_recovery_turn = Some(controller_turn);
+                                            c.record_native_dispatch(
+                                                turn,
+                                                controller_turn,
+                                                Some(wait_until),
+                                            );
+                                        } else {
+                                            c.record_launch(turn);
                                         }
                                         Ok(())
                                     })
@@ -756,20 +758,26 @@ impl Execution<'_> {
         drop(self.preparation.take());
         s.worker.notify();
         timing.next("plan");
-        self.write_runner_plan(workspace, &runner, &placement, resume, chat, launch)
+        let preparation = async {
+            self.write_runner_plan(workspace, &runner, &placement, resume, chat, launch)
+                .await?;
+            timing.next("remote_prepare");
+            let runner_url = nodes::transport::url(s, &self.id).await?;
+            if placement["nodeId"] != nodes::LOCAL_NODE_ID {
+                self.prepare_remote(
+                    &runner_url,
+                    &runner,
+                    text(&placement, "nodeId"),
+                    &workspace.authorization,
+                )
+                .await?;
+            }
+            workspace.authorization.recheck().await?;
+            Ok(runner_url)
+        };
+        let runner_url = self
+            .guard_replacement_preparation(launch.native.as_ref(), Box::pin(preparation))
             .await?;
-        timing.next("remote_prepare");
-        let runner_url = nodes::transport::url(s, &self.id).await?;
-        if placement["nodeId"] != nodes::LOCAL_NODE_ID {
-            self.prepare_remote(
-                &runner_url,
-                &runner,
-                text(&placement, "nodeId"),
-                &workspace.authorization,
-            )
-            .await?;
-        }
-        workspace.authorization.recheck().await?;
         timing.next("placement_commit");
         let publication = workspace.authorization.clone();
         let run_id = self.id.clone();
@@ -983,6 +991,48 @@ impl Execution<'_> {
             &serde_json::to_vec(&plan)?,
         )
         .await
+    }
+
+    /// The published placement owns cleanup, but its supervisor cannot start
+    /// until the plan and the remote workspace are both ready. Observe the
+    /// drain here before maintenance falls back to deleting the transfer.
+    pub(super) async fn guard_replacement_preparation<T>(
+        &self,
+        native: Option<&NativeTurn>,
+        preparation: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let Some(native) = native else {
+            return preparation.await;
+        };
+        let replacement = self
+            .checkpoint
+            .read(|saved| {
+                saved.preparing_paused_native_input(self.run)
+                    || matches!(saved.native_resume, Some(NativeResume::Preparing { .. }))
+            })
+            .await;
+        if !replacement {
+            return preparation.await;
+        }
+        let mut maintenance = native.maintenance.clone();
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+            () = super::super::held::wait_for_pause(self.s, Some(&mut maintenance)) => {
+                self.checkpoint.update(|saved| {
+                    if saved.runner_id() == Some(native.runner.as_str()) {
+                        saved.turn_pending = Some(true);
+                        saved.start_rejected = Some(true);
+                    }
+                }).await?;
+                Err(Error::coded(
+                    409,
+                    super::super::held::PAUSE_DURING_ADMISSION,
+                    "Node maintenance interrupted native admission.",
+                ))
+            }
+            result = preparation => result,
+        }
     }
 
     pub(super) async fn prepare_remote(
@@ -1351,11 +1401,7 @@ impl Execution<'_> {
                             if !replacement_ready(db, &id, saved, runner)? {
                                 return Ok(false);
                             }
-                        }
-                        if let Some(deadline) = recovery_deadline {
-                            saved.record_launch(launched_turn);
-                            saved.native_resume = Some(NativeResume::Dispatched { deadline });
-                            saved.native_recovery_turn = Some(turn);
+                            saved.record_native_dispatch(launched_turn, turn, recovery_deadline);
                         } else {
                             // The supervisor was idle up to this commit. Retirement
                             // before publication can still retain the accepted wait.
@@ -1403,9 +1449,8 @@ impl Execution<'_> {
                             saved.start_rejected = Some(true);
                             saved.turn_pending = Some(true);
                             saved.restore_rejected_manual_antigravity_resume();
-                        }
-                        if let Some(deadline) = recovery_deadline {
-                            saved.native_resume = Some(NativeResume::Preparing { deadline });
+                            saved.native_resume = recovery_deadline
+                                .map(|deadline| NativeResume::Preparing { deadline });
                             saved.native_recovery_turn = None;
                         }
                     })

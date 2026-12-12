@@ -1192,7 +1192,9 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
             saved.native_resume = Some(NativeResume::Preparing { deadline });
             saved.store_in(db, "run")?;
             assert!(steering_run(db, &run)?.is_none());
-            saved.native_resume = Some(NativeResume::Dispatched { deadline });
+            saved.native_resume = Some(NativeResume::Dispatched {
+                deadline: Some(deadline),
+            });
             saved.native_recovery_turn = Some("controller-turn".into());
             saved.store_in(db, "run")?;
             assert!(steering_run(db, &run)?.is_none());

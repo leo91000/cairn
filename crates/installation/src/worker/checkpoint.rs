@@ -337,9 +337,17 @@ pub struct Settled {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum NativeResume {
-    Preparing { deadline: i64 },
-    WaitingForStorage { deadline: i64 },
-    Dispatched { deadline: i64 },
+    Preparing {
+        deadline: i64,
+    },
+    WaitingForStorage {
+        deadline: i64,
+    },
+    /// A replacement of a paused first turn has no inherited hold deadline.
+    /// Its dispatch still requires proof before another automatic launch.
+    Dispatched {
+        deadline: Option<i64>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -861,7 +869,7 @@ impl RunCheckpoint {
             if !unsent && self.native_recovery_turn.as_deref() != Some(&receipt.turn_id) {
                 return;
             }
-            self.native_resume = Some(NativeResume::Preparing { deadline });
+            self.native_resume = deadline.map(|deadline| NativeResume::Preparing { deadline });
             self.native_recovery_turn = None;
             self.native_steering_ready = None;
         }
@@ -930,10 +938,21 @@ impl RunCheckpoint {
         self.launched_turn = turn;
     }
 
+    pub(super) fn record_native_dispatch(
+        &mut self,
+        message: Option<String>,
+        turn: String,
+        deadline: Option<i64>,
+    ) {
+        self.record_launch(message);
+        self.native_resume = Some(NativeResume::Dispatched { deadline });
+        self.native_recovery_turn = Some(turn);
+    }
+
     pub(super) fn native_resume_refused(&mut self, prior: Option<NativeResume>) {
-        if matches!(self.native_resume, Some(NativeResume::Dispatched { .. })) {
+        if let Some(NativeResume::Dispatched { deadline }) = self.native_resume {
             self.launched_turn = self.launched_turn_before.take();
-            if matches!(prior, Some(NativeResume::Preparing { .. })) {
+            if deadline.is_none() || matches!(prior, Some(NativeResume::Preparing { .. })) {
                 self.restore_paused_native_preparation();
             }
         }
@@ -961,9 +980,9 @@ impl RunCheckpoint {
             self.refund_provisional_native_recovery(&refusal.attempt_id);
         }
         self.native_resume_refused(
-            refusal
-                .capacity
-                .then_some(NativeResume::Preparing { deadline }),
+            deadline
+                .filter(|_| refusal.capacity)
+                .map(|deadline| NativeResume::Preparing { deadline }),
         );
         self.start_rejected = Some(true);
         if refusal.capacity {
@@ -993,7 +1012,11 @@ impl RunCheckpoint {
     pub(super) fn native_recovery_capacity_refused(&self) -> bool {
         self.start_rejected == Some(true)
             && self.native_preparation_refused_at.is_some()
-            && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
+            && (matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
+                || self
+                    .paused_native_input
+                    .as_ref()
+                    .is_some_and(|input| input.awaiting_dispatch))
     }
 
     pub(super) fn settle_native_recovery_refusal_in(
@@ -3007,7 +3030,7 @@ mod tests {
             runner_id: Some(Some("runner".into())),
             launched_turn: Some("message".into()),
             native_resume: Some(NativeResume::Dispatched {
-                deadline: now() + 60_000,
+                deadline: Some(now() + 60_000),
             }),
             native_recovery_turn: Some("turn".into()),
             antigravity_controller_turn: Some("turn".into()),
