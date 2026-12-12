@@ -283,8 +283,17 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   const previous = page.locator('.activity-message').getByText('Keep this conversation saved', { exact: true }).first()
   await expect(previous).toBeAttached()
   const scroller = page.getByRole('region', { name: 'Activity output' })
+  // Pausing to read must let the browser finish scrolling to the beginning.
+  await scroller.locator('[data-item-id]').last().press('Home')
+  await expect(scroller).toHaveJSProperty('scrollTop', 0)
+  await expect(previous).toBeInViewport()
   await scroller.evaluate(element => element.scrollTop = 300)
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(300)
+  const paragraph = scroller.getByText('Reading paragraph 0.')
+  await expect(paragraph).toBeInViewport()
+  const paragraphTop = () => paragraph.evaluate(element => element.getBoundingClientRect().top)
+  const savedTop = await paragraphTop()
+
   let release!: () => void
   const gate = new Promise<void>(resolve => release = resolve)
   await page.route(`**/api/chats/${second.slug}**`, async (route) => {
@@ -319,7 +328,18 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await page.locator(`[data-fil-key="chat:${first.id}"]`).click()
   await expect(previous).toBeAttached()
   await expect(scroller).toHaveJSProperty('scrollTop', 300)
+  await expect.poll(paragraphTop).toBe(savedTop)
   await expect(page.getByRole('status').filter({ hasText: 'Loading conversation' })).toHaveCount(0)
+
+  // Switch again before the scroll settles, this time near the end of the feed.
+  await page.getByRole('button', { name: 'Latest messages', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toHaveCount(0)
+  await scroller.evaluate(element => element.scrollTop -= 160)
+  await page.locator(`[data-fil-key="chat:${second.id}"]`).click()
+  await expect(previous).toHaveCount(0)
+  await page.locator(`[data-fil-key="chat:${first.id}"]`).click()
+  await expect(previous).toBeAttached()
+  await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
 })
 
 test('an outdated saved conversation shows at once and says it is updating', async ({ page, workspace }) => {
