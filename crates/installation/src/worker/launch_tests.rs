@@ -3343,6 +3343,12 @@ async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry(
                 assert!(resume().unwrap_err().message.contains("Resume the queue"));
                 message.status = cairn_contracts::MessageStatus::Queued;
                 db.save_message(&message)?;
+                // Legacy Codex receipts can prove a refusal, but do not
+                // attest to the content of a later editable message.
+                let digest = crate::conversation_writers::entry_digest(&message)?;
+                db.update_run_boundary(&id, &json!({ "chatMessageDigest": null }))?;
+                assert!(resume().unwrap_err().message.contains("Resume the queue"));
+                db.update_run_boundary(&id, &json!({ "chatMessageDigest": digest }))?;
                 let resumed = resume()?;
                 assert_eq!(
                     db.conversation_message(&id, "first")?.unwrap().status,

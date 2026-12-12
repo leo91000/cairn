@@ -751,7 +751,10 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
         && (checkpoint.is_none_or(|c| !c.launched()) || failed_probe_started_at.is_some());
     let resumable = status.is_resumable()
         && state.resume_available
-        && checkpoint.is_some_and(|c| c.prepared().is_some());
+        && checkpoint.is_some_and(|c| {
+            c.prepared().is_some()
+                && (state.session_id.is_some() || c.initial_native_input().is_none())
+        });
     ResumePaths {
         before_launch,
         saved_session: resumable,
@@ -900,7 +903,7 @@ pub(crate) fn requeue(
         && checkpoint.as_ref().is_some_and(|saved| {
             !saved.launched()
                 && saved.native_execution(&run)
-                && (run["chatMessageDigest"].is_string() || saved.native_initial_turn.is_some())
+                && (run["chatMessageDigest"].is_string() || saved.start_rejected == Some(true))
         }) {
         Some(unchanged_retry_input(db, &run, None)?)
     } else {

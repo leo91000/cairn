@@ -114,11 +114,17 @@ pub(super) fn schedule_in(
         "Temporary agent error. Retrying in {seconds} seconds (attempt {}/{}).",
         retry.attempt, retry.limit
     );
+    // A native first-message retry is authorized by the controller's
+    // refusal. It has no provider session to advertise if the retry fails.
+    let unsent_native = run.session_id.is_none()
+        && !current.launched()
+        && current.start_rejected == Some(true)
+        && current.native_execution(boundary);
     let patch = crate::runs::RunChanges {
         status: Some(RunStatus::Queued),
         retry: Some(Some(retry.clone())),
         recovery_pending: Some(true),
-        resume_available: Some(true),
+        resume_available: Some(!unsent_native),
         finished_at: Some(None),
         error: Some(None),
         account_wait_reason: Some(Some(reason.clone())),

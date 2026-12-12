@@ -2537,6 +2537,7 @@ async fn native_preparation_deadline_requeues_the_unsent_first_message_after_fen
     let run = service.store.run_state(&id).await.unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert_eq!(run.status, RunStatus::Queued, "{:?}", run.error);
+    assert!(!run.resume_available);
     let retry = run.retry.unwrap();
     assert_eq!(retry.attempt, 1);
     assert!(retry.next_attempt_at.unwrap() > now());
