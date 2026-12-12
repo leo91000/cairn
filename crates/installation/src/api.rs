@@ -55,6 +55,19 @@ async fn dispatch_inner(s: &Arc<Service>, input: &Input) -> Result<Value> {
             crate::notifications::recipients(s, input.identity.as_ref(), chat, question).await?;
         return Ok(serde_json::to_value(recipients)?);
     }
+    if let ("POST", ["chats", chat, "delete-artifacts"]) = route {
+        if input.body["chatId"] != *chat {
+            return Err(Error::bad("The conversation ID must match the path."));
+        }
+        return crate::capabilities::artifact_operation("delete_chat_artifacts")
+            .unwrap()
+            .invoke(
+                s,
+                input.body.clone(),
+                crate::capabilities::ResumeContext::http(input)?,
+            )
+            .await;
+    }
     if let (method @ ("GET" | "PUT" | "DELETE"), ["chats", chat, "share"]) = route {
         let name = match method {
             "GET" => "get_chat_share",

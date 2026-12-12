@@ -1264,6 +1264,13 @@ pub(super) async fn public_artifact(
         response.extensions_mut().insert(PublicOfflinePage);
         return Ok(response);
     }
+    let file_navigation = (!conversation || artifact.is_some())
+        && request.method() == "GET"
+        && request
+            .headers()
+            .get("accept")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"));
     let mut target = if conversation {
         format!("/api/shared-conversations/{token}")
     } else {
@@ -1286,6 +1293,12 @@ pub(super) async fn public_artifact(
         request,
     )
     .await?;
+    if file_navigation && response.status() == StatusCode::NOT_FOUND {
+        return Ok((
+            StatusCode::NOT_FOUND,
+            "This file is no longer available. It may have been deleted or its public link revoked.",
+        ).into_response());
+    }
     if conversation && artifact.is_none() && response.status().is_success() {
         response.extensions_mut().insert(PublicConversationPage);
     }

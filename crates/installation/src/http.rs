@@ -441,7 +441,7 @@ fn owner_operation(method: &str, path: &str) -> bool {
             ..,
         ] => true,
         ["chats", _, "artifacts", _, "visibility"] => !read,
-        ["chats", _, "share"] => true,
+        ["chats", _, "share" | "delete-artifacts"] => true,
         _ => false,
     }
 }

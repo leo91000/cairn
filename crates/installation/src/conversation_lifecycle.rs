@@ -457,6 +457,11 @@ impl Service {
         let Ok(_guard) = self.conversation_storage_lock.try_lock() else {
             return Ok(());
         };
+        // Also finish deletions whose request ended after the metadata commit.
+        if let Err(error) = crate::artifacts::deletion::recover(self).await {
+            tracing::warn!(%error, "artifact cleanup recovery failed");
+        }
+
         let (mut chats, reserve_enabled) = self
             .store
             .read(|db| {

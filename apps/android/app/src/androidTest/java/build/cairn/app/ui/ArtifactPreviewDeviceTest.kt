@@ -29,6 +29,17 @@ class ArtifactPreviewDeviceTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
+    fun confirmSingleSelectionAndClear() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val vm =
+            ViewModelProvider(
+                compose.activity,
+                viewModelFactory { initializer { CairnViewModel(application, beaconOrigin = "") } },
+            )[CairnViewModel::class.java]
+        compose.checkArtifactDeletion(vm)
+    }
+
+    @Test
     fun gifPreviewAnimatesInTheFileViewer() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val application = ApplicationProvider.getApplicationContext<Application>()

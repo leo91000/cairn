@@ -3921,6 +3921,56 @@
       ],
       "type": "object"
     },
+    "DeleteChatArtifactsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "latestArtifactIds": {
+          "description": "One latest version ID per file. Supply every latest ID to empty the conversation.",
+          "items": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "maxItems": 500,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "chatId",
+        "latestArtifactIds"
+      ],
+      "type": "object"
+    },
+    "DeleteChatArtifactsOutput": {
+      "additionalProperties": false,
+      "properties": {
+        "deletedArtifacts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletedBytes": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "deletedVersions": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "deletedArtifacts",
+        "deletedVersions",
+        "deletedBytes"
+      ],
+      "type": "object"
+    },
     "DeleteChatMessageOutput": {
       "properties": {
         "deleted": {
@@ -11856,6 +11906,8 @@
     "DelegationProject": "deserialize",
     "DelegationWorkspace": "deserialize",
     "DeleteAgentOutput": "serialize",
+    "DeleteChatArtifactsInput": "deserialize",
+    "DeleteChatArtifactsOutput": "deserialize",
     "DeleteChatMessageOutput": "deserialize",
     "DeleteHookRuleOutput": "serialize",
     "DeletePluginPackageOutput": "serialize",

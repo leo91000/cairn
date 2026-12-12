@@ -76,6 +76,7 @@ import build.cairn.contracts.SendChatMessageInput
 import build.cairn.contracts.SetChatPausedInput
 import build.cairn.contracts.compactChat
 import build.cairn.contracts.createChat
+import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
 import build.cairn.contracts.getChat
@@ -1495,7 +1496,14 @@ internal fun ChatPage(
                             }
                         }
                         Box(Modifier.fillMaxHeight(0.85f)) {
-                            Page { ArtifactsPanel(vm, live.state?.artifacts.orEmpty()) }
+                            ArtifactsPanel(
+                                vm,
+                                live.state?.artifacts.orEmpty(),
+                                delete =
+                                    if (state.isOwner)
+                                        { input -> vm.api.deleteChatArtifacts(input) }
+                                    else null,
+                            )
                         }
                     }
                 }

@@ -10,6 +10,8 @@ import {
   watch,
 } from 'vue'
 import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifacts'
+import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
+import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
 import { artifactUrl } from '../deliverables'
 import { highlight } from '../highlight'
@@ -22,6 +24,7 @@ import {
   Link,
   Maximize2,
   Minimize2,
+  Trash2,
   X,
 } from '../icons'
 import { iconButton } from '../ui'
@@ -29,6 +32,7 @@ import ArtifactGallery from './ArtifactGallery.vue'
 import ArtifactSharing from './ArtifactSharing.vue'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
+import Modal from './Modal.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
 const props = defineProps<{ items: Deliverable[], initial?: string }>()
@@ -38,6 +42,41 @@ const dialog = ref<HTMLDialogElement>()
 const selected = ref(props.initial ?? '')
 const current = computed(() => props.items.find(item => item.id === selected.value))
 const latest = computed(() => latestArtifacts(props.items))
+const selecting = ref(false)
+const checked = ref<string[]>([])
+const selection = computed(() => latest.value.filter(item => checked.value.includes(item.id)))
+const pending = ref<Deliverable[]>()
+const deleting = ref(false)
+const deletionError = ref('')
+
+function askDelete(files: Deliverable[]) {
+  pending.value = files
+  deletionError.value = ''
+}
+
+async function confirmDelete() {
+  const files = pending.value
+  if (!files?.length || deleting.value)
+    return
+  deleting.value = true
+  deletionError.value = ''
+  try {
+    await deleteChatArtifacts(api, {
+      chatId: files[0]!.chatId,
+      latestArtifactIds: files.map(file => file.id),
+    })
+    pending.value = undefined
+    emit('close')
+    notify(files.length === 1 ? 'File deleted.' : `${files.length} files deleted.`)
+  }
+  catch (e) {
+    deletionError.value = (e as Error).message
+  }
+  finally {
+    deleting.value = false
+  }
+}
+
 const versions = computed(() => props.items.filter(item => item.key === current.value?.key && item.chatId === current.value?.chatId).sort((a, b) => b.version - a.version))
 const previousVersion = computed(() => versions.value.find(item => item.version === (current.value?.version ?? 0) - 1 && item.kind === 'image'))
 const compare = ref(false)
@@ -208,6 +247,41 @@ onBeforeUnmount(() => {
             <Icon :name="X" :size="20" />
           </button>
         </header>
+        <div v-if="state.installationRole === 'owner' && !current && latest.length" class="flex flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-sm phone:px-3">
+          <button class="rounded-md px-3 py-2 hover:bg-hover" @click="selecting = !selecting; checked = []">
+            {{ selecting ? 'Cancel selection' : 'Select files' }}
+          </button>
+          <button
+            v-if="selecting"
+            class="rounded-md px-3 py-2 text-danger hover:bg-hover disabled:opacity-50"
+            :disabled="!selection.length"
+            @click="askDelete(selection)"
+          >
+            Delete selected ({{ selection.length }})
+          </button>
+          <button v-else class="ml-auto rounded-md px-3 py-2 text-danger hover:bg-hover" @click="askDelete(latest)">
+            Clear artifacts
+          </button>
+        </div>
+        <Modal v-if="pending" :title="pending.length === 1 ? 'Delete file?' : `Delete ${pending.length} files?`" @close="!deleting && (pending = undefined)">
+          <div class="space-y-4 p-5 text-sm">
+            <p v-if="pending.length === 1" class="wrap-anywhere font-semibold">
+              {{ pending[0]!.title }}
+            </p>
+            <p>All versions will be permanently deleted and public links revoked. The conversation will be kept.</p>
+            <p v-if="deletionError" role="alert" class="text-danger">
+              {{ deletionError }}
+            </p>
+            <div class="flex justify-end gap-3">
+              <button :disabled="deleting" class="rounded-lg px-4 py-2 hover:bg-hover" @click="pending = undefined">
+                Cancel
+              </button>
+              <button :disabled="deleting" class="rounded-lg bg-danger px-4 py-2 text-white disabled:opacity-50" @click="confirmDelete">
+                {{ deleting ? 'Deleting…' : 'Delete permanently' }}
+              </button>
+            </div>
+          </div>
+        </Modal>
         <ArtifactSharing v-if="current && sharing" :key="current.id" :item="current" />
         <div v-if="current" class="flex shrink-0 flex-wrap items-center gap-2 border-b border-line px-5 py-2 phone:px-3">
           <VirtualSelect
@@ -246,6 +320,15 @@ onBeforeUnmount(() => {
           >
             Source
           </button>
+          <button
+            v-if="state.installationRole === 'owner'"
+            :class="iconButton"
+            aria-label="Delete file"
+            title="Delete file and all versions"
+            @click="askDelete(versions.slice(0, 1))"
+          >
+            <Icon :name="Trash2" :size="16" class="text-danger" />
+          </button>
           <div v-if="latest.length > 1" class="ml-auto flex items-center gap-1">
             <button :class="iconButton" aria-label="Previous file" @click="navigate(-1)">
               <Icon :name="ChevronLeft" :size="16" />
@@ -255,7 +338,16 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="min-h-0 flex-1 overflow-auto overscroll-contain p-6 phone:p-3" :class="current && ['image', 'video', 'audio', 'pdf'].includes(current.kind) ? 'bg-inset' : ''">
-          <ArtifactGallery v-if="!current" :items="latest" @open="selected = $event.id" />
+          <p v-if="!latest.length" role="status" class="text-sm text-muted">
+            No files remain in this conversation.
+          </p>
+          <ArtifactGallery
+            v-else-if="!current"
+            v-model:checked="checked"
+            :selecting="selecting"
+            :items="latest"
+            @open="selected = $event.id"
+          />
           <template v-else>
             <p v-if="loading" role="status" class="text-sm text-muted">
               Loading document…
