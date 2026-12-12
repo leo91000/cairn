@@ -105,6 +105,9 @@ fn guest_exports() -> Router {
                 response
             }
             "/tmp/second.md" => "# Second revision\n".into_response(),
+            "/tmp/movie.mp4" => include_bytes!("../../../tests/fixtures/artifacts/walkthrough.mp4")
+                .as_slice()
+                .into_response(),
             "/tmp/diagram.svg" => "<svg onload='alert(1)'></svg>".into_response(),
             "/tmp/preview.png" => include_bytes!("../../../tests/fixtures/artifacts/thumbnail.png")
                 .as_slice()
@@ -181,6 +184,40 @@ impl Fixture {
     async fn listed(&self) -> Vec<Value> {
         artifacts::list(&self.s, &self.run).await.unwrap()
     }
+}
+
+#[tokio::test]
+async fn workspace_returns_copyable_media_references_for_the_published_version() {
+    let f = Fixture::new().await;
+    for (path, label) in [
+        ("/tmp/preview.png", Some("Image")),
+        ("/tmp/movie.mp4", Some("Video")),
+        ("/tmp/report.md", None),
+    ] {
+        let call = json!({
+            "name": "publish_artifact",
+            "arguments": {
+                "path": path,
+                "title": "Title](https://example.test)",
+                "key": path.rsplit('/').next().unwrap()
+            }
+        });
+        let rpc = project_workspaces::rpc(&f.s, &f.token, "tools/call", &call)
+            .await
+            .unwrap();
+        let file = &rpc["structuredContent"];
+        assert_eq!(file["chatId"], f.run);
+        let id = file["id"].as_str().unwrap();
+        assert_eq!(file["url"], format!("/api/chats/{}/artifacts/{id}", f.run));
+        if let Some(label) = label {
+            let markdown = format!("![{label}](artifact:{id})");
+            assert_eq!(file["inlineMarkdown"], markdown);
+            assert!(text(&rpc["content"][0], "text").contains(&markdown));
+        } else {
+            assert!(file.get("inlineMarkdown").is_none());
+        }
+    }
+    f.server.abort();
 }
 
 #[tokio::test]

@@ -363,3 +363,64 @@ test('owners can cancel, delete one file with its versions, select files and cle
   await expect(link).toBeVisible()
   expect(await workspace.api(`/api/chats/${chatId}/artifacts`)).toEqual([])
 })
+
+test('agent Markdown embeds scoped versions and replaces inaccessible images', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const { chatId, publish } = await deliverableChat(workspace)
+  const bytes = await readFile('tests/fixtures/artifacts/thumbnail.png')
+  const first = await publish('Original', 'original.png', 'image', bytes)
+  await publish('Updated', 'new.png', 'image', bytes, first.key, 2)
+  const clip = await publish('Video', 'clip.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
+  const broken = await publish('Unreadable', 'broken.png', 'image', new Uint8Array([0]))
+  const otherChat = await workspace.api('/api/chats', 'POST', {})
+  const foreign = {
+    ...first,
+    chatId: otherChat.id,
+    id: randomUUID(),
+    title: 'Private title',
+  }
+  workspace.service.store.insertArtifact(foreign)
+  const requests: string[] = []
+  page.on('request', request => requests.push(request.url()))
+  const external = 'https://github.com/user-attachments/assets/private'
+  await page.context().route(external, route => route.fulfill({ status: 404 }))
+  const answer = [
+    `![Before & after](artifact:${first.id})`,
+    `![Walkthrough](artifact:${clip.id})`,
+    `![Corrupt](artifact:${broken.id})`,
+    `![Foreign](artifact:${foreign.id})`,
+    `![Invalid](artifact:../${first.id})`,
+    `![Wrong installation](/api/installations/other/api/chats/${chatId}/artifacts/${first.id})`,
+    `![Private screenshot](${external})`,
+    `\`![Example](artifact:${first.id})\``,
+  ].join('\n\n')
+  workspace.service.store.event(chatId, 'item.completed', answer, {
+    type: 'item.completed',
+    item: { id: 'embedded-files', type: 'agent_message', text: answer },
+  })
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chatId}`))
+  const message = page.locator('.chat-message .markdown').filter({ hasText: 'Foreign' })
+  const image = message.getByRole('img', { name: 'Before & after' })
+  await expect(image).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
+  await image.scrollIntoViewIfNeeded()
+  await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
+  await expect(message.locator('video[controls]')).toBeVisible()
+  await expect(message.getByRole('link', { name: 'Private screenshot' })).toHaveAttribute('href', external)
+  await expect(message.locator('code')).toHaveText(`![Example](artifact:${first.id})`)
+  for (const label of ['Foreign', 'Invalid', 'Wrong installation', 'Corrupt'])
+    await expect(message.getByText(`${label} · File unavailable`, { exact: true })).toBeVisible()
+  expect(requests.filter(url => url.includes(foreign.id) || url.includes('/installations/other/'))).toEqual([])
+  await expect(message).not.toContainText(foreign.title)
+
+  await message.getByRole('link', { name: 'Open video · Walkthrough' }).click()
+  await expect(page.getByRole('dialog').locator('video')).toBeVisible()
+  await page.getByRole('button', { name: 'Close viewer' }).click()
+  await image.click()
+  await expect(page.getByRole('dialog').getByRole('img', { name: 'Original' })).toBeVisible()
+  await page.getByRole('button', { name: 'Delete file', exact: true }).click()
+  await page.getByRole('button', { name: 'Delete permanently' }).click()
+  await expect(message.getByText('Before & after · File unavailable')).toBeVisible()
+  await expect(image).toHaveCount(0)
+})

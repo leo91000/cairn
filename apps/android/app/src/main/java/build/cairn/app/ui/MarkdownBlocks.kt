@@ -48,6 +48,7 @@ internal class MarkdownBlock(
     val tableColumns: Int = 0,
     /** A closed Mermaid fence, drawn natively instead of its code. */
     val diagram: DiagramRender? = null,
+    val artifact: ArtifactSpan? = null,
 )
 
 /**
@@ -148,7 +149,9 @@ internal class MarkdownBlocks(
             text.getSpans(0, text.length, CodeBlockSpan::class.java).sortedBy {
                 text.getSpanStart(it)
             }
-        if (tables.isEmpty() && codes.isEmpty()) return listOf(MarkdownBlock(signature, text))
+        val images = text.getSpans(0, text.length, ArtifactSpan::class.java)
+        if (images.isEmpty() && tables.isEmpty() && codes.isEmpty())
+            return listOf(MarkdownBlock(signature, text))
 
         val columns = mutableListOf<Int>()
         // One entry per code block, in document order like their spans.
@@ -186,10 +189,17 @@ internal class MarkdownBlocks(
             if (fences.size == codes.size)
                 codes.zip(fences).mapNotNull { (span, diagram) -> diagram?.let { span to it } }
             else emptyList()
-        if (tables.isEmpty() && drawings.isEmpty()) return listOf(MarkdownBlock(signature, text))
+        if (images.isEmpty() && tables.isEmpty() && drawings.isEmpty())
+            return listOf(MarkdownBlock(signature, text))
 
         val blocks = mutableListOf<MarkdownBlock>()
-        fun append(from: Int, to: Int, tableColumns: Int = 0, diagram: DiagramRender? = null) {
+        fun append(
+            from: Int,
+            to: Int,
+            tableColumns: Int = 0,
+            diagram: DiagramRender? = null,
+            artifact: ArtifactSpan? = null,
+        ) {
             var start = from
             var end = to
             while (start < end && text[start] == '\n') start++
@@ -211,21 +221,33 @@ internal class MarkdownBlocks(
                     )
                 }
             }
-            blocks.add(MarkdownBlock("$signature#${blocks.size}", part, tableColumns, diagram))
+            blocks.add(
+                MarkdownBlock("$signature#${blocks.size}", part, tableColumns, diagram, artifact)
+            )
         }
-        class Part(val start: Int, val end: Int, val columns: Int, val diagram: DiagramRender?)
+        class Part(
+            val start: Int,
+            val end: Int,
+            val columns: Int,
+            val diagram: DiagramRender?,
+            val artifact: ArtifactSpan? = null,
+        )
         val parts =
             (tables.mapIndexed { index, table ->
                     Part(text.getSpanStart(table), text.getSpanEnd(table), columns[index], null)
                 } +
                     drawings.map { (span, diagram) ->
                         Part(text.getSpanStart(span), text.getSpanEnd(span), 0, diagram)
+                    } +
+                    images.map { span ->
+                        Part(text.getSpanStart(span), text.getSpanEnd(span), 0, null, span)
                     })
                 .sortedBy { it.start }
         var start = 0
         for (part in parts) {
+            if (part.start < start) continue
             append(start, part.start)
-            append(part.start, part.end, part.columns, part.diagram)
+            append(part.start, part.end, part.columns, part.diagram, part.artifact)
             start = part.end
         }
         append(start, text.length)

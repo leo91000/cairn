@@ -10,6 +10,8 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [36], qualifiers = "w412dp-h915dp-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class ChatJourneyTest : ChatJourneyCases() {
+    @Test fun inlineImageOpensTheChatFile() = exercise(sharingOnly = false, inlineMedia = true)
+
     @Test fun chatMessagesQuestionsAndArtifacts() = exercise(false)
 
     @Test

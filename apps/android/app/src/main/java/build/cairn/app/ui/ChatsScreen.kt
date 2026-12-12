@@ -1041,6 +1041,7 @@ internal fun ChatPage(
             }
         }
     val activityReader = rememberActivityReader(vm, state, id?.let(::savedChatPath), live)
+    val messageFiles = chat?.let { MessageFiles(vm, it.id, live.state?.artifacts.orEmpty()) }
     CompositionLocalProvider(
         LocalSkillNames provides skillNames,
         LocalAttachmentReuse provides reuse,
@@ -1622,6 +1623,8 @@ internal fun ChatPage(
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
+                                                LocalMessageFiles provides
+                                                    if (it.message) messageFiles else null,
                                                 LocalLiveWait provides
                                                     chat?.let {
                                                         LiveWait(

@@ -554,7 +554,10 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             to public or use cairn_workspace.set_artifact_visibility on an existing \
             artifact, and share its returned publicUrl. Never make an artifact public \
             merely because it is a deliverable. Store export files in the current run \
-            workspace or /tmp. Wait for successful publication and include the returned \
+            workspace or /tmp. Wait for successful publication. To show a screenshot \
+            or video in this conversation, paste the returned inlineMarkdown \
+            (![description](artifact:<id>)) in your reply. Never embed GitHub \
+            user-attachments or private URLs. For other files include the returned \
             durable URL in your reply. Before your final response, unless ending a \
             confirmed deferred wait with cairn_workspace.wait_for, call \
             cairn_workspace.report_outcome with completed or blocked, a \

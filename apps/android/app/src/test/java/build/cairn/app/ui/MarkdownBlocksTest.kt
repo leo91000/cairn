@@ -2,7 +2,9 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.data.Deliverable
 import io.noties.markwon.Markwon
+import io.noties.markwon.core.spans.LinkSpan
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
 import org.junit.Assert.*
@@ -18,8 +20,33 @@ class MarkdownBlocksTest {
     private val markwon =
         Markwon.builder(context)
             .usePlugin(TablePlugin.create(context))
+            .usePlugin(MarkdownImages())
             .usePlugin(StrikethroughPlugin.create())
             .build()
+
+    @Test
+    fun `only image tokens resolve against media versions from the current chat`() {
+        val blocks =
+            MarkdownBlocks(markwon)
+                .render(
+                    "Avant ![Démo](artifact:clip) après `![Code](artifact:clip)` ![Site](https://example.com/image)"
+                )
+        assertEquals(3, blocks.size)
+        val media = requireNotNull(blocks[1].artifact)
+        assertEquals("Démo", blocks[1].text.toString())
+        val clip = Deliverable(chatId = "here", id = "clip", key = "demo", kind = "video")
+        assertEquals(clip, media.resolve("here", listOf(clip)))
+        assertNull(media.resolve("other", listOf(clip)))
+        assertNull(media.resolve("here", emptyList()))
+        assertNull(media.resolve("here", listOf(clip.copy(kind = "file"))))
+        assertNull(ArtifactSpan("artifact:other/clip").resolve("here", listOf(clip)))
+        val tail = blocks.last().text
+        assertTrue(tail.contains("![Code](artifact:clip)"))
+        assertEquals(
+            "https://example.com/image",
+            tail.getSpans(0, tail.length, LinkSpan::class.java).single().link,
+        )
+    }
 
     @Test
     fun `append only rerenders the tail and does not rebind completed text views`() {

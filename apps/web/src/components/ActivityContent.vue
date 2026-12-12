@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { ArtifactResolver } from '../markdown-media'
 import { computed, ref } from 'vue'
 import { contentParts, dataSummary, dataTitle } from '../activity-data'
 import { Braces, ChevronDown, Info } from '../icons'
@@ -7,7 +8,12 @@ import ActivityDataNode from './ActivityDataNode.vue'
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
 
-const props = defineProps<{ content: string, label?: string, language?: string }>()
+const props = defineProps<{
+  content: string
+  label?: string
+  language?: string
+  resolveArtifact?: ArtifactResolver
+}>()
 const sourceOpen = ref(new Set<number>())
 
 function toggleSource(index: number, event: Event) {
@@ -65,7 +71,7 @@ const parts = computed(() => props.language && !['json', 'plaintext'].includes(p
         :code="part.text"
         :language="language"
       />
-      <Markdown v-else :content="part.text" />
+      <Markdown v-else :content="part.text" :resolve-artifact="resolveArtifact" />
     </template>
   </template>
 </template>

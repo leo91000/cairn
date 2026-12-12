@@ -364,11 +364,26 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             },
         ),
         "publish_artifact" => {
-            ToolResult::from_result(s.artifacts.publish(s, bearer, args).await, |result| {
+            let published = s.artifacts.publish(s, bearer, args).await.map(|mut file| {
+                // Keep model-controlled titles out of the copyable Markdown syntax.
+                let label = match text(&file, "kind") {
+                    "image" => "Image",
+                    "video" => "Video",
+                    _ => return file,
+                };
+                file["inlineMarkdown"] =
+                    format!("![{label}](artifact:{})", text(&file, "id")).into();
+                file
+            });
+            ToolResult::from_result(published, |result| {
                 let url = result["publicUrl"]
                     .as_str()
                     .unwrap_or_else(|| text(result, "url"));
-                format!("Published {}: {url}", text(result, "title"))
+                let mut summary = format!("Published {}: {url}", text(result, "title"));
+                if let Some(markdown) = result["inlineMarkdown"].as_str() {
+                    summary.push_str(&format!("\nEmbed in this conversation with {markdown}"));
+                }
+                summary
             })
         }
         "delegate_task" => ToolResult::from_result(

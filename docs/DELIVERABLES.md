@@ -27,6 +27,29 @@ Limits: **512 MiB per file**, **2 GiB and 500 versions per run/conversation**, t
 
 All list, preview and download routes use the existing authenticated application session. Identifier scoping prevents retrieving another run's file via a mismatched route. Downloads set explicit media types, `nosniff`, and restrictive CSP; unrecognized files are forced downloads. Byte ranges support seeking, suffix ranges and `416` for unavailable ranges. Original files, including `?download=1`, byte ranges and HEAD, are file streams: a response that fits the 8 MB finite limit still crosses the Beacon relay and the direct DataChannel as one frame, and a larger one as a credited stream, so large files download and play. On the relay, private file transfers have their own pool of eight per installation, separate from API requests and live streams, and an account uses at most four of them on each installation. Further files, such as a gallery of originals without thumbnails, queue for up to 30 seconds instead of failing at once; the usual 30-second response deadline then applies. A transfer is cancelled after 30 seconds without file progress, like a public download, and an interrupted transfer ends with an error. A file that fits one frame may be compressed, as before; a larger one is never compressed, so its `Content-Length` and byte ranges are preserved, and it is read in whole 64 KiB relay chunks. `?metadata=1` JSON and the bounded 960 px `?preview=1` thumbnails remain finite responses. The preview UI constructs URLs from scoped identifiers rather than trusting URLs in tool output.
 
+## Embedding media in an agent reply
+
+Publish the file first. For an image or video, copy the successful tool result’s
+`inlineMarkdown` into the reply in the same conversation. You can replace the
+label with a short description. For example, a screenshot could appear as
+
+```markdown
+![Mobile navigation](artifact:9d7ba62f-c560-4027-8cb1-c5298492cfff)
+```
+
+Use the version’s `id` exactly as returned. A later revision with the same key
+does not change this message. Use ordinary links for other files. Avoid GitHub
+`user-attachments`, private URLs and local paths for embeds. No public link is
+needed. To share outside Cairn by explicit request, use the returned `publicUrl`.
+
+Both apps resolve the ID against the current conversation’s authenticated file
+list on the active installation. They use the existing file viewer for the
+original. The web player also supports playback in the message. Android shows
+the video thumbnail when available and opens the native player on tap.
+Deleted, unknown and out-of-scope IDs all show the same unavailable state.
+The web app turns failed external HTTP(S) images into links. Android shows
+external images as links without fetching them.
+
 ## Deleting files without deleting the conversation
 
 The installation owner can select one or several files in **Files**, delete

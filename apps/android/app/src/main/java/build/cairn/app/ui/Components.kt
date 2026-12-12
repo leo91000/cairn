@@ -456,6 +456,7 @@ fun Markdown(content: String) {
             Markwon.builder(context)
                 .usePlugin(TablePlugin.create(context))
                 .usePlugin(StrikethroughPlugin.create())
+                .usePlugin(MarkdownImages())
                 .usePlugin(
                     object : io.noties.markwon.AbstractMarkwonPlugin() {
                         override fun configureConfiguration(
@@ -516,7 +517,9 @@ fun Markdown(content: String) {
         blocks.forEachIndexed { index, block ->
             key(index) {
                 val diagram = block.diagram
-                if (diagram != null) {
+                if (block.artifact != null) {
+                    InlineArtifact(block.artifact, block.text.toString())
+                } else if (diagram != null) {
                     DiagramFigure(
                         diagram,
                         showSource = sourceViews[diagram.source] == true,
