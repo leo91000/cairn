@@ -655,7 +655,11 @@ pub(super) fn continue_run(
                 previous != execution.message_id
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
-    let uncertain_start = checkpoint.launched() && interrupted_native_start(run, &checkpoint);
+    // A failed staging retry can clear the relay flag while the same
+    // input still has an unresolved launch from an earlier attempt.
+    let prior_claim = checkpoint.launched_turn.as_deref() == Some(execution.message_id.as_str());
+    let uncertain_start =
+        (checkpoint.launched() || prior_claim) && interrupted_native_start(run, &checkpoint);
     let restart_requested = expired
         || uncertain_start
         || fresh_environment_without_session

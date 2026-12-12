@@ -2350,7 +2350,9 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                         "attachments": [],
                         "recovery": true,
                     },
-                    "snapshot": { "agent": { "provider": "codex" } },
+                    "snapshot": {
+                        "agent": { "provider": "codex", "access": { "backend": "native" } },
+                    },
                 }))?;
                 db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
                 db.save_conversation_boundary(&json!({
@@ -2419,7 +2421,33 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                 assert!(!saved.launched());
                 assert_eq!(saved.prepared().unwrap()["workspace"], "preserved");
                 if !withdraw_first {
-                    let mut saved = saved;
+                    // The next attempt failed in staging, before the relay
+                    // could replace the original uncertain launch claim.
+                    db.change_run(
+                        "run",
+                        crate::runs::RunChanges {
+                            status: Some(RunStatus::Failed),
+                            recovery_pending: Some(false),
+                            finished_at: Some(Some(1100)),
+                            ..Default::default()
+                        },
+                    )?;
+                    let failed = db.run("run")?.unwrap();
+                    settle_turn(db, "chat", &failed)?;
+                    assert!(skips_replay(db, "chat", &failed)?);
+                    pause_in(db, "chat", false)?;
+                    let message = next_queued(db, "chat")?.unwrap();
+                    launch_turn(db, "chat", Some(failed.clone()), message, failed)?;
+                    let next = db.run("run")?.unwrap();
+                    assert_eq!(next["chatExecution"]["messageId"], "first");
+                    assert!(
+                        next["chatExecution"]["context"]
+                            .as_str()
+                            .unwrap()
+                            .contains("verify external effects")
+                    );
+
+                    let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
                     saved.launched_before = Some(false);
                     saved.launched = Some(true);
                     saved.launched_turn_before = saved.launched_turn.clone();
