@@ -31,6 +31,11 @@ fun ComposeContentTestRule.checkArtifactDeletion(vm: CairnViewModel) {
                 calls += input
                 val keys = files.filter { it.id in input.latestArtifactIds }.map { it.key }
                 items = items.filterNot { it.key in keys }
+                if (items.isEmpty()) {
+                    // Simulate the live update arriving before the cleanup failure.
+                    kotlinx.coroutines.delay(100)
+                    error("Nettoyage en attente")
+                }
             }
         }
     }
@@ -50,6 +55,10 @@ fun ComposeContentTestRule.checkArtifactDeletion(vm: CairnViewModel) {
     onNodeWithText("Supprimer définitivement").performClick()
     onNodeWithText("Vider les artifacts").performClick()
     onNodeWithText("Supprimer définitivement").performClick()
+    waitUntil(5000) {
+        onAllNodesWithText("Nettoyage en attente").fetchSemanticsNodes().isNotEmpty()
+    }
+    onNodeWithText("Annuler").performClick()
     onNodeWithText("Les fichiers publiés par l’agent apparaîtront ici.").assertExists()
     runOnIdle {
         assertEquals(listOf(1, 2, 1), calls.map { it.latestArtifactIds.size })

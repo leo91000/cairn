@@ -1496,14 +1496,16 @@ internal fun ChatPage(
                             }
                         }
                         Box(Modifier.fillMaxHeight(0.85f)) {
-                            ArtifactsPanel(
-                                vm,
-                                live.state?.artifacts.orEmpty(),
-                                delete =
-                                    if (state.isOwner)
-                                        { input -> vm.api.deleteChatArtifacts(input) }
-                                    else null,
-                            )
+                            key(id) {
+                                ArtifactsPanel(
+                                    vm,
+                                    live.state?.artifacts.orEmpty(),
+                                    delete =
+                                        if (state.isOwner)
+                                            { input -> vm.api.deleteChatArtifacts(input) }
+                                        else null,
+                                )
+                            }
                         }
                     }
                 }

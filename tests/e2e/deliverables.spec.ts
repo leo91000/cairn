@@ -333,6 +333,12 @@ test('owners can cancel, delete one file with its versions, select files and cle
   const button = (name: string) => page.getByRole('button', { name, exact: true })
   const link = page.getByRole('link', { name: 'Original notes' })
   await link.click()
+  // Links can open a different conversation. Only the live Files panel can clear it.
+  await button('All deliverables').click()
+  await expect(button('Clear artifacts')).toHaveCount(0)
+  await expect(button('Select files')).toHaveCount(0)
+  await button('Close viewer').click()
+  await link.click()
   await button('Delete file').click()
   await expect(page.getByText('All versions will be permanently deleted', { exact: false })).toBeVisible()
   await button('Cancel').click()

@@ -35,7 +35,7 @@ import Markdown from './Markdown.vue'
 import Modal from './Modal.vue'
 import VirtualSelect from './VirtualSelect.vue'
 
-const props = defineProps<{ items: Deliverable[], initial?: string }>()
+const props = defineProps<{ items: Deliverable[], initial?: string, conversationGallery?: boolean }>()
 const emit = defineEmits<{ close: [] }>()
 const ArtifactPdf = defineAsyncComponent(() => import('./ArtifactPdf.vue'))
 const dialog = ref<HTMLDialogElement>()
@@ -247,7 +247,7 @@ onBeforeUnmount(() => {
             <Icon :name="X" :size="20" />
           </button>
         </header>
-        <div v-if="state.installationRole === 'owner' && !current && latest.length" class="flex flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-sm phone:px-3">
+        <div v-if="conversationGallery && state.installationRole === 'owner' && !current && latest.length" class="flex flex-wrap items-center gap-2 border-b border-line px-5 py-2 text-sm phone:px-3">
           <button class="rounded-md px-3 py-2 hover:bg-hover" @click="selecting = !selecting; checked = []">
             {{ selecting ? 'Cancel selection' : 'Select files' }}
           </button>

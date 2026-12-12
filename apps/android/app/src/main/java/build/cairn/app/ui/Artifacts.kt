@@ -69,7 +69,8 @@ fun ArtifactsPanel(
     val chatId = artifacts.firstOrNull()?.chatId
     var selecting by remember(chatId, delete != null) { mutableStateOf(false) }
     var checked by remember(chatId) { mutableStateOf(emptySet<String>()) }
-    var pending by remember(chatId) { mutableStateOf(emptyList<Deliverable>()) }
+    // The live list can become empty before the disk cleanup response arrives.
+    var pending by remember { mutableStateOf(emptyList<Deliverable>()) }
     val selected = latest.filter { it.id in checked }
     val groups =
         (if (allVersions && !selecting) artifacts else latest)
