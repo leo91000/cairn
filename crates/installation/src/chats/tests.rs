@@ -2431,16 +2431,22 @@ async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
 async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interruption() {
     use crate::worker::progress::Progress;
 
-    for (withdraw_first, failed_flush, prior_startup_retry) in [
-        (false, false, false),
-        (true, false, false),
-        (false, true, false),
-        (false, false, true),
+    for (provider, withdraw_first, failed_flush, prior_startup_retry) in [
+        ("claude", false, false, false),
+        ("opencode", true, false, false),
+        ("codex", false, false, false),
+        ("codex", true, false, false),
+        ("codex", false, true, false),
+        ("codex", false, false, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(move |db| {
+                let mut agent = json!({ "provider": provider, "access": { "backend": "native" } });
+                if provider == "opencode" {
+                    agent["model"] = "opencode/ling-3.1-flash-free".into();
+                }
                 let run = db.add_run_fixture(&json!({
                     "id": "run",
                     "taskId": "chat",
@@ -2454,9 +2460,7 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                         "attachments": [],
                         "recovery": true,
                     },
-                    "snapshot": {
-                        "agent": { "provider": "codex", "access": { "backend": "native" } },
-                    },
+                    "snapshot": { "agent": agent },
                 }))?;
                 db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
                 db.save_conversation_boundary(&json!({
@@ -2469,9 +2473,12 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                     "launched": true,
                     "launchedBefore": false,
                     "launchedTurn": "first",
-                    "nativeCodexTurn": "controller-turn",
+                    "nativeCodexTurn": (provider == "codex").then_some("controller-turn"),
                     "prepared": { "backend": "native", "isolated": true, "workspace": "preserved" },
                 }))?;
+                if provider != "codex" {
+                    assert!(saved.initial_native_input().is_none());
+                }
                 if prior_startup_retry {
                     // A provider startup timeout left no session. Its replacement
                     // then stalled before input, with the old claim preserved.
@@ -2591,8 +2598,18 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
 }
 
 #[tokio::test]
-async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_direct_resume() {
-    for (rejected, switching) in [(false, false), (true, false), (false, true), (true, true)] {
+async fn native_initial_resume_checks_frozen_input_before_and_after_placement() {
+    for (backend, unchanged, switching, before_checkpoint) in [
+        ("auto", false, false, true),
+        ("auto", true, false, true),
+        ("native", false, false, true),
+        ("native", true, false, true),
+        ("native", false, false, false),
+        ("native", true, false, false),
+        ("native", false, true, false),
+        ("native", true, true, false),
+    ] {
+        let rejected = unchanged && !before_checkpoint;
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -2603,7 +2620,7 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                     "status": "failed",
                     "sessionId": switching.then_some("previous-session"),
                     "snapshot": {
-                        "agent": { "provider": "codex", "access": { "backend": "native" } },
+                        "agent": { "provider": "codex", "access": { "backend": backend } },
                     },
                 }))?;
                 db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
@@ -2626,7 +2643,7 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                 }
                 launch_turn(db, "chat", Some(run), message, snapshot)?;
                 assert!(db.run("run")?.unwrap()["sessionId"].is_null());
-                if !switching && !rejected {
+                if !switching && !unchanged && !before_checkpoint {
                     // Switching while waiting for an account goes straight
                     // through continue_run, without claiming a new message.
                     let original = db.run("run")?.unwrap();
@@ -2649,11 +2666,20 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                 saved.start_rejected = rejected.then_some(true);
                 saved.launched = Some(false);
                 saved.turn_pending = None;
-                saved.store_in(db, "run")?;
+                if before_checkpoint {
+                    // A Stop while waiting for the first placement has no worker yet.
+                    db.delete_checkpoint("run")?;
+                } else {
+                    saved.store_in(db, "run")?;
+                }
                 db.change_run(
                     "run",
                     crate::runs::RunChanges {
-                        status: Some(RunStatus::Failed),
+                        status: Some(if before_checkpoint {
+                            RunStatus::Cancelled
+                        } else {
+                            RunStatus::Failed
+                        }),
                         recovery_pending: Some(false),
                         finished_at: Some(Some(1000)),
                         ..Default::default()
@@ -2664,7 +2690,7 @@ async fn native_initial_post_rejection_keeps_the_frozen_message_available_for_di
                     find_message(db, "chat", "input")?.unwrap().status,
                     MessageStatus::Queued
                 );
-                if !rejected {
+                if !unchanged {
                     // A staging failure precedes POST. An edit must go through
                     // normal queue selection, not replay the frozen question.
                     let mut edited = find_message(db, "chat", "input")?.unwrap();

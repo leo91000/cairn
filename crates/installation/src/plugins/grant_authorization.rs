@@ -194,12 +194,12 @@ impl Snapshot {
             job.authorize(db)?;
         }
         if required(db.agent(&self.agent)?, "Agent not found")?.revision != self.revision {
-            return Err(denied());
+            return Err(denied().with_stale_agent_revision());
         }
         if let Some((id, revision)) = &self.requester
             && required(db.agent(id)?, "Requesting agent not found")?.revision != *revision
         {
-            return Err(denied());
+            return Err(denied().with_stale_agent_revision());
         }
         if let Some((bearer, installation)) = &self.bearer {
             let run = if *installation {
@@ -207,11 +207,13 @@ impl Snapshot {
             } else {
                 crate::project_workspaces::authorize_in(db, bearer)?
             };
-            if run["snapshot"]["agent"]["id"] != self.agent
-                || requesting_agent(db, &run)? != self.requester
-            {
+            if run["snapshot"]["agent"]["id"] != self.agent {
                 return Err(denied());
             }
+            authorize_requester(
+                self.requester.as_ref(),
+                requesting_agent(db, &run)?.as_ref(),
+            )?;
         }
         if let Some((run_id, execution)) = &self.run_id {
             let run = required(db.run(run_id)?, "Run not found")?;
@@ -237,11 +239,13 @@ impl Snapshot {
                 return Err(denied());
             }
             crate::delegation::authorize_run(db, &run)?;
-            if run["snapshot"]["agent"]["id"] != self.agent
-                || requesting_agent(db, &run)? != self.requester
-            {
+            if run["snapshot"]["agent"]["id"] != self.agent {
                 return Err(denied());
             }
+            authorize_requester(
+                self.requester.as_ref(),
+                requesting_agent(db, &run)?.as_ref(),
+            )?;
         }
         if !self.package.builtin {
             let current = db.plugin_package(&self.package.manifest.id)?;
@@ -253,6 +257,24 @@ impl Snapshot {
             }
         }
         Ok(())
+    }
+}
+
+// A profile save may commit between the first revision check and this
+// lineage read. Only a new revision of the same requester is retryable.
+fn authorize_requester(
+    expected: Option<&(String, String)>,
+    current: Option<&(String, String)>,
+) -> Result<()> {
+    match (expected, current) {
+        (None, None) => Ok(()),
+        (Some((id, revision)), Some((live_id, live_revision))) if id == live_id => {
+            if revision != live_revision {
+                return Err(denied().with_stale_agent_revision());
+            }
+            Ok(())
+        }
+        _ => Err(denied()),
     }
 }
 
@@ -791,4 +813,25 @@ pub(crate) async fn resource_set_covered(
     authority
         .authorize(s, held, &fields, &Value::Object(input))
         .await
+}
+
+#[test]
+fn requester_recheck_only_retries_a_save_of_the_same_agent() {
+    let original = ("parent".into(), "v1".into());
+    let saved = ("parent".into(), "v2".into());
+    let replacement = ("other".into(), "v2".into());
+    authorize_requester(Some(&original), Some(&original)).unwrap();
+    authorize_requester(None, None).unwrap();
+
+    let error = authorize_requester(Some(&original), Some(&saved)).unwrap_err();
+    assert!(error.stale_agent_revision);
+    for (expected, current) in [
+        (Some(&original), Some(&replacement)),
+        (Some(&original), None),
+        (None, Some(&replacement)),
+    ] {
+        let error = authorize_requester(expected, current).unwrap_err();
+        assert_eq!(error.status, 403);
+        assert!(!error.stale_agent_revision);
+    }
 }

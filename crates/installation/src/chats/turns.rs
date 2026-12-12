@@ -258,7 +258,6 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
             Some(RunStatus::Failed | RunStatus::Cancelled)
         )
         || run["recoveryPending"] == true
-        || !saved.native_execution(run)
         || turn.is_none()
         || saved.wait_launch_claimed(run)
         || saved.native_replay_refused()
@@ -270,7 +269,7 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
     }
     // A previous ambiguous launch of this same input rules out automatic
     // retry, but a person can still resume the held queue a second time.
-    saved.native_start_turn().is_some()
+    saved.is_native_start()
         && saved.launched_turn.as_deref() == turn
         && saved.output_error().is_none()
         // Explicit queue resume still waits for retirement and repeats the
@@ -285,8 +284,17 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
 }
 
 pub(crate) fn resume_native_queue(db: &Db<'_>, run: &Value) -> Result<bool> {
-    Ok(RunCheckpoint::load_in(db, text(run, "id"))?
-        .is_some_and(|saved| interrupted_native_start(run, &saved)))
+    let saved = RunCheckpoint::load_in(db, text(run, "id"))?;
+    if let Some(saved) = saved {
+        return Ok(interrupted_native_start(run, &saved));
+    }
+    Ok(RunCheckpoint::frozen_before_native_placement(run)
+        && run["sessionId"].is_null()
+        && run["recoveryPending"] != true
+        && matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Cancelled)
+        ))
 }
 
 /// Whether resuming the conversation should leave its stopped turn alone: the turn's
@@ -942,8 +950,7 @@ pub(super) fn launch_turn(
     let first_input = match &run {
         None => true,
         Some(previous) if previous["chatExecution"]["messageId"] == message_id => {
-            RunCheckpoint::load_in(db, text(previous, "id"))?
-                .is_some_and(|saved| interrupted_native_start(previous, &saved))
+            resume_native_queue(db, previous)?
         }
         _ => false,
     };

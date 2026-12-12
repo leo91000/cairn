@@ -209,11 +209,7 @@ impl Server {
         .map(str::to_owned);
         let mut cmd = command(&config.opencode_bin, &args, &env, Some(cwd));
         cmd.process_group(0);
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .build()
-            .map_err(Error::internal)?;
+        let client = Self::http_client()?;
         let launched_at = Instant::now();
         let mut child = cmd.spawn().map_err(|_| {
             Error::unavailable(format!(
@@ -272,18 +268,30 @@ impl Server {
         Ok(server)
     }
 
-    fn request(&self, method: Method, path: &str) -> Result<reqwest::RequestBuilder> {
+    fn http_client() -> Result<reqwest::Client> {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(3))
+            .build()
+            .map_err(Error::internal)
+    }
+
+    fn request(
+        &self,
+        client: &reqwest::Client,
+        method: Method,
+        path: &str,
+    ) -> Result<reqwest::RequestBuilder> {
         let mut url = self.url.join(path).map_err(Error::internal)?;
         url.query_pairs_mut()
             .append_pair("directory", &self.directory);
-        Ok(self
-            .client
+        Ok(client
             .request(method, url)
             .basic_auth("cairn", Some(&self.password)))
     }
 
     async fn response(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
-        let mut request = self.request(method, path)?;
+        let mut request = self.request(&self.client, method, path)?;
         if let Some(body) = body {
             request = request.json(body);
         }
@@ -384,7 +392,11 @@ impl Server {
 
     pub(super) async fn subscribe(&mut self) -> Result<mpsc::Receiver<Result<Value>>> {
         let started_at = Instant::now();
-        let Ok(response) = self.request(Method::GET, "/event")?.send().await else {
+        // The HTTP/1 pool can report the event connection idle while its response
+        // is still streaming. A prompt queued behind that stream can never start.
+        let stream_client = Self::http_client()?;
+        let request = self.request(&stream_client, Method::GET, "/event")?;
+        let Ok(response) = request.send().await else {
             let error = Error::bad_gateway("OpenCode event stream is unavailable.");
             return Err(
                 classify_transport_failure(self.disk_failure.clone(), started_at, error).await,
@@ -911,6 +923,73 @@ fn provider_name(provider: &Value) -> &str {
 mod tests {
     use super::*;
 
+    fn test_server(address: std::net::SocketAddr) -> Server {
+        let mut child = tokio::process::Command::new("sleep");
+        child.arg("30").process_group(0).kill_on_drop(true);
+        Server {
+            child: child.spawn().unwrap(),
+            drains: Vec::new(),
+            client: Server::http_client().unwrap(),
+            url: format!("http://{address}").parse().unwrap(),
+            password: "fixture".into(),
+            directory: "/fixture".into(),
+            disk_failure: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn event_stream_uses_a_dedicated_connection_while_submitting_a_prompt() {
+        use axum::{
+            Json, Router,
+            extract::ConnectInfo,
+            response::sse::{Event, Sse},
+            routing::{get, post},
+        };
+        use std::{convert::Infallible, net::SocketAddr};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut server = test_server(listener.local_addr().unwrap());
+        let router = Router::new()
+            .route(
+                "/session",
+                post(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                    Json(json!({ "port": peer.port() }))
+                }),
+            )
+            .route(
+                "/event",
+                get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
+                    let event = Event::default().data(peer.port().to_string());
+                    let connected = futures_util::stream::iter([Ok::<_, Infallible>(event)]);
+                    Sse::new(connected.chain(futures_util::stream::pending()))
+                }),
+            )
+            .route("/session/example/prompt_async", post(|| async {}));
+        let service = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let session = server.create().await.unwrap();
+            let mut events = server.subscribe().await.unwrap();
+            let stream_port = events.recv().await.unwrap().unwrap();
+            assert_ne!(stream_port, session["port"]);
+
+            server
+                .post("/session/example/prompt_async", &json!({}))
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("prompt submission must not wait for the event stream to end");
+        service.abort();
+    }
+
     #[tokio::test]
     async fn native_opencode_http_and_stream_errors_preserve_only_the_disk_diagnosis() {
         use axum::{Router, http::StatusCode, routing::get};
@@ -937,18 +1016,9 @@ mod tests {
                 }),
             );
         let service = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        let mut child = tokio::process::Command::new("sleep");
-        child.arg("30").process_group(0).kill_on_drop(true);
+        let mut server = test_server(address);
         let (reported_failure, disk_failure) = watch::channel(None);
-        let mut server = Server {
-            child: child.spawn().unwrap(),
-            drains: Vec::new(),
-            client: reqwest::Client::new(),
-            url: format!("http://{address}").parse().unwrap(),
-            password: "fixture".into(),
-            directory: "/fixture".into(),
-            disk_failure: Some(disk_failure),
-        };
+        server.disk_failure = Some(disk_failure);
         let diagnosed = server.get("/global/health").await.unwrap_err();
         assert!(diagnosed.message.contains("EDQUOT"));
         assert!(!diagnosed.message.contains("PRIVATE"));

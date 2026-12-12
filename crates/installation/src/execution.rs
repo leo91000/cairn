@@ -143,7 +143,50 @@ pub async fn prepare_execution(
     account_home: Option<&Path>,
     generation: Option<&str>,
 ) -> Result<Prepared> {
-    prepare_execution_with(run, config, credentials, account_home, generation, None).await
+    prepare_execution_with(
+        run,
+        config,
+        credentials,
+        account_home,
+        generation,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Files created by this preparation alone, until the checkpoint owns them.
+#[derive(Default)]
+pub(crate) struct UnpublishedSeed {
+    root: Option<PathBuf>,
+    worktrees: std::sync::Mutex<Vec<Value>>,
+}
+
+impl UnpublishedSeed {
+    pub(crate) async fn discard(
+        self,
+        service: &crate::service::Service,
+        run: &Value,
+    ) -> Result<()> {
+        let worktrees = self.worktrees.into_inner().unwrap();
+        crate::conversation_deletion::detach_retired_worktrees(
+            service,
+            text(run, "id"),
+            &worktrees,
+            &run_projects(run),
+        )
+        .await?;
+
+        if let Some(root) = self.root
+            && tokio::fs::try_exists(&root).await?
+        {
+            if tokio::fs::canonicalize(&root).await? != root {
+                return Err(Error::bad("Invalid unpublished workspace path."));
+            }
+            tokio::fs::remove_dir_all(root).await?;
+        }
+        Ok(())
+    }
 }
 
 pub(crate) async fn prepare_authorized(
@@ -153,6 +196,7 @@ pub(crate) async fn prepare_authorized(
     account_home: Option<&Path>,
     generation: Option<&str>,
     authorization: &crate::plugins::run_credentials::Authorization,
+    seed: &mut UnpublishedSeed,
 ) -> Result<Value> {
     let prepared = prepare_execution_with(
         run,
@@ -161,6 +205,7 @@ pub(crate) async fn prepare_authorized(
         account_home,
         generation,
         Some(authorization),
+        Some(seed),
     )
     .await?;
     Ok(serde_json::to_value(prepared)?)
@@ -173,6 +218,7 @@ async fn prepare_execution_with(
     account_home: Option<&Path>,
     generation: Option<&str>,
     authorization: Option<&crate::plugins::run_credentials::Authorization>,
+    mut seed: Option<&mut UnpublishedSeed>,
 ) -> Result<Prepared> {
     if let Some(authorization) = authorization {
         authorization.recheck().await?;
@@ -194,6 +240,17 @@ async fn prepare_execution_with(
     }
     let root =
         directory.join(generation.map_or_else(|| "workspace".into(), |g| format!("workspace-{g}")));
+    if let Some(seed) = seed.as_deref_mut() {
+        if let Some(generation) = generation {
+            crate::validation::uuid(generation)?;
+        }
+        private_dir(&directory).await?;
+        match tokio::fs::create_dir(&root).await {
+            Ok(()) => seed.root = Some(root.clone()),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     private_dir(&root).await?;
     // A VM starts with its task project; others are opened on demand.
     let projects = run_projects(run)
@@ -211,6 +268,7 @@ async fn prepare_execution_with(
             workspace::ProjectContext {
                 config,
                 authorization,
+                seed: seed.as_deref(),
             },
             &root,
             single,

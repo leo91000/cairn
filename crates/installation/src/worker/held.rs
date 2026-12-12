@@ -375,7 +375,7 @@ impl Observation {
         self.authorize_current(db, None)
     }
 
-    pub(super) fn authorize_current(
+    pub(crate) fn authorize_current(
         &self,
         db: &Db<'_>,
         admission_revision: Option<&serde_json::Value>,
@@ -430,9 +430,11 @@ impl Observation {
         if crate::waits::execution_id(&run) != &self.execution
             || held.generation != self.generation
             || crate::waits::Owner::for_run(db, &run)?.run_id() != self.run
-            || !crate::service::covers(&current, &run["snapshot"]["agent"])
         {
             return Err(changed());
+        }
+        if !crate::service::covers(&current, &run["snapshot"]["agent"]) {
+            return Err(Error::forbidden(crate::agent_grants::ACCESS_REDUCED));
         }
         crate::delegation::authorize_run(db, &run)?;
         if now() >= held.expires_at {

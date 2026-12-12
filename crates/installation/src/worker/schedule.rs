@@ -1666,6 +1666,10 @@ fn finish_recovery_in(
             current,
             cleanup_finished_at.or(completed_at),
             requires_fresh_input,
+            current.recovery_pending
+                && checkpoint
+                    .and_then(RunCheckpoint::settled)
+                    .is_some_and(|outcome| outcome.pending_failure_event),
         )?;
         return Ok(false);
     }
@@ -1947,14 +1951,18 @@ fn cancel_recovery(
     run: &RunState,
     finished_at: Option<i64>,
     requires_fresh_input: bool,
+    pending_status: bool,
 ) -> Result<()> {
     db.change_run(
         id,
         crate::runs::RunChanges {
             status: Some(RunStatus::Cancelled),
             resume_available: requires_fresh_input.then_some(false),
-            summary: requires_fresh_input
-                .then(|| "Run stopped. Send a new message to continue.".into()),
+            summary: if requires_fresh_input {
+                Some("Run stopped. Send a new message to continue.".into())
+            } else {
+                pending_status.then(|| "Run stopped.".into())
+            },
             finished_at: Some(Some(finished_at.unwrap_or_else(now))),
             account_wait_reason: Some(None),
             recovery_pending: Some(false),
@@ -1968,7 +1976,8 @@ fn cancel_recovery(
         .map(|run| crate::chats::continuation::stop_event_payload(db, run))
         .transpose()?
         .flatten();
-    if payload.is_some()
+    if pending_status
+        || payload.is_some()
         || crate::chats::continuation::launched_wakeup(db, id)?
         || run
             .retry

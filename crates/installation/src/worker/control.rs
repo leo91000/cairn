@@ -752,8 +752,7 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
     let resumable = status.is_resumable()
         && state.resume_available
         && checkpoint.is_some_and(|c| {
-            c.prepared().is_some()
-                && (state.session_id.is_some() || c.native_start_turn().is_none())
+            c.prepared().is_some() && (state.session_id.is_some() || !c.is_native_start())
         });
     ResumePaths {
         before_launch,
@@ -900,10 +899,10 @@ pub(crate) fn requeue(
         ));
     }
     let native_retry = if before_launch
-        && checkpoint
-            .as_ref()
-            .is_some_and(|saved| saved.unlaunched_native_message(&run))
-    {
+        && checkpoint.as_ref().map_or_else(
+            || RunCheckpoint::frozen_before_native_placement(&run),
+            |saved| saved.unlaunched_native_message(&run),
+        ) {
         Some(unchanged_retry_input(db, &run, None)?)
     } else {
         None

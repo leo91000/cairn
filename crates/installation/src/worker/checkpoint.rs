@@ -765,11 +765,32 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    /// Queue admission freezes an input before the worker creates a
+    /// checkpoint. A Stop while waiting for capacity can leave only this row.
+    pub(crate) fn frozen_before_native_placement(run: &Value) -> bool {
+        run["startedAt"].is_null()
+            && run["chatMessageDigest"].is_string()
+            && Self::default().unlaunched_native_message(run)
+    }
+
     /// Only an ordinary message can be edited in the queue. A scheduled
     /// continuation retains its input in the wakeup event across switches.
     pub(crate) fn unlaunched_native_message(&self, run: &Value) -> bool {
+        // An automatic profile can still be waiting for its first node.
+        // Match the digest recorded at admission until a concrete placement exists.
+        let backend = self
+            .prepared()
+            .and_then(|plan| plan["backend"].as_str())
+            .or_else(|| run["executionBackend"].as_str());
+        let native_candidate = match backend {
+            Some("native") => true,
+            None | Some("auto") => {
+                crate::native::policy::supports(&run["snapshot"]["agent"], "native")
+            }
+            _ => false,
+        };
         !self.launched()
-            && self.native_execution(run)
+            && native_candidate
             && run["chatExecution"]["operation"].is_null()
             && run["chatExecution"]["messageId"]
                 .as_str()
@@ -1073,33 +1094,33 @@ impl RunCheckpoint {
 
     /// Refusing the current attempt cannot undo an older delivery claim.
     pub(crate) fn initial_native_input(&self) -> Option<&str> {
-        if self.launched_before != Some(false) || self.launched_turn_before.is_some() {
-            return None;
-        }
-        self.native_start_turn()
-    }
-
-    /// The current native start may follow an earlier provider startup
-    /// retry for the same message. Manual queue resume retains that uncertainty.
-    pub(crate) fn native_start_turn(&self) -> Option<&str> {
-        let repeated =
-            self.launched_turn.is_some() && self.launched_turn_before == self.launched_turn;
-        if self.prepared()?["backend"] != "native"
-            || (self.launched_before != Some(false) && !repeated)
-            || !self.launched()
-            || self.turn_pending == Some(true)
-            || self.held_environment.is_some()
-            || self.native_resume.is_some()
-            || self.completed()
-            || self.provider_failed()
+        if self.launched_before != Some(false)
+            || self.launched_turn_before.is_some()
+            || !self.is_native_start()
         {
             return None;
         }
-        // Older first-launch Codex checkpoints already kept the controller
-        // turn for quota handling. They still require the same sealed receipt.
+        // Older Codex checkpoints kept the controller turn for quota handling.
+        // Automatic recovery always needs the exact wire turn and its receipt.
         self.native_initial_turn
             .as_deref()
             .or(self.native_codex_turn.as_deref())
+    }
+
+    /// Manual queue recovery may also use an older checkpoint that kept
+    /// the message and progress but did not record the controller turn.
+    pub(crate) fn is_native_start(&self) -> bool {
+        let repeated =
+            self.launched_turn.is_some() && self.launched_turn_before == self.launched_turn;
+        self.prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+            && (self.launched_before == Some(false) || repeated)
+            && self.launched()
+            && self.turn_pending != Some(true)
+            && self.held_environment.is_none()
+            && self.native_resume.is_none()
+            && !self.completed()
+            && !self.provider_failed()
     }
 
     fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str) -> Result<bool> {
