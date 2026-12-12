@@ -27,16 +27,36 @@ struct LegacyRunRow {
 }
 
 pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
-    let all_runs: Vec<(String, String)> =
-        db.0.prepare("SELECT r.id, r.chat_id FROM runs r JOIN conversations c ON c.id=r.chat_id ORDER BY r.created_at, r.id")?
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+    // Match the winner selected by INSERT OR REPLACE in schema_v45.sql.
+    // Orphaned runs still own physical resources and have no replacement.
+    let all_runs =
+        db.0.prepare(
+            "SELECT r.id, c.id, row_number() OVER (
+                PARTITION BY r.chat_id ORDER BY r.created_at DESC, r.id DESC
+             )=1 FROM runs r LEFT JOIN conversations c ON c.id=r.chat_id",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, bool>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     if all_runs.is_empty() {
         return Ok(());
     }
 
     // Rewrite stored artifact URLs in events, timeline cards and messages for every run.
-    for (run_id, chat_id) in &all_runs {
+    for (run_id, chat_id, latest) in &all_runs {
+        if !latest || chat_id.is_none() {
+            for prefix in EXECUTION_MARKERS {
+                db.delete(&format!("{prefix}{run_id}"))?;
+            }
+        }
+        let Some(chat_id) = chat_id else {
+            continue;
+        };
         let old_prefix = format!("/api/runs/{run_id}/artifacts/");
         let new_prefix = format!("/api/chats/{chat_id}/artifacts/");
         db.0.execute(
@@ -60,12 +80,25 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         )?;
     }
 
-    let mappings: Vec<(String, String)> = all_runs
+    let mappings: RunMap = all_runs
         .into_iter()
-        .filter(|(run_id, chat_id)| run_id != chat_id)
+        .filter(|(run, chat, _)| Some(run) != chat.as_ref())
+        .map(|(run, chat, _)| (run.clone(), chat.unwrap_or(run)))
         .collect();
     if mappings.is_empty() {
         return Ok(());
+    }
+
+    // A previous environment may already be detached and waiting for
+    // acknowledgement on a different node. It retains its deletion token.
+    let mut retiring: HashMap<String, Vec<String>> = HashMap::new();
+    for record in db.list("environment-retirements")? {
+        if let (Some(run), Some(nodes)) = (record["runId"].as_str(), record["nodes"].as_array()) {
+            retiring
+                .entry(run.to_owned())
+                .or_default()
+                .extend(nodes.iter().filter_map(Value::as_str).map(str::to_owned));
+        }
     }
 
     let expired_at = now();
@@ -183,11 +216,25 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
             }
         }
 
-        let already_expired = boundary["environmentExpired"] == true
-            && pending.is_none()
-            && nodes.is_empty()
-            && workspace.is_none()
-            && unreleased.is_empty();
+        if let Some(held) = retiring.get(run_id) {
+            nodes.retain(|node| !held.contains(node));
+        }
+
+        // The outstanding retirement owns the original worktrees, attempt
+        // fences and background-start policy even if a volume is still present.
+        let expired = boundary["environmentExpired"] == true && pending.is_none();
+        let existing = match boundary["environmentRetirementId"].as_str() {
+            Some(id) if expired => db
+                .get_as::<Retirement>("environment-retirements", id)?
+                .filter(|entry| entry.run_id == *run_id),
+            _ => None,
+        };
+        let already_expired = existing.is_some()
+            || (expired && nodes.is_empty() && workspace.is_none() && unreleased.is_empty());
+        if let Some(mut existing) = existing {
+            add_targets(&mut existing, &nodes);
+            db.put("environment-retirements", &serde_json::to_value(existing)?)?;
+        }
 
         if !already_expired {
             let retirement_id = id();
@@ -306,39 +353,120 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         )?;
     }
 
-    rekey(db, &mappings.into_iter().collect())
+    rekey(db, &mappings)
 }
 
 type RunMap = HashMap<String, String>;
 
+const EXECUTION_MARKERS: [&str; 4] = [
+    "turn-returned:",
+    "turn-settled:",
+    "turn-speed:",
+    "environment-control-failure:",
+];
+
+fn add_targets(entry: &mut Retirement, targets: &[String]) {
+    for node in targets {
+        if !entry.nodes.contains(node) {
+            entry.nodes.push(node.clone());
+        }
+    }
+}
+
 /// v45 dropped the runs table, but the expiration boundary still names its
 /// retirement. Never infer ownership from a node or a timestamp.
 pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
-    let mappings =
-        db.0.prepare(
-            "SELECT json_extract(r.data,'$.runId'), e.chat_id
-             FROM conversation_executions e JOIN records r
-               ON r.id=json_extract(e.boundary,'$.environmentRetirementId')
-             WHERE r.kind='environment-retirements'
-               AND json_type(r.data,'$.runId')='text'
-               AND NOT EXISTS (SELECT 1 FROM conversation_executions live
-                               WHERE live.chat_id=json_extract(r.data,'$.runId'))
-             GROUP BY json_extract(r.data,'$.runId')
-             HAVING count(DISTINCT e.chat_id)=1",
-        )?
+    // If the pointer has been superseded, keep the old ID for physical
+    // cleanup only. Never create an execution or guess another chat.
+    let mut query = db.0.prepare(
+        "SELECT json_extract(r.data,'$.runId') AS old,
+                CASE WHEN count(DISTINCT e.chat_id)=1 THEN e.chat_id
+                     ELSE json_extract(r.data,'$.runId') END
+         FROM records r LEFT JOIN conversation_executions e
+           ON r.id=json_extract(e.boundary,'$.environmentRetirementId')
+         WHERE r.kind='environment-retirements'
+           AND json_type(r.data,'$.runId')='text'
+           AND NOT EXISTS (SELECT 1 FROM conversation_executions live
+                           WHERE live.chat_id=json_extract(r.data,'$.runId'))
+         GROUP BY old",
+    )?;
+    let mappings = query
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<RunMap>>()?;
+
+    repair_targets(db, &mappings)?;
     rekey(db, &mappings)
+}
+
+/// v45 could enqueue a second foreground deletion for a volume already
+/// covered by an outstanding retirement. Keep the original receipt and its
+/// policy. Only the original can detach a namespace it still owns.
+fn repair_targets(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
+    let mut groups: HashMap<String, Vec<(bool, Retirement)>> = HashMap::new();
+    for mut raw in db.list("environment-retirements")? {
+        let Some(old) = raw["runId"]
+            .as_str()
+            .filter(|id| mappings.contains_key(*id))
+        else {
+            continue;
+        };
+        let group = groups.entry(old.to_owned()).or_default();
+        let shipped = raw.get("fenced").is_none() || raw.get("local").is_none();
+        if shipped {
+            fill_missing_flags(&mut raw);
+        }
+        group.push((shipped, serde_json::from_value(raw)?));
+    }
+    for (old, mut group) in groups {
+        let purge = crate::environment_expiration::pending_purge_nodes(db, &old)?;
+        let mut covered = std::collections::HashSet::new();
+        // Earlier retirements retain priority for their own disks. Of these,
+        // at most one still owns the undetached manager directory.
+        group.sort_by_key(|(shipped, entry)| (*shipped, !entry.local));
+        let mut owner: Option<Retirement> = None;
+        for (shipped, mut entry) in group {
+            entry.nodes.retain(|node| covered.insert(node.clone()));
+            if shipped && let Some(previous) = &mut owner {
+                add_targets(previous, &entry.nodes);
+                db.0.execute(
+                    "UPDATE conversation_executions SET boundary=json_set(boundary,
+                     '$.environmentRetirementId',?3)
+                     WHERE chat_id=?1 AND json_extract(boundary,'$.environmentRetirementId')=?2",
+                    params![mappings[&old], entry.id, previous.id],
+                )?;
+                db.remove("environment-retirements", &entry.id)?;
+            } else if !entry.local && owner.is_none() {
+                owner = Some(entry);
+            } else {
+                db.put("environment-retirements", &serde_json::to_value(entry)?)?;
+            }
+        }
+        if let Some(mut entry) = owner {
+            for node in purge {
+                if covered.insert(node.clone()) {
+                    entry.nodes.push(node);
+                }
+            }
+            db.put("environment-retirements", &serde_json::to_value(entry)?)?;
+        }
+    }
+    Ok(())
+}
+
+fn fill_missing_flags(data: &mut Value) {
+    for field in ["fenced", "local"] {
+        if data.get(field).is_none() {
+            data[field] = json!(false);
+        }
+    }
 }
 
 fn rekey(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
     for (old, chat) in mappings {
-        for prefix in [
-            "turn-returned:",
-            "turn-settled:",
-            "turn-speed:",
-            "environment-control-failure:",
-        ] {
+        if old == chat {
+            continue;
+        }
+        for prefix in EXECUTION_MARKERS {
             db.0.execute(
                 "UPDATE OR IGNORE kv SET key=?2 WHERE key=?1",
                 params![format!("{prefix}{old}"), format!("{prefix}{chat}")],
@@ -389,11 +517,7 @@ fn rekey(db: &Db<'_>, mappings: &RunMap) -> Result<()> {
                     data["legacyRunId"] = data["runId"].take();
                     data["runId"] = json!(chat);
                 }
-                for field in ["fenced", "local"] {
-                    if data.get(field).is_none() {
-                        data[field] = json!(false);
-                    }
-                }
+                fill_missing_flags(&mut data);
             }
             "native-capacity-reclaims" => {
                 for field in ["victim", "requestingRun"] {

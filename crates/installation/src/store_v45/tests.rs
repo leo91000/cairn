@@ -205,6 +205,15 @@ async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
                 "isolated": true, "workspaces": [], "projects": [],
             });
             if run == ACTIVE_RUN {
+                record["nodes"] = json!([]);
+                db.put(
+                    "native-capacity-purge-releases",
+                    &json!({
+                        "id":format!("native-capacity-purge-releases:{run}:{NODE}"),
+                        "runId":run, "nodeId": NODE,
+                    }),
+                )
+                .unwrap();
                 record["fenced"] = json!(true);
                 record["local"] = json!(false);
             }
@@ -230,6 +239,7 @@ async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
         .unwrap()
         .unwrap();
     assert_eq!(active.run_id, ACTIVE);
+    assert_eq!(active.nodes, [NODE]);
     assert!(active.fenced && !active.local);
     let retained: Retirement = store
         .get_as("environment-retirements", &retained_id)
@@ -342,4 +352,158 @@ async fn capacity_records_follow_conversations_without_crediting_a_new_disk() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn orphan_cleanup_does_not_require_a_surviving_execution() {
+    for version in [44, 45] {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = crate::common::config(root.path());
+        {
+            let conn = legacy_database(&config);
+            conn.execute("DELETE FROM conversations WHERE id=?1", [RETAINED])
+                .unwrap();
+            if version == 45 {
+                Db(&conn)
+                    .put(
+                        "environment-retirements",
+                        &json!({
+                            "id": id(), "runId": RETAINED_RUN, "expiredAt": 1, "nodes": [NODE],
+                            "isolated": true, "workspaces": [], "projects": [],
+                        }),
+                    )
+                    .unwrap();
+                conn.execute_batch(include_str!("../schema_v45.sql"))
+                    .unwrap();
+            }
+        }
+        let (origin, server) = crate::common::serve_locally(controller()).await;
+        config.public_url = origin;
+        let service = Service::new(config).await.unwrap();
+        service.retire_environments().await.unwrap();
+        assert!(
+            service
+                .store
+                .list("environment-retirements")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(service.store.list("node-volumes").await.unwrap().is_empty());
+        assert!(
+            !service
+                .config
+                .data_dir
+                .join("runs")
+                .join(RETAINED_RUN)
+                .exists()
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn only_the_surviving_execution_contributes_turn_markers() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    {
+        let conn = legacy_database(&config);
+        conn.execute(
+            "INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary)
+             VALUES ('earlier',?1,'failed',0,0,0,0,'{}')", [ACTIVE],
+        ).unwrap();
+        let db = Db(&conn);
+        db.set("turn-returned:earlier", &json!(true), None).unwrap();
+        db.set("turn-settled:earlier", &json!(1), None).unwrap();
+        db.set(&format!("turn-settled:{ACTIVE_RUN}"), &json!(2), None)
+            .unwrap();
+    }
+    let store = crate::store::Store::open(&config.data_dir).unwrap();
+    store
+        .read(|db| {
+            assert!(db.kv("turn-returned:earlier")?.is_none());
+            assert!(db.kv(&format!("turn-returned:{ACTIVE}"))?.is_none());
+            assert_eq!(db.kv(&format!("turn-settled:{ACTIVE}"))?, Some(json!(2)));
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_background_retirement_remains_the_only_owner_while_a_native_start_is_pending() {
+    for version in [44, 45] {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::common::config(root.path());
+        let original = id();
+        {
+            let conn = legacy_database(&config);
+            let db = Db(&conn);
+            db.put(
+                "environment-retirements",
+                &serde_json::to_value(Retirement {
+                    id: original.clone(),
+                    run_id: RETAINED_RUN.into(),
+                    background: true,
+                    nodes: vec![NODE.into()],
+                    isolated: true,
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            let current = if version == 45 {
+                let duplicate = id();
+                db.put(
+                    "environment-retirements",
+                    &json!({
+                        "id":duplicate, "runId":RETAINED_RUN, "nodes":[NODE],
+                        "isolated":false, "expiredAt": 5, "workspaces":[], "projects":[],
+                    }),
+                )
+                .unwrap();
+                duplicate
+            } else {
+                original.clone()
+            };
+            conn.execute(
+                "UPDATE runs SET boundary=json_object('environmentExpired',json('true'),
+                 'environmentRetirementId',?2) WHERE id=?1",
+                params![RETAINED_RUN, current],
+            )
+            .unwrap();
+            if version == 45 {
+                conn.execute_batch(include_str!("../schema_v45.sql"))
+                    .unwrap();
+            }
+        }
+        let store = crate::store::Store::open(&config.data_dir).unwrap();
+        store
+            .transaction(move |db| {
+                let node = crate::node_fixture::node(
+                    json!({"id":NODE,"capabilities":{"backend":"native"}}),
+                )?;
+                db.save_node(&node)?;
+                db.save_attempt(&crate::attempt_fixture::attempt(
+                    &json!({"nodeId":NODE,"runId":ACTIVE}),
+                )?)?;
+                let current = db.run(RETAINED)?.unwrap();
+                assert_eq!(current["environmentRetirementId"], original);
+                assert_eq!(
+                    environment_expiration::retiring_nodes(db, RETAINED)?,
+                    [NODE]
+                );
+                let deferred = environment_expiration::begin_disk_deletion(
+                    db,
+                    RETAINED,
+                    NODE,
+                    Some(&original),
+                )
+                .unwrap_err();
+                assert_eq!(deferred.code.as_deref(), Some("native_start_pending"));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 }

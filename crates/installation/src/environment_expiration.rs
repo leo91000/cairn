@@ -1580,7 +1580,9 @@ impl Service {
     pub(crate) async fn detach_retired_environments(&self) -> Result<()> {
         for value in self.store.list(RETIREMENTS).await? {
             let mut retirement: Retirement = serde_json::from_value(value)?;
-            if retirement.local || retirement.retry_after.unwrap_or(0) > now() {
+            if (retirement.local && retirement.fenced)
+                || retirement.retry_after.unwrap_or(0) > now()
+            {
                 continue;
             }
             let preparation = self.worker.run_preparation_lock(&retirement.run_id).await;
@@ -1591,7 +1593,7 @@ impl Service {
                 continue;
             };
             retirement = serde_json::from_value(current)?;
-            if retirement.local {
+            if retirement.local && retirement.fenced {
                 continue;
             }
             if let Err(error) = self.detach_retirement(&mut retirement).await {
@@ -1709,6 +1711,13 @@ impl Service {
                 .await?;
             }
             retirement.fenced = true;
+            if retirement.local {
+                // A partially repaired receipt can lack the fence alone.
+                // Keep its confirmed namespace detachment intact.
+                self.store
+                    .put(RETIREMENTS, serde_json::to_value(&retirement)?)
+                    .await?;
+            }
         }
         if !retirement.local {
             let run = retirement.run_id.clone();
