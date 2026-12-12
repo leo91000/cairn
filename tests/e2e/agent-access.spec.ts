@@ -26,11 +26,14 @@ isolatedWorkspaceTest('agents distinguish a lost connection and a failed load fr
   await useRelayForHttpMocks(page)
   let offline = true
   let failing = true
+  let firstList = true
   await page.route('**/api/agents', (route) => {
     if (offline)
       return route.fulfill({ status: 503, json: { error: 'Installation unavailable' } })
     if (failing)
       return route.fulfill({ status: 500, json: { error: 'Agents unavailable' } })
+    if (firstList)
+      return route.fulfill({ json: { agents: [] } })
     return route.continue()
   })
 
@@ -47,8 +50,15 @@ isolatedWorkspaceTest('agents distinguish a lost connection and a failed load fr
   await expect(empty).toHaveCount(0)
   failing = false
   await failure.getByRole('button', { name: 'Try again' }).click()
-  await expect(page.getByRole('link', { name: agent.name, exact: true })).toBeVisible()
   await expect(failure).toHaveCount(0)
+  await expect(empty).toBeVisible()
+
+  // The installation poll can miss an entire outage in a background tab.
+  await page.evaluate(() => window.dispatchEvent(new Event('offline')))
+  firstList = false
+  await expect(empty).toHaveCount(0)
+  await page.evaluate(() => window.dispatchEvent(new Event('online')))
+  await expect(page.getByRole('link', { name: agent.name, exact: true })).toBeVisible()
 })
 
 isolatedWorkspaceTest('a schedule offers no projects until the selected agent’s access is known', async ({ page, workspace }) => {

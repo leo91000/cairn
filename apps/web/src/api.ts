@@ -6,6 +6,7 @@ import type {
 import type { McpView } from '../../../packages/contracts/mcp'
 import {
   computed,
+  onScopeDispose,
   reactive,
   ref,
   shallowRef,
@@ -117,6 +118,7 @@ function connectionScope() {
   return JSON.stringify([state.installationId, state.accountId, state.csrf])
 }
 
+const browserOffline = ref(false)
 const workspaceGeneration = ref(0)
 const recovered = shallowRef<Promise<void>>()
 
@@ -728,7 +730,7 @@ const lists = Object.values(resources)
 function resourceStatus(kind: keyof typeof resources) {
   return computed<ListStatus>(() => {
     const status = resources[kind].status.value
-    const offline = state.installationOnline === false || state.connectionLost
+    const offline = browserOffline.value || state.installationOnline === false || state.connectionLost
     if (offline && !state[kind].length && status.phase === 'ready')
       return { phase: 'loading' }
     return status
@@ -745,7 +747,7 @@ export const listStatus = reactive({
 // A tab can miss a whole outage while asleep. Recheck a cached empty
 // list on entry, without duplicating a workspace read already in flight.
 export function checkResourceList(kind: keyof typeof resources) {
-  if (state.installationOnline === false || !state.authenticated || state.signingOut)
+  if (browserOffline.value || state.installationOnline === false || !state.authenticated || state.signingOut)
     return
   if (kind === 'mcps' || !state[kind].length || listStatus[kind].phase === 'error')
     void resources[kind].join().catch(() => {})
@@ -812,10 +814,32 @@ export function refresh() {
 export function useWorkspaceRefresh() {
   const active = () => state.authenticated && !state.signingOut && !state.redirecting && !documentLifetime.value.signal.aborted
 
-  watch([workspaceGeneration, documentLifetime, () => state.redirecting, () => state.installationOnline], () => {
-    if (active() && state.installationOnline !== false)
+  function reload() {
+    if (active() && !browserOffline.value && state.installationOnline !== false)
       void refresh().catch(() => {})
-  }, { immediate: true })
+  }
+
+  // Background tabs can miss both a failed GET and the availability poll.
+  if (typeof window !== 'undefined') {
+    browserOffline.value = navigator.onLine === false
+    const offline = () => {
+      browserOffline.value = true
+    }
+
+    const online = () => {
+      browserOffline.value = false
+      reload()
+    }
+
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', online)
+    onScopeDispose(() => {
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', online)
+    })
+  }
+
+  watch([workspaceGeneration, documentLifetime, () => state.redirecting, () => state.installationOnline], reload, { immediate: true })
 
   watch(recovered, (probe) => {
     if (probe && active())

@@ -46,7 +46,6 @@ import {
   api,
   ApiError,
   apiUpload,
-  canStartChatAs,
   listStatus,
   refreshSkills,
   state,
@@ -635,7 +634,9 @@ const phoneDescription = computed(() => [
   heading.value?.provider ? `Latest harness: ${providers[heading.value.provider].label}` : '',
   connectionDescription.value,
 ].filter(Boolean).join(' · '))
-const agents = computed(() => state.agents.filter(agent => canStartChatAs(agent.id)))
+const agents = computed(() => state.installationRole === 'member' && draftAccess.value === null
+  ? []
+  : state.agents.filter(agent => canUseAgent(draftAccess.value, agent.id)))
 const currentProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)

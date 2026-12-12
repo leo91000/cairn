@@ -144,6 +144,7 @@ for (const delayed of ['projects', 'agents']) {
       await (await permissions).finished()
       await (await otherList).finished()
       await member.getByRole('textbox', { name: 'Message', exact: true }).fill('Scoped draft')
+      await expect(member.getByRole('radio', { name: agent.name, exact: true })).toHaveCount(0)
       release.resolve()
       await expect(member.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
       await expect(member.getByRole('radio', { name: project.name, exact: true })).toBeChecked()
