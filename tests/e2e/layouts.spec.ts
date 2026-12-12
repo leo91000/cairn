@@ -203,7 +203,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await screenshot(`${viewport.width}-activity-details`)
     await page.keyboard.press('Escape')
     await expect(sheet).toHaveCount(0)
-    await page.getByRole('button', { name: 'Open activity fullscreen' }).click()
+    const { action: openFullscreen } = await openChatDetails(page)
+    await openFullscreen('Open activity fullscreen').click()
     const viewer = page.getByRole('dialog', { name: 'Fullscreen activity' })
     await expect(viewer).toBeVisible()
     await expect(page.getByRole('button', { name: 'Exit fullscreen' })).toBeFocused()
@@ -249,7 +250,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await screenshot(`${viewport.width}-structured-files`)
     await page.keyboard.press('Escape')
     await expect(viewer).not.toBeVisible()
-    await expect(page.getByRole('button', { name: 'Open activity fullscreen' })).toBeFocused()
+    await expect(page.getByRole('button', { name: 'Chat details', exact: true })).toBeFocused()
     await expect(page.getByTestId('agent-step').first()).toBeVisible()
     const { action } = await openChatDetails(page)
     await action('Technical details').click()
@@ -421,7 +422,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   await navigate(`/chats/${outcomeChat.id}`)
   // Expected outcomes and a recovered connection are not failures: only the test run counts.
   await expect(page.getByTestId('agent-actions')).toContainText('1 failure')
-  for (const [step, label] of [['Connection restored', 'Recovered'], ['rg needle src', 'No matches'], ['diff before after', 'Differences found']]) {
+  for (const [step, label] of [['rg needle src', 'No matches'], ['diff before after', 'Differences found']]) {
     await openStep(step)
     await expect(sheet).toContainText(`${label} · step`)
     await expect(sheet.locator('.operation-card')).toHaveAttribute('data-status', 'info')

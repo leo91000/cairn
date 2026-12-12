@@ -1010,7 +1010,7 @@ function submitSnooze() {
     </p>
     <aside ref="workspaceSidebar" class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
       <template v-if="!settingsMode">
-        <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin]">
+        <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
           <div class="shrink-0 px-3.5 pb-2 pt-3.5">
             <InstallationHeader v-if="installation?.current.value" sidebar />
             <RouterLink
