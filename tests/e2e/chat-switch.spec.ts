@@ -334,15 +334,62 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await expect.poll(paragraphTop).toBe(savedTop)
   await expect(page.getByRole('status').filter({ hasText: 'Loading conversation' })).toHaveCount(0)
 
-  // Switch again before the scroll settles, this time near the end of the feed.
-  await page.getByRole('button', { name: 'Latest messages', exact: true }).click()
-  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toHaveCount(0)
-  await scroller.evaluate(element => element.scrollTop -= 160)
-  await page.locator(`[data-fil-key="chat:${second.id}"]`).click()
+  // Scroll back up in the frame that re-enables deferred layout. The resize
+  // observer can run before the browser delivers this second scroll event.
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  await latest.evaluate((button) => {
+    const feed = document.querySelector('.activity-scroll')!
+    button.addEventListener('click', () => {
+      feed.addEventListener('scroll', () => {
+        feed.scrollTop -= 160
+      }, { once: true })
+    }, { capture: true, once: true })
+  })
+  await latest.click()
+  const readingPositionError = () => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))
+  await expect.poll(readingPositionError).toBeLessThan(2)
+  await expect(latest).toBeVisible()
+
+  // Leave in the same task as the scroll, before its event reaches the feed.
+  await latest.click()
+  await expect(latest).toHaveCount(0)
+  await scroller.evaluate((element, id) => {
+    element.scrollTop -= 160
+    document.querySelector<HTMLElement>(`[data-fil-key="chat:${id}"] [data-fil-control="open"]`)!.click()
+  }, second.id)
   await expect(previous).toHaveCount(0)
   await page.locator(`[data-fil-key="chat:${first.id}"]`).click()
   await expect(previous).toBeAttached()
-  await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
+  await expect.poll(readingPositionError).toBeLessThan(2)
+})
+
+test('following stays at the end when an older message shrinks as a reply arrives', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this reply' })
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const messages = scroller.locator('.activity-message')
+  await expect(messages.nth(1)).toBeAttached()
+
+  // Give the browser a visible reply to anchor below an off-screen message.
+  await messages.evaluateAll((rows) => {
+    rows[0]!.style.height = '1000px'
+    rows[1]!.style.height = '500px'
+  })
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(gap).toBeLessThan(2)
+  // Let the browser select its scroll anchor before changing both ends at once.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+
+  await messages.evaluateAll((rows) => {
+    rows[0]!.style.height = '850px'
+    const next = document.createElement('article')
+    next.style.height = '200px'
+    rows[1]!.after(next)
+  })
+  await expect.poll(gap).toBeLessThan(2)
 })
 
 test('an outdated saved conversation shows at once and says it is updating', async ({ page, workspace }) => {
