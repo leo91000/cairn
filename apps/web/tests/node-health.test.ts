@@ -112,6 +112,22 @@ describe('node health', () => {
     expect(nodeHealth(node({ maintenance: 'draining', maintenanceError: 'disk full' }))).toMatchObject({ state: 'attention', detail: 'Update preparation failed' })
   })
 
+  it('shows native supervisor recovery directly on the node', () => {
+    const updateError = 'The native supervisor on this node cannot install this Cairn release. Rerun the installation command shown by the manager, then restart cairn-native-node when the node is idle.'
+    const native = node({
+      executionReady: false,
+      capabilities: { ...node().capabilities, backend: 'native', kvm: false },
+      nativeEnabled: true,
+      nativeAccounts: ['person'],
+      updateError,
+    })
+    for (const warning of [{}, { budgetError: 'cgroup' }, { nativeModeStatus: 'pending' }, { maintenance: 'draining' }] as const)
+      expect(nodeHealth({ ...native, ...warning })).toMatchObject({ state: 'attention', detail: updateError })
+    expect(nodeDiagnostics(native)).not.toContainEqual(expect.stringContaining(updateError))
+    expect(nodeDiagnostics({ ...native, status: 'offline' })).toContain(updateError)
+    expect(nodeHealth({ ...native, revoked: true }).state).toBe('revoked')
+  })
+
   it('retains the supervisor recovery instruction beside an older readiness warning', () => {
     const updateError = 'Rerun the install command, then restart cairn-native-node.'
     const native = node({

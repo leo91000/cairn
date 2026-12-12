@@ -1,5 +1,13 @@
 # Android 0.6.0 / web parity
 
+## Superviseur natif incompatible (2026-12-11)
+
+Dans **Nodes**, la ligne web et la carte Android indiquent directement que le
+superviseur ne peut pas installer la version proposée. La consigne est en anglais
+sur le web et en français sur Android. Relancez la commande d’installation affichée
+par le manager, puis redémarrez `cairn-native-node` lorsque le node est inactif.
+Une machine hors ligne conserve ce diagnostic dans ses détails.
+
 ## Summarized activity and read-ahead opening (2026-12-10)
 
 Conversations and run logs receive tool calls as summaries: a command keeps its
@@ -974,6 +982,9 @@ Native disk capacity: web and Android show the same `list_nodes` disk-accounting
 breakdown of local usage, unused disk allocations and host free space.
 Android uses French Material text; web uses an English capacity section.
 Both explain overlapping figures. VM nodes omit the breakdown.
+In queued conversations both clients display the manager's `accountWaitReason`
+verbatim for capacity waits, including the node, limiting resource and any
+measured disk shortfall in decimal GB.
 The public MCP and built-in installation tool return the same inventory fields.
 
 | Area | Native Android implementation | Validation |

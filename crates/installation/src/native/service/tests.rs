@@ -437,6 +437,7 @@ async fn preparation_reports_shared_budget_shortfall_even_when_the_source_fits()
         .check_preparation_space(&plan, false)
         .await
         .unwrap_err();
+    assert!(error.disk_shortfall_bytes.is_some_and(|bytes| bytes > 0));
     assert_eq!(error.status, 507);
     assert_eq!(
         error.message,
@@ -496,6 +497,28 @@ async fn physical_shortfall_reclaims_only_unpinned_bases() {
         .await
         .unwrap();
     assert!(pool.join(&evictable).is_dir());
+    // A prior reservation can already exceed all physical space. Include
+    // this deficit even if the new preparation itself is only a few KiB.
+    let directory = workspace::data_root(state);
+    let (total, _) = storage::policy::physical_space(&directory).unwrap();
+    let pending = disk::Preparation::reserve_on(
+        state,
+        &crate::config::id(),
+        total + 5 * disk::MIB,
+        &directory,
+    )
+    .await
+    .unwrap();
+    let error = controller
+        .check_preparation_space(&plan, false)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .disk_shortfall_bytes
+            .is_some_and(|bytes| bytes >= 6 * disk::MIB)
+    );
+    drop(pending);
     let (_, free) = storage::policy::physical_space(&workspace::data_root(state)).unwrap();
     let seed = free + 64 * disk::MIB;
     // A sparse source models logical bytes allocated by preparation without

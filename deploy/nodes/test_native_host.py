@@ -296,6 +296,19 @@ class NativeHostTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'prjquota'):
                     host.require_data_pool()
 
+    def test_protocol_refusals_only_report_local_recovery_instructions(self):
+        refusal = host.urllib.error.HTTPError('https://manager.test', 422, 'synthetic-private-credential',
+                                              {}, io.BytesIO(b'{"code":"native_supervisor_incompatible"}'))
+        with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.PrerequisiteError) as error:
+            host.json_request('https://manager.test', '/internal/nodes/native-release')
+        self.assertIn('installation command shown by the manager', error.exception.diagnostic)
+        self.assertIn('restart cairn-native-node', error.exception.diagnostic)
+        self.assertNotIn('synthetic-private-credential', error.exception.diagnostic)
+        with self.assertRaises(host.PrerequisiteError):
+            host.validate_release(release(nativeHostProtocol=4))
+        with patch.object(host.HTTP, 'open', side_effect=refusal), self.assertRaises(host.urllib.error.HTTPError):
+            host.json_request('https://manager.test', '/internal/nodes/maintenance')
+
     def test_release_metadata_without_the_host_protocol_is_refused(self):
         value = release()
         value.pop('nativeHostProtocol')
@@ -971,6 +984,25 @@ class PoolMigrationTests(unittest.TestCase):
                         Mock(st_uid=uid, st_mode=mode) if current == path else metadata(current))), \
                     self.assertRaisesRegex(host.MigrationError, 'root-owned'):
                 self.require_root_path(image)
+
+    def test_boot_accepts_growth_of_the_migrated_image_on_the_same_inode(self):
+        image = self.root / 'data.xfs'
+        with image.open('wb') as original:
+            os.posix_fallocate(original.fileno(), 0, 4096)
+            identity = host.image_identity(original.fileno())
+            host.save_migration(dict(phase='complete', target={'image': str(image), 'size': 4096},
+                                     uuid='f00d', imageLoop=identity))
+            os.posix_fallocate(original.fileno(), 4096, 4096)
+        self.assertEqual(image.stat().st_size, 8192)
+        device = Path('/dev/synthetic')
+        with patch.object(host, 'attached_loop', return_value=device), \
+                patch.object(host, 'pin_image_loop', return_value=(42, True)), \
+                patch.object(host, 'filesystem_uuid', return_value='f00d'), \
+                patch.object(host, 'configure_image_loop') as configure, \
+                patch.object(host, 'image_device_link', return_value=self.root / 'device'):
+            host.boot_image_loop('attach', str(image), 'f00d', str(host.migration_directory() / 'state.json'))
+        configure.assert_called_once_with(device, True)
+        self.assertEqual((self.root / 'device').readlink(), device)
 
     def test_boot_rejects_a_replaced_image_before_looking_for_any_loop(self):
         image = self.root / 'data.xfs'
