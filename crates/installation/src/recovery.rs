@@ -748,7 +748,12 @@ async fn fence_runner(
     let credential = secret(&s.config.data_dir, "runner-secret").await?;
     authorize.recheck().await?;
     let url = format!("{runner_url}/runs/{attempt}");
-    let turn = checkpoint.and_then(|saved| saved.native_recovery_turn.as_deref());
+    let turn = checkpoint.and_then(|saved| {
+        saved
+            .native_recovery_turn
+            .as_deref()
+            .or_else(|| saved.initial_native_input())
+    });
     let delete_url = turn.map_or_else(|| url.clone(), |turn| format!("{url}?turn={turn}"));
     let response = s
         .http

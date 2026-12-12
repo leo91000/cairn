@@ -218,6 +218,40 @@ files. Native conversations keep a distinct identity and subordinate ID range on
 their node. Changing nodes or backends starts an empty environment; existing
 container stores are not converted or transferred.
 
+## Startup and build concurrency
+
+The controller sets defaults for Cargo and Gradle in native provider turns and
+background jobs. It divides the node CPU budget by the configured slot count,
+rounds down, caps the result at the conversation CPU grant and allows at least
+one worker. A 32-CPU node with eight slots gives each build up to four workers
+by default, even when a slot is idle. The node records this value when it
+creates the environment. Later turns in that environment keep it.
+`CARGO_BUILD_JOBS` and `GRADLE_OPTS=-Dorg.gradle.workers.max=N` cover ordinary
+Cargo and Gradle wrapper invocations. Explicit `-j` or `--max-workers` options
+can override these defaults. Multiple builds in one conversation still share
+the same cgroup limits.
+
+On a base cache miss, the controller assigns workspace ownership while the
+initial seed is still disposable. The existing seed writeback barrier covers
+the assignment. An interruption before publication discards the staged copy.
+After a controller crash, recovery fences the workload and directory consumers,
+locks the environment and reclaims the unpublished seed before the next
+admission counts its replacement. An existing, unfinished directory still
+receives the original project archives and extraction allowance even if a
+prepared base has since become available. A completed seed stays in place.
+Retained files and interrupted ownership transitions still use the replayable
+journal with a filesystem sync per 32 changed entries. This avoids charging
+each new project the cost of repeatedly flushing a pool shared with busy builds.
+
+When preparation takes longer than one 20-second turn-start poll, look for
+`native_preparation_wait` in the controller performance log. Compare its
+attempt, phase, elapsed time, seed entries, visited and applied entries, and
+completed syncs across polls. For the individual operations and durations see
+[bootstrap observations](NATIVE-BOOTSTRAP-OBSERVATION.md). A long
+`IdentityReconcile` with applied entries ahead of completed batches can indicate
+a filesystem writeback wait. A storage lock log appears when its owner releases
+the lock, so the gap between `mount` and `release_base` can include this work.
+
 ## Updates and removal
 
 The native supervisor checks for an approved release every five minutes.

@@ -7,8 +7,8 @@ seconds. Both executions succeeded. Their files, sizes, identities and caches
 differed; those observations do not establish which operation caused the delay.
 
 The native controller now observes the actual admission and execution call sites.
-This is technical diagnosis, not coding-engine progress or an execution state
-machine. It does not change launch, leases, cancellation, storage ownership,
+The runner uses advancing phases and counters to adjust its bounded preparation
+wait. These observations cannot acknowledge coding-engine progress or input. It does not change launch, leases, cancellation, storage ownership,
 filesystem barriers, identity translation, ACLs, capabilities or batch sizes.
 
 ## Reading the current or retained observation
@@ -29,9 +29,10 @@ Missing context remains null, rather than being inferred from another
 attempt or a mutable conversation marker.
 
 The fixed phases cover admission wait, plan validation, storage admission,
-workspace ownership, mount, identity provisioning, filesystem initialization,
+workspace ownership, mount, identity provisioning and mapping, file admission,
+seed ownership and writeback, filesystem initialization,
 temporary preparation, identity reconciliation, home refresh, staging ownership,
-runtime preparation, pool accounting and workload launch. Phase durations
+runtime preparation, base release, pool accounting and workload launch. Phase durations
 accumulate if an existing wait loop revisits a phase.
 
 `status: "preparing"` means this bootstrap invocation has not ended. `submitted`
@@ -56,6 +57,10 @@ the cache; session IDs prevent confusing later invocations with old reports.
 
 ## Reconciliation cost
 
+The controller counts positive seed allocation requests admitted during
+copy or extraction, seed entries assigned and seed directories successfully
+synced before publication. Seed directory syncs are distinct from ownership
+journal directory syncs.
 The real reconciler records marker matches, replay/new transitions, entries seen
 and changed, batches published, entries applied, pending JSON bytes read/written,
 successful syncfs, pending retirements and completed directory synchronizations.

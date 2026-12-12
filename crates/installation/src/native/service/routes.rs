@@ -796,9 +796,15 @@ pub(super) async fn route(controller: Controller, request: Request) -> Result<Re
                 {
                     Ok(offset) => json!({ "offset": offset? }),
                     Err(_) => {
+                        let progress = controller.bootstrap.preparation_progress(id);
+                        let pressure = progress.is_some() && bootstrap::under_pressure();
                         return Ok((
                             axum::http::StatusCode::ACCEPTED,
-                            Json(json!({"pending":true})),
+                            Json(json!({
+                                "pending": true,
+                                "nativePreparationProgress": progress,
+                                "nativePreparationPressure": pressure,
+                            })),
                         )
                             .into_response());
                     }

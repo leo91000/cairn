@@ -2003,14 +2003,17 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
     })
     .await
     .unwrap();
-    for (count, forbidden, cancelled) in [
-        (3, false, false),
-        (4, false, false),
-        (3, true, false),
-        (3, false, true),
+    for (count, forbidden, cancelled, receipt_exit) in [
+        (3, false, false, None),
+        (4, false, false, None),
+        (3, true, false, None),
+        (3, false, true, None),
+        (3, false, false, Some(Some(143))),
+        (4, false, false, Some(None)),
     ] {
         let id = crate::config::id();
         let run = json!({ "id": id, "taskId": id, "status": "running", "createdAt": now(),
+            "chatExecution": { "messageId": "first", "recovery": true },
             "nativeModeInterruption": crate::config::id(),
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } } });
         service
@@ -2018,12 +2021,20 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             .transaction(move |db| db.add_run_fixture(&run).map(|_| ()))
             .await
             .unwrap();
-        let saved = RunCheckpoint::from_value(json!({
+        let mut saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true }, "runnerId": crate::config::id(),
             "completed": false, "terminalCode": null, "remainingMs": null,
             "controllerRecoveries": count,
         }))
         .unwrap();
+        if let Some(exit) = receipt_exit {
+            saved.launched = Some(true);
+            saved.launched_before = Some(false);
+            saved.launched_turn = Some("first".into());
+            saved.native_initial_turn = Some("turn".into());
+            // A controlled shutdown can surface either an exit or a lost relay.
+            saved.terminal_code = Some(exit);
+        }
         saved.store(&service.store, &id).await.unwrap();
         let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
         let cancel = CancellationToken::new();
@@ -2049,6 +2060,26 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             assert_eq!(reserved.controller_recoveries(), count + 1);
             assert!(reserved.has_controller_recovery_reservation());
         }
+        if receipt_exit.is_some() {
+            let proof = crate::background_jobs::protocol::NativeRecoveryRefusal {
+                attempt_id: reserved.runner_id().unwrap().into(),
+                turn_id: "turn".into(),
+                message: "Stopped before delivery".into(),
+                capacity: false,
+            };
+            let run_id = id.clone();
+            let restored = checkpoint
+                .decide(move |current, db| {
+                    current.settle_native_recovery_refusal_in(db, &run_id, &proof)
+                })
+                .await
+                .unwrap();
+            assert!(restored);
+            let restored = checkpoint.snapshot().await;
+            assert!(!restored.launched());
+            assert!(restored.settled().is_none());
+            assert!(!restored.has_provider_retry_reservation());
+        }
         // Fencing uses only the disposable controller; tick then settles the
         // durable reservation before any new placement can be admitted.
         service.worker.tick(&service).await.unwrap();
@@ -2064,6 +2095,7 @@ async fn native_mode_recovery_is_paid_and_admitted_after_fencing() {
             );
         } else {
             assert_eq!(current.status, RunStatus::Queued);
+            assert!(current.retry.is_none());
             assert!(!current.recovery_pending);
             let saved = RunCheckpoint::load(&service.store, &id)
                 .await
@@ -2197,4 +2229,212 @@ async fn completed_turns_never_request_remote_publication() {
         assert!(current["backup"].is_null());
     }
     service.shutdown.cancel();
+}
+
+#[tokio::test]
+async fn native_preparation_deadline_requeues_the_unsent_first_message_after_fencing() {
+    use axum::{
+        Json, Router,
+        routing::{delete, get},
+    };
+
+    use axum::response::IntoResponse;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let app = Router::new()
+        .route(
+            "/runs/attempt",
+            delete(|request: axum::extract::Request| async move {
+                assert_eq!(request.uri().query(), Some("turn=turn"));
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            "/runs/attempt/turn/turn/native-recovery-refusal",
+            get(move || {
+                let read = observed.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if read == 0 {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    Json(json!({
+                        "attemptId": "attempt",
+                        "turnId": "turn",
+                        "message": "Native preparation stopped before workload launch.",
+                        "capacity": false,
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+    let (_root, service, server) = fence_service(app).await;
+    let id = crate::config::id();
+    let owner = id.clone();
+    let saved = service
+        .store
+        .transaction(move |db| {
+            db.add_run_fixture(&json!({
+                "id": owner,
+                "taskId": owner,
+                "status": "running",
+                "chatExecution": { "messageId": "first", "recovery": true },
+            }))?;
+            let saved = RunCheckpoint::from_value(json!({
+                "runnerId": "attempt",
+                "launched": true,
+                "launchedBefore": false,
+                "launchedTurn": "first",
+                "nativeCodexTurn": "turn",
+                "remainingMs": null,
+                "prepared": { "backend": "native", "isolated": true },
+                "terminalCode": null,
+            }))?;
+            saved.store_in(db, &owner)?;
+            Ok(saved)
+        })
+        .await
+        .unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    record_failure_fixture(
+        &service,
+        &checkpoint,
+        &CancellationToken::new(),
+        &Error::unavailable(concat!(
+            "Native controller interrupted execution. Working files were preserved, ",
+            "but no resumable agent session was confirmed."
+        )),
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(fence(&service, &checkpoint).await.unwrap());
+    let saved = checkpoint.snapshot().await;
+    settle_native_recovery_refusal(&service, &checkpoint, &saved)
+        .await
+        .unwrap();
+    checkpoint.persist().await.unwrap();
+    release(&service, &checkpoint, None, true).await.unwrap();
+
+    let run = service.store.run_state(&id).await.unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(run.status, RunStatus::Queued, "{:?}", run.error);
+    assert!(!run.resume_available);
+    let retry = run.retry.unwrap();
+    assert_eq!(retry.attempt, 1);
+    assert!(retry.next_attempt_at.unwrap() > now());
+    let saved = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!saved.launched());
+    assert!(saved.launched_turn.is_none());
+    let run = service.store.run(&id).await.unwrap();
+    assert_eq!(run["chatExecution"]["messageId"], "first");
+    assert_eq!(run["chatExecution"]["recovery"], false);
+    let events = service
+        .store
+        .read(move |db| db.events_fixture(&id, 0, 100))
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|event| event["type"] != "error" && event["text"] != "failed")
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn native_initial_refusal_cannot_replay_an_earlier_launch_or_reset_a_spent_budget() {
+    use crate::background_jobs::protocol::NativeRecoveryRefusal;
+
+    let (_root, service, server) = fence_service(axum::Router::new()).await;
+    service
+        .store
+        .transaction(|db| {
+            let cause = crate::run_retry::Cause {
+                kind: crate::run_retry::FailureKind::Timeout,
+                message: "Earlier timeout".into(),
+                startup: true,
+            };
+            let mut retry = crate::run_retry::Retry::next(None, cause, now()).unwrap();
+            retry.attempt = retry.limit;
+            retry.next_attempt_at = None;
+            db.add_run_fixture(&json!({
+                "id": "run",
+                "taskId": "chat",
+                "status": "queued",
+                "retry": retry,
+                "recoveryPending": true,
+                "chatExecution": { "messageId": "first", "recovery": true },
+            }))?;
+            let mut saved = RunCheckpoint::from_value(json!({
+                "runnerId": "attempt",
+                "launched": true,
+                "launchedBefore": false,
+                "launchedTurn": "first",
+                "nativeInitialTurn": "turn",
+                "pendingNativeStartError": "Lost the startup response.",
+                "remainingMs": null,
+                "prepared": { "backend": "native", "isolated": true },
+            }))?;
+            let mut proof = NativeRecoveryRefusal {
+                attempt_id: "stale".into(),
+                turn_id: "turn".into(),
+                message: "Unsent".into(),
+                capacity: false,
+            };
+            assert!(!saved.settle_native_recovery_refusal_in(db, "run", &proof)?);
+            proof.attempt_id = "attempt".into();
+            proof.turn_id = "other".into();
+            assert!(!saved.settle_native_recovery_refusal_in(db, "run", &proof)?);
+            proof.turn_id = "turn".into();
+            saved.launched_before = Some(true);
+            assert!(!saved.settle_native_recovery_refusal_in(db, "run", &proof)?);
+            assert!(saved.launched());
+            saved.launched_before = Some(false);
+            let mut failed = saved.clone();
+            failed.terminal_code = Some(Some(crate::runner::CONTROLLER_FAILED));
+            failed.pending_native_start_error = None;
+            assert!(failed.settle_native_recovery_refusal_in(db, "run", &proof)?);
+            assert_eq!(failed.settled().unwrap().status, RunStatus::Failed);
+            assert!(!failed.has_provider_retry_reservation());
+
+            assert!(saved.settle_native_recovery_refusal_in(db, "run", &proof)?);
+            assert!(!saved.settle_native_recovery_refusal_in(db, "run", &proof)?);
+            assert!(!saved.launched());
+            saved.store_in(db, "run")?;
+            assert!(!super::super::schedule::finish_recovery(
+                db,
+                "run",
+                Some(&saved)
+            )?);
+            let state = db.run_state("run")?.unwrap();
+            assert_eq!(state.status, RunStatus::Failed);
+            assert!(state.retry.unwrap().next_attempt_at.is_none());
+            let error = state.error.unwrap();
+            assert!(error.contains("exhausted"));
+
+            // Re-observing the same settlement cannot duplicate the status.
+            let published = RunCheckpoint::load_in(db, "run")?.unwrap();
+            assert!(!super::super::schedule::finish_recovery(
+                db,
+                "run",
+                Some(&published)
+            )?);
+            let events = db.events_fixture("run", 0, 100)?;
+            let failures = events
+                .iter()
+                .filter(|event| event["type"] == "status" && event["text"] == "failed")
+                .collect::<Vec<_>>();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0]["payload"]["error"]["message"], error);
+            assert!(events.iter().all(|event| event["type"] != "error"));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    server.abort();
 }

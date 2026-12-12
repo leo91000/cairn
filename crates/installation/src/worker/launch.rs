@@ -549,6 +549,28 @@ impl Execution<'_> {
 
     async fn mark_running(&self) -> Result<()> {
         let s = self.s;
+        // A queue or direct resume can win the race with failure settlement
+        // and reuse the first message ID. Clear the old inbox before Running
+        // permits any new steering, even after a crash. Automatic retries
+        // retain their original claims and do not have a pending new turn.
+        if self.run["sessionId"].is_null()
+            && self
+                .checkpoint
+                .read(|saved| {
+                    saved.turn_pending == Some(true)
+                        && !saved.launched()
+                        && saved.native_execution(self.run)
+                })
+                .await
+        {
+            let inbox = self.directory.join("chat-input/messages.json");
+            match tokio::fs::remove_file(inbox).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
         let account_name = match self.account.as_ref() {
             Some(account) => {
                 serde_json::to_value(s.accounts.account(s, &account.account_id).await?.name)?

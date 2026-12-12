@@ -1161,7 +1161,8 @@ pub(crate) fn edit_as(
     if let Some(run_id) = chat.run_id.as_deref()
         && let Some(run) = db.run(run_id)?
         && run["chatExecution"]["messageId"] == current.id
-        && Provider::of_run(&run).ok() == Some(Provider::Antigravity)
+        && (run["chatMessageDigest"].is_string()
+            || Provider::of_run(&run).ok() == Some(Provider::Antigravity))
     {
         // Reusing an ID or reverting an edit does not restore the execution
         // that froze the earlier input and its writer.
@@ -1241,7 +1242,8 @@ mod turns;
 
 use turns::*;
 pub(crate) use turns::{
-    returned_key, select_agent, settle_turn, skips_replay, turn_held, turn_returned,
+    resume_native_queue, returned_key, select_agent, settle_turn, skips_replay, turn_held,
+    turn_returned,
 };
 
 pub(crate) fn create_as(
@@ -1304,6 +1306,18 @@ pub(crate) fn send_as_in(
 pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     let mut chat = conversation(db, id)?;
     require_live(&chat)?;
+    // Resume can arrive between the terminal update and the next tick.
+    // Settle now so the tick cannot undo the accepted unpause.
+    if !paused
+        && let Some(run_id) = &chat.run_id
+        && let Some(run) = db.run(run_id)?
+        && needs_attention(&chat, Some(&run))
+        && resume_native_queue(db, &run)?
+    {
+        settle_turn(db, id, &run)?;
+        // Settlement can pause the held input and advance this revision.
+        chat = conversation(db, id)?;
+    }
     if chat.last_activity_at.is_none() {
         chat.last_activity_at = Some(chat.updated_at);
     }

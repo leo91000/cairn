@@ -437,6 +437,13 @@ async fn provider_launch(
     env.remove(cairn_installation::run_output::NATIVE_ATTEMPT_ENV);
     if plan["backend"] == "native" {
         prompt["backend"] = "native".into();
+        if let Some(jobs) = plan["nativeBuildJobs"].as_u64() {
+            env.insert("CARGO_BUILD_JOBS".into(), jobs.to_string());
+            env.insert(
+                "GRADLE_OPTS".into(),
+                format!("-Dorg.gradle.workers.max={jobs}"),
+            );
+        }
         env.insert(
             cairn_installation::run_output::NATIVE_ATTEMPT_ENV.into(),
             text(plan, "id").into(),
@@ -776,6 +783,7 @@ mod tests {
             &json!({
                 "cwd": "/workspace",
                 "backend": "native",
+                "nativeBuildJobs": 4,
                 "chat": { "provider": "antigravity" },
             }),
             false,
@@ -786,6 +794,11 @@ mod tests {
         // A second argument to `chat` overrides the configured executable.
         // Antigravity's provider ID differs from its executable name (`agy`).
         assert_eq!(launch.args, ["chat"]);
+        assert_eq!(launch.environment["CARGO_BUILD_JOBS"], "4");
+        assert_eq!(
+            launch.environment["GRADLE_OPTS"],
+            "-Dorg.gradle.workers.max=4"
+        );
         let plan: Value = serde_json::from_str(&launch.prompt).unwrap();
         assert_eq!(plan["provider"], "antigravity");
         assert_eq!(plan["backend"], "native");

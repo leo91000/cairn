@@ -213,7 +213,10 @@ pub(super) async fn reconcile(
     cancel: &CancellationToken,
 ) -> Result<()> {
     let saved = checkpoint.snapshot().await;
-    if settle_native_recovery_refusal(s, checkpoint, &saved).await? {
+    // First-message recovery needs the final fence, including its flush verdict.
+    if saved.native_resume_uncertain()
+        && settle_native_recovery_refusal(s, checkpoint, &saved).await?
+    {
         return Ok(());
     }
     if !saved.managed()

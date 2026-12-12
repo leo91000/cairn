@@ -2898,6 +2898,96 @@ async fn planned_native_drain_after_admission_prevents_the_supervisor_start_comm
 }
 
 #[tokio::test]
+async fn native_initial_admission_binds_the_wire_turn_without_codex_metadata() {
+    use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let id = text(&run, "id").to_owned();
+    let owner = id.clone();
+    let node = crate::config::id();
+    let runner = crate::config::id();
+    let saved = RunCheckpoint::from_value(json!({
+        "prepared": { "backend": "native", "isolated": true },
+        "runnerId": runner, "nodeId": node, "remainingMs": null,
+    }))
+    .unwrap();
+    let native = NativeTurn::register(&service, &runner).await;
+    let mut run = service
+        .store
+        .transaction(move |db| {
+            db.put_node_fixture(&json!({
+                "id": node, "capabilities": { "backend": "native" },
+            }))?;
+            db.put_attempt_fixture(&json!({
+                "id": runner, "runId": owner, "nodeId": node, "released": false,
+            }))?;
+            db.update_run_boundary(
+                &owner,
+                &json!({ "chatExecution": { "messageId": "first" } }),
+            )?;
+            Ok(db.run(&owner)?.unwrap())
+        })
+        .await
+        .unwrap();
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    checkpoint.persist().await.unwrap();
+    let workspace = Workspace {
+        prepared: json!({ "backend": "native", "isolated": true }),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::for_run(&service, &run).await.unwrap(),
+            &RunCredentials::default(),
+        ),
+    };
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Claude,
+        directory: root.path().into(),
+        attempt_id: crate::config::id(),
+        reservation: None,
+        retained: false,
+        turn: "wire".into(),
+        output_probe: None,
+    };
+    execution
+        .publish_launch(
+            &workspace,
+            None,
+            None,
+            Some(NativeAdmission {
+                runner: native.runner,
+                replacement: false,
+                recovery_deadline: None,
+            }),
+            RelayOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let saved = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.launched_turn.as_deref(), Some("first"));
+    assert!(saved.native_codex_turn.is_none());
+    assert_eq!(saved.initial_native_input(), Some("wire"));
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
     let root = tempfile::tempdir().unwrap();
@@ -4482,4 +4572,220 @@ async fn check_rotated_credential(next: AfterRotation) {
     assert!(saved["oauth"]["refreshToken"] == "replacement");
     assert_eq!(requests.load(Ordering::SeqCst), 1);
     server.abort();
+}
+
+#[tokio::test]
+async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry() {
+    use crate::{background_jobs::protocol::NativeRecoveryRefusal, run_fixture::DbRunFixture};
+
+    for stopped in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, mut run) = preparation_fixture(root.path()).await;
+        let id = text(&run, "id").to_owned();
+        let owner = id.clone();
+        let saved = service
+            .store
+            .transaction(move |db| {
+                db.put_message(&json!({
+                    "id": "first",
+                    "chatId": owner,
+                    "text": "Question",
+                    "status": "sending",
+                    "createdAt": 1,
+                }))?;
+                let original = db.conversation_message(&owner, "first")?.unwrap();
+                db.update_run_boundary(
+                    &owner,
+                    &json!({
+                        "chatMessageDigest": crate::conversation_writers::entry_digest(&original)?,
+                        "chatExecution": {
+                            "messageId": "first",
+                            "text": "Question",
+                            "attachments": [],
+                            "recovery": true,
+                        },
+                    }),
+                )?;
+                if stopped {
+                    db.change_run(
+                        &owner,
+                        crate::runs::RunChanges {
+                            cancel_requested_at: Some(Some(now())),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt",
+                    "launched": true,
+                    "launchedBefore": false,
+                    "launchedTurn": "first",
+                    "nativeInitialTurn": "turn",
+                    "antigravityControllerTurn": stopped.then_some("turn"),
+                    "remainingMs": null,
+                    "prepared": { "backend": "native", "isolated": true },
+                }))?;
+                saved.progress = Some(crate::worker::progress::Progress::launched(
+                    "execution".into(),
+                    Some("attempt".into()),
+                    None,
+                    Some("first".into()),
+                    now(),
+                ));
+                saved.store_in(db, &owner)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
+        let cancel = CancellationToken::new();
+        if stopped {
+            cancel.cancel();
+        }
+        let execution = Execution {
+            s: &service,
+            id: id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &History::default(),
+            observation: None,
+            provider: if stopped {
+                Provider::Antigravity
+            } else {
+                Provider::Codex
+            },
+            directory: root.path().into(),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: "turn".into(),
+            output_probe: None,
+        };
+        let workspace = Workspace {
+            prepared: json!({ "backend": "native" }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        let exit = Exit {
+            timed_out: !stopped,
+            code: Some(143),
+            ..Default::default()
+        };
+        execution
+            .finish(&workspace, &exit, &saved, false)
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                // An early queue resume must not consume the provisional Stop.
+                crate::chats::pause_in(db, &id, false)?;
+                let pending = db.conversation_message(&id, "first")?.unwrap();
+                assert_eq!(pending.status, cairn_contracts::MessageStatus::Sending);
+                assert!(db.run_state(&id)?.unwrap().recovery_pending);
+                let receipt = NativeRecoveryRefusal {
+                    attempt_id: "attempt".into(),
+                    turn_id: "turn".into(),
+                    message: "Unsent".into(),
+                    capacity: false,
+                };
+                assert!(saved.settle_native_recovery_refusal_in(db, &id, &receipt)?);
+                assert!(!saved.launched());
+                assert!(!saved.antigravity_replay_refused(Some("first")));
+                saved.store_in(db, &id)?;
+                assert!(!super::super::schedule::finish_recovery(
+                    db,
+                    &id,
+                    Some(&saved)
+                )?);
+                let state = db.run_state(&id)?.unwrap();
+                assert!(!state.recovery_pending);
+                assert_eq!(
+                    state.status,
+                    if stopped {
+                        RunStatus::Cancelled
+                    } else {
+                        RunStatus::Failed
+                    }
+                );
+                assert!(state.retry.is_none());
+                let events = db.events_fixture(&id, 0, 100)?;
+                let terminal = events.iter().filter(|event| {
+                    event["type"] == "status" && event["text"] == state.status.as_str()
+                });
+                assert_eq!(terminal.count(), 1);
+
+                let mut message = db.conversation_message(&id, "first")?.unwrap();
+                message.status = cairn_contracts::MessageStatus::Queued;
+                message.text = "Edited".into();
+                db.save_message(&message)?;
+                let resume =
+                    || super::super::control::requeue(db, &id, Some("first"), None, None, None);
+                assert!(resume().unwrap_err().message.contains("Resume the queue"));
+                message.status = cairn_contracts::MessageStatus::Cancelled;
+                message.text = "Question".into();
+                db.save_message(&message)?;
+                assert!(resume().unwrap_err().message.contains("Resume the queue"));
+                message.status = cairn_contracts::MessageStatus::Queued;
+                db.save_message(&message)?;
+                // Legacy Codex receipts can prove a refusal, but do not
+                // attest to the content of a later editable message.
+                let digest = crate::conversation_writers::entry_digest(&message)?;
+                db.update_run_boundary(&id, &json!({ "chatMessageDigest": null }))?;
+                assert!(resume().unwrap_err().message.contains("Resume the queue"));
+                db.update_run_boundary(&id, &json!({ "chatMessageDigest": digest }))?;
+                let resumed = resume()?;
+                assert_eq!(
+                    db.conversation_message(&id, "first")?.unwrap().status,
+                    cairn_contracts::MessageStatus::Sending,
+                );
+                assert_eq!(resumed["status"], "queued");
+                assert_eq!(resumed["chatExecution"]["recovery"], false);
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let inbox = execution.directory.join("chat-input/messages.json");
+        std::fs::create_dir_all(inbox.parent().unwrap()).unwrap();
+        std::fs::create_dir(&inbox).unwrap();
+        let saved = RunCheckpoint::load(&service.store, &execution.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let retry = Checkpoint::new(service.store.clone(), execution.id.clone(), saved);
+        let mut queued = service.store.run(&execution.id).await.unwrap();
+        let retry = Execution {
+            run: &mut queued,
+            checkpoint: &retry,
+            cancel: &CancellationToken::new(),
+            ..execution
+        };
+        // Failure is local to this launch, before any provider may see stale steering.
+        assert!(retry.mark_running().await.is_err());
+        assert_eq!(
+            service.store.run_state(&retry.id).await.unwrap().status,
+            RunStatus::Queued
+        );
+        std::fs::remove_dir(&inbox).unwrap();
+        let steering = json!([{
+            "id": "stale",
+            "inboxTurn": "first",
+            "text": "Returned steering",
+        }]);
+        std::fs::write(&inbox, steering.to_string()).unwrap();
+        retry.mark_running().await.unwrap();
+        assert!(!inbox.exists());
+    }
 }
