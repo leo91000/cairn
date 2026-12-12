@@ -969,21 +969,9 @@ mod tests {
         let root = tempfile::TempDir::new().unwrap();
         std::fs::create_dir(root.path().join("home")).unwrap();
         let config = crate::config::Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "unused".into(),
             claude_bin: "claude".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..crate::config::Config::for_test(root.path())
         };
         let s = Service::new(config).await.unwrap();
         let chat = s

@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -28,8 +30,10 @@ async fn contradictory_content_types_cannot_bypass_the_beacon_sandbox() {
         }),
     );
     let relay = RelayedInstallation::new(routes).await;
-    let response = relay.get("/fixture/ambiguous").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = relay
+        .get("/fixture/ambiguous")
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers().get_all("content-type").iter().count(), 2);
     assert_eq!(
         response.headers().get("content-security-policy"),
@@ -57,8 +61,10 @@ async fn the_beacon_origin_imposes_security_even_on_a_hostile_installation_respo
         }),
     );
     let relay = RelayedInstallation::new(routes).await;
-    let response = relay.get("/fixture/html").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = relay
+        .get("/fixture/html")
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["content-security-policy"], "sandbox");
     assert_eq!(response.headers()["x-content-type-options"], "nosniff");
     assert_eq!(response.headers()["cache-control"], "no-store");
@@ -93,10 +99,8 @@ async fn a_large_binary_body_round_trips_through_the_real_installation() {
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .header("content-type", "application/octet-stream")
         .body(body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.bytes().await.unwrap().as_ref(), body);
     relay.close().await;
 }

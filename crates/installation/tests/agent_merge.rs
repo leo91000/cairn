@@ -183,11 +183,10 @@ async fn same_engine_merge_keeps_the_conversation_model_on_implicit_follow_up() 
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                finished_at: Some(Some(cairn_installation::config::now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                RunStatus::Succeeded,
+                cairn_installation::config::now(),
+            ),
         )
         .await
         .unwrap();
@@ -438,10 +437,7 @@ async fn merge_http_is_owner_only_and_both_mcp_interfaces_have_the_same_effect()
                     .store
                     .change_run(
                         caller["id"].as_str().unwrap(),
-                        cairn_installation::runs::RunChanges {
-                            status: Some(RunStatus::Running),
-                            ..Default::default()
-                        },
+                        cairn_installation::runs::RunChanges::status(RunStatus::Running),
                     )
                     .await
                     .unwrap();

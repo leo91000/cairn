@@ -46,107 +46,63 @@ pub struct EventPayload(
     pub  std::collections::BTreeMap<String, serde_json::Value>,
 );
 
-/// Cairn markers are closed variants. An external engine can emit an unknown
-/// marker; the adapter preserves its redacted payload and diagnoses it rather
-/// than mistaking it for a lifecycle transition.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EventKind {
-    Status,
-    Output,
-    Diagnostic,
-    Artifact,
-    ChatUser,
-    ChatDelegated,
-    ChatWait,
-    ChatWaitReady,
-    ChatWakeup,
-    RunWait,
-    RunWaitReady,
-    RunWakeup,
-    RetryScheduled,
-    ThreadStarted,
-    TurnStarted,
-    TurnCompleted,
-    TurnFailed,
-    TurnWaiting,
-    ItemStarted,
-    ItemUpdated,
-    ItemCompleted,
-    ContextUsage,
-    EngineNotice,
-    EngineRetry,
-    ProviderLimit,
-    RunnerFailed,
-    Error,
-    External(String),
+macro_rules! event_kinds {
+    ($($kind:ident => $marker:literal,)+) => {
+        /// Cairn markers are closed variants. An external engine can emit an unknown
+        /// marker; the adapter preserves its redacted payload and diagnoses it rather
+        /// than mistaking it for a lifecycle transition.
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum EventKind {
+            $($kind,)+
+            External(String),
+        }
+
+        impl EventKind {
+            pub fn as_str(&self) -> &str {
+                match self {
+                    $(Self::$kind => $marker,)+
+                    Self::External(kind) => kind,
+                }
+            }
+
+            pub fn from_adapter(kind: &str) -> Self {
+                match kind {
+                    $($marker => Self::$kind,)+
+                    kind => Self::External(kind.to_owned()),
+                }
+            }
+        }
+    };
 }
 
-impl EventKind {
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::Status => "status",
-            Self::Output => "output",
-            Self::Diagnostic => "diagnostic",
-            Self::Artifact => "artifact",
-            Self::ChatUser => "chat.user",
-            Self::ChatDelegated => "chat.delegated",
-            Self::ChatWait => "chat.wait",
-            Self::ChatWaitReady => "chat.wait_ready",
-            Self::ChatWakeup => "chat.wakeup",
-            Self::RunWait => "run.wait",
-            Self::RunWaitReady => "run.wait_ready",
-            Self::RunWakeup => "run.wakeup",
-            Self::RetryScheduled => "retry.scheduled",
-            Self::ThreadStarted => "thread.started",
-            Self::TurnStarted => "turn.started",
-            Self::TurnCompleted => "turn.completed",
-            Self::TurnFailed => "turn.failed",
-            Self::TurnWaiting => "turn.waiting",
-            Self::ItemStarted => "item.started",
-            Self::ItemUpdated => "item.updated",
-            Self::ItemCompleted => "item.completed",
-            Self::ContextUsage => "context.usage",
-            Self::EngineNotice => "engine.notice",
-            Self::EngineRetry => "engine.retry",
-            Self::ProviderLimit => "provider.limit",
-            Self::RunnerFailed => "runner.failed",
-            Self::Error => "error",
-            Self::External(kind) => kind,
-        }
-    }
-
-    pub fn from_adapter(kind: &str) -> Self {
-        match kind {
-            "status" => Self::Status,
-            "output" => Self::Output,
-            "diagnostic" => Self::Diagnostic,
-            "artifact" => Self::Artifact,
-            "chat.user" => Self::ChatUser,
-            "chat.delegated" => Self::ChatDelegated,
-            "chat.wait" => Self::ChatWait,
-            "chat.wait_ready" => Self::ChatWaitReady,
-            "chat.wakeup" => Self::ChatWakeup,
-            "run.wait" => Self::RunWait,
-            "run.wait_ready" => Self::RunWaitReady,
-            "run.wakeup" => Self::RunWakeup,
-            "retry.scheduled" => Self::RetryScheduled,
-            "thread.started" => Self::ThreadStarted,
-            "turn.started" => Self::TurnStarted,
-            "turn.completed" => Self::TurnCompleted,
-            "turn.failed" => Self::TurnFailed,
-            "turn.waiting" => Self::TurnWaiting,
-            "item.started" => Self::ItemStarted,
-            "item.updated" => Self::ItemUpdated,
-            "item.completed" => Self::ItemCompleted,
-            "context.usage" => Self::ContextUsage,
-            "engine.notice" => Self::EngineNotice,
-            "engine.retry" => Self::EngineRetry,
-            "provider.limit" => Self::ProviderLimit,
-            "runner.failed" => Self::RunnerFailed,
-            "error" => Self::Error,
-            kind => Self::External(kind.to_owned()),
-        }
-    }
+event_kinds! {
+    Status => "status",
+    Output => "output",
+    Diagnostic => "diagnostic",
+    Artifact => "artifact",
+    ChatUser => "chat.user",
+    ChatDelegated => "chat.delegated",
+    ChatWait => "chat.wait",
+    ChatWaitReady => "chat.wait_ready",
+    ChatWakeup => "chat.wakeup",
+    RunWait => "run.wait",
+    RunWaitReady => "run.wait_ready",
+    RunWakeup => "run.wakeup",
+    RetryScheduled => "retry.scheduled",
+    ThreadStarted => "thread.started",
+    TurnStarted => "turn.started",
+    TurnCompleted => "turn.completed",
+    TurnFailed => "turn.failed",
+    TurnWaiting => "turn.waiting",
+    ItemStarted => "item.started",
+    ItemUpdated => "item.updated",
+    ItemCompleted => "item.completed",
+    ContextUsage => "context.usage",
+    EngineNotice => "engine.notice",
+    EngineRetry => "engine.retry",
+    ProviderLimit => "provider.limit",
+    RunnerFailed => "runner.failed",
+    Error => "error",
 }
 
 impl serde::Serialize for EventKind {

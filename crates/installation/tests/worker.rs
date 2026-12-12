@@ -233,6 +233,23 @@ async fn wait_for_worker_ready(child: &mut Child, limit: Duration) -> Result<Str
 }
 
 impl Fixture {
+    async fn serve_runner(&mut self, app: Router) -> tokio::task::JoinHandle<()> {
+        let (listener, address) = common::bind().await;
+        common::reconfigure(&mut self.service, |config| {
+            config.runner_url = format!("http://{address}");
+        })
+        .await;
+        common::serve(listener, app)
+    }
+
+    async fn seed_codex_home(&self) {
+        let home = self.service.config.home.join(".codex");
+        tokio::fs::create_dir_all(&home).await.unwrap();
+        tokio::fs::write(home.join("auth.json"), "{}")
+            .await
+            .unwrap();
+    }
+
     async fn new() -> Self {
         Self::with_concurrency(2).await
     }
@@ -515,6 +532,16 @@ struct Controller {
 }
 
 impl Controller {
+    fn new(fixture: &Fixture) -> Self {
+        Self {
+            data: fixture.service.config.data_dir.clone(),
+            plans: tokio::sync::Mutex::new(Vec::new()),
+            failures: 0,
+            slots: 4,
+            hold: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     /// Position of `attempt` among the launched plans.
     async fn attempt_index(&self, attempt: &str) -> usize {
         let plans = self.plans.lock().await;

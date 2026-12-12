@@ -32,17 +32,12 @@ pub(crate) enum Authorization {
 }
 
 impl Authorization {
-    async fn operations(&self, s: &Service) -> Result<Vec<Value>> {
-        match self {
-            Self::Public(..) => Ok(operations()),
-            Self::Installation(token) => crate::installation_mcp::operations(s, token).await,
-        }
-    }
-
     async fn invoke(&self, s: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
         match self {
             Self::Public(scopes, credential) => {
-                super::operation(s, scopes, credential.as_deref(), name, args).await
+                let context =
+                    crate::capabilities::ResumeContext::Public(scopes.clone(), credential.clone());
+                super::operation(s, context, name, args).await
             }
             Self::Installation(token) => {
                 crate::installation_mcp::operation(s, token, name, args).await
@@ -215,15 +210,16 @@ async fn read(output: &mut BufReader<tokio::process::ChildStdout>) -> Result<Fra
     serde_json::from_slice(&bytes).map_err(|_| Error::bad_gateway("Invalid code worker frame."))
 }
 
-fn search(tools: Vec<Value>, args: &Value) -> Value {
+fn search(run: Option<&Value>, args: &Value) -> Value {
     let words: Vec<_> = text(args, "query")
         .to_lowercase()
         .split_whitespace()
         .map(str::to_owned)
         .collect();
     let selected = args["names"].as_array().unwrap();
-    let matches: Vec<_> = tools
-        .into_iter()
+    let matches: Vec<_> = operations()
+        .iter()
+        .filter(|tool| run.is_none_or(|run| crate::installation_mcp::allowed_in_turn(run, tool)))
         .filter(|tool| {
             let content =
                 format!("{} {}", text(tool, "name"), text(tool, "description")).to_lowercase();
@@ -238,9 +234,13 @@ fn search(tools: Vec<Value>, args: &Value) -> Value {
         .iter()
         .skip(offset)
         .take(limit)
-        .map(|tool| {
+        .map(|&tool| {
             if args["detail"] == "schema" {
-                return tool.clone();
+                let mut schema = tool.clone();
+                if let Some(run) = run {
+                    crate::installation_mcp::describe(run, &mut schema);
+                }
+                return schema;
             }
 
             let mut result = json!({
@@ -248,7 +248,9 @@ fn search(tools: Vec<Value>, args: &Value) -> Value {
                 "description": tool["description"],
                 "annotations": tool["annotations"],
             });
-            if let Some(meta) = tool.get("_meta") {
+            if run.is_none()
+                && let Some(meta) = tool.get("_meta")
+            {
                 result["_meta"] = meta.clone();
             }
             result
@@ -278,7 +280,15 @@ pub(crate) async fn call(
     let operation = async {
         let args = parse(&format!("mcp:{name}"), args)?;
         match name {
-            "search" => Ok(Completed::Value(search(auth.operations(s).await?, &args))),
+            "search" => {
+                let run = match &auth {
+                    Authorization::Public(..) => None,
+                    Authorization::Installation(token) => {
+                        Some(crate::installation_mcp::authorize(s, token).await?)
+                    }
+                };
+                Ok(Completed::Value(search(run.as_ref(), &args)))
+            }
             "execute" => {
                 s.code_mode
                     .execute(
@@ -313,4 +323,35 @@ pub(crate) async fn call(
         }));
     }
     Ok(serde_json::to_value(result)?)
+}
+
+#[test]
+fn search_keeps_execution_defaults_out_of_public_and_other_agents_schemas() {
+    let mut args = json!({
+        "query": "",
+        "names": ["create_chat"],
+        "offset": 0,
+        "limit": 1,
+        "detail": "schema",
+    });
+    let public = search(None, &args);
+    assert!(public["operations"][0]["_meta"].is_object());
+
+    for agent in ["first", "second"] {
+        let run = json!({ "snapshot": { "agent": { "id": agent } } });
+        let result = search(Some(&run), &args);
+        let tool = &result["operations"][0];
+        assert_eq!(
+            tool["inputSchema"]["properties"]["agentId"]["default"],
+            agent
+        );
+        assert!(tool.get("_meta").is_none());
+    }
+    assert_eq!(search(None, &args), public);
+
+    args["detail"] = json!("summary");
+    let summary = search(Some(&json!({})), &args);
+    let tool = &summary["operations"][0];
+    assert!(tool.get("_meta").is_none());
+    assert!(tool.get("inputSchema").is_none());
 }

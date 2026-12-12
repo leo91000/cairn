@@ -561,10 +561,7 @@ async fn installation_token(s: &Arc<Service>) -> String {
     s.store
         .change_run(
             run["id"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();

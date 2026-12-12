@@ -1,22 +1,90 @@
 use cairn_contracts::{beacon::*, *};
-use schemars::{JsonSchema, generate::SchemaSettings};
+use schemars::generate::SchemaSettings;
+use serde_json::{Map, Value, json};
 use std::{fs, path::Path};
 use ts_rs::TS;
 
-fn export<T: JsonSchema + TS + 'static>(
-    root: &Path,
-    generator: &mut schemars::SchemaGenerator,
-    contract: Contract,
-) {
-    let schema = cairn_contracts::schema_for::<T>(contract);
-    let config = ts_rs::Config::default().with_out_dir(root.join("typescript"));
+fn write_json(root: &Path, file: &str, value: &Value) {
     fs::write(
-        root.join(format!("{}.json", T::ident(&config))),
-        serde_json::to_string_pretty(&schema).unwrap() + "\n",
+        root.join(file),
+        serde_json::to_string_pretty(value).unwrap() + "\n",
     )
     .unwrap();
-    T::export_all(&config).unwrap();
-    generator.subschema_for::<T>();
+}
+
+#[derive(Default)]
+struct Schemas {
+    serialize: Map<String, Value>,
+    deserialize: Map<String, Value>,
+    roots: Map<String, Value>,
+}
+
+impl Schemas {
+    // A type can have different required fields on either side of the wire.
+    // Within a direction, an embedded definition must match its standalone schema.
+    fn add(&mut self, name: String, contract: &Contract, mut schema: Value) {
+        let (direction, definitions) = match contract {
+            Contract::Deserialize => ("deserialize", &mut self.deserialize),
+            Contract::Serialize => ("serialize", &mut self.serialize),
+            _ => panic!("unsupported schema direction"),
+        };
+        let fields = schema.as_object_mut().unwrap();
+        assert_eq!(
+            fields.remove("$schema").unwrap(),
+            "http://json-schema.org/draft-07/schema#"
+        );
+        assert_eq!(fields.remove("title").unwrap(), name);
+        assert!(self.roots.insert(name.clone(), json!(direction)).is_none());
+
+        let dependencies = match fields.remove("definitions") {
+            Some(Value::Object(map)) => map,
+            None => Map::new(),
+            _ => panic!("invalid definitions in {name}"),
+        };
+        for (key, value) in dependencies.into_iter().chain([(name, schema)]) {
+            if let Some(existing) = definitions.get(&key) {
+                assert_eq!(existing, &value, "conflicting {direction} schema for {key}");
+            } else {
+                definitions.insert(key, value);
+            }
+        }
+    }
+
+    fn write(self, root: &Path) {
+        write_json(
+            root,
+            "schemas.json",
+            &json!({
+                "roots": self.roots,
+                "serialize": self.serialize,
+                "deserialize": self.deserialize,
+            }),
+        );
+    }
+}
+
+// Keep each route, its Rust request and response types, and transport options together.
+macro_rules! clients {
+    (
+        $root:expr, $file:literal,
+        $(
+            $method:ident $path:literal => $name:ident($input:ty) -> $output:ty
+            $(, {$($option:literal: $value:tt),*})?;
+        )+
+    ) => {{
+        let config = ts_rs::Config::default();
+        let routes = vec![$(
+            json!({
+                "name": stringify!($name),
+                "method": stringify!($method),
+                "path": $path,
+                "input": <$input as TS>::ident(&config),
+                "output": <$output as TS>::ident(&config),
+                $($($option: $value,)*)?
+            })
+        ),+];
+        write_json($root, $file, &Value::Array(routes));
+    }};
 }
 
 fn opaque_self_references(schema: &mut serde_json::Value, reference: &str) {
@@ -44,500 +112,296 @@ fn main() {
     let root = Path::new(&root);
     fs::create_dir_all(root).unwrap();
     let mut generator = SchemaSettings::draft07().for_serialize().into_generator();
-    export::<ListRunArtifactsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListRunArtifactsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunArtifactInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunArtifactOutput>(root, &mut generator, Contract::Deserialize);
-    export::<SetRunArtifactVisibilityInput>(root, &mut generator, Contract::Deserialize);
-    export::<Deliverable>(root, &mut generator, Contract::Deserialize);
-    export::<ReadSkillInput>(root, &mut generator, Contract::Deserialize);
-    export::<SkillInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListSkillsInput>(root, &mut generator, Contract::Deserialize);
-    export::<Skill>(root, &mut generator, Contract::Deserialize);
-    export::<SkillSource>(root, &mut generator, Contract::Deserialize);
-    export::<SkillFile>(root, &mut generator, Contract::Deserialize);
-    export::<SkillLimits>(root, &mut generator, Contract::Deserialize);
-    export::<SkillBundle>(root, &mut generator, Contract::Deserialize);
-    export::<SkillFileContent>(root, &mut generator, Contract::Deserialize);
-    export::<SkillUpload>(root, &mut generator, Contract::Deserialize);
-    export::<SkillImport>(root, &mut generator, Contract::Deserialize);
-    export::<SkillArchiveChunk>(root, &mut generator, Contract::Deserialize);
-    export::<SkillDiffLine>(root, &mut generator, Contract::Deserialize);
-    export::<SkillSourceChange>(root, &mut generator, Contract::Deserialize);
-    export::<SkillSourceVersion>(root, &mut generator, Contract::Deserialize);
-    export::<SkillSourceStatus>(root, &mut generator, Contract::Deserialize);
-    export::<SkillChange>(root, &mut generator, Contract::Deserialize);
-    export::<EditSkillFilesInput>(root, &mut generator, Contract::Deserialize);
-    export::<SaveSkillInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadSkillFileInput>(root, &mut generator, Contract::Deserialize);
-    export::<ExportSkillArchiveInput>(root, &mut generator, Contract::Deserialize);
-    export::<StageSkillUploadInput>(root, &mut generator, Contract::Deserialize);
-    export::<UpdateSkillSourceInput>(root, &mut generator, Contract::Deserialize);
-    export::<DeleteSkillOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ForgetSkillSourceOutput>(root, &mut generator, Contract::Deserialize);
-    export::<SkillMetadata>(root, &mut generator, Contract::Deserialize);
-    export::<ImportSkillInput>(root, &mut generator, Contract::Deserialize);
-    export::<ImportProjectInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListSourceProjectsInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginProject>(root, &mut generator, Contract::Deserialize);
-    export::<PluginProjectPage>(root, &mut generator, Contract::Deserialize);
-    let skill_clients = serde_json::json!([
-        {
-            "name": "listSkills",
-            "input": "ListSkillsInput",
-            "output": "Skill",
-            "method": "GET",
-            "path": "/skills",
-            "query": [
-                "scope"
-            ],
-            "optionalQuery": [
-                "scope"
-            ],
-            "array": true
-        },
-        {
-            "name": "readSkillBundle",
-            "input": "SkillInput",
-            "output": "SkillBundle",
-            "method": "GET",
-            "path": "/skills/{scope}/{name}/bundle"
-        },
-        {
-            "name": "readSkillFile",
-            "input": "ReadSkillFileInput",
-            "output": "SkillFileContent",
-            "method": "GET",
-            "path": "/skills/{scope}/{name}/file",
-            "query": [
-                "path"
-            ]
-        },
-        {
-            "name": "editSkillFiles",
-            "input": "EditSkillFilesInput",
-            "output": "SkillBundle",
-            "method": "POST",
-            "path": "/skills/{scope}/{name}/bundle"
-        },
-        {
-            "name": "saveSkill",
-            "input": "SaveSkillInput",
-            "output": "SkillMetadata",
-            "method": "PUT",
-            "path": "/skills/{scope}/{name}"
-        },
-        {
-            "name": "importSkill",
-            "deferred": true,
-            "input": "ImportSkillInput",
-            "output": "SkillImport",
-            "method": "POST",
-            "path": "/skills/import"
-        },
-        {
-            "name": "deleteSkill",
-            "input": "SkillInput",
-            "output": "DeleteSkillOutput",
-            "method": "DELETE",
-            "path": "/skills/{scope}/{name}"
-        },
-        {
-            "name": "exportSkillArchive",
-            "input": "ExportSkillArchiveInput",
-            "output": "SkillArchiveChunk",
-            "method": "GET",
-            "path": "/skills/{scope}/{name}/archive",
-            "query": [
-                "offset",
-                "revision"
-            ],
-            "optionalQuery": [
-                "revision"
-            ]
-        },
-        {
-            "name": "getSkillSourceStatus",
-            "deferred": true,
-            "input": "SkillInput",
-            "output": "SkillSourceStatus",
-            "method": "GET",
-            "path": "/skills/{scope}/{name}/source"
-        },
-        {
-            "name": "updateSkillSource",
-            "deferred": true,
-            "input": "UpdateSkillSourceInput",
-            "output": "SkillBundle",
-            "method": "POST",
-            "path": "/skills/{scope}/{name}/source/update"
-        },
-        {
-            "name": "forgetSkillSource",
-            "input": "SkillInput",
-            "output": "ForgetSkillSourceOutput",
-            "method": "DELETE",
-            "path": "/skills/{scope}/{name}/source"
-        },
-        {
-            "name": "stageSkillUpload",
-            "input": "StageSkillUploadInput",
-            "output": "SkillUpload",
-            "method": "POST",
-            "path": "/skills/stage"
-        },
-        {
-            "name": "importProject",
-            "deferred": true,
-            "input": "ImportProjectInput",
-            "output": "Project",
-            "method": "POST",
-            "path": "/projects/import"
-        },
-        {
-            "name": "listSourceProjects",
-            "deferred": true,
-            "input": "ListSourceProjectsInput",
-            "output": "PluginProjectPage",
-            "method": "GET",
-            "path": "/plugins/{pluginId}/projects",
-            "query": [
-                "source",
-                "instance",
-                "page",
-                "query"
-            ]
-        }
-    ]);
-    fs::write(
-        root.join("skill-clients.json"),
-        serde_json::to_string_pretty(&skill_clients).unwrap() + "\n",
-    )
-    .unwrap();
-    export::<CodingAgentAccount>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentAccounts>(root, &mut generator, Contract::Deserialize);
-    export::<AccountUsage>(root, &mut generator, Contract::Deserialize);
-    export::<AccountWindow>(root, &mut generator, Contract::Deserialize);
-    export::<AntigravityQuota>(root, &mut generator, Contract::Deserialize);
-    export::<AntigravityQuotaWindow>(root, &mut generator, Contract::Deserialize);
-    export::<AccountResets>(root, &mut generator, Contract::Deserialize);
-    export::<AccountSignIn>(root, &mut generator, Contract::Deserialize);
-    export::<ListAccountsInput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountInput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountSettings>(root, &mut generator, Contract::Deserialize);
-    export::<ReplaceAccountInput>(root, &mut generator, Contract::Deserialize);
-    export::<OrderAccountsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ConnectAccountInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReplaceAccountKeyInput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountCodeInput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountMutationOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ApiKeyProvider>(root, &mut generator, Contract::Deserialize);
-    export::<AccountProviderInput>(root, &mut generator, Contract::Deserialize);
-    export::<ConnectAccountOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ModelCatalog>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentModel>(root, &mut generator, Contract::Deserialize);
-    export::<ModelRoute>(root, &mut generator, Contract::Deserialize);
-    export::<ServiceTier>(root, &mut generator, Contract::Deserialize);
-    export::<ReasoningOption>(root, &mut generator, Contract::Deserialize);
-    export::<ListModelsInput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountProvidersOutput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountSignInProgressOutput>(root, &mut generator, Contract::Deserialize);
-    export::<AccountSignInProgress>(root, &mut generator, Contract::Deserialize);
-    export::<OrderAccountsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<RefreshAccountsOutput>(root, &mut generator, Contract::Deserialize);
-    let account_clients = serde_json::json!([
-        {"name":"listModels","input":"ListModelsInput","output":"ModelCatalog","method":"GET","path":"/{provider}/models","query":["availabilityOnly"],"optionalQuery":["availabilityOnly"]},
-        {"name":"listModelAvailability","input":"ListModelsInput","output":"ModelCatalog","method":"GET","path":"/{provider}/model-availability"},
-        {"name":"listCodingAgentAccountProviders","input":"AccountProviderInput","output":"AccountProvidersOutput","method":"GET","path":"/accounts/providers/{provider}"},
-        {"name":"getCodingAgentAccountSignIn","input":"ListAccountsInput","output":"AccountSignInProgressOutput","method":"GET","path":"/accounts/sign-in"},
-        {"name":"listCodingAgentAccounts","input":"ListAccountsInput","output":"CodingAgentAccounts","method":"GET","path":"/accounts"},
-        {"name":"refreshCodingAgentAccounts","input":"ListAccountsInput","output":"RefreshAccountsOutput","method":"POST","path":"/accounts/refresh"},
-        {"name":"connectCodingAgentAccount","input":"ConnectAccountInput","output":"ConnectAccountOutput","method":"POST","path":"/accounts"},
-        {"name":"reconnectCodingAgentAccount","input":"AccountInput","output":"ConnectAccountOutput","method":"POST","path":"/accounts/{accountId}/sign-in"},
-        {"name":"replaceCodingAgentAccountKey","input":"ReplaceAccountKeyInput","output":"ConnectAccountOutput","method":"POST","path":"/accounts/{accountId}/api-key"},
-        {"name":"replaceCodingAgentAccount","input":"ReplaceAccountInput","output":"CodingAgentAccount","method":"PUT","path":"/accounts/{accountId}"},
-        {"name":"orderCodingAgentAccounts","input":"OrderAccountsInput","output":"OrderAccountsOutput","method":"POST","path":"/accounts/order"},
-        {"name":"deleteCodingAgentAccount","input":"AccountInput","output":"AccountMutationOutput","method":"DELETE","path":"/accounts/{accountId}"},
-        {"name":"submitCodingAgentAccountCode","input":"AccountCodeInput","output":"AccountMutationOutput","method":"POST","path":"/accounts/sign-in/code"},
-        {"name":"cancelCodingAgentAccountSignIn","input":"ListAccountsInput","output":"AccountMutationOutput","method":"DELETE","path":"/accounts/sign-in"}
-    ]);
-    fs::write(
-        root.join("account-clients.json"),
-        serde_json::to_string_pretty(&account_clients).unwrap() + "\n",
-    )
-    .unwrap();
+    let mut schemas = Schemas::default();
+    let bundled = std::env::args().nth(2).as_deref() == Some("--bundled");
+    let config = ts_rs::Config::default().with_out_dir(root.join("typescript"));
 
-    export::<DelegationProject>(root, &mut generator, Contract::Deserialize);
-    export::<DelegationWorkspace>(root, &mut generator, Contract::Deserialize);
-    export::<DelegateTaskInput>(root, &mut generator, Contract::Deserialize);
-    export::<TaskCancelInput>(root, &mut generator, Contract::Deserialize);
-    export::<TaskStatusInput>(root, &mut generator, Contract::Deserialize);
-    export::<DelegatedTask>(root, &mut generator, Contract::Deserialize);
-    export::<TaskStatusOutput>(root, &mut generator, Contract::Deserialize);
-
-    export::<WithdrawQuestionInput>(root, &mut generator, Contract::Deserialize);
-    export::<AskQuestionsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<PendingQuestion>(root, &mut generator, Contract::Deserialize);
-    export::<PendingQuestionsOutput>(root, &mut generator, Contract::Deserialize);
-
-    export::<ChatQuestion>(root, &mut generator, Contract::Deserialize);
-    export::<QuestionField>(root, &mut generator, Contract::Deserialize);
-    export::<QuestionOption>(root, &mut generator, Contract::Deserialize);
-    export::<QuestionAnswer>(root, &mut generator, Contract::Deserialize);
-    export::<QuestionAnswerInput>(root, &mut generator, Contract::Deserialize);
-    export::<AskQuestionsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatQuestionInput>(root, &mut generator, Contract::Deserialize);
-    export::<AnswerChatQuestionInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListChatQuestionsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatSideQuestion>(root, &mut generator, Contract::Deserialize);
-    export::<SideQuestionInput>(root, &mut generator, Contract::Deserialize);
-    export::<AskChatSideQuestionInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatSideQuestionInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListChatSideQuestionsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<WaitForOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatWakeup>(root, &mut generator, Contract::Deserialize);
-    export::<WaitExternalCondition>(root, &mut generator, Contract::Deserialize);
-    export::<WaitResult>(root, &mut generator, Contract::Deserialize);
-    export::<WaitCondition>(root, &mut generator, Contract::Deserialize);
-    export::<TimeCondition>(root, &mut generator, Contract::Deserialize);
-    export::<WaitObservation>(root, &mut generator, Contract::Deserialize);
-    export::<WaitObservationMember>(root, &mut generator, Contract::Deserialize);
-    export::<WaitDisplay>(root, &mut generator, Contract::Deserialize);
-    export::<WaitResultDisplay>(root, &mut generator, Contract::Deserialize);
-    export::<WaitMemberProgress>(root, &mut generator, Contract::Deserialize);
-    export::<PluginWaitData>(root, &mut generator, Contract::Deserialize);
-
-    export::<ChatShare>(root, &mut generator, Contract::Deserialize);
-    export::<SetChatShareInput>(root, &mut generator, Contract::Deserialize);
-    export::<ConversationRetention>(root, &mut generator, Contract::Deserialize);
-    export::<SetConversationRetentionInput>(root, &mut generator, Contract::Deserialize);
-    export::<GetConversationRetentionInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatExecution>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentOptions>(root, &mut generator, Contract::Deserialize);
-    export::<SwitchChatCodingAgentInput>(root, &mut generator, Contract::Deserialize);
-    export::<EditChatMessageInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatMessageReference>(root, &mut generator, Contract::Deserialize);
-    export::<ListChatsInput>(root, &mut generator, Contract::Deserialize);
-    export::<GetChatInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadChatContentInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatContentOutput>(root, &mut generator, Contract::Deserialize);
-    export::<GetChatOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ListChatsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<DeleteChatMessageOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ConversationId>(root, &mut generator, Contract::Deserialize);
-    export::<CreateChatInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatInput>(root, &mut generator, Contract::Deserialize);
-    export::<PlanApproval>(root, &mut generator, Contract::Deserialize);
-    export::<ResumeChatInput>(root, &mut generator, Contract::Deserialize);
-    export::<ResumeChatWaitInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatMessageInput>(root, &mut generator, Contract::Deserialize);
-    export::<SendChatMessageInput>(root, &mut generator, Contract::Deserialize);
-    export::<RenameChatInput>(root, &mut generator, Contract::Deserialize);
-    export::<SetChatPausedInput>(root, &mut generator, Contract::Deserialize);
-    export::<ConfirmChatInput>(root, &mut generator, Contract::Deserialize);
-    export::<UploadChatAttachmentInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatAttachment>(root, &mut generator, Contract::Deserialize);
-    export::<ChatMessage>(root, &mut generator, Contract::Deserialize);
-    export::<Chat>(root, &mut generator, Contract::Deserialize);
-    export::<ChatCompaction>(root, &mut generator, Contract::Deserialize);
-    export::<ChatRequester>(root, &mut generator, Contract::Deserialize);
-    export::<ConversationRequester>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentSwitch>(root, &mut generator, Contract::Deserialize);
-    export::<ContextUsage>(root, &mut generator, Contract::Deserialize);
-    export::<ExecutionNode>(root, &mut generator, Contract::Deserialize);
-    export::<NodeConfiguration>(root, &mut generator, Contract::Deserialize);
-    export::<NodeCapabilities>(root, &mut generator, Contract::Deserialize);
-    export::<NodeResources>(root, &mut generator, Contract::Deserialize);
-    export::<ExecutionResources>(root, &mut generator, Contract::Serialize);
-    export::<NativeModeRequest>(root, &mut generator, Contract::Deserialize);
-    export::<NativeModeObserved>(root, &mut generator, Contract::Deserialize);
-    export::<NativeModeProposal>(root, &mut generator, Contract::Deserialize);
-    export::<NodeStoragePolicy>(root, &mut generator, Contract::Deserialize);
-    export::<NodeDiskAccounting>(root, &mut generator, Contract::Deserialize);
-    export::<NodeAgent>(root, &mut generator, Contract::Deserialize);
-    export::<NodeUsage>(root, &mut generator, Contract::Deserialize);
-    export::<StaleDisks>(root, &mut generator, Contract::Deserialize);
-    export::<NativeCaller>(root, &mut generator, Contract::Deserialize);
-    export::<NativeModePreview>(root, &mut generator, Contract::Deserialize);
-    export::<NativeModeChange>(root, &mut generator, Contract::Deserialize);
-    export::<ChangeNativeNodeModeInput>(root, &mut generator, Contract::Deserialize);
-    export::<NativeModeChangeOutput>(root, &mut generator, Contract::Deserialize);
-    export::<CreateNodeEnrollmentInput>(root, &mut generator, Contract::Deserialize);
-    export::<UpdateNodeInput>(root, &mut generator, Contract::Deserialize);
-    export::<UpdateNodeStorageInput>(root, &mut generator, Contract::Deserialize);
-    export::<RevokeNodeInput>(root, &mut generator, Contract::Deserialize);
-    export::<NodeRevocation>(root, &mut generator, Contract::Deserialize);
-    export::<NodeEnrollment>(root, &mut generator, Contract::Deserialize);
-    export::<ListNodesInput>(root, &mut generator, Contract::Deserialize);
-    export::<NodeInput>(root, &mut generator, Contract::Deserialize);
-    let chat_clients = serde_json::json!(
-        [
-        {"name":"getChatShare","input":"ChatInput","output":"ChatShare","method":"GET","path":"/chats/{chatId}/share"},
-        {"name":"setChatShare","input":"SetChatShareInput","output":"ChatShare","method":"PUT","path":"/chats/{chatId}/share"},
-        {"name":"revokeChatShare","input":"ChatInput","output":"ChatShare","method":"DELETE","path":"/chats/{chatId}/share"},
-        {"name":"answerChatQuestion","input":"AnswerChatQuestionInput","output":"ChatQuestion","method":"POST","path":"/chats/{chatId}/questions/{questionId}/answer","bodyField":"answer"},
-        {"name":"cancelChatQuestion","input":"ChatQuestionInput","output":"ChatQuestion","method":"POST","path":"/chats/{chatId}/questions/{questionId}/cancel"},
-        {"name":"askChatSideQuestion","input":"AskChatSideQuestionInput","output":"ChatSideQuestion","method":"POST","path":"/chats/{chatId}/side-questions","bodyField":"question"},
-        {"name":"cancelChatSideQuestion","input":"ChatSideQuestionInput","output":"ChatSideQuestion","method":"POST","path":"/chats/{chatId}/side-questions/{sideQuestionId}/cancel"},
-
-            {
-                "name": "getConversationRetention",
-                "input": "GetConversationRetentionInput",
-                "output": "ConversationRetention",
-                "method": "GET",
-                "path": "/settings/conversations"
-            },
-            {
-                "name": "setConversationRetention",
-                "input": "SetConversationRetentionInput",
-                "output": "ConversationRetention",
-                "method": "PUT",
-                "path": "/settings/conversations"
-            },
-            {
-                "name": "createChat",
-                "input": "CreateChatInput",
-                "output": "Chat",
-                "method": "POST",
-                "path": "/chats"
-            },
-            {
-                "name": "getChat",
-                "input": "ChatInput",
-                "output": "Chat",
-                "method": "GET",
-                "path": "/chats/{chatId}"
-            },
-            {
-                "name": "sendChatMessage",
-                "bodyField": "message",
-                "input": "SendChatMessageInput",
-                "output": "ChatMessage",
-                "method": "POST",
-                "path": "/chats/{chatId}/messages"
-            },
-            {
-                "name": "editChatMessage",
-                "bodyField": "message",
-                "input": "EditChatMessageInput",
-                "output": "ChatMessage",
-                "method": "PUT",
-                "path": "/chats/{chatId}/messages/{messageId}"
-            },
-            {
-                "name": "deleteChatMessage",
-                "input": "ChatMessageReference",
-                "output": "DeleteChatMessageOutput",
-                "method": "DELETE",
-                "path": "/chats/{chatId}/messages/{messageId}"
-            },
-            {
-                "name": "renameChat",
-                "input": "RenameChatInput",
-                "output": "Chat",
-                "method": "PUT",
-                "path": "/chats/{chatId}"
-            },
-            {
-                "name": "setChatPaused",
-                "input": "SetChatPausedInput",
-                "output": "Chat",
-                "method": "POST",
-                "path": "/chats/{chatId}/pause"
-            },
-            {
-                "name": "stopChat",
-                "input": "ChatInput",
-                "output": "Chat",
-                "method": "POST",
-                "path": "/chats/{chatId}/stop"
-            },
-            {
-                "name": "compactChat",
-                "input": "ChatInput",
-                "output": "Chat",
-                "method": "POST",
-                "path": "/chats/{chatId}/compact"
-            },
-            {
-                "name": "resumeChat",
-                "input": "ResumeChatInput",
-                "output": "Run",
-                "method": "POST",
-                "path": "/chats/{chatId}/resume"
-            },
-            {
-                "name": "resumeChatWait",
-                "input": "ResumeChatWaitInput",
-                "output": "Chat",
-                "method": "POST",
-                "path": "/chats/{chatId}/wait/resume"
-            },
-            {
-                "name": "deleteChat",
-                "input": "ConfirmChatInput",
-                "output": "Chat",
-                "method": "DELETE",
-                "path": "/chats/{chatId}"
+    macro_rules! export {
+        ($contract:ident, $($model:ty),+ $(,)?) => {$({
+            let name = <$model as TS>::ident(&config);
+            let schema = cairn_contracts::schema_for::<$model>(Contract::$contract);
+            if bundled {
+                schemas.add(name, &Contract::$contract, schema);
+            } else {
+                write_json(root, &format!("{name}.json"), &schema);
             }
-        ]
+            <$model as TS>::export_all(&config).unwrap();
+            generator.subschema_for::<$model>();
+        })+};
+    }
+
+    export!(
+        Deserialize,
+        ListRunArtifactsInput,
+        ListRunArtifactsOutput,
+        ReadRunArtifactInput,
+        ReadRunArtifactOutput,
+        SetRunArtifactVisibilityInput,
+        Deliverable,
+        ReadSkillInput,
+        SkillInput,
+        ListSkillsInput,
+        Skill,
+        SkillSource,
+        SkillFile,
+        SkillLimits,
+        SkillBundle,
+        SkillFileContent,
+        SkillUpload,
+        SkillImport,
+        SkillArchiveChunk,
+        SkillDiffLine,
+        SkillSourceChange,
+        SkillSourceVersion,
+        SkillSourceStatus,
+        SkillChange,
+        EditSkillFilesInput,
+        SaveSkillInput,
+        ReadSkillFileInput,
+        ExportSkillArchiveInput,
+        StageSkillUploadInput,
+        UpdateSkillSourceInput,
+        DeleteSkillOutput,
+        ForgetSkillSourceOutput,
+        SkillMetadata,
+        ImportSkillInput,
+        ImportProjectInput,
+        ListSourceProjectsInput,
+        PluginProject,
+        PluginProjectPage,
     );
-    fs::write(
-        root.join("chat-clients.json"),
-        serde_json::to_string_pretty(&chat_clients).unwrap() + "\n",
-    )
-    .unwrap();
+    clients!(root, "skill-clients.json",
+        GET "/skills" => listSkills(ListSkillsInput) -> Skill, {"array": true, "optionalQuery": ["scope"], "query": ["scope"]};
+        GET "/skills/{scope}/{name}/bundle" => readSkillBundle(SkillInput) -> SkillBundle;
+        GET "/skills/{scope}/{name}/file" => readSkillFile(ReadSkillFileInput) -> SkillFileContent, {"query": ["path"]};
+        POST "/skills/{scope}/{name}/bundle" => editSkillFiles(EditSkillFilesInput) -> SkillBundle;
+        PUT "/skills/{scope}/{name}" => saveSkill(SaveSkillInput) -> SkillMetadata;
+        POST "/skills/import" => importSkill(ImportSkillInput) -> SkillImport, {"deferred": true};
+        DELETE "/skills/{scope}/{name}" => deleteSkill(SkillInput) -> DeleteSkillOutput;
+        GET "/skills/{scope}/{name}/archive" => exportSkillArchive(ExportSkillArchiveInput) -> SkillArchiveChunk, {"optionalQuery": ["revision"], "query": ["offset", "revision"]};
+        GET "/skills/{scope}/{name}/source" => getSkillSourceStatus(SkillInput) -> SkillSourceStatus, {"deferred": true};
+        POST "/skills/{scope}/{name}/source/update" => updateSkillSource(UpdateSkillSourceInput) -> SkillBundle, {"deferred": true};
+        DELETE "/skills/{scope}/{name}/source" => forgetSkillSource(SkillInput) -> ForgetSkillSourceOutput;
+        POST "/skills/stage" => stageSkillUpload(StageSkillUploadInput) -> SkillUpload;
+        POST "/projects/import" => importProject(ImportProjectInput) -> Project, {"deferred": true};
+        GET "/plugins/{pluginId}/projects" => listSourceProjects(ListSourceProjectsInput) -> PluginProjectPage, {"deferred": true, "query": ["source", "instance", "page", "query"]};
+    );
+    export!(
+        Deserialize,
+        CodingAgentAccount,
+        CodingAgentAccounts,
+        AccountUsage,
+        AccountWindow,
+        AntigravityQuota,
+        AntigravityQuotaWindow,
+        AccountResets,
+        AccountSignIn,
+        ListAccountsInput,
+        AccountInput,
+        AccountSettings,
+        ReplaceAccountInput,
+        OrderAccountsInput,
+        ConnectAccountInput,
+        ReplaceAccountKeyInput,
+        AccountCodeInput,
+        AccountMutationOutput,
+        ApiKeyProvider,
+        AccountProviderInput,
+        ConnectAccountOutput,
+        ModelCatalog,
+        CodingAgentModel,
+        ModelRoute,
+        ServiceTier,
+        ReasoningOption,
+        ListModelsInput,
+        AccountProvidersOutput,
+        AccountSignInProgressOutput,
+        AccountSignInProgress,
+        OrderAccountsOutput,
+        RefreshAccountsOutput,
+    );
+    clients!(root, "account-clients.json",
+        GET "/{provider}/models" => listModels(ListModelsInput) -> ModelCatalog, {"optionalQuery": ["availabilityOnly"], "query": ["availabilityOnly"]};
+        GET "/{provider}/model-availability" => listModelAvailability(ListModelsInput) -> ModelCatalog;
+        GET "/accounts/providers/{provider}" => listCodingAgentAccountProviders(AccountProviderInput) -> AccountProvidersOutput;
+        GET "/accounts/sign-in" => getCodingAgentAccountSignIn(ListAccountsInput) -> AccountSignInProgressOutput;
+        GET "/accounts" => listCodingAgentAccounts(ListAccountsInput) -> CodingAgentAccounts;
+        POST "/accounts/refresh" => refreshCodingAgentAccounts(ListAccountsInput) -> RefreshAccountsOutput;
+        POST "/accounts" => connectCodingAgentAccount(ConnectAccountInput) -> ConnectAccountOutput;
+        POST "/accounts/{accountId}/sign-in" => reconnectCodingAgentAccount(AccountInput) -> ConnectAccountOutput;
+        POST "/accounts/{accountId}/api-key" => replaceCodingAgentAccountKey(ReplaceAccountKeyInput) -> ConnectAccountOutput;
+        PUT "/accounts/{accountId}" => replaceCodingAgentAccount(ReplaceAccountInput) -> CodingAgentAccount;
+        POST "/accounts/order" => orderCodingAgentAccounts(OrderAccountsInput) -> OrderAccountsOutput;
+        DELETE "/accounts/{accountId}" => deleteCodingAgentAccount(AccountInput) -> AccountMutationOutput;
+        POST "/accounts/sign-in/code" => submitCodingAgentAccountCode(AccountCodeInput) -> AccountMutationOutput;
+        DELETE "/accounts/sign-in" => cancelCodingAgentAccountSignIn(ListAccountsInput) -> AccountMutationOutput;
+    );
 
-    export::<GetPlacementInput>(root, &mut generator, Contract::Deserialize);
-    export::<ConfigurePlacementInput>(root, &mut generator, Contract::Deserialize);
-    export::<ConversationPlacement>(root, &mut generator, Contract::Serialize);
-    export::<MoveToNodeInput>(root, &mut generator, Contract::Deserialize);
-    export::<MoveToNodeOutput>(root, &mut generator, Contract::Serialize);
-    export::<NodeMoveStarted>(root, &mut generator, Contract::Serialize);
-    export::<NodeMoveOperationInput>(root, &mut generator, Contract::Deserialize);
-    export::<NodeMoveOperation>(root, &mut generator, Contract::Serialize);
-    export::<ReleaseExclusiveInput>(root, &mut generator, Contract::Deserialize);
-    export::<AcquireExclusiveInput>(root, &mut generator, Contract::Deserialize);
-    export::<ExclusiveReservation>(root, &mut generator, Contract::Serialize);
-    export::<ExclusiveStatusOutput>(root, &mut generator, Contract::Serialize);
-    let node_clients = serde_json::json!([
-        {"name":"getConversationPlacement", "input":"GetPlacementInput", "output":"ConversationPlacement", "method":"GET", "path":"/nodes/placement/{runId}"},
-        {"name":"configureConversationPlacement", "input":"ConfigurePlacementInput", "output":"ConversationPlacement", "method":"PUT", "path":"/nodes/placement/{runId}"},
-        {"name":"moveConversationToNode", "input":"MoveToNodeInput", "output":"MoveToNodeOutput", "method":"POST", "path":"/nodes/placement/{runId}/move"},
-        {"name":"releaseNodeReservation", "input":"ReleaseExclusiveInput", "output":"ExclusiveReservation", "method":"POST", "path":"/nodes/reservations/exclusive/{reservationId}/release"},
+    export!(
+        Deserialize,
+        DelegationProject,
+        DelegationWorkspace,
+        DelegateTaskInput,
+        TaskCancelInput,
+        TaskStatusInput,
+        DelegatedTask,
+        TaskStatusOutput,
+    );
 
-        {"name":"createNodeEnrollment", "input":"CreateNodeEnrollmentInput", "output":"NodeEnrollment", "method":"POST", "path":"/nodes/enrollments"},
-        {"name":"updateNodeStorage", "input":"UpdateNodeStorageInput", "output":"ExecutionNode", "method":"PUT", "path":"/nodes/{nodeId}/storage"},
-        {"name":"revokeNode", "input":"RevokeNodeInput", "output":"NodeRevocation", "method":"POST", "path":"/nodes/{nodeId}/revoke"}
-    ]);
-    fs::write(
-        root.join("node-clients.json"),
-        serde_json::to_string_pretty(&node_clients).unwrap() + "\n",
-    )
-    .unwrap();
-    let run_clients = serde_json::json!([
-        {
-            "name": "readRunHistory", "input": "ReadRunHistoryInput", "output": "HistoryPage",
-            "method": "GET", "path": "/runs/{runId}/history", "query": ["before", "history"],
-        },
-        {
-            "name": "readRunActivity", "input": "ReadRunActivityInput", "output": "RunActivityPage",
-            "method": "POST", "path": "/runs/{runId}/activity",
-        },
-        {
-            "name": "cancelRun", "input": "RunInput", "output": "CancelRunOutput",
-            "method": "POST", "path": "/runs/{runId}/cancel",
-        },
-        {
-            "name": "cleanupRun", "input": "RunInput", "output": "CleanupRunOutput",
-            "method": "POST", "path": "/runs/{runId}/cleanup",
-        },
-    ]);
-    fs::write(
-        root.join("run-clients.json"),
-        serde_json::to_string_pretty(&run_clients).unwrap() + "\n",
-    )
-    .unwrap();
+    export!(
+        Deserialize,
+        WithdrawQuestionInput,
+        AskQuestionsOutput,
+        PendingQuestion,
+        PendingQuestionsOutput,
+    );
+
+    export!(
+        Deserialize,
+        ChatQuestion,
+        QuestionField,
+        QuestionOption,
+        QuestionAnswer,
+        QuestionAnswerInput,
+        AskQuestionsInput,
+        ChatQuestionInput,
+        AnswerChatQuestionInput,
+        ListChatQuestionsOutput,
+        ChatSideQuestion,
+        SideQuestionInput,
+        AskChatSideQuestionInput,
+        ChatSideQuestionInput,
+        ListChatSideQuestionsOutput,
+        WaitForOutput,
+        ChatWakeup,
+        WaitExternalCondition,
+        WaitResult,
+        WaitCondition,
+        TimeCondition,
+        WaitObservation,
+        WaitObservationMember,
+        WaitDisplay,
+        WaitResultDisplay,
+        WaitMemberProgress,
+        PluginWaitData,
+    );
+
+    export!(
+        Deserialize,
+        ChatShare,
+        SetChatShareInput,
+        ConversationRetention,
+        SetConversationRetentionInput,
+        GetConversationRetentionInput,
+        ChatExecution,
+        CodingAgentOptions,
+        SwitchChatCodingAgentInput,
+        EditChatMessageInput,
+        ChatMessageReference,
+        ListChatsInput,
+        GetChatInput,
+        ReadChatContentInput,
+        ChatContentOutput,
+        GetChatOutput,
+        ListChatsOutput,
+        DeleteChatMessageOutput,
+        ConversationId,
+        CreateChatInput,
+        ChatInput,
+        PlanApproval,
+        ResumeChatInput,
+        ResumeChatWaitInput,
+        ChatMessageInput,
+        SendChatMessageInput,
+        RenameChatInput,
+        SetChatPausedInput,
+        ConfirmChatInput,
+        UploadChatAttachmentInput,
+        ChatAttachment,
+        ChatMessage,
+        Chat,
+        ChatCompaction,
+        ChatRequester,
+        ConversationRequester,
+        CodingAgentSwitch,
+        ContextUsage,
+        ExecutionNode,
+        NodeConfiguration,
+        NodeCapabilities,
+        NodeResources,
+    );
+    export!(Serialize, ExecutionResources);
+    export!(
+        Deserialize,
+        NativeModeRequest,
+        NativeModeObserved,
+        NativeModeProposal,
+        NodeStoragePolicy,
+        NodeDiskAccounting,
+        NodeAgent,
+        NodeUsage,
+        StaleDisks,
+        NativeCaller,
+        NativeModePreview,
+        NativeModeChange,
+        ChangeNativeNodeModeInput,
+        NativeModeChangeOutput,
+        CreateNodeEnrollmentInput,
+        UpdateNodeInput,
+        UpdateNodeStorageInput,
+        RevokeNodeInput,
+        NodeRevocation,
+        NodeEnrollment,
+        ListNodesInput,
+        NodeInput,
+    );
+    clients!(root, "chat-clients.json",
+        GET "/chats/{chatId}/share" => getChatShare(ChatInput) -> ChatShare;
+        PUT "/chats/{chatId}/share" => setChatShare(SetChatShareInput) -> ChatShare;
+        DELETE "/chats/{chatId}/share" => revokeChatShare(ChatInput) -> ChatShare;
+        POST "/chats/{chatId}/questions/{questionId}/answer" => answerChatQuestion(AnswerChatQuestionInput) -> ChatQuestion, {"bodyField": "answer"};
+        POST "/chats/{chatId}/questions/{questionId}/cancel" => cancelChatQuestion(ChatQuestionInput) -> ChatQuestion;
+        POST "/chats/{chatId}/side-questions" => askChatSideQuestion(AskChatSideQuestionInput) -> ChatSideQuestion, {"bodyField": "question"};
+        POST "/chats/{chatId}/side-questions/{sideQuestionId}/cancel" => cancelChatSideQuestion(ChatSideQuestionInput) -> ChatSideQuestion;
+        GET "/settings/conversations" => getConversationRetention(GetConversationRetentionInput) -> ConversationRetention;
+        PUT "/settings/conversations" => setConversationRetention(SetConversationRetentionInput) -> ConversationRetention;
+        POST "/chats" => createChat(CreateChatInput) -> Chat;
+        GET "/chats/{chatId}" => getChat(ChatInput) -> Chat;
+        POST "/chats/{chatId}/messages" => sendChatMessage(SendChatMessageInput) -> ChatMessage, {"bodyField": "message"};
+        PUT "/chats/{chatId}/messages/{messageId}" => editChatMessage(EditChatMessageInput) -> ChatMessage, {"bodyField": "message"};
+        DELETE "/chats/{chatId}/messages/{messageId}" => deleteChatMessage(ChatMessageReference) -> DeleteChatMessageOutput;
+        PUT "/chats/{chatId}" => renameChat(RenameChatInput) -> Chat;
+        POST "/chats/{chatId}/pause" => setChatPaused(SetChatPausedInput) -> Chat;
+        POST "/chats/{chatId}/stop" => stopChat(ChatInput) -> Chat;
+        POST "/chats/{chatId}/compact" => compactChat(ChatInput) -> Chat;
+        POST "/chats/{chatId}/resume" => resumeChat(ResumeChatInput) -> Run;
+        POST "/chats/{chatId}/wait/resume" => resumeChatWait(ResumeChatWaitInput) -> Chat;
+        DELETE "/chats/{chatId}" => deleteChat(ConfirmChatInput) -> Chat;
+    );
+
+    export!(Deserialize, GetPlacementInput, ConfigurePlacementInput);
+    export!(Serialize, ConversationPlacement);
+    export!(Deserialize, MoveToNodeInput);
+    export!(Serialize, MoveToNodeOutput, NodeMoveStarted);
+    export!(Deserialize, NodeMoveOperationInput);
+    export!(Serialize, NodeMoveOperation);
+    export!(Deserialize, ReleaseExclusiveInput, AcquireExclusiveInput);
+    export!(Serialize, ExclusiveReservation, ExclusiveStatusOutput);
+    clients!(root, "node-clients.json",
+        GET "/nodes/placement/{runId}" => getConversationPlacement(GetPlacementInput) -> ConversationPlacement;
+        PUT "/nodes/placement/{runId}" => configureConversationPlacement(ConfigurePlacementInput) -> ConversationPlacement;
+        POST "/nodes/placement/{runId}/move" => moveConversationToNode(MoveToNodeInput) -> MoveToNodeOutput;
+        POST "/nodes/reservations/exclusive/{reservationId}/release" => releaseNodeReservation(ReleaseExclusiveInput) -> ExclusiveReservation;
+        POST "/nodes/enrollments" => createNodeEnrollment(CreateNodeEnrollmentInput) -> NodeEnrollment;
+        PUT "/nodes/{nodeId}/storage" => updateNodeStorage(UpdateNodeStorageInput) -> ExecutionNode;
+        POST "/nodes/{nodeId}/revoke" => revokeNode(RevokeNodeInput) -> NodeRevocation;
+    );
+    clients!(root, "run-clients.json",
+        GET "/runs/{runId}/history" => readRunHistory(ReadRunHistoryInput) -> HistoryPage, {"query": ["before", "history"]};
+        POST "/runs/{runId}/activity" => readRunActivity(ReadRunActivityInput) -> RunActivityPage;
+        POST "/runs/{runId}/cancel" => cancelRun(RunInput) -> CancelRunOutput;
+        POST "/runs/{runId}/cleanup" => cleanupRun(RunInput) -> CleanupRunOutput;
+    );
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/run-contracts.json")).unwrap();
     let states: Vec<RunState> = serde_json::from_value(corpus["states"].clone()).unwrap();
@@ -552,119 +416,139 @@ fn main() {
             + "\n",
     )
     .unwrap();
-    export::<ListRunsInput>(root, &mut generator, Contract::Deserialize);
-    export::<GetRunInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunContentInput>(root, &mut generator, Contract::Deserialize);
-    export::<RunContentOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunEvent>(root, &mut generator, Contract::Deserialize);
-    export::<RunHistoryWindowOutput>(root, &mut generator, Contract::Serialize);
-    export::<ReadRunHistoryInput>(root, &mut generator, Contract::Deserialize);
-    export::<HistoryPage>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunActivityInput>(root, &mut generator, Contract::Deserialize);
-    export::<RunActivityPage>(root, &mut generator, Contract::Deserialize);
-    export::<TimelineEntry>(root, &mut generator, Contract::Serialize);
-    export::<LargeTimelineReference>(root, &mut generator, Contract::Serialize);
-    export::<ReadLargeTimelineInput>(root, &mut generator, Contract::Deserialize);
-    export::<TimelineChange>(root, &mut generator, Contract::Serialize);
-    export::<ReadRunTimelineInput>(root, &mut generator, Contract::Deserialize);
-    export::<RunTimelineOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunHistoryOutput>(root, &mut generator, Contract::Serialize);
-    export::<Run>(root, &mut generator, Contract::Serialize);
-    export::<RunState>(root, &mut generator, Contract::Serialize);
-    export::<Retry>(root, &mut generator, Contract::Serialize);
-    export::<RunInput>(root, &mut generator, Contract::Deserialize);
-    export::<CancelRunOutput>(root, &mut generator, Contract::Serialize);
-    export::<CleanupRunOutput>(root, &mut generator, Contract::Serialize);
-    export::<ResumeExecutionSelection>(root, &mut generator, Contract::Deserialize);
-    export::<ResumeRunInput>(root, &mut generator, Contract::Deserialize);
-    export::<ResumeRunOutput>(root, &mut generator, Contract::Serialize);
-    export::<QualificationFixture>(root, &mut generator, Contract::Serialize);
-    export::<CreateProjectInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReplaceProjectInput>(root, &mut generator, Contract::Deserialize);
-    export::<ProjectInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListProjectsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListProjectsOutput>(root, &mut generator, Contract::Serialize);
-    export::<Project>(root, &mut generator, Contract::Serialize);
-    export::<DeleteProjectOutput>(root, &mut generator, Contract::Serialize);
-    export::<CreateAgentInput>(root, &mut generator, Contract::Deserialize);
-    export::<AgentPluginGrants>(root, &mut generator, Contract::Serialize);
-    export::<ReplaceAgentPluginGrantsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReplaceAgentInput>(root, &mut generator, Contract::Deserialize);
-    export::<SetAgentAvatarInput>(root, &mut generator, Contract::Deserialize);
-    export::<AgentInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListAgentsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListAgentsOutput>(root, &mut generator, Contract::Serialize);
-    export::<Agent>(root, &mut generator, Contract::Serialize);
-    export::<DeleteAgentOutput>(root, &mut generator, Contract::Serialize);
-    export::<AvatarConfiguration>(root, &mut generator, Contract::Serialize);
-    export::<AgentPreview>(root, &mut generator, Contract::Serialize);
-    export::<MergeAgentsInput>(root, &mut generator, Contract::Deserialize);
-    export::<MergeAgentsOutput>(root, &mut generator, Contract::Serialize);
-    export::<AgentAccountInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListAgentAccountsOutput>(root, &mut generator, Contract::Serialize);
-    export::<UsableAgentsOutput>(root, &mut generator, Contract::Serialize);
-    export::<HookRule>(root, &mut generator, Contract::Serialize);
-    export::<HookRuleSummary>(root, &mut generator, Contract::Serialize);
-    export::<HookRuleVersion>(root, &mut generator, Contract::Serialize);
-    export::<HookRuleCatalog>(root, &mut generator, Contract::Serialize);
-    export::<ListHookRulesInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListHookRulesOutput>(root, &mut generator, Contract::Serialize);
-    export::<HookRuleInput>(root, &mut generator, Contract::Deserialize);
-    export::<CreateHookRuleInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReplaceHookRuleInput>(root, &mut generator, Contract::Deserialize);
-    export::<SetHookRuleEnabledInput>(root, &mut generator, Contract::Deserialize);
-    export::<SetHookRuleEmergencyPauseInput>(root, &mut generator, Contract::Deserialize);
-    export::<DuplicateHookRuleInput>(root, &mut generator, Contract::Deserialize);
-    export::<DeleteHookRuleOutput>(root, &mut generator, Contract::Serialize);
-    export::<ListHookRuleVersionsOutput>(root, &mut generator, Contract::Serialize);
-    export::<ValidateHookRuleInput>(root, &mut generator, Contract::Deserialize);
-    export::<ValidateHookRuleOutput>(root, &mut generator, Contract::Serialize);
-    export::<GetHookRuleCatalogInput>(root, &mut generator, Contract::Deserialize);
-    export::<HookRuleTriggering>(root, &mut generator, Contract::Serialize);
-    export::<ListHookRuleTriggeringsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListHookRuleTriggeringsOutput>(root, &mut generator, Contract::Serialize);
-    export::<HookRuleTriggeringInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListHookRuleTemplatesInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListHookRuleTemplatesOutput>(root, &mut generator, Contract::Serialize);
-    export::<InstallHookRuleTemplateInput>(root, &mut generator, Contract::Deserialize);
-    export::<InstallHookRuleTemplateOutput>(root, &mut generator, Contract::Serialize);
-    export::<SchedulePreviewInput>(root, &mut generator, Contract::Deserialize);
-    export::<SchedulePreviewOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunTaskSnapshot>(root, &mut generator, Contract::Serialize);
-    fs::write(root.join("rule-clients.json"), serde_json::to_string_pretty(&serde_json::json!([
-        { "name": "listHookRules", "input": "ListHookRulesInput", "output": "ListHookRulesOutput", "method": "GET", "path": "/hook-rules", "query": ["agentId", "instanceId"], "optionalQuery": ["agentId", "instanceId"] },
-        { "name": "getHookRuleCatalog", "input": "GetHookRuleCatalogInput", "output": "HookRuleCatalog", "method": "GET", "path": "/hook-rules/catalog", "query": ["agentId"], "optionalQuery": ["agentId"] },
-        { "name": "validateHookRule", "input": "ValidateHookRuleInput", "output": "ValidateHookRuleOutput", "method": "POST", "path": "/hook-rules/validate" },
-        { "name": "previewSchedule", "input": "SchedulePreviewInput", "output": "SchedulePreviewOutput", "method": "POST", "path": "/hook-rules/schedule/preview" },
-        { "name": "listHookRuleTemplates", "input": "ListHookRuleTemplatesInput", "output": "ListHookRuleTemplatesOutput", "method": "GET", "path": "/hook-rules/templates", "query": ["instanceId"], "optionalQuery": ["instanceId"] },
-        { "name": "installHookRuleTemplate", "input": "InstallHookRuleTemplateInput", "output": "InstallHookRuleTemplateOutput", "method": "POST", "path": "/hook-rules/templates/install" },
-        { "name": "getHookRule", "input": "HookRuleInput", "output": "HookRule", "method": "GET", "path": "/hook-rules/{ruleId}" },
-        { "name": "listHookRuleVersions", "input": "HookRuleInput", "output": "ListHookRuleVersionsOutput", "method": "GET", "path": "/hook-rules/{ruleId}/versions" },
-        { "name": "listHookRuleTriggerings", "input": "ListHookRuleTriggeringsInput", "output": "ListHookRuleTriggeringsOutput", "method": "GET", "path": "/hook-rules/{ruleId}/triggerings", "query": ["cursor"], "optionalQuery": ["cursor"] },
-        { "name": "getHookRuleTriggering", "input": "HookRuleTriggeringInput", "output": "HookRuleTriggering", "method": "GET", "path": "/hook-rule-triggerings/{triggeringId}" },
-        { "name": "createHookRule", "input": "CreateHookRuleInput", "output": "HookRule", "method": "POST", "path": "/hook-rules" },
-        { "name": "replaceHookRule", "input": "ReplaceHookRuleInput", "output": "HookRule", "method": "PUT", "path": "/hook-rules/{ruleId}" },
-        { "name": "setHookRuleEnabled", "input": "SetHookRuleEnabledInput", "output": "HookRule", "method": "POST", "path": "/hook-rules/{ruleId}/enabled" },
-        { "name": "setHookRuleEmergencyPause", "input": "SetHookRuleEmergencyPauseInput", "output": "HookRule", "method": "POST", "path": "/hook-rules/{ruleId}/emergency-pause" },
-        { "name": "liftHookRuleBudget", "input": "HookRuleInput", "output": "HookRule", "method": "POST", "path": "/hook-rules/{ruleId}/budget" },
-        { "name": "runHookRule", "input": "HookRuleInput", "output": "HookRuleTriggering", "method": "POST", "path": "/hook-rules/{ruleId}/run" },
-        { "name": "duplicateHookRule", "input": "DuplicateHookRuleInput", "output": "HookRule", "method": "POST", "path": "/hook-rules/{ruleId}/duplicate" },
-        { "name": "deleteHookRule", "input": "HookRuleInput", "output": "DeleteHookRuleOutput", "method": "DELETE", "path": "/hook-rules/{ruleId}" }
-    ])).unwrap() + "\n").unwrap();
-    export::<McpInput>(root, &mut generator, Contract::Deserialize);
-    export::<McpIdInput>(root, &mut generator, Contract::Deserialize);
-    export::<TestMcpInput>(root, &mut generator, Contract::Deserialize);
-    export::<TestMcpAtRevisionInput>(root, &mut generator, Contract::Deserialize);
-    export::<UpdateMcpInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListMcpsInput>(root, &mut generator, Contract::Deserialize);
-    export::<BeginMcpInput>(root, &mut generator, Contract::Deserialize);
-    export::<ProbeMcpInput>(root, &mut generator, Contract::Deserialize);
-    export::<McpView>(root, &mut generator, Contract::Serialize);
-    export::<ListMcpsOutput>(root, &mut generator, Contract::Serialize);
-    export::<McpMutationOutput>(root, &mut generator, Contract::Serialize);
-    export::<BeginMcpOutput>(root, &mut generator, Contract::Serialize);
-    export::<McpConnectionStatus>(root, &mut generator, Contract::Serialize);
-    export::<ProbeMcpOutput>(root, &mut generator, Contract::Serialize);
+    export!(Deserialize, ListRunsInput, GetRunInput, ReadRunContentInput);
+    export!(Serialize, RunContentOutput);
+    export!(Deserialize, RunEvent);
+    export!(Serialize, RunHistoryWindowOutput);
+    export!(
+        Deserialize,
+        ReadRunHistoryInput,
+        HistoryPage,
+        ReadRunActivityInput,
+        RunActivityPage
+    );
+    export!(Serialize, TimelineEntry, LargeTimelineReference);
+    export!(Deserialize, ReadLargeTimelineInput);
+    export!(Serialize, TimelineChange);
+    export!(Deserialize, ReadRunTimelineInput);
+    export!(
+        Serialize,
+        RunTimelineOutput,
+        RunHistoryOutput,
+        Run,
+        RunState,
+        Retry
+    );
+    export!(Deserialize, RunInput);
+    export!(Serialize, CancelRunOutput, CleanupRunOutput);
+    export!(Deserialize, ResumeExecutionSelection, ResumeRunInput);
+    export!(Serialize, ResumeRunOutput, QualificationFixture);
+    export!(
+        Deserialize,
+        CreateProjectInput,
+        ReplaceProjectInput,
+        ProjectInput,
+        ListProjectsInput,
+    );
+    export!(Serialize, ListProjectsOutput, Project, DeleteProjectOutput);
+    export!(Deserialize, CreateAgentInput);
+    export!(Serialize, AgentPluginGrants);
+    export!(
+        Deserialize,
+        ReplaceAgentPluginGrantsInput,
+        ReplaceAgentInput,
+        SetAgentAvatarInput,
+        AgentInput,
+        ListAgentsInput,
+    );
+    export!(
+        Serialize,
+        ListAgentsOutput,
+        Agent,
+        DeleteAgentOutput,
+        AvatarConfiguration,
+        AgentPreview,
+    );
+    export!(Deserialize, MergeAgentsInput);
+    export!(Serialize, MergeAgentsOutput);
+    export!(Deserialize, AgentAccountInput);
+    export!(
+        Serialize,
+        ListAgentAccountsOutput,
+        UsableAgentsOutput,
+        HookRule,
+        HookRuleSummary,
+        HookRuleVersion,
+        HookRuleCatalog,
+    );
+    export!(Deserialize, ListHookRulesInput);
+    export!(Serialize, ListHookRulesOutput);
+    export!(
+        Deserialize,
+        HookRuleInput,
+        CreateHookRuleInput,
+        ReplaceHookRuleInput,
+        SetHookRuleEnabledInput,
+        SetHookRuleEmergencyPauseInput,
+        DuplicateHookRuleInput,
+    );
+    export!(Serialize, DeleteHookRuleOutput, ListHookRuleVersionsOutput);
+    export!(Deserialize, ValidateHookRuleInput);
+    export!(Serialize, ValidateHookRuleOutput);
+    export!(Deserialize, GetHookRuleCatalogInput);
+    export!(Serialize, HookRuleTriggering);
+    export!(Deserialize, ListHookRuleTriggeringsInput);
+    export!(Serialize, ListHookRuleTriggeringsOutput);
+    export!(
+        Deserialize,
+        HookRuleTriggeringInput,
+        ListHookRuleTemplatesInput
+    );
+    export!(Serialize, ListHookRuleTemplatesOutput);
+    export!(Deserialize, InstallHookRuleTemplateInput);
+    export!(Serialize, InstallHookRuleTemplateOutput);
+    export!(Deserialize, SchedulePreviewInput);
+    export!(Serialize, SchedulePreviewOutput, RunTaskSnapshot);
+    clients!(root, "rule-clients.json",
+        GET "/hook-rules" => listHookRules(ListHookRulesInput) -> ListHookRulesOutput, {"optionalQuery": ["agentId", "instanceId"], "query": ["agentId", "instanceId"]};
+        GET "/hook-rules/catalog" => getHookRuleCatalog(GetHookRuleCatalogInput) -> HookRuleCatalog, {"optionalQuery": ["agentId"], "query": ["agentId"]};
+        POST "/hook-rules/validate" => validateHookRule(ValidateHookRuleInput) -> ValidateHookRuleOutput;
+        POST "/hook-rules/schedule/preview" => previewSchedule(SchedulePreviewInput) -> SchedulePreviewOutput;
+        GET "/hook-rules/templates" => listHookRuleTemplates(ListHookRuleTemplatesInput) -> ListHookRuleTemplatesOutput, {"optionalQuery": ["instanceId"], "query": ["instanceId"]};
+        POST "/hook-rules/templates/install" => installHookRuleTemplate(InstallHookRuleTemplateInput) -> InstallHookRuleTemplateOutput;
+        GET "/hook-rules/{ruleId}" => getHookRule(HookRuleInput) -> HookRule;
+        GET "/hook-rules/{ruleId}/versions" => listHookRuleVersions(HookRuleInput) -> ListHookRuleVersionsOutput;
+        GET "/hook-rules/{ruleId}/triggerings" => listHookRuleTriggerings(ListHookRuleTriggeringsInput) -> ListHookRuleTriggeringsOutput, {"optionalQuery": ["cursor"], "query": ["cursor"]};
+        GET "/hook-rule-triggerings/{triggeringId}" => getHookRuleTriggering(HookRuleTriggeringInput) -> HookRuleTriggering;
+        POST "/hook-rules" => createHookRule(CreateHookRuleInput) -> HookRule;
+        PUT "/hook-rules/{ruleId}" => replaceHookRule(ReplaceHookRuleInput) -> HookRule;
+        POST "/hook-rules/{ruleId}/enabled" => setHookRuleEnabled(SetHookRuleEnabledInput) -> HookRule;
+        POST "/hook-rules/{ruleId}/emergency-pause" => setHookRuleEmergencyPause(SetHookRuleEmergencyPauseInput) -> HookRule;
+        POST "/hook-rules/{ruleId}/budget" => liftHookRuleBudget(HookRuleInput) -> HookRule;
+        POST "/hook-rules/{ruleId}/run" => runHookRule(HookRuleInput) -> HookRuleTriggering;
+        POST "/hook-rules/{ruleId}/duplicate" => duplicateHookRule(DuplicateHookRuleInput) -> HookRule;
+        DELETE "/hook-rules/{ruleId}" => deleteHookRule(HookRuleInput) -> DeleteHookRuleOutput;
+    );
+    export!(
+        Deserialize,
+        McpInput,
+        McpIdInput,
+        TestMcpInput,
+        TestMcpAtRevisionInput,
+        UpdateMcpInput,
+        ListMcpsInput,
+        BeginMcpInput,
+        ProbeMcpInput,
+    );
+    export!(
+        Serialize,
+        McpView,
+        ListMcpsOutput,
+        McpMutationOutput,
+        BeginMcpOutput,
+        McpConnectionStatus,
+        ProbeMcpOutput,
+    );
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/mcp-contracts.json")).unwrap();
     let creates: Vec<McpInput> = corpus["creates"]
@@ -694,118 +578,68 @@ fn main() {
             + "\n",
     )
     .unwrap();
-    let clients = serde_json::json!([
-        {
-            "name": "listMcps",
-            "input": "ListMcpsInput",
-            "output": "ListMcpsOutput",
-            "method": "GET",
-            "path": "/mcps"
-        },
-        {
-            "name": "createMcp",
-            "input": "McpInput",
-            "output": "McpView",
-            "method": "POST",
-            "path": "/mcps"
-        },
-        {
-            "name": "updateMcp",
-            "input": "UpdateMcpInput",
-            "output": "McpView",
-            "method": "PUT",
-            "path": "/mcps/{id}"
-        },
-        {
-            "name": "deleteMcp",
-            "input": "McpIdInput",
-            "output": "McpMutationOutput",
-            "method": "DELETE",
-            "path": "/mcps/{id}"
-        },
-        {
-            "name": "probeMcp",
-            "input": "ProbeMcpInput",
-            "output": "ProbeMcpOutput",
-            "method": "POST",
-            "path": "/mcps/probe"
-        },
-        {
-            "name": "testMcpAtRevision",
-            "input": "TestMcpAtRevisionInput",
-            "output": "McpView",
-            "method": "POST",
-            "path": "/mcps/{id}/test-at-revision"
-        },
-        {
-            "name": "disconnectMcp",
-            "input": "McpIdInput",
-            "output": "McpMutationOutput",
-            "method": "POST",
-            "path": "/mcps/{id}/disconnect"
-        },
-        {
-            "name": "beginMcpConnection",
-            "input": "BeginMcpInput",
-            "output": "BeginMcpOutput",
-            "method": "POST",
-            "path": "/mcps/{id}/connect"
-        },
-        {
-            "name": "mcpConnectionStatus",
-            "input": "McpIdInput",
-            "output": "McpConnectionStatus",
-            "method": "POST",
-            "path": "/mcps/{id}/callback"
-        },
-        {
-            "name": "cancelMcpConnection",
-            "input": "McpIdInput",
-            "output": "McpMutationOutput",
-            "method": "POST",
-            "path": "/mcps/{id}/cancel"
-        }
-    ]);
-    fs::write(
-        root.join("mcp-clients.json"),
-        serde_json::to_string_pretty(&clients).unwrap() + "\n",
-    )
-    .unwrap();
-    export::<ListPluginPackagesInput>(root, &mut generator, Contract::Deserialize);
-    export::<DeletePluginPackageOutput>(root, &mut generator, Contract::Serialize);
-    export::<PluginManifest>(root, &mut generator, Contract::Serialize);
-    export::<PluginSetup>(root, &mut generator, Contract::Serialize);
-    export::<PackageVersion>(root, &mut generator, Contract::Serialize);
-    export::<PluginEntry>(root, &mut generator, Contract::Serialize);
-    export::<PluginCatalog>(root, &mut generator, Contract::Serialize);
-    export::<ProgramRelease>(root, &mut generator, Contract::Serialize);
-    export::<InstalledProgram>(root, &mut generator, Contract::Serialize);
-    export::<ProgramState>(root, &mut generator, Contract::Serialize);
-    export::<ListPluginResourcesInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListPluginResourcesOutput>(root, &mut generator, Contract::Serialize);
-    export::<ResolvePluginResourceInput>(root, &mut generator, Contract::Deserialize);
-    export::<ResolvePluginResourceOutput>(root, &mut generator, Contract::Serialize);
-    export::<ListPluginProgramsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListPluginProgramsOutput>(root, &mut generator, Contract::Serialize);
-    export::<InstallPluginPackageInput>(root, &mut generator, Contract::Deserialize);
-    export::<ApprovePluginPackageInput>(root, &mut generator, Contract::Deserialize);
-    export::<ActivatePluginPackageInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginPackageInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginOperationInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginProgramInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginOperationResult>(root, &mut generator, Contract::Serialize);
-    export::<PluginOperation>(root, &mut generator, Contract::Serialize);
-    export::<PluginOperationStarted>(root, &mut generator, Contract::Serialize);
-    export::<PluginConnection>(root, &mut generator, Contract::Serialize);
-    export::<PluginConfiguration>(root, &mut generator, Contract::Deserialize);
-    export::<PluginFormInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginActionInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginEnabledInput>(root, &mut generator, Contract::Deserialize);
-    export::<PluginInstanceInput>(root, &mut generator, Contract::Deserialize);
-    export::<ManagePluginInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListPluginInstancesOutput>(root, &mut generator, Contract::Serialize);
-    export::<ManagePluginOutput>(root, &mut generator, Contract::Serialize);
-    export::<PluginFormResult>(root, &mut generator, Contract::Serialize);
+    clients!(root, "mcp-clients.json",
+        GET "/mcps" => listMcps(ListMcpsInput) -> ListMcpsOutput;
+        POST "/mcps" => createMcp(McpInput) -> McpView;
+        PUT "/mcps/{id}" => updateMcp(UpdateMcpInput) -> McpView;
+        DELETE "/mcps/{id}" => deleteMcp(McpIdInput) -> McpMutationOutput;
+        POST "/mcps/probe" => probeMcp(ProbeMcpInput) -> ProbeMcpOutput;
+        POST "/mcps/{id}/test-at-revision" => testMcpAtRevision(TestMcpAtRevisionInput) -> McpView;
+        POST "/mcps/{id}/disconnect" => disconnectMcp(McpIdInput) -> McpMutationOutput;
+        POST "/mcps/{id}/connect" => beginMcpConnection(BeginMcpInput) -> BeginMcpOutput;
+        POST "/mcps/{id}/callback" => mcpConnectionStatus(McpIdInput) -> McpConnectionStatus;
+        POST "/mcps/{id}/cancel" => cancelMcpConnection(McpIdInput) -> McpMutationOutput;
+    );
+    export!(Deserialize, ListPluginPackagesInput);
+    export!(
+        Serialize,
+        DeletePluginPackageOutput,
+        PluginManifest,
+        PluginSetup,
+        PackageVersion,
+        PluginEntry,
+        PluginCatalog,
+        ProgramRelease,
+        InstalledProgram,
+        ProgramState,
+    );
+    export!(Deserialize, ListPluginResourcesInput);
+    export!(Serialize, ListPluginResourcesOutput);
+    export!(Deserialize, ResolvePluginResourceInput);
+    export!(Serialize, ResolvePluginResourceOutput);
+    export!(Deserialize, ListPluginProgramsInput);
+    export!(Serialize, ListPluginProgramsOutput);
+    export!(
+        Deserialize,
+        InstallPluginPackageInput,
+        ApprovePluginPackageInput,
+        ActivatePluginPackageInput,
+        PluginPackageInput,
+        PluginOperationInput,
+        PluginProgramInput,
+    );
+    export!(
+        Serialize,
+        PluginOperationResult,
+        PluginOperation,
+        PluginOperationStarted,
+        PluginConnection,
+    );
+    export!(
+        Deserialize,
+        PluginConfiguration,
+        PluginFormInput,
+        PluginActionInput,
+        PluginEnabledInput,
+        PluginInstanceInput,
+        ManagePluginInput,
+    );
+    export!(
+        Serialize,
+        ListPluginInstancesOutput,
+        ManagePluginOutput,
+        PluginFormResult
+    );
     let plugin_corpus: serde_json::Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/plugin-contracts.json"
     ))
@@ -886,128 +720,39 @@ fn main() {
             + "\n",
     )
     .unwrap();
-    fs::write(root.join("plugin-clients.json"), serde_json::to_string_pretty(&serde_json::json!([
-        {"name": "listPluginPackages", "input": "ListPluginPackagesInput", "output": "PluginCatalog", "method": "GET", "path": "/plugins"},
-        {"name": "installPluginPackage", "input": "InstallPluginPackageInput", "output": "PackageVersion", "method": "POST", "path": "/plugins/packages"},
-        {"deferred": true, "name": "approvePluginPackage", "input": "ApprovePluginPackageInput", "output": "PackageVersion", "method": "POST", "path": "/plugins/packages/{pluginId}/approve"},
-        {"deferred": true, "name": "activatePluginPackage", "input": "ActivatePluginPackageInput", "output": "PackageVersion", "method": "POST", "path": "/plugins/packages/{pluginId}/activate"},
-        {"name": "getPluginResourceOperation", "input": "PluginOperationInput", "output": "PluginOperation", "method": "GET", "path": "/plugins/resources/operations/{operationId}"},
-        {"name": "listPluginResources", "input": "ListPluginResourcesInput", "output": "ListPluginResourcesOutput", "method": "GET", "deferred": true, "path": "/plugins/{pluginId}/connections/{instanceId}/resources", "query": ["resourceType", "page", "query", "agentId"], "optionalQuery": ["agentId"]},
-        {"name": "resolvePluginResource", "input": "ResolvePluginResourceInput", "output": "ResolvePluginResourceOutput", "method": "GET", "deferred": true, "path": "/plugins/{pluginId}/connections/{instanceId}/resources/ancestors", "query": ["resourceType", "id", "agentId"], "optionalQuery": ["agentId"]},
-        {"name": "listPluginPrograms", "input": "ListPluginProgramsInput", "output": "ListPluginProgramsOutput", "method": "GET", "path": "/plugins/{pluginId}/programs"},
-        {"name": "getPluginOperation", "input": "PluginOperationInput", "output": "PluginOperation", "method": "GET", "path": "/plugins/packages/operations/{operationId}"},
-        { "name": "preparePluginProgram", "input": "PluginProgramInput", "output": "ProgramState", "method": "POST", "path": "/plugins/programs/prepare", "deferred": true },
-        { "name": "deletePluginPackage", "input": "PluginPackageInput", "output": "DeletePluginPackageOutput", "method": "DELETE", "path": "/plugins/packages/{pluginId}" },
-        { "name": "cancelPluginOperation", "input": "PluginOperationInput", "output": "PluginOperation", "method": "DELETE", "path": "/plugins/packages/operations/{operationId}" },
-        { "name": "managePlugin", "input": "ManagePluginInput", "output": "ManagePluginOutput", "method": "POST", "path": "/plugins/manage", "deferred": true }
-    ])).unwrap() + "\n").unwrap();
-    let clients = serde_json::json!([
-        { "name": "getAgentPluginGrants", "input": "AgentInput", "output": "AgentPluginGrants", "method": "GET", "path": "/agents/{agentId}/plugin-grants" },
-        { "name": "replaceAgentPluginGrants", "input": "ReplaceAgentPluginGrantsInput", "output": "AgentPluginGrants", "method": "PUT", "path": "/agents/{agentId}/plugin-grants" },
-        {
-            "name": "setAgentAvatar",
-            "input": "SetAgentAvatarInput",
-            "output": "Agent",
-            "method": "POST",
-            "path": "/agents/{agentId}/avatar/upload"
-        },
-        {
-            "name": "listAgents",
-            "input": "ListAgentsInput",
-            "output": "ListAgentsOutput",
-            "method": "GET",
-            "path": "/agents"
-        },
-        {
-            "name": "getAgent",
-            "input": "AgentInput",
-            "output": "Agent",
-            "method": "GET",
-            "path": "/agents/{agentId}"
-        },
-        {
-            "name": "createAgent",
-            "input": "CreateAgentInput",
-            "output": "Agent",
-            "method": "POST",
-            "path": "/agents"
-        },
-        {
-            "name": "replaceAgent",
-            "input": "ReplaceAgentInput",
-            "output": "Agent",
-            "method": "PUT",
-            "path": "/agents/{agentId}"
-        },
-        {
-            "name": "deleteAgent",
-            "input": "AgentInput",
-            "output": "DeleteAgentOutput",
-            "method": "DELETE",
-            "path": "/agents/{agentId}"
-        },
-        {
-            "name": "previewAgent",
-            "input": "ReplaceAgentInput",
-            "output": "AgentPreview",
-            "method": "POST",
-            "path": "/agents/{agentId}/preview"
-        },
-        {
-            "name": "mergeAgents",
-            "input": "MergeAgentsInput",
-            "output": "MergeAgentsOutput",
-            "method": "POST",
-            "path": "/agents/{sourceId}/merge"
-        },
-        {
-            "name": "getAgentAvatarConfiguration",
-            "input": "ListAgentsInput",
-            "output": "AvatarConfiguration",
-            "method": "GET",
-            "path": "/agent-avatars"
-        },
-        {
-            "name": "generateAgentAvatar",
-            "input": "AgentInput",
-            "output": "Agent",
-            "method": "POST",
-            "path": "/agents/{agentId}/avatar/generate"
-        },
-        {
-            "name": "listAgentAccounts",
-            "input": "AgentInput",
-            "output": "ListAgentAccountsOutput",
-            "method": "GET",
-            "path": "/agents/{agentId}/accounts"
-        },
-        {
-            "name": "grantAgentAccount",
-            "input": "AgentAccountInput",
-            "output": "ListAgentAccountsOutput",
-            "method": "PUT",
-            "path": "/agents/{agentId}/accounts/{accountId}"
-        },
-        {
-            "name": "revokeAgentAccount",
-            "input": "AgentAccountInput",
-            "output": "ListAgentAccountsOutput",
-            "method": "DELETE",
-            "path": "/agents/{agentId}/accounts/{accountId}"
-        },
-        {
-            "name": "listUsableAgents",
-            "input": "ListAgentsInput",
-            "output": "UsableAgentsOutput",
-            "method": "GET",
-            "path": "/usable-agents"
-        },
-    ]);
-    fs::write(
-        root.join("agent-clients.json"),
-        serde_json::to_string_pretty(&clients).unwrap() + "\n",
-    )
-    .unwrap();
+    clients!(root, "plugin-clients.json",
+        GET "/plugins" => listPluginPackages(ListPluginPackagesInput) -> PluginCatalog;
+        POST "/plugins/packages" => installPluginPackage(InstallPluginPackageInput) -> PackageVersion;
+        POST "/plugins/packages/{pluginId}/approve" => approvePluginPackage(ApprovePluginPackageInput) -> PackageVersion, {"deferred": true};
+        POST "/plugins/packages/{pluginId}/activate" => activatePluginPackage(ActivatePluginPackageInput) -> PackageVersion, {"deferred": true};
+        GET "/plugins/resources/operations/{operationId}" => getPluginResourceOperation(PluginOperationInput) -> PluginOperation;
+        GET "/plugins/{pluginId}/connections/{instanceId}/resources" => listPluginResources(ListPluginResourcesInput) -> ListPluginResourcesOutput, {"deferred": true, "optionalQuery": ["agentId"], "query": ["resourceType", "page", "query", "agentId"]};
+        GET "/plugins/{pluginId}/connections/{instanceId}/resources/ancestors" => resolvePluginResource(ResolvePluginResourceInput) -> ResolvePluginResourceOutput, {"deferred": true, "optionalQuery": ["agentId"], "query": ["resourceType", "id", "agentId"]};
+        GET "/plugins/{pluginId}/programs" => listPluginPrograms(ListPluginProgramsInput) -> ListPluginProgramsOutput;
+        GET "/plugins/packages/operations/{operationId}" => getPluginOperation(PluginOperationInput) -> PluginOperation;
+        POST "/plugins/programs/prepare" => preparePluginProgram(PluginProgramInput) -> ProgramState, {"deferred": true};
+        DELETE "/plugins/packages/{pluginId}" => deletePluginPackage(PluginPackageInput) -> DeletePluginPackageOutput;
+        DELETE "/plugins/packages/operations/{operationId}" => cancelPluginOperation(PluginOperationInput) -> PluginOperation;
+        POST "/plugins/manage" => managePlugin(ManagePluginInput) -> ManagePluginOutput, {"deferred": true};
+    );
+    clients!(root, "agent-clients.json",
+        GET "/agents/{agentId}/plugin-grants" => getAgentPluginGrants(AgentInput) -> AgentPluginGrants;
+        PUT "/agents/{agentId}/plugin-grants" => replaceAgentPluginGrants(ReplaceAgentPluginGrantsInput) -> AgentPluginGrants;
+        POST "/agents/{agentId}/avatar/upload" => setAgentAvatar(SetAgentAvatarInput) -> Agent;
+        GET "/agents" => listAgents(ListAgentsInput) -> ListAgentsOutput;
+        GET "/agents/{agentId}" => getAgent(AgentInput) -> Agent;
+        POST "/agents" => createAgent(CreateAgentInput) -> Agent;
+        PUT "/agents/{agentId}" => replaceAgent(ReplaceAgentInput) -> Agent;
+        DELETE "/agents/{agentId}" => deleteAgent(AgentInput) -> DeleteAgentOutput;
+        POST "/agents/{agentId}/preview" => previewAgent(ReplaceAgentInput) -> AgentPreview;
+        POST "/agents/{sourceId}/merge" => mergeAgents(MergeAgentsInput) -> MergeAgentsOutput;
+        GET "/agent-avatars" => getAgentAvatarConfiguration(ListAgentsInput) -> AvatarConfiguration;
+        POST "/agents/{agentId}/avatar/generate" => generateAgentAvatar(AgentInput) -> Agent;
+        GET "/agents/{agentId}/accounts" => listAgentAccounts(AgentInput) -> ListAgentAccountsOutput;
+        PUT "/agents/{agentId}/accounts/{accountId}" => grantAgentAccount(AgentAccountInput) -> ListAgentAccountsOutput;
+        DELETE "/agents/{agentId}/accounts/{accountId}" => revokeAgentAccount(AgentAccountInput) -> ListAgentAccountsOutput;
+        GET "/usable-agents" => listUsableAgents(ListAgentsInput) -> UsableAgentsOutput;
+    );
 
     let agents: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/agent-contracts.json")).unwrap();
@@ -1087,19 +832,14 @@ fn main() {
             + "\n",
     )
     .unwrap();
-    let clients = serde_json::json!([
-        { "name": "listProjects", "input": "ListProjectsInput", "output": "ListProjectsOutput", "method": "GET", "path": "/projects" },
-        { "name": "getProject", "input": "ProjectInput", "output": "Project", "method": "GET", "path": "/projects/{projectId}" },
-        { "name": "createProject", "input": "CreateProjectInput", "output": "Project", "method": "POST", "path": "/projects" },
-        { "name": "replaceProject", "input": "ReplaceProjectInput", "output": "Project", "method": "PUT", "path": "/projects/{projectId}" },
-        { "name": "deleteProject", "input": "ProjectInput", "output": "DeleteProjectOutput", "method": "DELETE", "path": "/projects/{projectId}" }
-    ]);
-    fs::write(
-        root.join("project-clients.json"),
-        serde_json::to_string_pretty(&clients).unwrap() + "\n",
-    )
-    .unwrap();
-    export::<ListAccountMethodsOutput>(root, &mut generator, Contract::Serialize);
+    clients!(root, "project-clients.json",
+        GET "/projects" => listProjects(ListProjectsInput) -> ListProjectsOutput;
+        GET "/projects/{projectId}" => getProject(ProjectInput) -> Project;
+        POST "/projects" => createProject(CreateProjectInput) -> Project;
+        PUT "/projects/{projectId}" => replaceProject(ReplaceProjectInput) -> Project;
+        DELETE "/projects/{projectId}" => deleteProject(ProjectInput) -> DeleteProjectOutput;
+    );
+    export!(Serialize, ListAccountMethodsOutput);
     fs::write(
         root.join("list-account-methods.json"),
         serde_json::to_string_pretty(&serde_json::json!({ "path": LIST_ACCOUNT_METHODS_PATH }))
@@ -1137,55 +877,60 @@ fn main() {
         serde_json::to_string_pretty(&descriptor).unwrap() + "\n",
     )
     .unwrap();
-    export::<ReadTarget>(root, &mut generator, Contract::Deserialize);
-    export::<ReadMark>(root, &mut generator, Contract::Deserialize);
-    export::<MarkReadInput>(root, &mut generator, Contract::Deserialize);
-    export::<MarkReadOutput>(root, &mut generator, Contract::Serialize);
-    export::<ConversationSnoozeAction>(root, &mut generator, Contract::Deserialize);
-    export::<SetConversationSnoozeInput>(root, &mut generator, Contract::Deserialize);
-    export::<SetConversationSnoozeOutput>(root, &mut generator, Contract::Serialize);
-    export::<GetInstallationSettingsInput>(root, &mut generator, Contract::Deserialize);
-    export::<GetChatPlanSettingsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ChatPlanSettings>(root, &mut generator, Contract::Deserialize);
-    export::<GetTaskStorageLimitsInput>(root, &mut generator, Contract::Deserialize);
-    export::<TaskStorageLimits>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentConfigurationInput>(root, &mut generator, Contract::Deserialize);
-    export::<EditCodingAgentConfigurationInput>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentSettingChange>(root, &mut generator, Contract::Deserialize);
-    export::<CodingAgentSetting>(root, &mut generator, Contract::Serialize);
-    export::<ManagedCodingAgentSetting>(root, &mut generator, Contract::Serialize);
-    export::<CodingAgentConfiguration>(root, &mut generator, Contract::Serialize);
-    export::<CodingAgentPreferences>(root, &mut generator, Contract::Serialize);
-    export::<NativeConfigurationSnapshot>(root, &mut generator, Contract::Serialize);
-    export::<InstallationSettings>(root, &mut generator, Contract::Serialize);
-    export::<GetNodeRuntimeSettingsInput>(root, &mut generator, Contract::Deserialize);
-    export::<NodeRuntimeSettings>(root, &mut generator, Contract::Serialize);
-    export::<GetInstallationOverviewInput>(root, &mut generator, Contract::Deserialize);
-    export::<InstallationOverview>(root, &mut generator, Contract::Serialize);
-    export::<ListAuditInput>(root, &mut generator, Contract::Deserialize);
-    export::<AuditEntry>(root, &mut generator, Contract::Serialize);
-    export::<ListAuditOutput>(root, &mut generator, Contract::Serialize);
-    let settings_clients = serde_json::json!([
-        { "name": "getNodeRuntimeSettings", "input": "GetNodeRuntimeSettingsInput", "output": "NodeRuntimeSettings", "method": "GET", "path": "/nodes/settings" },
-        { "name": "saveNodeRuntimeSettings", "input": "NodeRuntimeSettings", "output": "NodeRuntimeSettings", "method": "PUT", "path": "/nodes/settings" },
-        { "name": "getChatPlanSettings", "input": "GetChatPlanSettingsInput", "output": "ChatPlanSettings", "method": "GET", "path": "/settings/chat-plan" },
-        { "name": "saveChatPlanSettings", "input": "ChatPlanSettings", "output": "ChatPlanSettings", "method": "PUT", "path": "/settings/chat-plan" },
-        { "name": "getTaskStorageLimits", "input": "GetTaskStorageLimitsInput", "output": "TaskStorageLimits", "method": "GET", "path": "/settings/task-storage" },
-        { "name": "saveTaskStorageLimits", "input": "TaskStorageLimits", "output": "TaskStorageLimits", "method": "PUT", "path": "/settings/task-storage" },
-        { "name": "getCodingAgentConfiguration", "input": "CodingAgentConfigurationInput", "output": "CodingAgentConfiguration", "method": "POST", "path": "/settings/coding-agents/read" },
-        { "name": "previewCodingAgentConfiguration", "input": "EditCodingAgentConfigurationInput", "output": "CodingAgentConfiguration", "method": "POST", "path": "/settings/coding-agents/preview" },
-        { "name": "saveCodingAgentConfiguration", "input": "EditCodingAgentConfigurationInput", "output": "CodingAgentConfiguration", "method": "PUT", "path": "/settings/coding-agents" },
-        { "name": "markRead", "input": "MarkReadInput", "output": "MarkReadOutput", "method": "POST", "path": "/reads" },
-        { "name": "snoozeChat", "input": "SetConversationSnoozeInput", "output": "SetConversationSnoozeOutput", "method": "POST", "path": "/snoozes" },
-        { "name": "getInstallationSettings", "input": "GetInstallationSettingsInput", "output": "InstallationSettings", "method": "GET", "path": "/settings" },
-        { "name": "getInstallationOverview", "input": "GetInstallationOverviewInput", "output": "InstallationOverview", "method": "GET", "path": "/overview" },
-        { "name": "listAudit", "input": "ListAuditInput", "output": "ListAuditOutput", "method": "GET", "path": "/audit" }
-    ]);
-    fs::write(
-        root.join("settings-clients.json"),
-        serde_json::to_string_pretty(&settings_clients).unwrap() + "\n",
-    )
-    .unwrap();
+    export!(Deserialize, ReadTarget, ReadMark, MarkReadInput);
+    export!(Serialize, MarkReadOutput);
+    export!(
+        Deserialize,
+        ConversationSnoozeAction,
+        SetConversationSnoozeInput
+    );
+    export!(Serialize, SetConversationSnoozeOutput);
+    export!(
+        Deserialize,
+        GetInstallationSettingsInput,
+        GetChatPlanSettingsInput,
+        ChatPlanSettings,
+        GetTaskStorageLimitsInput,
+        TaskStorageLimits,
+        CodingAgentConfigurationInput,
+        EditCodingAgentConfigurationInput,
+        CodingAgentSettingChange,
+    );
+    export!(
+        Serialize,
+        CodingAgentSetting,
+        ManagedCodingAgentSetting,
+        CodingAgentConfiguration,
+        CodingAgentPreferences,
+        NativeConfigurationSnapshot,
+        InstallationSettings,
+    );
+    export!(Deserialize, GetNodeRuntimeSettingsInput);
+    export!(Serialize, NodeRuntimeSettings);
+    export!(Deserialize, GetInstallationOverviewInput);
+    export!(Serialize, InstallationOverview);
+    export!(Deserialize, ListAuditInput);
+    export!(Serialize, AuditEntry, ListAuditOutput);
+    clients!(root, "settings-clients.json",
+        GET "/nodes/settings" => getNodeRuntimeSettings(GetNodeRuntimeSettingsInput) -> NodeRuntimeSettings;
+        PUT "/nodes/settings" => saveNodeRuntimeSettings(NodeRuntimeSettings) -> NodeRuntimeSettings;
+        GET "/settings/chat-plan" => getChatPlanSettings(GetChatPlanSettingsInput) -> ChatPlanSettings;
+        PUT "/settings/chat-plan" => saveChatPlanSettings(ChatPlanSettings) -> ChatPlanSettings;
+        GET "/settings/task-storage" => getTaskStorageLimits(GetTaskStorageLimitsInput) -> TaskStorageLimits;
+        PUT "/settings/task-storage" => saveTaskStorageLimits(TaskStorageLimits) -> TaskStorageLimits;
+        POST "/settings/coding-agents/read" => getCodingAgentConfiguration(CodingAgentConfigurationInput) -> CodingAgentConfiguration;
+        POST "/settings/coding-agents/preview" => previewCodingAgentConfiguration(EditCodingAgentConfigurationInput) -> CodingAgentConfiguration;
+        PUT "/settings/coding-agents" => saveCodingAgentConfiguration(EditCodingAgentConfigurationInput) -> CodingAgentConfiguration;
+        POST "/reads" => markRead(MarkReadInput) -> MarkReadOutput;
+        POST "/snoozes" => snoozeChat(SetConversationSnoozeInput) -> SetConversationSnoozeOutput;
+        GET "/settings" => getInstallationSettings(GetInstallationSettingsInput) -> InstallationSettings;
+        GET "/overview" => getInstallationOverview(GetInstallationOverviewInput) -> InstallationOverview;
+        GET "/audit" => listAudit(ListAuditInput) -> ListAuditOutput;
+    );
+    if bundled {
+        schemas.write(root);
+    }
+
     let mut definitions = generator.take_definitions(true);
     // Kotlin consumes run views as well as emitting commands. Honor Rust's
     // deserialization defaults (notably absent nullable timestamps in summaries).

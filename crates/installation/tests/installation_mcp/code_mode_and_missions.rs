@@ -3,16 +3,10 @@ use super::*;
 #[tokio::test]
 async fn code_mode_discovers_schemas_and_composes_chat_and_artifact_reads() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let summary = call(
-        &s,
-        &configuration,
-        "search",
-        json!({ "query": "artifact", "limit": 20 }),
-    )
-    .await;
+    let (_, client) = main_client(&root).await;
+    let summary = client
+        .call("search", json!({ "query": "artifact", "limit": 20 }))
+        .await;
     let operations = result(&summary)["operations"].as_array().unwrap();
     assert!(
         operations
@@ -20,20 +14,19 @@ async fn code_mode_discovers_schemas_and_composes_chat_and_artifact_reads() {
             .any(|op| op["name"] == "read_chat_artifact")
     );
     assert!(operations.iter().all(|op| op.get("inputSchema").is_none()));
-    let schema = call(
-        &s,
-        &configuration,
-        "search",
-        json!({
-            "names": ["create_chat"], "detail": "schema",
-        }),
-    )
-    .await;
+    let schema = client
+        .call(
+            "search",
+            json!({
+                "names": ["create_chat"], "detail": "schema",
+            }),
+        )
+        .await;
     assert_eq!(
         result(&schema)["operations"][0]["inputSchema"]["properties"]["agentId"]["default"],
         MAIN_AGENT_ID
     );
-    let response = call(&s, &configuration, "execute", json!({
+    let response = client.call("execute", json!({
         "input": { "text": "A message containing quotes: \" and ` ${input} ", "id": uuid::Uuid::new_v4() },
         "code": r#"
             const chat = await cairn.create_chat({});
@@ -58,21 +51,20 @@ async fn plan_turns_only_read_the_installation() {
     let s = service(&root).await;
     let main = enabled_main(&s).await;
     let (run, _) = active_run(&s, &main).await;
-    let ordinary_configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
-    let ordinary = call(
-        &s,
-        &ordinary_configuration,
-        "search",
-        json!({
-            "names": [
-                "list_source_projects",
-                "get_skill_source_status",
-                "preview_agent",
-                "get_plugin_operation",
-            ],
-        }),
-    )
-    .await;
+    let ordinary_client = RunClient::new(&s, &run).await;
+    let ordinary = ordinary_client
+        .call(
+            "search",
+            json!({
+                "names": [
+                    "list_source_projects",
+                    "get_skill_source_status",
+                    "preview_agent",
+                    "get_plugin_operation",
+                ],
+            }),
+        )
+        .await;
     let ordinary_names = result(&ordinary)["operations"]
         .as_array()
         .unwrap()
@@ -112,7 +104,7 @@ async fn plan_turns_only_read_the_installation() {
         )
         .await
         .unwrap();
-    let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
+    let client = RunClient::new(&s, &run).await;
     let names = [
         "list_agents",
         "get_chat",
@@ -127,7 +119,7 @@ async fn plan_turns_only_read_the_installation() {
         "preview_agent",
         "get_plugin_operation",
     ];
-    let summary = call(&s, &configuration, "search", json!({ "names": names })).await;
+    let summary = client.call("search", json!({ "names": names })).await;
     let operations = result(&summary)["operations"].as_array().unwrap();
     assert!(operations.iter().any(|op| op["name"] == "list_agents"));
     assert!(operations.iter().any(|op| op["name"] == "get_chat"));
@@ -147,12 +139,12 @@ async fn plan_turns_only_read_the_installation() {
         );
     }
 
-    let read = call(&s, &configuration, "list_agents", json!({})).await;
+    let read = client.call("list_agents", json!({})).await;
     assert!(
         result(&read)["agents"].is_array() || result(&read).is_array(),
         "{read}"
     );
-    let denied = call(&s, &configuration, "create_chat", json!({})).await;
+    let denied = client.call("create_chat", json!({})).await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert!(denied.to_string().contains("plan turn"), "{denied}");
 
@@ -162,17 +154,16 @@ async fn plan_turns_only_read_the_installation() {
         "preview_agent",
         "get_plugin_operation",
     ] {
-        let denied = call(
-            &s,
-            &configuration,
-            "execute",
-            json!({
-                // `call` remains available even when an operation was removed
-                // from the discovered names, so this exercises dispatch too.
-                "code": format!("await cairn.call({manage_scoped:?}, {{}});"),
-            }),
-        )
-        .await;
+        let denied = client
+            .call(
+                "execute",
+                json!({
+                    // `call` remains available even when an operation was removed
+                    // from the discovered names, so this exercises dispatch too.
+                    "code": format!("await cairn.call({manage_scoped:?}, {{}});"),
+                }),
+            )
+            .await;
         assert_eq!(
             denied["result"]["isError"], true,
             "{manage_scoped}: {denied}"
@@ -194,7 +185,7 @@ async fn code_mode_checks_each_operations_scopes_and_revocation_without_rolling_
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let denied = public_call(
         &s,
         &["read", "manage"],
@@ -223,10 +214,7 @@ async fn code_mode_checks_each_operations_scopes_and_revocation_without_rolling_
 
     let mut access = main["access"].clone();
     access["installation"] = false.into();
-    let revoked = call(
-        &s,
-        &configuration,
-        "execute",
+    let revoked = client.call("execute",
         json!({
             "code": r#"
             await cairn.replace_agent(input);
@@ -250,23 +238,20 @@ async fn code_mode_checks_each_operations_scopes_and_revocation_without_rolling_
 #[tokio::test]
 async fn code_mode_truncates_one_completed_result_without_repeating_its_effect() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let before = call(&s, &configuration, "list_chats", json!({})).await;
+    let (_, client) = main_client(&root).await;
+    let before = client.call("list_chats", json!({})).await;
     let before = result(&before)["chats"].as_array().unwrap().len();
 
-    let response = call(
-        &s,
-        &configuration,
-        "execute",
-        json!({
-            "code": "await cairn.create_chat({}); return 'x'.repeat(1100000);",
-        }),
-    )
-    .await;
+    let response = client
+        .call(
+            "execute",
+            json!({
+                "code": "await cairn.create_chat({}); return 'x'.repeat(1100000);",
+            }),
+        )
+        .await;
     assert_eq!(response["id"], 1);
-    let after = call(&s, &configuration, "list_chats", json!({})).await;
+    let after = client.call("list_chats", json!({})).await;
     assert_eq!(
         result(&after)["chats"].as_array().unwrap().len(),
         before + 1,
@@ -293,25 +278,17 @@ async fn code_mode_truncates_one_completed_result_without_repeating_its_effect()
             .contains("truncated")
     );
 
-    let next = call(
-        &s,
-        &configuration,
-        "execute",
-        json!({ "code": "return 42;" }),
-    )
-    .await;
+    let next = client
+        .call("execute", json!({ "code": "return 42;" }))
+        .await;
     assert_eq!(result(&next), 42);
 }
 
 #[tokio::test]
 async fn code_mode_bounds_the_complete_encoded_response_and_preserves_null_results() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let token = client.token();
     let app = cairn_installation::http::router(s.clone()).await.unwrap();
     let (_, catalog) = request(&s, token, "tools/list", json!({})).await;
     let schema = catalog["result"]["tools"]
@@ -357,7 +334,7 @@ async fn code_mode_bounds_the_complete_encoded_response_and_preserves_null_resul
     }
 
     for code in ["return null;", "return undefined;", "return false;"] {
-        let response = call(&s, &configuration, "execute", json!({ "code": code })).await;
+        let response = client.call("execute", json!({ "code": code })).await;
         let expected = if code == "return false;" {
             json!(false)
         } else {
@@ -370,10 +347,8 @@ async fn code_mode_bounds_the_complete_encoded_response_and_preserves_null_resul
 #[tokio::test]
 async fn code_mode_isolates_scripts_bounds_resources_and_remains_usable_after_failure() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let isolated = call(&s, &configuration, "execute", json!({
+    let (_, client) = main_client(&root).await;
+    let isolated = client.call("execute", json!({
         "code": "globalThis.persisted = 1; return { frozen: Object.isFrozen(cairn), unavailable: [typeof process, typeof require, typeof fetch, typeof __cairnHost, typeof __cairnInput] };",
     })).await;
     assert_eq!(result(&isolated)["frozen"], true);
@@ -387,13 +362,9 @@ async fn code_mode_isolates_scripts_bounds_resources_and_remains_usable_after_fa
             "undefined"
         ])
     );
-    let fresh = call(
-        &s,
-        &configuration,
-        "execute",
-        json!({ "code": "return typeof persisted;" }),
-    )
-    .await;
+    let fresh = client
+        .call("execute", json!({ "code": "return typeof persisted;" }))
+        .await;
     assert_eq!(result(&fresh), "undefined");
     for code in [
         "return (", // Syntax errors cannot reach an operation.
@@ -403,26 +374,24 @@ async fn code_mode_isolates_scripts_bounds_resources_and_remains_usable_after_fa
         "for (;;) {}",                          // Process CPU budget.
         "for (let i = 0; i < 65; i++) await cairn.list_chats({}); return true;",
     ] {
-        let failed = call(&s, &configuration, "execute", json!({ "code": code })).await;
+        let failed = client.call("execute", json!({ "code": code })).await;
         assert_eq!(failed["result"]["isError"], true, "{code}: {failed}");
     }
-    let invalid = call(
-        &s,
-        &configuration,
-        "execute",
-        json!({
-            "code": "return await cairn.create_chat({agentId: 'invalid'});",
-        }),
-    )
-    .await;
+    let invalid = client
+        .call(
+            "execute",
+            json!({
+                "code": "return await cairn.create_chat({agentId: 'invalid'});",
+            }),
+        )
+        .await;
     assert_eq!(invalid["result"]["isError"], true);
-    let valid = call(
-        &s,
-        &configuration,
-        "execute",
-        json!({ "code": "return input.value + 1;", "input": { "value": 41 } }),
-    )
-    .await;
+    let valid = client
+        .call(
+            "execute",
+            json!({ "code": "return input.value + 1;", "input": { "value": 41 } }),
+        )
+        .await;
     assert_eq!(result(&valid), 42);
 }
 
@@ -450,32 +419,30 @@ async fn installation_access_cannot_grant_secrets_or_exclusive_reservations() {
         )
         .await
         .unwrap();
-    let (_, configuration) = active_run(&s, &manager).await;
+    let (_, client) = active_run(&s, &manager).await;
 
     // Neither an update nor a new agent can change the owner's live grants.
-    call(
-        &s,
-        &configuration,
-        "replace_agent",
-        json!({
-            "id": manager["id"],
-            "agent": { "description": "Edited", "plugins": [], "exclusiveNodes": [] }
-        }),
-    )
-    .await;
+    client
+        .call(
+            "replace_agent",
+            json!({
+                "id": manager["id"],
+                "agent": { "description": "Edited", "plugins": [], "exclusiveNodes": [] }
+            }),
+        )
+        .await;
     let stored = s
         .agent_snapshot(manager["id"].as_str().unwrap())
         .await
         .unwrap();
     assert_eq!(stored["plugins"], json!([account]));
 
-    let created = call(
-        &s,
-        &configuration,
-        "save_agent",
-        json!({ "name": "Escalation", "plugins": [account] }),
-    )
-    .await;
+    let created = client
+        .call(
+            "save_agent",
+            json!({ "name": "Escalation", "plugins": [account] }),
+        )
+        .await;
     // The published contract has no live grants: the request is refused or ignored.
     let agents = s.store.agent_snapshots().await.unwrap();
     for agent in agents.iter().filter(|agent| agent["id"] != manager["id"]) {
@@ -493,12 +460,8 @@ async fn installation_access_cannot_grant_secrets_or_exclusive_reservations() {
 #[tokio::test]
 async fn backend_migration_tools_match_and_recheck_management_grants() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let chat = cairn_installation::config::id();
@@ -559,18 +522,10 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
         if expired {
             common::set_checkpoint(&s.store, &run, json!({ "completed": true })).await;
         }
-        for (endpoint, token) in [
-            ("/mcp", owner_token.as_str()),
-            ("/mcp-installation", agent_token),
-        ] {
-            let (_, preview) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "get_chat_backend_migration",
-                json!({ "chatId": chat }),
-            )
-            .await;
+        for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
+            let (_, preview) = rpc
+                .call("get_chat_backend_migration", json!({ "chatId": chat }))
+                .await;
             assert_eq!(result(&preview)["required"], true);
             assert_eq!(result(&preview)["environmentExpired"], expired);
             if expired {
@@ -582,26 +537,22 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
                 );
             }
             assert!(result(&preview)["nodes"].as_array().unwrap().is_empty());
-            let (_, denied) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "migrate_chat_backend",
-                json!({ "chatId": chat, "nodeId": node, "backend": "native", "confirm": true }),
-            )
-            .await;
+            let (_, denied) = rpc
+                .call(
+                    "migrate_chat_backend",
+                    json!({ "chatId": chat, "nodeId": node, "backend": "native", "confirm": true }),
+                )
+                .await;
             assert_eq!(denied["result"]["isError"], true, "{denied}");
         }
     }
     let read = common::relay_fixture::grant(&s, &["read"]).await;
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp",
-        &read,
-        "migrate_chat_backend",
-        json!({ "chatId": chat, "nodeId": node, "backend": "native", "confirm": true }),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::public(&app, &read)
+        .call(
+            "migrate_chat_backend",
+            json!({ "chatId": chat, "nodeId": node, "backend": "native", "confirm": true }),
+        )
+        .await;
     assert_eq!(denied["result"]["isError"], true);
     assert!(denied["result"]["_meta"]["mcp/www_authenticate"].is_string());
     s.agent_fixture(
@@ -610,14 +561,9 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
     )
     .await
     .unwrap();
-    let (status, _) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "get_chat_backend_migration",
-        json!({ "chatId": chat }),
-    )
-    .await;
+    let (status, _) = McpEndpoint::installation(&app, agent_token)
+        .call("get_chat_backend_migration", json!({ "chatId": chat }))
+        .await;
     assert!(matches!(
         status,
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
@@ -629,14 +575,11 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let (_, client) = active_run(&s, &main).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage", "run"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
         let (run, _) = active_run(&s, &main).await;
         let run_id = text(&run, "id");
         let chat_id = text(&run, "taskId");
@@ -674,18 +617,14 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
         s.store
             .change_run(
                 run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
             )
             .await
             .unwrap();
         assert_eq!(&s.chat_detail(chat_id).await.unwrap()["wakeup"], wakeup);
 
         let args = json!({ "chatId": chat_id });
-        let (status, fetched) =
-            node_management_call(&app, endpoint, token, "get_chat", args.clone()).await;
+        let (status, fetched) = rpc.call("get_chat", args.clone()).await;
         assert_eq!(status, StatusCode::OK, "{fetched}");
         assert_eq!(result(&fetched)["chat"]["runId"], run_id);
         assert_eq!(result(&fetched)["chat"]["status"], "succeeded");
@@ -700,9 +639,7 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
                 "wakeAt": wakeup["wakeAt"],
             })
         );
-        let (_, history) =
-            node_management_call(&app, endpoint, token, "get_run", json!({ "runId": run_id }))
-                .await;
+        let (_, history) = rpc.call("get_run", json!({ "runId": run_id })).await;
         assert_eq!(&result(&history)["run"]["run"]["wakeup"], wakeup);
         assert!(
             result(&history)["events"]
@@ -717,8 +654,7 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
                 }),
             "{history}"
         );
-        let (_, listed) =
-            node_management_call(&app, endpoint, token, "list_chats", json!({})).await;
+        let (_, listed) = rpc.call("list_chats", json!({})).await;
         assert!(
             result(&listed)["chats"]
                 .as_array()
@@ -726,7 +662,7 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
                 .iter()
                 .any(|item| item["id"] == chat_id && item["runId"] == run_id)
         );
-        let (_, stopped) = node_management_call(&app, endpoint, token, "stop_chat", args).await;
+        let (_, stopped) = rpc.call("stop_chat", args).await;
         assert_eq!(result(&stopped)["paused"], true);
         assert!(result(&stopped)["wakeup"].is_null());
         let final_chat = s.chat_detail(chat_id).await.unwrap();
@@ -738,12 +674,8 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
 #[tokio::test]
 async fn neither_agent_interface_can_review_an_administrator_node() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let agent = s
@@ -768,14 +700,9 @@ async fn neither_agent_interface_can_review_an_administrator_node() {
         json!({ "id": agent["id"], "agent": { "nativeNodeReviews": [nodes[0]] } }),
     )
     .await;
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp-installation",
-        agent_token,
-        "replace_agent",
-        args.clone(),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::installation(&app, agent_token)
+        .call("replace_agent", args.clone())
+        .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     assert!(
         s.node_boundary(&nodes[0]).await.unwrap()["nativeReviewedAgents"]
@@ -783,8 +710,9 @@ async fn neither_agent_interface_can_review_an_administrator_node() {
             .unwrap()
             .is_empty()
     );
-    let (_, response) =
-        node_management_call(&app, "/mcp", &owner_token, "replace_agent", args).await;
+    let (_, response) = McpEndpoint::public(&app, &owner_token)
+        .call("replace_agent", args)
+        .await;
     assert_eq!(response["result"]["isError"], true, "{response}");
     assert!(
         s.node_boundary(&nodes[0]).await.unwrap()["nativeReviewedAgents"]
@@ -800,7 +728,7 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let main = enabled_main(&s).await;
-        let (_, configuration) = active_run(&s, &main).await;
+        let (_, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
         let run_id = target["id"].as_str().unwrap();
         s.store
@@ -829,17 +757,7 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
             .await
             .unwrap();
         let chat_id = text(&target, "taskId").to_owned();
-        let invoke = |name, args| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            async move {
-                if internal {
-                    call(&s, &configuration, name, args).await
-                } else {
-                    public_call(&s, &["read", "run"], name, args).await
-                }
-            }
-        };
+        let invoke = client.caller(internal, &["read", "run"]);
 
         let metadata = invoke("get_run", json!({ "runId": run_id })).await;
         assert_eq!(
@@ -917,7 +835,7 @@ async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let main = enabled_main(&s).await;
-        let (_, configuration) = active_run(&s, &main).await;
+        let (_, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
         let run_id = text(&target, "id").to_owned();
         let chat_id = text(&target, "taskId").to_owned();
@@ -927,17 +845,7 @@ async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
             &json!({ "id": "blocked-wait", "messageId": target["chatExecution"]["messageId"] })
         ));
         s.store.save_conversation_boundary(chat).await.unwrap();
-        let invoke = |name, args| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            async move {
-                if internal {
-                    call(&s, &configuration, name, args).await
-                } else {
-                    public_call(&s, &["read", "run"], name, args).await
-                }
-            }
-        };
+        let invoke = client.caller(internal, &["read", "run"]);
 
         let read = invoke("get_chat", json!({ "chatId": chat_id })).await;
         assert_eq!(
@@ -977,7 +885,7 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let public = common::relay_fixture::grant(&s, &["run"]).await;
     let read = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
@@ -985,12 +893,13 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
     let member =
         common::RelayContext::new(&common::relay_fixture::member_context(&s, "other-member").await);
     common::relay_fixture::allow_member(&s, "other-member", MAIN_AGENT_ID).await;
-    let agent_token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let agent_token = client.token();
     for surface in ["owner", "member", "public", "installation"] {
         let before = saved_run(&s, &main).await;
         let id = text(&before, "id");
-        let (_, denied) =
-            node_management_call(&app, "/mcp", &read, "resume_run", json!({ "runId": id })).await;
+        let (_, denied) = McpEndpoint::public(&app, &read)
+            .call("resume_run", json!({ "runId": id }))
+            .await;
         assert_eq!(denied["result"]["isError"], true);
         assert!(denied["result"]["_meta"]["mcp/www_authenticate"].is_string());
         assert_eq!(s.store.run(id).await.unwrap(), before);
@@ -1005,14 +914,12 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
             assert_eq!(response.status(), StatusCode::OK);
             common::read_json(response).await
         } else {
-            let (endpoint, token) = if surface == "public" {
-                ("/mcp", public.as_str())
+            let rpc = if surface == "public" {
+                McpEndpoint::public(&app, &public)
             } else {
-                ("/mcp-installation", agent_token)
+                McpEndpoint::installation(&app, agent_token)
             };
-            let (_, response) =
-                node_management_call(&app, endpoint, token, "resume_run", json!({ "runId": id }))
-                    .await;
+            let (_, response) = rpc.call("resume_run", json!({ "runId": id })).await;
             result(&response).clone()
         };
         assert_eq!(output, json!({ "runId": id }));
@@ -1029,7 +936,7 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
         );
         assert_eq!(checkpoint["generation"], "retained-generation");
         assert_ne!(checkpoint["remainingMs"], 0);
-        let repeated = call(&s, &configuration, "resume_run", json!({ "runId": id })).await;
+        let repeated = client.call("resume_run", json!({ "runId": id })).await;
         assert_eq!(repeated["result"]["isError"], true);
         s.worker.cancel(&s, id).await.unwrap();
         assert!(s.store.run(id).await.unwrap()["cancelRequestedAt"].is_number());
@@ -1049,16 +956,15 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
         serde_json::from_value(common::read_json(response).await).unwrap();
     assert_eq!(error.error, "Run not found");
     for run_id in ["not-a-uuid".to_owned(), cairn_installation::config::id()] {
-        let response = call(&s, &configuration, "resume_run", json!({ "runId": run_id })).await;
+        let response = client.call("resume_run", json!({ "runId": run_id })).await;
         assert_eq!(response["result"]["isError"], true);
     }
-    let page = call(
-        &s,
-        &configuration,
-        "search",
-        json!({ "query": "resume_run", "detail": "schema" }),
-    )
-    .await;
+    let page = client
+        .call(
+            "search",
+            json!({ "query": "resume_run", "detail": "schema" }),
+        )
+        .await;
     let operation = result(&page)["operations"]
         .as_array()
         .unwrap()
@@ -1088,8 +994,8 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
 
     let caller_agent = enabled_main(&s).await;
-    let (_, caller_configuration) = active_run(&s, &caller_agent).await;
-    let caller_token = text(&caller_configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let (_, caller_client) = active_run(&s, &caller_agent).await;
+    let caller_token = text(&caller_client.config["env"], "CAIRN_MCP_RUN_TOKEN");
 
     let target_agent = s
         .agent_fixture(
@@ -1173,22 +1079,20 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
     std::fs::write(&discovery_log, "").unwrap();
     assert!(s.store.kv("codex-models:").await.unwrap().is_none());
 
-    let (status, denied) = node_management_call(
-        &app,
-        "/mcp-installation",
-        caller_token,
-        "resume_run",
-        json!({
-            "runId": target_id,
-            "turnId": turn_id,
-            "selection": {
-                "model": "fixture-fast",
-                "reasoning": "high",
-                "speed": "priority",
-            },
-        }),
-    )
-    .await;
+    let (status, denied) = McpEndpoint::installation(&app, caller_token)
+        .call(
+            "resume_run",
+            json!({
+                "runId": target_id,
+                "turnId": turn_id,
+                "selection": {
+                    "model": "fixture-fast",
+                    "reasoning": "high",
+                    "speed": "priority",
+                },
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{denied}");
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     let after = s.store.run(&target_id).await.unwrap();
@@ -1204,13 +1108,13 @@ async fn concurrent_resume_run_publishes_once_and_a_revoked_grant_cannot_resume(
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let target = saved_run(&s, &main).await;
     let id = text(&target, "id");
     let args = json!({ "runId": id });
     let (one, two) = tokio::join!(
-        call(&s, &configuration, "resume_run", args.clone()),
-        call(&s, &configuration, "resume_run", args),
+        client.call("resume_run", args.clone()),
+        client.call("resume_run", args),
     );
     let successes = [&one, &two]
         .iter()
@@ -1237,7 +1141,7 @@ async fn concurrent_resume_run_publishes_once_and_a_revoked_grant_cannot_resume(
     )
     .await
     .unwrap();
-    let token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let token = client.token();
     let (status, _) = request(
         &s,
         token,
@@ -1255,26 +1159,21 @@ async fn concurrent_resume_run_publishes_once_and_a_revoked_grant_cannot_resume(
 #[tokio::test]
 async fn beacon_account_methods_are_absent_from_both_tools() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let (s, client) = main_client(&root).await;
+    let token = client.token();
     let public = common::relay_fixture::grant(&s, &["read", "write", "run", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (endpoint, bearer) in [("/mcp", public.as_str()), ("/mcp-installation", token)] {
-        let (_, discovery) = node_management_call(
-            &app,
-            endpoint,
-            bearer,
-            "search",
-            json!({ "names": ["list_account_methods"], "detail": "schema" }),
-        )
-        .await;
+    for rpc in McpEndpoint::both(&app, &public, token) {
+        let (_, discovery) = rpc
+            .call(
+                "search",
+                json!({ "names": ["list_account_methods"], "detail": "schema" }),
+            )
+            .await;
         let operations = result(&discovery)["operations"].as_array().unwrap();
         assert!(operations.is_empty(), "{discovery}");
 
-        let (_, denied) =
-            node_management_call(&app, endpoint, bearer, "list_account_methods", json!({})).await;
+        let (_, denied) = rpc.call("list_account_methods", json!({})).await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
         assert!(denied.to_string().contains("Unknown operation"), "{denied}");
     }
@@ -1283,57 +1182,35 @@ async fn beacon_account_methods_are_absent_from_both_tools() {
 #[tokio::test]
 async fn typed_project_lifecycle_has_the_same_contract_on_both_tools() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let read_token = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (endpoint, token) in [
-        ("/mcp", owner_token.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
+    for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
         let input = json!({
             "creationId": cairn_installation::config::id(),
             "settings": { "name": "Typed project", "path": root.path() },
         });
-        let (_, created) =
-            node_management_call(&app, endpoint, token, "save_project", input.clone()).await;
+        let (_, created) = rpc.call("save_project", input.clone()).await;
         let first = result(&created).clone();
         let project_id = first["id"].clone();
-        let (_, read) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "get_project",
-            json!({ "projectId": project_id }),
-        )
-        .await;
+        let (_, read) = rpc
+            .call("get_project", json!({ "projectId": project_id }))
+            .await;
         assert_eq!(result(&read), &first);
         let replacement = json!({
             "projectId": project_id,
             "revision": first["revision"],
             "settings": { "name": "Replaced", "path": root.path(), "sourceMode": "local" },
         });
-        let (_, replaced) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "replace_project",
-            replacement.clone(),
-        )
-        .await;
+        let (_, replaced) = rpc.call("replace_project", replacement.clone()).await;
         assert_eq!(result(&replaced)["name"], "Replaced");
-        let (_, stale) =
-            node_management_call(&app, endpoint, token, "replace_project", replacement).await;
+        let (_, stale) = rpc.call("replace_project", replacement).await;
         assert_eq!(stale["result"]["isError"], true, "{stale}");
-        let (_, replay) = node_management_call(&app, endpoint, token, "save_project", input).await;
+        let (_, replay) = rpc.call("save_project", input).await;
         assert_eq!(result(&replay), result(&replaced));
-        let (_, listing) =
-            node_management_call(&app, endpoint, token, "list_projects", json!({})).await;
+        let (_, listing) = rpc.call("list_projects", json!({})).await;
         assert!(
             result(&listing)["projects"]
                 .as_array()
@@ -1341,32 +1218,17 @@ async fn typed_project_lifecycle_has_the_same_contract_on_both_tools() {
                 .iter()
                 .any(|p| p == result(&replaced))
         );
-        let (_, denied) = node_management_call(
-            &app,
-            "/mcp",
-            &read_token,
-            "delete_project",
-            json!({ "projectId": project_id }),
-        )
-        .await;
+        let (_, denied) = McpEndpoint::public(&app, &read_token)
+            .call("delete_project", json!({ "projectId": project_id }))
+            .await;
         assert_eq!(denied["result"]["isError"], true);
-        let (_, deleted) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "delete_project",
-            json!({ "projectId": project_id }),
-        )
-        .await;
+        let (_, deleted) = rpc
+            .call("delete_project", json!({ "projectId": project_id }))
+            .await;
         assert_eq!(result(&deleted)["deleted"], true);
-        let (_, missing) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "get_project",
-            json!({ "projectId": project_id }),
-        )
-        .await;
+        let (_, missing) = rpc
+            .call("get_project", json!({ "projectId": project_id }))
+            .await;
         assert_eq!(missing["result"]["isError"], true);
     }
 }
@@ -1375,9 +1237,7 @@ async fn typed_project_lifecycle_has_the_same_contract_on_both_tools() {
 async fn typed_agent_profiles_preview_and_avatars_match_on_both_tools() {
     use base64::{Engine, engine::general_purpose::STANDARD};
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let connection = s.mcp_fixture( json!({
@@ -1386,16 +1246,14 @@ async fn typed_agent_profiles_preview_and_avatars_match_on_both_tools() {
     let connection_id = connection["id"].as_str().unwrap();
     for installation in [false, true] {
         let invoke = |name, args| {
-            let configuration = &configuration;
-            let s = &s;
+            let client = &client;
             let token = &token;
             let app = &app;
             async move {
                 if installation {
-                    call(s, configuration, name, args).await
+                    client.call(name, args).await
                 } else {
-                    let (status, response) =
-                        node_management_call(app, "/mcp", token, name, args).await;
+                    let (status, response) = McpEndpoint::public(app, token).call(name, args).await;
                     assert_eq!(status, StatusCode::OK);
                     response
                 }
@@ -1557,9 +1415,7 @@ async fn typed_agent_profiles_preview_and_avatars_match_on_both_tools() {
 #[tokio::test]
 async fn automatic_agent_priorities_round_trip_through_both_management_tools() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let nodes = [
         cairn_installation::config::id(),
         cairn_installation::config::id(),
@@ -1586,7 +1442,7 @@ async fn automatic_agent_priorities_round_trip_through_both_management_tools() {
         })
         .unwrap();
         let response = if internal {
-            call(&s, &configuration, "replace_agent", input).await
+            client.call("replace_agent", input).await
         } else {
             public_call(&s, &["manage"], "replace_agent", input).await
         };
@@ -1595,13 +1451,9 @@ async fn automatic_agent_priorities_round_trip_through_both_management_tools() {
             serde_json::from_value(result(&response).clone()).unwrap();
         assert_eq!(saved.settings, profile.settings);
         let read = if internal {
-            call(
-                &s,
-                &configuration,
-                "get_agent",
-                json!({ "agentId": saved.id }),
-            )
-            .await
+            client
+                .call("get_agent", json!({ "agentId": saved.id }))
+                .await
         } else {
             public_call(&s, &["read"], "get_agent", json!({ "agentId": saved.id })).await
         };
@@ -1618,26 +1470,16 @@ async fn automatic_agent_priorities_round_trip_through_both_management_tools() {
 #[tokio::test]
 async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_boundaries() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
-    let agent_token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
+    let (s, client) = main_client(&root).await;
+    let agent_token = client.token();
     let public = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let read_only = common::relay_fixture::grant(&s, &["read"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (endpoint, token) in [
-        ("/mcp", public.as_str()),
-        ("/mcp-installation", agent_token),
-    ] {
+    for rpc in McpEndpoint::both(&app, &public, agent_token) {
         // Probing is answered without credentials and without reaching a private address.
-        let (_, probed) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "probe_mcp",
-            json!({"url":"http://127.0.0.1:9/mcp"}),
-        )
-        .await;
+        let (_, probed) = rpc
+            .call("probe_mcp", json!({"url":"http://127.0.0.1:9/mcp"}))
+            .await;
         assert_eq!(result(&probed)["privateNetwork"], true, "{probed}");
         assert_eq!(result(&probed)["reachable"], false, "{probed}");
         let input = json!({
@@ -1648,8 +1490,7 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
             "enabled":false,
             "enabledTools":[],
         });
-        let (_, created) =
-            node_management_call(&app, endpoint, token, "create_mcp", input.clone()).await;
+        let (_, created) = rpc.call("create_mcp", input.clone()).await;
         let view = result(&created).clone();
         assert_eq!(view["hasClientSecret"], true, "{created}");
         assert_eq!(view["enabledTools"], json!([]));
@@ -1665,26 +1506,14 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
         }
         let id = view["id"].as_str().unwrap();
         let before = s.mcps.server_secrets(&s, id).await.unwrap();
-        let (_, begin) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "begin_mcp_connection",
-            json!({"id":id,"native":true}),
-        )
-        .await;
+        let (_, begin) = rpc
+            .call("begin_mcp_connection", json!({"id":id,"native":true}))
+            .await;
         assert!(
             result(&begin)["url"].as_str().unwrap().ends_with("/mcps"),
             "{begin}"
         );
-        let (_, status) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "mcp_connection_status",
-            json!({"id":id}),
-        )
-        .await;
+        let (_, status) = rpc.call("mcp_connection_status", json!({"id":id})).await;
         assert_eq!(result(&status)["pending"], false);
         assert_eq!(
             s.mcps.server_secrets(&s, id).await.unwrap(),
@@ -1702,66 +1531,44 @@ async fn typed_mcp_commands_share_revisions_secret_redaction_and_human_oauth_bou
                 .as_object_mut()
                 .unwrap()
                 .remove(omitted);
-            let (_, denied) =
-                node_management_call(&app, endpoint, token, "update_mcp", incomplete).await;
+            let (_, denied) = rpc.call("update_mcp", incomplete).await;
             assert_eq!(denied["result"]["isError"], true, "{denied}");
             let unchanged = s.mcps.server(&s, id).await.unwrap();
             assert_eq!(unchanged.revision, 1);
             assert!(!unchanged.enabled);
             assert_eq!(unchanged.enabled_tools, Some(vec![]));
         }
-        let (_, saved) =
-            node_management_call(&app, endpoint, token, "update_mcp", command.clone()).await;
+        let (_, saved) = rpc.call("update_mcp", command.clone()).await;
         assert_eq!(result(&saved)["revision"], 2);
-        let (_, stale_test) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "test_mcp",
-            json!({ "id": id, "revision": 1 }),
-        )
-        .await;
+        let (_, stale_test) = rpc
+            .call("test_mcp", json!({ "id": id, "revision": 1 }))
+            .await;
         assert_eq!(stale_test["result"]["isError"], true, "{stale_test}");
         assert!(
             stale_test
                 .to_string()
                 .contains("changed before it could be tested")
         );
-        let (_, stale) = node_management_call(&app, endpoint, token, "update_mcp", command).await;
+        let (_, stale) = rpc.call("update_mcp", command).await;
         assert_eq!(stale["result"]["isError"], true, "{stale}");
         assert!(stale.to_string().contains("changed elsewhere"));
-        let (_, cancel) = node_management_call(
-            &app,
-            endpoint,
-            token,
-            "cancel_mcp_connection",
-            json!({"id":id}),
-        )
-        .await;
+        let (_, cancel) = rpc.call("cancel_mcp_connection", json!({"id":id})).await;
         assert_eq!(result(&cancel)["completed"], true);
         assert_eq!(s.mcps.server_secrets(&s, id).await.unwrap(), before);
-        let (_, deleted) =
-            node_management_call(&app, endpoint, token, "delete_mcp", json!({"id":id})).await;
+        let (_, deleted) = rpc.call("delete_mcp", json!({"id":id})).await;
         assert_eq!(result(&deleted)["completed"], true);
         assert!(s.store.mcp_server(id).await.unwrap().is_none());
     }
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp",
-        &read_only,
-        "create_mcp",
-        json!({"name":"denied","url":"https://example.test"}),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::public(&app, &read_only)
+        .call(
+            "create_mcp",
+            json!({"name":"denied","url":"https://example.test"}),
+        )
+        .await;
     assert_eq!(denied["result"]["isError"], true);
     assert!(s.mcps.list(&s).await.unwrap().is_empty());
-    let (_, denied) = node_management_call(
-        &app,
-        "/mcp",
-        &read_only,
-        "probe_mcp",
-        json!({"url":"https://example.test/mcp"}),
-    )
-    .await;
+    let (_, denied) = McpEndpoint::public(&app, &read_only)
+        .call("probe_mcp", json!({"url":"https://example.test/mcp"}))
+        .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
 }

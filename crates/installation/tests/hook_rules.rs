@@ -15,37 +15,14 @@ use serde_json::{Value, json};
 #[path = "fixtures/plugin_grants.rs"]
 mod fixture;
 
+#[path = "fixtures/hook_rules.rs"]
+mod hooks;
+
+use hooks::{MEMBER, OWNER, granted, mcp_result};
+
 use fixture::{Fixture, contribution, support};
 
-const OWNER: &str = "fixture-owner";
-const MEMBER: &str = "member-account";
 const OTHER: &str = "other-member";
-
-async fn call(
-    f: &Fixture,
-    account: &str,
-    method: &str,
-    path: &str,
-    body: Value,
-) -> (StatusCode, Value) {
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let role = if account == OWNER {
-        InstallationRole::Owner
-    } else {
-        InstallationRole::Member
-    };
-    let request = common::request(method, path)
-        .extension(InstallationIdentity::trusted(role, account))
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    (response.status(), common::read_json(response).await)
-}
-
-fn mcp_result(response: &Value) -> &Value {
-    &response["result"]["structuredContent"]["result"]
-}
 
 /// A rule answering messages from chosen people in the support channel.
 fn definition(f: &Fixture, agent: &str) -> Value {
@@ -110,21 +87,9 @@ fn definition(f: &Fixture, agent: &str) -> Value {
     })
 }
 
-async fn granted() -> Fixture {
-    let f = Fixture::new().await;
-    f.set(json!([
-        contribution("hook", "message", support()),
-        contribution("tool", "grant_probe_post", support()),
-    ]))
-    .await;
-    f
-}
-
 async fn create(f: &Fixture, account: &str, definition: Value) -> (StatusCode, Value) {
-    call(
-        f,
+    f.post(
         account,
-        "POST",
         "/api/hook-rules",
         json!({ "definition": definition }),
     )
@@ -154,78 +119,65 @@ async fn the_owner_creates_versions_and_lists_a_rule_without_running_it() {
     assert_eq!(rule["warnings"], json!([]));
     let id = text(&rule, "id").to_owned();
 
-    let (_, listed) = call(&f, OWNER, "GET", "/api/hook-rules", Value::Null).await;
+    let (_, listed) = f.get(OWNER, "/api/hook-rules").await;
     assert_eq!(listed["rules"].as_array().unwrap().len(), 1);
     assert_eq!(listed["rules"][0]["name"], "Support replies");
     let path = format!("/api/hook-rules?instanceId={}", f.instance);
-    let (_, by_instance) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, by_instance) = f.get(OWNER, &path).await;
     assert_eq!(by_instance["rules"].as_array().unwrap().len(), 1);
     let path = format!(
         "/api/hook-rules?agentId={MAIN_AGENT_ID}&instanceId={}",
         f.instance
     );
-    let (_, both) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, both) = f.get(OWNER, &path).await;
     assert_eq!(both["rules"].as_array().unwrap().len(), 1, "{both}");
     let other = cairn_installation::config::id();
     let path = format!("/api/hook-rules?agentId={other}");
-    let (_, by_agent) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, by_agent) = f.get(OWNER, &path).await;
     assert_eq!(by_agent["rules"], json!([]));
 
     let mut changed = definition(&f, MAIN_AGENT_ID);
     changed["name"] = "Support replies v2".into();
     let rule_path = format!("/api/hook-rules/{id}");
-    let (status, stale) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &rule_path,
-        json!({ "ruleId": id, "revision": "old", "definition": changed }),
-    )
-    .await;
+    let (status, stale) = f
+        .put(
+            OWNER,
+            &rule_path,
+            json!({ "ruleId": id, "revision": "old", "definition": changed }),
+        )
+        .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
-    let (status, replaced) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &rule_path,
-        json!({ "ruleId": id, "revision": rule["revision"], "definition": changed }),
-    )
-    .await;
+    let (status, replaced) = f
+        .put(
+            OWNER,
+            &rule_path,
+            json!({ "ruleId": id, "revision": rule["revision"], "definition": changed }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{replaced}");
     assert_eq!(replaced["version"], 2);
 
-    let (_, versions) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("{rule_path}/versions"),
-        Value::Null,
-    )
-    .await;
+    let (_, versions) = f.get(OWNER, &format!("{rule_path}/versions")).await;
     let versions = versions["versions"].as_array().unwrap();
     assert_eq!(versions.len(), 2);
     assert_eq!(versions[0]["definition"]["name"], "Support replies v2");
     assert_eq!(versions[1]["definition"]["name"], "Support replies");
     assert_eq!(versions[1]["savedByAccountId"], OWNER);
 
-    let (status, disabled) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("{rule_path}/enabled"),
-        json!({ "ruleId": id, "enabled": false }),
-    )
-    .await;
+    let (status, disabled) = f
+        .post(
+            OWNER,
+            &format!("{rule_path}/enabled"),
+            json!({ "ruleId": id, "enabled": false }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{disabled}");
     assert_eq!(kinds(&disabled), ["disabled"]);
     assert_eq!(disabled["allowed"]["enable"], true);
 
-    let (status, deleted) = call(&f, OWNER, "DELETE", &rule_path, Value::Null).await;
+    let (status, deleted) = f.delete(OWNER, &rule_path).await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
-    assert_eq!(
-        call(&f, OWNER, "GET", &rule_path, Value::Null).await.0,
-        StatusCode::NOT_FOUND
-    );
+    assert_eq!(f.get(OWNER, &rule_path).await.0, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -256,14 +208,13 @@ async fn saving_refuses_trees_formulas_and_rights_that_do_not_hold() {
         json!({ "type": "literal", "value": 1 });
     broken["steps"][0]["then"][1]["id"] = "post".into();
     broken["steps"][0]["then"][2]["action"]["seconds"]["value"] = 700_000.into();
-    let (status, validated) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules/validate",
-        json!({ "definition": broken }),
-    )
-    .await;
+    let (status, validated) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "definition": broken }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{validated}");
     let problems = validated["problems"]
         .as_array()
@@ -305,14 +256,13 @@ async fn saving_refuses_trees_formulas_and_rights_that_do_not_hold() {
             "action": { "type": "wait", "seconds": { "type": "literal", "value": 5 } },
         }],
     }));
-    let (_, validated) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules/validate",
-        json!({ "definition": early }),
-    )
-    .await;
+    let (_, validated) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "definition": early }),
+        )
+        .await;
     let messages = validated["problems"].to_string();
     assert!(
         messages.contains("No earlier action is named `remember`"),
@@ -339,14 +289,13 @@ async fn saving_refuses_trees_formulas_and_rights_that_do_not_hold() {
                 },
             }));
     }
-    let (_, validated) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/hook-rules/validate",
-        json!({ "definition": named }),
-    )
-    .await;
+    let (_, validated) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "definition": named }),
+        )
+        .await;
     let problems = validated["problems"].as_array().unwrap();
     let at = |path: &str| problems.iter().any(|problem| problem["path"] == path);
     assert!(at("/steps/0/then/1/action/name"), "{validated}");
@@ -383,117 +332,84 @@ async fn members_own_their_rules_and_lose_them_with_their_rights_or_membership()
     assert_eq!(rule["allowed"]["emergencyPause"], false);
 
     // Others see it, cannot change it, and may duplicate it with its rights.
-    let (_, seen) = call(&f, OTHER, "GET", &path, Value::Null).await;
+    let (_, seen) = f.get(OTHER, &path).await;
     assert_eq!(seen["allowed"]["edit"], false);
     assert_eq!(seen["allowed"]["duplicate"], false);
     assert_eq!(seen["allowed"]["viewDetails"], false);
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &path,
+    let (status, _) = f.put(OWNER, &path,
         json!({ "ruleId": id, "revision": rule["revision"], "definition": definition(&f, MAIN_AGENT_ID) }),
-    )
-    .await;
+    ).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("{path}/enabled"),
-        json!({ "ruleId": id, "enabled": false }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("{path}/enabled"),
+            json!({ "ruleId": id, "enabled": false }),
+        )
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = call(&f, OTHER, "DELETE", &path, Value::Null).await;
+    let (status, _) = f.delete(OTHER, &path).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = call(
-        &f,
-        OTHER,
-        "POST",
-        &format!("{path}/duplicate"),
-        json!({ "ruleId": id }),
-    )
-    .await;
+    let (status, _) = f
+        .post(OTHER, &format!("{path}/duplicate"), json!({ "ruleId": id }))
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     let creation = uuid::Uuid::new_v4().to_string();
-    let (status, copy) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("{path}/duplicate"),
-        json!({ "ruleId": id, "creationId": creation }),
-    )
-    .await;
+    let (status, copy) = f
+        .post(
+            OWNER,
+            &format!("{path}/duplicate"),
+            json!({ "ruleId": id, "creationId": creation }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{copy}");
     assert_eq!(copy["creatorAccountId"], OWNER);
     assert_eq!(copy["source"], "duplicate");
     assert_eq!(kinds(&copy), ["disabled"]);
-    let (_, again) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("{path}/duplicate"),
-        json!({ "ruleId": id, "creationId": creation }),
-    )
-    .await;
+    let (_, again) = f
+        .post(
+            OWNER,
+            &format!("{path}/duplicate"),
+            json!({ "ruleId": id, "creationId": creation }),
+        )
+        .await;
     assert_eq!(again["id"], copy["id"]);
 
     // Only the owner pauses in an emergency, and only the owner resumes.
     let pause = format!("{path}/emergency-pause");
-    let (status, _) = call(
-        &f,
-        MEMBER,
-        "POST",
-        &pause,
-        json!({ "ruleId": id, "paused": true }),
-    )
-    .await;
+    let (status, _) = f
+        .post(MEMBER, &pause, json!({ "ruleId": id, "paused": true }))
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, paused) = call(
-        &f,
-        OWNER,
-        "POST",
-        &pause,
-        json!({ "ruleId": id, "paused": true }),
-    )
-    .await;
+    let (status, paused) = f
+        .post(OWNER, &pause, json!({ "ruleId": id, "paused": true }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{paused}");
     assert_eq!(kinds(&paused), ["emergencyPaused"]);
-    let (status, _) = call(
-        &f,
-        MEMBER,
-        "POST",
-        &pause,
-        json!({ "ruleId": id, "paused": false }),
-    )
-    .await;
+    let (status, _) = f
+        .post(MEMBER, &pause, json!({ "ruleId": id, "paused": false }))
+        .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    let (_, resumed) = call(
-        &f,
-        OWNER,
-        "POST",
-        &pause,
-        json!({ "ruleId": id, "paused": false }),
-    )
-    .await;
+    let (_, resumed) = f
+        .post(OWNER, &pause, json!({ "ruleId": id, "paused": false }))
+        .await;
     assert!(kinds(&resumed).is_empty());
 
     // Losing access to the execution agent blocks the rule until it returns.
     let access = format!("/api/agents/{MAIN_AGENT_ID}/accounts/{MEMBER}");
-    let (status, revoked) = call(&f, OWNER, "DELETE", &access, Value::Null).await;
+    let (status, revoked) = f.delete(OWNER, &access).await;
     assert_eq!(status, StatusCode::OK, "{revoked}");
-    let (_, lost) = call(&f, MEMBER, "GET", &path, Value::Null).await;
+    let (_, lost) = f.get(MEMBER, &path).await;
     assert_eq!(kinds(&lost), ["rightsLost"]);
-    let (status, _) = call(&f, OWNER, "PUT", &access, json!({})).await;
+    let (status, _) = f.put(OWNER, &access, json!({})).await;
     assert_eq!(status, StatusCode::OK);
-    let (_, restored) = call(&f, MEMBER, "GET", &path, Value::Null).await;
+    let (_, restored) = f.get(MEMBER, &path).await;
     assert!(kinds(&restored).is_empty(), "{restored}");
 
     // The execution agent losing the hook blocks it as well.
     f.set(json!([contribution("tool", "grant_probe_post", support())]))
         .await;
-    let (_, lost) = call(&f, MEMBER, "GET", &path, Value::Null).await;
+    let (_, lost) = f.get(MEMBER, &path).await;
     assert_eq!(kinds(&lost), ["rightsLost"]);
     assert!(
         lost["blocks"][0]["reason"]
@@ -512,20 +428,15 @@ async fn members_own_their_rules_and_lose_them_with_their_rights_or_membership()
     f.s.synchronize_task_authors().await.unwrap();
     common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
     f.s.synchronize_task_authors().await.unwrap();
-    let (_, ended) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, ended) = f.get(OWNER, &path).await;
     assert!(kinds(&ended).contains(&"membershipEnded"), "{ended}");
-    let (_, current) = call(&f, MEMBER, "GET", &path, Value::Null).await;
+    let (_, current) = f.get(MEMBER, &path).await;
     assert_eq!(current["allowed"]["edit"], false);
-    let (status, _) = call(
-        &f,
-        MEMBER,
-        "PUT",
-        &path,
+    let (status, _) = f.put(MEMBER, &path,
         json!({ "ruleId": id, "revision": current["revision"], "definition": definition(&f, MAIN_AGENT_ID) }),
-    )
-    .await;
+    ).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    let (status, _) = call(&f, OWNER, "DELETE", &path, Value::Null).await;
+    let (status, _) = f.delete(OWNER, &path).await;
     assert_eq!(status, StatusCode::OK);
 }
 
@@ -701,7 +612,7 @@ async fn clock_rules_run_now_through_public_and_eligible_installation_tools() {
     assert_eq!(mcp_result(&installation)["ruleId"], rule_id);
 
     cairn_installation::rules::engine::tick(&f.s).await.unwrap();
-    let (_, chats) = call(&f, OWNER, "GET", "/api/chats", Value::Null).await;
+    let (_, chats) = f.get(OWNER, "/api/chats").await;
     assert_eq!(
         chats
             .as_array()
@@ -720,7 +631,7 @@ async fn the_catalog_offers_what_usable_agents_hold() {
     let f = granted().await;
     common::relay_fixture::add_member(&f.s, MEMBER, "membership-member").await;
 
-    let (status, catalog) = call(&f, OWNER, "GET", "/api/hook-rules/catalog", Value::Null).await;
+    let (status, catalog) = f.get(OWNER, "/api/hook-rules/catalog").await;
     assert_eq!(status, StatusCode::OK, "{catalog}");
     let plugin_hooks = catalog["hooks"]
         .as_array()
@@ -751,7 +662,7 @@ async fn the_catalog_offers_what_usable_agents_hold() {
     assert_eq!(catalog["limits"]["maxWaitSeconds"], 604_800);
 
     // A member without access to any agent is offered none of them.
-    let (_, offered) = call(&f, MEMBER, "GET", "/api/hook-rules/catalog", Value::Null).await;
+    let (_, offered) = f.get(MEMBER, "/api/hook-rules/catalog").await;
     assert_eq!(offered["agents"], json!([]));
     assert_eq!(offered["tools"], json!([]));
 }
@@ -759,24 +670,18 @@ async fn the_catalog_offers_what_usable_agents_hold() {
 /// A conversation the person creates and writes from the app, whose turn their message
 /// launched. Returns the conversation and its installation bearer.
 async fn person_conversation(f: &Fixture, account: &str) -> (String, String) {
-    let (status, chat) = call(
-        f,
-        account,
-        "POST",
-        "/api/chats",
-        json!({ "agentId": MAIN_AGENT_ID }),
-    )
-    .await;
+    let (status, chat) = f
+        .post(account, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{chat}");
     let chat = text(&chat, "id").to_owned();
-    let (status, sent) = call(
-        f,
-        account,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({ "id": cairn_installation::config::id(), "text": "Write my support rule." }),
-    )
-    .await;
+    let (status, sent) = f
+        .post(
+            account,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": cairn_installation::config::id(), "text": "Write my support rule." }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let bearer = fixture::running_conversation(&f.s, &chat).await;
     (chat, bearer)
@@ -790,7 +695,7 @@ async fn person_instructions(f: &Fixture, instructions: &str) {
     let current = f.s.store.agent(MAIN_AGENT_ID).await.unwrap().unwrap();
     let mut settings = serde_json::to_value(&current.settings).unwrap();
     settings["instructions"] = instructions.into();
-    let (status, saved) = call(f, OWNER, "PUT", &format!("/api/agents/{MAIN_AGENT_ID}"),
+    let (status, saved) = f.put(OWNER, &format!("/api/agents/{MAIN_AGENT_ID}"),
         json!({ "agentId": MAIN_AGENT_ID, "revision": current.revision, "settings": settings, "review": {} }),
     ).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
@@ -803,17 +708,16 @@ async fn native_configuration(
     document: &str,
     bearer: Option<&str>,
 ) -> Value {
-    let (status, current) = call(
-        f,
-        OWNER,
-        "POST",
-        "/api/settings/coding-agents/read",
-        json!({
-            "provider": provider,
-            "agentId": agent_id,
-        }),
-    )
-    .await;
+    let (status, current) = f
+        .post(
+            OWNER,
+            "/api/settings/coding-agents/read",
+            json!({
+                "provider": provider,
+                "agentId": agent_id,
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{current}");
     let document = if provider == "opencode" && agent_id.is_some() {
         let mut document: Value = serde_json::from_str(document).unwrap();
@@ -838,7 +742,7 @@ async fn native_configuration(
         assert!(!refused(&saved), "{saved}");
         mcp_result(&saved).clone()
     } else {
-        let (status, saved) = call(f, OWNER, "PUT", "/api/settings/coding-agents", input).await;
+        let (status, saved) = f.put(OWNER, "/api/settings/coding-agents", input).await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         saved
     }
@@ -871,19 +775,18 @@ async fn person_provider(f: &Fixture, provider: &str, instructions: &str) {
     settings["reasoning"] = "".into();
     settings["speed"] = "".into();
     settings["instructions"] = instructions.into();
-    let (status, saved) = call(
-        f,
-        OWNER,
-        "PUT",
-        &format!("/api/agents/{MAIN_AGENT_ID}"),
-        json!({
-            "agentId": MAIN_AGENT_ID,
-            "revision": current.revision,
-            "settings": settings,
-            "review": {},
-        }),
-    )
-    .await;
+    let (status, saved) = f
+        .put(
+            OWNER,
+            &format!("/api/agents/{MAIN_AGENT_ID}"),
+            json!({
+                "agentId": MAIN_AGENT_ID,
+                "revision": current.revision,
+                "settings": settings,
+                "review": {},
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
 }
 
@@ -892,24 +795,20 @@ async fn next_person_turn(f: &Fixture, chat: &str) -> String {
     f.s.store
         .change_run(
             text(&detail["run"], "id"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
-    let (status, sent) = call(
-        f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Write my next rule.",
-        }),
-    )
-    .await;
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({
+                "id": cairn_installation::config::id(),
+                "text": "Write my next rule.",
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     fixture::running_conversation(&f.s, chat).await
 }
@@ -1015,14 +914,13 @@ async fn an_agent_writes_rules_only_for_the_person_of_its_eligible_conversation(
     }
 
     // While a rule of the person is paused, the agent only disables their rules.
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/hook-rules/{id}/emergency-pause"),
-        json!({ "ruleId": id, "paused": true }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{id}/emergency-pause"),
+            json!({ "ruleId": id, "paused": true }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     let copy_id = text(mcp_result(&copy), "id").to_owned();
     for (name, input) in [
@@ -1051,14 +949,13 @@ async fn an_agent_writes_rules_only_for_the_person_of_its_eligible_conversation(
     assert!(!refused(&disabled), "{disabled}");
 
     // Once the owner resumes it, the agent may delete the person's rule.
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/hook-rules/{id}/emergency-pause"),
-        json!({ "ruleId": id, "paused": false }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{id}/emergency-pause"),
+            json!({ "ruleId": id, "paused": false }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     let deleted = agent(
         &f,
@@ -1111,14 +1008,13 @@ async fn replacing_a_queued_message_preserves_its_unknown_writer(withdraw: bool)
         let (chat, bearer) = person_conversation(&f, OWNER).await;
         let queued = cairn_installation::config::id();
         let path = format!("/api/chats/{chat}/messages");
-        let (status, sent) = call(
-            &f,
-            OWNER,
-            "POST",
-            &path,
-            json!({ "id": queued, "text": "Original human request" }),
-        )
-        .await;
+        let (status, sent) = f
+            .post(
+                OWNER,
+                &path,
+                json!({ "id": queued, "text": "Original human request" }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{sent}");
         let message = queued.clone();
         f.s.store
@@ -1143,18 +1039,18 @@ async fn replacing_a_queued_message_preserves_its_unknown_writer(withdraw: bool)
             .await
             .unwrap();
         let path = format!("{path}/{queued}");
-        let (status, edited) = call(
-            &f,
-            OWNER,
-            if withdraw { "DELETE" } else { "PUT" },
-            &path,
-            if withdraw {
-                Value::Null
-            } else {
-                json!({ "text": "Person's correction" })
-            },
-        )
-        .await;
+        let (status, edited) = f
+            .request(
+                OWNER,
+                if withdraw { "DELETE" } else { "PUT" },
+                &path,
+                if withdraw {
+                    Value::Null
+                } else {
+                    json!({ "text": "Person's correction" })
+                },
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{edited}");
         if !withdraw {
             assert_eq!(edited["text"], "Person's correction");
@@ -1167,7 +1063,7 @@ async fn replacing_a_queued_message_preserves_its_unknown_writer(withdraw: bool)
         }
         refused_because(&created, "Another writer reached this conversation");
         if !withdraw {
-            let (status, removed) = call(&f, OWNER, "DELETE", &path, Value::Null).await;
+            let (status, removed) = f.delete(OWNER, &path).await;
             assert_eq!(status, StatusCode::OK, "{removed}");
         }
         finish_turn(&f, &chat).await;
@@ -1279,14 +1175,13 @@ async fn any_other_writer_or_unrecorded_write_closes_the_conversation_for_good()
     // Withdrawing the person's queued message is an entry of whoever withdraws it.
     let (chat, bearer) = person_conversation(&f, OWNER).await;
     let queued = cairn_installation::config::id();
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({ "id": queued, "text": "Do not create that rule." }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": queued, "text": "Do not create that rule." }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     let withdrawn = agent(
         &f,
@@ -1322,14 +1217,9 @@ async fn instructions_an_agent_or_no_record_wrote_never_qualify() {
     let current = f.s.store.agent(MAIN_AGENT_ID).await.unwrap().unwrap();
     let mut settings = serde_json::to_value(&current.settings).unwrap();
     settings["instructions"] = "Answer support politely.".into();
-    let (status, saved) = call(
-        &f,
-        OWNER,
-        "PUT",
-        &format!("/api/agents/{MAIN_AGENT_ID}"),
+    let (status, saved) = f.put(OWNER, &format!("/api/agents/{MAIN_AGENT_ID}"),
         json!({ "agentId": MAIN_AGENT_ID, "revision": current.revision, "settings": settings, "review": {} }),
-    )
-    .await;
+    ).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let (_, bearer) = person_conversation(&f, OWNER).await;
     let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
@@ -1457,14 +1347,9 @@ async fn removing_inherited_instructions_permanently_closes_existing_conversatio
         "provider": "codex",
         "agentId": MAIN_AGENT_ID,
     });
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/settings/coding-agents/read",
-        target.clone(),
-    )
-    .await;
+    let (_, current) = f
+        .post(OWNER, "/api/settings/coding-agents/read", target.clone())
+        .await;
     let changed = agent(
         &f,
         &f.bearer,
@@ -1486,29 +1371,23 @@ async fn removing_inherited_instructions_permanently_closes_existing_conversatio
             .unwrap()
             .contains("Human defaults")
     );
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/settings/coding-agents/read",
-        target,
-    )
-    .await;
-    let (status, restored) = call(
-        &f,
-        OWNER,
-        "PUT",
-        "/api/settings/coding-agents",
-        json!({
-            "provider": "codex",
-            "agentId": MAIN_AGENT_ID,
-            "revision": current["revision"],
-            "document": current["document"],
-            "changes": [],
-            "reset": true,
-        }),
-    )
-    .await;
+    let (_, current) = f
+        .post(OWNER, "/api/settings/coding-agents/read", target)
+        .await;
+    let (status, restored) = f
+        .put(
+            OWNER,
+            "/api/settings/coding-agents",
+            json!({
+                "provider": "codex",
+                "agentId": MAIN_AGENT_ID,
+                "revision": current["revision"],
+                "document": current["document"],
+                "changes": [],
+                "reset": true,
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{restored}");
     refused_because(
         &agent(
@@ -1562,14 +1441,13 @@ async fn unrecorded_skill_replacements_during_save_are_never_attested() {
                 .await
                 .unwrap();
         }
-        let (status, saved) = call(
-            &f,
-            OWNER,
-            "PUT",
-            "/api/skills/global/raced",
-            json!({ "content": skill_content("raced", "Human instructions") }),
-        )
-        .await;
+        let (status, saved) = f
+            .put(
+                OWNER,
+                "/api/skills/global/raced",
+                json!({ "content": skill_content("raced", "Human instructions") }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), replace);
         let (chat, bearer) = person_conversation(&f, OWNER).await;
@@ -1601,16 +1479,15 @@ async fn unrecorded_skill_replacements_during_save_are_never_attested() {
 #[tokio::test]
 async fn deleting_a_changed_skill_never_restores_conversation_eligibility() {
     let f = granted().await;
-    let (status, saved) = call(
-        &f,
-        OWNER,
-        "PUT",
-        "/api/skills/global/support",
-        json!({
-            "content": skill_content("support", "Human instructions"),
-        }),
-    )
-    .await;
+    let (status, saved) = f
+        .put(
+            OWNER,
+            "/api/skills/global/support",
+            json!({
+                "content": skill_content("support", "Human instructions"),
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let (chat, bearer) = person_conversation(&f, OWNER).await;
     let write = json!({
@@ -1635,36 +1512,25 @@ async fn deleting_a_changed_skill_never_restores_conversation_eligibility() {
     )
     .await;
     assert!(!refused(&edited), "{edited}");
-    let (status, deleted) = call(
-        &f,
-        OWNER,
-        "DELETE",
-        "/api/skills/global/support",
-        Value::Null,
-    )
-    .await;
+    let (status, deleted) = f.delete(OWNER, "/api/skills/global/support").await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     f.s.store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
-    let (status, sent) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Write my next rule.",
-        }),
-    )
-    .await;
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({
+                "id": cairn_installation::config::id(),
+                "text": "Write my next rule.",
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let bearer = fixture::running_conversation(&f.s, &chat).await;
     let after = f.s.store.run(&run_id).await.unwrap();
@@ -1733,16 +1599,15 @@ async fn skill_reads_track_unselected_content_and_allow_recorded_human_skills() 
     }
     let f = granted().await;
     let (_, bearer) = person_conversation(&f, OWNER).await;
-    let (status, saved) = call(
-        &f,
-        OWNER,
-        "PUT",
-        "/api/skills/global/human",
-        json!({
-            "content": skill_content("human","Human instructions"),
-        }),
-    )
-    .await;
+    let (status, saved) = f
+        .put(
+            OWNER,
+            "/api/skills/global/human",
+            json!({
+                "content": skill_content("human","Human instructions"),
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let read = agent(
         &f,
@@ -1861,16 +1726,15 @@ async fn later_human_skill_writes_never_attest_an_earlier_unknown_turn() {
         .unwrap();
     let (_, bearer) = person_conversation(&f, OWNER).await;
     for instructions in ["Human replacement", "Earlier instructions"] {
-        let (status, saved) = call(
-            &f,
-            OWNER,
-            "PUT",
-            "/api/skills/global/earlier",
-            json!({
-                "content": skill_content("earlier", instructions),
-            }),
-        )
-        .await;
+        let (status, saved) = f
+            .put(
+                OWNER,
+                "/api/skills/global/earlier",
+                json!({
+                    "content": skill_content("earlier", instructions),
+                }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{saved}");
     }
     let write = json!({ "definition": definition(&f, MAIN_AGENT_ID), "enabled": false });
@@ -2122,14 +1986,13 @@ async fn public_mcp_members_have_entry_provenance_without_native_authority() {
 async fn codex_compaction_prompt_files_cannot_be_configured() {
     let f = granted().await;
     person_provider(&f, "codex", "Human profile instructions").await;
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "POST",
-        "/api/settings/coding-agents/read",
-        json!({ "provider": "codex", "agentId": null }),
-    )
-    .await;
+    let (_, current) = f
+        .post(
+            OWNER,
+            "/api/settings/coding-agents/read",
+            json!({ "provider": "codex", "agentId": null }),
+        )
+        .await;
     let input = json!({
         "provider": "codex",
         "agentId": null,
@@ -2138,14 +2001,9 @@ async fn codex_compaction_prompt_files_cannot_be_configured() {
         "changes": [],
         "reset": false,
     });
-    let (status, saved) = call(
-        &f,
-        OWNER,
-        "PUT",
-        "/api/settings/coding-agents",
-        input.clone(),
-    )
-    .await;
+    let (status, saved) = f
+        .put(OWNER, "/api/settings/coding-agents", input.clone())
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{saved}");
     let (_, bearer) = person_conversation(&f, OWNER).await;
     assert!(refused(
@@ -2259,14 +2117,13 @@ async fn side_question_content_closes_rule_authority_for_good(operation: &str) {
             "quote": "Foreign quoted instructions",
             "itemId": "reply",
         });
-        let (status, asked) = call(
-            &f,
-            account,
-            "POST",
-            &format!("/api/chats/{chat}/side-questions"),
-            input.clone(),
-        )
-        .await;
+        let (status, asked) = f
+            .post(
+                account,
+                &format!("/api/chats/{chat}/side-questions"),
+                input.clone(),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{asked}");
         let args = match operation {
             "list_chat_side_questions" => json!({ "chatId": chat }),
@@ -2390,14 +2247,7 @@ async fn wakeups_record_the_skills_they_freeze_for_good() {
         "{woken}"
     );
     // Deleting the skill before the person's next turn does not erase the wakeup.
-    let (status, deleted) = call(
-        &f,
-        OWNER,
-        "DELETE",
-        "/api/skills/global/helper",
-        Value::Null,
-    )
-    .await;
+    let (status, deleted) = f.delete(OWNER, "/api/skills/global/helper").await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
     finish_turn(&f, &chat).await;
     let later = next_person_turn(&f, &chat).await;
@@ -2460,19 +2310,18 @@ async fn engine_switches_record_the_instructions_they_freeze_for_good() {
     .unwrap();
     account["state"] = "ready".into();
     f.s.store.save_account_fixture(account).await.unwrap();
-    let (status, accepted) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/coding-agent"),
-        json!({
-            "requestId": cairn_installation::config::id(),
-            "runId": run,
-            "turnId": turn,
-            "provider": "claude",
-        }),
-    )
-    .await;
+    let (status, accepted) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/coding-agent"),
+            json!({
+                "requestId": cairn_installation::config::id(),
+                "runId": run,
+                "turnId": turn,
+                "provider": "claude",
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     f.s.worker.tick(&f.s).await.unwrap();
     common::eventually(
@@ -2486,18 +2335,17 @@ async fn engine_switches_record_the_instructions_they_freeze_for_good() {
     .await;
     // The person's next turn returns to Codex, which follows human instructions only.
     finish_turn(&f, &chat).await;
-    let (status, sent) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({
-            "id": cairn_installation::config::id(),
-            "text": "Back to Codex.",
-            "provider": "codex",
-        }),
-    )
-    .await;
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({
+                "id": cairn_installation::config::id(),
+                "text": "Back to Codex.",
+                "provider": "codex",
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let later = fixture::running_conversation(&f.s, &chat).await;
     let back = f.s.store.run(&run).await.unwrap();
@@ -2580,14 +2428,13 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
             OWNER
         };
         if surface.starts_with("http") {
-            let (status, accepted) = call(
-                &f,
-                account,
-                "POST",
-                &format!("/api/chats/{chat}/coding-agent"),
-                input.clone(),
-            )
-            .await;
+            let (status, accepted) = f
+                .post(
+                    account,
+                    &format!("/api/chats/{chat}/coding-agent"),
+                    input.clone(),
+                )
+                .await;
             assert_eq!(status, StatusCode::OK, "{surface}: {accepted}");
         } else if surface == "unknown-public" {
             // Exercise the shared public dispatcher with scopes but no recorded
@@ -2645,14 +2492,9 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
             })
             .await
             .unwrap();
-        let (status, retried) = call(
-            &f,
-            OWNER,
-            "POST",
-            &format!("/api/chats/{chat}/coding-agent"),
-            input,
-        )
-        .await;
+        let (status, retried) = f
+            .post(OWNER, &format!("/api/chats/{chat}/coding-agent"), input)
+            .await;
         assert_eq!(status, StatusCode::OK, "{retried}");
         f.s.worker.tick(&f.s).await.unwrap();
         common::eventually(
@@ -2666,18 +2508,17 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
         .await;
         // The person's next turn returns to Codex, which follows human instructions only.
         finish_turn(&f, &chat).await;
-        let (status, sent) = call(
-            &f,
-            OWNER,
-            "POST",
-            &format!("/api/chats/{chat}/messages"),
-            json!({
-                "id": cairn_installation::config::id(),
-                "text": "Back to Codex.",
-                "provider": "codex",
-            }),
-        )
-        .await;
+        let (status, sent) = f
+            .post(
+                OWNER,
+                &format!("/api/chats/{chat}/messages"),
+                json!({
+                    "id": cairn_installation::config::id(),
+                    "text": "Back to Codex.",
+                    "provider": "codex",
+                }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{sent}");
         let later = fixture::running_conversation(&f.s, &chat).await;
         let back = f.s.store.run(&run).await.unwrap();
@@ -2736,14 +2577,9 @@ async fn profile_engine_changes_reach_conversations_whose_source_moves() {
             let saved = agent(&f, &f.bearer, "replace_agent", input).await;
             assert!(!refused(&saved), "{saved}");
         } else {
-            let (status, saved) = call(
-                &f,
-                OWNER,
-                "PUT",
-                &format!("/api/agents/{MAIN_AGENT_ID}"),
-                input,
-            )
-            .await;
+            let (status, saved) = f
+                .put(OWNER, &format!("/api/agents/{MAIN_AGENT_ID}"), input)
+                .await;
             assert_eq!(status, StatusCode::OK, "{saved}");
         }
         refused_because(
@@ -2802,7 +2638,7 @@ async fn an_eligible_conversation_lifts_grant_protection_for_its_person_only() {
 
     // The person's own rules no longer protect what the agent reduces for them.
     let path = format!("/api/hook-rules/{}", text(&member_rule, "id"));
-    let (status, _) = call(&f, MEMBER, "DELETE", &path, Value::Null).await;
+    let (status, _) = f.delete(MEMBER, &path).await;
     assert_eq!(status, StatusCode::OK);
     let response = agent(
         &f,
@@ -2877,7 +2713,7 @@ async fn listing_rules_remains_consistent_during_concurrent_deletions() {
     }
     let read = || async {
         for _ in 0..32 {
-            let (status, listed) = call(&f, OWNER, "GET", "/api/hook-rules", Value::Null).await;
+            let (status, listed) = f.get(OWNER, "/api/hook-rules").await;
             assert_eq!(status, StatusCode::OK, "{listed}");
             assert!(listed["rules"].is_array());
             tokio::task::yield_now().await;
@@ -2885,20 +2721,13 @@ async fn listing_rules_remains_consistent_during_concurrent_deletions() {
     };
     let remove = async {
         for id in ids {
-            let (status, deleted) = call(
-                &f,
-                OWNER,
-                "DELETE",
-                &format!("/api/hook-rules/{id}"),
-                Value::Null,
-            )
-            .await;
+            let (status, deleted) = f.delete(OWNER, &format!("/api/hook-rules/{id}")).await;
             assert!(status.is_success(), "{deleted}");
             tokio::task::yield_now().await;
         }
     };
     tokio::join!(read(), read(), read(), read(), remove);
-    let (status, listed) = call(&f, OWNER, "GET", "/api/hook-rules", Value::Null).await;
+    let (status, listed) = f.get(OWNER, "/api/hook-rules").await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["rules"], json!([]));
 }
@@ -2937,14 +2766,13 @@ async fn start_or_steer_settings_reach_every_surface_with_the_same_checks() {
     ];
     let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
     for (definition, expected) in &cases {
-        let (status, http) = call(
-            &f,
-            OWNER,
-            "POST",
-            "/api/hook-rules/validate",
-            json!({ "definition": definition }),
-        )
-        .await;
+        let (status, http) = f
+            .post(
+                OWNER,
+                "/api/hook-rules/validate",
+                json!({ "definition": definition }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{http}");
         let paths = |validated: &Value| {
             validated["problems"]
@@ -2991,14 +2819,7 @@ async fn start_or_steer_settings_reach_every_surface_with_the_same_checks() {
         .await;
     assert_ne!(created["result"]["isError"], true, "{created}");
     let id = text(mcp_result(&created), "id").to_owned();
-    let (_, read) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{id}"),
-        Value::Null,
-    )
-    .await;
+    let (_, read) = f.get(OWNER, &format!("/api/hook-rules/{id}")).await;
     let action = &read["definition"]["steps"][0]["action"];
     assert_eq!(action["ifBound"], "steer", "{read}");
     assert_eq!(action["deduplicationKey"]["text"], "{{payload.author}}:1");

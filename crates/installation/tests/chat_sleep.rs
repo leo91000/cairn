@@ -50,10 +50,7 @@ impl Fixture {
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -244,10 +241,7 @@ async fn replacing_waits_and_expired_turn_grants_cannot_reschedule_the_next_turn
         .store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -327,10 +321,9 @@ async fn user_input_cancel_and_deletion_prevent_obsolete_wakeups() {
                     .store
                     .change_run(
                         &f.run,
-                        cairn_installation::runs::RunChanges {
-                            status: Some(cairn_contracts::RunStatus::Failed),
-                            ..Default::default()
-                        },
+                        cairn_installation::runs::RunChanges::status(
+                            cairn_contracts::RunStatus::Failed,
+                        ),
                     )
                     .await
                     .unwrap();
@@ -598,10 +591,9 @@ async fn time_conditions_are_available_without_plugin_or_installation_access() {
         .store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(run["snapshot"].clone()).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(run["snapshot"].clone()).unwrap(),
+            ),
         )
         .await
         .unwrap();

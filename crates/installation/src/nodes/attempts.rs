@@ -131,33 +131,7 @@ impl Db<'_> {
     }
 
     pub fn save_attempt(&self, attempt: &Attempt) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_attempt(attempt)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0.execute_batch("SAVEPOINT attempt_write")?;
-        let before = self.0.total_changes();
-        let result = self.write_attempt(attempt);
-        match result {
-            Ok(()) => {
-                self.0.execute_batch("RELEASE attempt_write")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO attempt_write; RELEASE attempt_write")?;
-                let discarded = self.0.total_changes() - before;
-                if discarded>0 && self.0.query_row("SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')",[],|row|row.get::<_,bool>(0))? {
-                    self.0.query_row("SELECT cairn_discarded_changes(?)",[i64::try_from(discarded).unwrap_or(i64::MAX)],|_|Ok(()))?;
-                }
-                Err(error)
-            }
-        }
+        self.write_atomic(|db| db.savepoint(|| db.write_attempt(attempt)))
     }
 
     fn write_attempt(&self, attempt: &Attempt) -> Result<()> {

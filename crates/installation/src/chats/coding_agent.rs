@@ -363,10 +363,7 @@ impl Service {
                 crate::conversation_writers::record_entry(db, id, &writer)?;
                 db.change_run(
                     text(&run, "id"),
-                    crate::runs::RunChanges {
-                        cancel_requested_at: Some(Some(now())),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::cancel_requested_at(Some(now())),
                 )?;
                 db.event(
                     text(&run, "id"),

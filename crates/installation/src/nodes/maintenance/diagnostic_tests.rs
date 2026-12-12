@@ -317,21 +317,12 @@ async fn actual_drain_reports(
     let url = format!("http://{}", listener.local_addr().unwrap());
     let peer = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let service = Service::new(Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
         public_url: url.clone(),
-        host: "127.0.0.1".into(),
-        port: 0,
         codex_bin: "false".into(),
         claude_bin: "false".into(),
         opencode_bin: "false".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
         runner_url: url.clone(),
+        ..Config::for_test(root.path())
     })
     .await
     .unwrap();

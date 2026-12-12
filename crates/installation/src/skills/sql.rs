@@ -1,4 +1,5 @@
 //! Imported skill provenance. File bytes remain in the existing bundle writer.
+use crate::store::columns;
 use crate::{
     error::Result,
     store::{Db, Store},
@@ -33,13 +34,7 @@ fn source(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceRecord> {
         source: row.get(1)?,
         instance: row.get(2)?,
         folder: row.get(3)?,
-        location: serde_json::from_str(&location).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                4,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?,
+        location: columns::decode(4, &location)?,
         version: row.get(5)?,
         label: row.get(6)?,
         url: row.get(7)?,

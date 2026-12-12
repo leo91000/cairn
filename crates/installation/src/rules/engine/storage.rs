@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::columns;
 
 /// What one action of a triggering did.
 #[derive(Clone, Copy)]
@@ -40,13 +41,6 @@ pub(super) struct Triggering {
 pub(super) const COLUMNS: &str = "id,rule_id,version,event,status,cursor,pending,in_flight,actions,tool_calls,counted_at,verify,verify_since,created_at";
 
 pub(super) fn triggering(row: &rusqlite::Row<'_>) -> rusqlite::Result<Triggering> {
-    let decode = |index: usize, error: serde_json::Error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    };
     let event: String = row.get(3)?;
     let cursor: String = row.get(5)?;
     let pending: Option<String> = row.get(6)?;
@@ -54,13 +48,12 @@ pub(super) fn triggering(row: &rusqlite::Row<'_>) -> rusqlite::Result<Triggering
         id: row.get(0)?,
         rule_id: row.get(1)?,
         version: row.get(2)?,
-        event: serde_json::from_str(&event).map_err(|e| decode(3, e))?,
+        event: columns::decode(3, &event)?,
         status: row.get(4)?,
-        cursor: serde_json::from_str(&cursor).map_err(|e| decode(5, e))?,
+        cursor: columns::decode(5, &cursor)?,
         pending: pending
-            .map(|pending| serde_json::from_str(&pending))
-            .transpose()
-            .map_err(|e| decode(6, e))?,
+            .map(|pending| columns::decode(6, &pending))
+            .transpose()?,
         in_flight: row.get(7)?,
         actions: row.get(8)?,
         tool_calls: row.get(9)?,

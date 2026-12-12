@@ -188,56 +188,34 @@ impl Db<'_> {
     }
 
     pub fn exclusive_reservation(&self, id: &str) -> Result<Option<Reservation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).exclusive_reservation(id);
-        }
-
-        let record = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM exclusive_reservations WHERE id=?"
-            ))?
-            .query_row([id], row)
-            .optional()?;
-        Ok(self
-            .hydrate_reservations(record.into_iter().collect())?
-            .pop())
+        self.snapshot(|db| {
+            let record =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM exclusive_reservations WHERE id=?"
+                ))?
+                .query_row([id], row)
+                .optional()?;
+            Ok(db.hydrate_reservations(record.into_iter().collect())?.pop())
+        })
     }
 
     pub fn exclusive_reservations(&self) -> Result<Vec<Reservation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).exclusive_reservations();
-        }
-
-        let records = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM exclusive_reservations ORDER BY queue_order"
-            ))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_reservations(records)
+        self.snapshot(|db| {
+            let records =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM exclusive_reservations ORDER BY queue_order"
+                ))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_reservations(records)
+        })
     }
 
     pub fn pending_exclusive_reservations(&self) -> Result<Vec<Reservation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).pending_exclusive_reservations();
-        }
-
-        let records = self.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE state IN ('queued','acquiring','acquired','releasing') ORDER BY queue_order"))?.query_map([],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_reservations(records)
+        self.snapshot(|db| {
+            let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE state IN ('queued','acquiring','acquired','releasing') ORDER BY queue_order"))?.query_map([],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_reservations(records)
+        })
     }
 
     pub(crate) fn pending_exclusive_reservations_on(&self, node: &str) -> Result<Vec<Reservation>> {
@@ -246,48 +224,14 @@ impl Db<'_> {
     }
 
     pub fn owned_exclusive_reservations(&self, run: &str) -> Result<Vec<Reservation>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).owned_exclusive_reservations(run);
-        }
-        let records=self.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE owner_run_id=? ORDER BY CASE WHEN state IN ('queued','acquiring','acquired','releasing') THEN 0 ELSE 1 END,created_at DESC LIMIT 20"))?.query_map([run],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_reservations(records)
+        self.snapshot(|db| {
+            let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE owner_run_id=? ORDER BY CASE WHEN state IN ('queued','acquiring','acquired','releasing') THEN 0 ELSE 1 END,created_at DESC LIMIT 20"))?.query_map([run],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_reservations(records)
+        })
     }
 
     pub fn save_exclusive_reservation(&self, record: &Reservation) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_exclusive_reservation(record)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0
-            .execute_batch("SAVEPOINT exclusive_reservation_write")?;
-        let before = self.0.total_changes();
-        let result = self.write_exclusive_reservation(record);
-        match result {
-            Ok(()) => {
-                self.0
-                    .execute_batch("RELEASE exclusive_reservation_write")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.0.execute_batch(
-                    "ROLLBACK TO exclusive_reservation_write; RELEASE exclusive_reservation_write",
-                )?;
-                let discarded = self.0.total_changes() - before;
-                if discarded>0 && self.0.query_row("SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')",[],|row|row.get::<_,bool>(0))? {
-                    self.0.query_row("SELECT cairn_discarded_changes(?)",[i64::try_from(discarded).unwrap_or(i64::MAX)],|_|Ok(()))?;
-                }
-                Err(error)
-            }
-        }
+        self.write_atomic(|db| db.savepoint(|| db.write_exclusive_reservation(record)))
     }
 
     fn write_exclusive_reservation(&self, record: &Reservation) -> Result<()> {

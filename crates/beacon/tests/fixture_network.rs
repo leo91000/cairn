@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{Fixture, RelayedInstallation};
 use serde_json::json;
 use tokio::io::AsyncReadExt;
@@ -63,8 +65,10 @@ async fn relay_fixture_keeps_internal_clients_on_its_bound_loopback_address() {
     });
 
     let relay = RelayedInstallation::with_app(axum::Router::new(), String::new(), app).await;
-    let response = relay.get("/chats").send().await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    relay
+        .get("/chats")
+        .expect_status(reqwest::StatusCode::OK)
+        .await;
 
     unrelated_server.abort();
     relay.close().await;

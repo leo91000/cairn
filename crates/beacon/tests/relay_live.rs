@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, chat_run_fixture};
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -47,8 +49,10 @@ impl Stream {
 #[tokio::test]
 async fn conversation_updates_arrive_through_the_real_relay() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
-    let response = relay.get("/chats/stream").send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = relay
+        .get("/chats/stream")
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     assert_eq!(response.headers()["cache-control"], "no-store");
     assert_eq!(response.headers()["content-security-policy"], "sandbox");
@@ -70,10 +74,8 @@ async fn conversation_updates_arrive_through_the_real_relay() {
         .header("origin", &relay.app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&serde_json::json!({}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let chat: Value = response.json().await.unwrap();
     assert_eq!(
         stream.batch().await.1["chatChanges"]["upserts"][0]["id"],
@@ -114,7 +116,7 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
         .unwrap();
     let path = format!("/runs/{run_id}/stream");
     let mut stream = Stream {
-        response: relay.get(&path).send().await.unwrap(),
+        response: relay.get(&path).response().await,
         pending: String::new(),
     };
     let (cursor, batch) = stream.batch().await;
@@ -158,7 +160,7 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
         relay.stop.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::OK {
+        while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -167,10 +169,8 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
     let response = relay
         .get(&format!("{path}?history={history}"))
         .header("last-event-id", cursor.to_string())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let mut resumed = Stream {
         response,
         pending: String::new(),

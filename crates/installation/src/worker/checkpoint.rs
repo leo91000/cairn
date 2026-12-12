@@ -2900,10 +2900,7 @@ mod tests {
             .decide(|saved, db| {
                 db.change_run(
                     "ownership",
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::status(RunStatus::Queued),
                 )?;
                 saved.release_observation("attempt-a");
                 saved.record_controller_result(
@@ -2976,13 +2973,7 @@ mod tests {
                 .update_and_publish(
                     |saved| saved.capacity_retry_at = None,
                     |db| {
-                        db.change_run(
-                            "run",
-                            crate::runs::RunChanges {
-                                status: Some(RunStatus::Running),
-                                ..Default::default()
-                            },
-                        )?;
+                        db.change_run("run", crate::runs::RunChanges::status(RunStatus::Running))?;
                         db.event(
                             "run",
                             &cairn_contracts::EventKind::Status,

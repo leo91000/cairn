@@ -1,4 +1,5 @@
 //! A9 node inventory. The SQLite actor remains the only writer. No historical reader.
+use crate::store::columns;
 use crate::{
     config::now,
     error::{Error, Result},
@@ -79,29 +80,8 @@ CREATE TABLE node_reviewed_agents(
 
 const COLUMNS: &str = "id,name,revision,local,accepting,revoked,cap_os,cap_arch,backend,kvm,capacity_cpu,capacity_memory_mi_b,capacity_disk_mi_b,capacity_disk_total_mi_b,limit_cpu,limit_memory_mi_b,limit_disk_mi_b,slots,runtime_slots,native_enabled,native_mode_request,native_mode_observed,native_mode_proposal,native_mode_status,usage,budget_error,pressure,execution_ready,maintenance,maintenance_error,maintenance_generation,maintenance_started_at,image_digest,update_error,runtime_id,last_seen,created_at,storage_reserve_mi_b,storage_reserve_percent,retained_runs,disk_capacity,updated_at";
 
-fn optional_json<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    let value: Option<String> = row.get(index)?;
-    value
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()
-}
-
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
-    let id: String = row.get(0)?;
-    let id = uuid::Uuid::parse_str(&id).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
-    })?;
+    let id = columns::uuid(row, 0)?;
     Ok(ExecutionNode {
         id: NodeId(id),
         name: row.get(1)?,
@@ -112,12 +92,12 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
         slots: row.get(17)?,
         runtime_slots: row.get(18)?,
         native_enabled: row.get(19)?,
-        native_mode_request: optional_json(row, 20)?,
-        native_mode_observed: optional_json(row, 21)?,
-        native_mode_proposal: optional_json(row, 22)?,
+        native_mode_request: columns::optional_json(row, 20)?,
+        native_mode_observed: columns::optional_json(row, 21)?,
+        native_mode_proposal: columns::optional_json(row, 22)?,
         native_mode_status: row.get(23)?,
         exclusive_reservation: None,
-        usage: optional_json(row, 24)?,
+        usage: columns::optional_json(row, 24)?,
         budget_error: row.get(25)?,
         pressure: row.get(26)?,
         execution_ready: row.get(27)?,
@@ -130,21 +110,12 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
         runtime_id: row.get(34)?,
         last_seen: row.get(35)?,
         created_at: row.get(36)?,
-        retained_runs: optional_json(row, 39)?,
-        disk_capacity: optional_json(row, 40)?,
+        retained_runs: columns::optional_json(row, 39)?,
+        disk_capacity: columns::optional_json(row, 40)?,
         capabilities: NodeCapabilities {
             os: row.get(6)?,
             arch: row.get(7)?,
-            backend: {
-                let s: String = row.get(8)?;
-                serde_json::from_value(Value::String(s)).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        8,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?
-            },
+            backend: columns::tag(row, 8)?,
             kvm: row.get(9)?,
             cpu: row.get(10)?,
             memory_mi_b: row.get::<_, i64>(11)? as u64,
@@ -176,41 +147,29 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionNode> {
 
 impl Db<'_> {
     pub fn nodes(&self) -> Result<Vec<ExecutionNode>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).nodes();
-        }
-        let mut nodes: Vec<ExecutionNode> = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM nodes ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<_>>()?;
-        self.node_relations(&mut nodes, None)?;
-        Ok(nodes)
+        self.snapshot(|db| {
+            let mut nodes: Vec<ExecutionNode> =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM nodes ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<_>>()?;
+            db.node_relations(&mut nodes, None)?;
+            Ok(nodes)
+        })
     }
 
     pub fn node(&self, id: &str) -> Result<Option<ExecutionNode>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            return Db(&tx).node(id);
-        }
-        let mut node = self
-            .0
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?
-            .query_row([id], row)
-            .optional()?;
-        if let Some(node) = &mut node {
-            self.node_relations(std::slice::from_mut(node), Some(id))?;
-        }
-        Ok(node)
+        self.snapshot(|db| {
+            let mut node =
+                db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM nodes WHERE id=?"))?
+                    .query_row([id], row)
+                    .optional()?;
+            if let Some(node) = &mut node {
+                db.node_relations(std::slice::from_mut(node), Some(id))?;
+            }
+            Ok(node)
+        })
     }
 
     fn node_relations(&self, nodes: &mut [ExecutionNode], only: Option<&str>) -> Result<()> {
@@ -309,33 +268,7 @@ impl Db<'_> {
     /// Runtime observations retain the configuration revision. Configuration commands
     /// check and rotate it in their transaction, independently of heartbeat traffic.
     pub fn save_node(&self, node: &ExecutionNode) -> Result<ExecutionNode> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let result = Db(&tx).save_node(node)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        self.0.execute_batch("SAVEPOINT node_inventory")?;
-        let before = self.0.total_changes();
-        let result = self.write_node(node);
-        match result {
-            Ok(node) => {
-                self.0.execute_batch("RELEASE node_inventory")?;
-                Ok(node)
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO node_inventory; RELEASE node_inventory")?;
-                let discarded = self.0.total_changes() - before;
-                if discarded > 0 && self.0.query_row("SELECT EXISTS(SELECT 1 FROM pragma_function_list WHERE name='cairn_discarded_changes')", [], |r| r.get::<_,bool>(0))? {
-                    self.0.query_row("SELECT cairn_discarded_changes(?)", [i64::try_from(discarded).unwrap_or(i64::MAX)], |_| Ok(()))?;
-                }
-                Err(error)
-            }
-        }
+        self.write_atomic(|db| db.savepoint(|| db.write_node(node)))
     }
 
     fn write_node(&self, node: &ExecutionNode) -> Result<ExecutionNode> {

@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -32,12 +34,8 @@ async fn only_the_owner_can_forget_an_installation_and_its_machine_keeps_its_dat
         csrf,
     )
     .json(&json!({}))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let invitation: Value = request(
         Method::POST,
         &format!("/api/installations/{id}/sharing/invitations"),
@@ -45,86 +43,53 @@ async fn only_the_owner_can_forget_an_installation_and_its_machine_keeps_its_dat
         csrf,
     )
     .json(&json!({ "email": "token-member@example.test" }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     let (member_cookie, member_session) = login(&relay.app, "token-member@example.test").await;
     let member_csrf = member_session["csrf"].as_str().unwrap();
-    assert_eq!(
-        request(
-            Method::POST,
-            &format!(
-                "/api/account/invitations/{}/accept",
-                invitation["id"].as_str().unwrap()
-            ),
-            &member_cookie,
-            member_csrf
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+    request(
+        Method::POST,
+        &format!(
+            "/api/account/invitations/{}/accept",
+            invitation["id"].as_str().unwrap()
+        ),
+        &member_cookie,
+        member_csrf,
+    )
+    .expect_status(StatusCode::NO_CONTENT)
+    .await;
     let route = format!("/api/installations/{id}");
-    assert_eq!(
-        request(Method::DELETE, &route, &member_cookie, member_csrf)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        request(Method::DELETE, &route, &relay.cookie, "wrong")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        relay
-            .app
-            .client
-            .delete(format!("{}{route}", relay.app.url))
-            .header("cookie", &relay.cookie)
-            .header("x-csrf-token", csrf)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let mut stream = relay.get("/chats/stream").send().await.unwrap();
+    request(Method::DELETE, &route, &member_cookie, member_csrf)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    request(Method::DELETE, &route, &relay.cookie, "wrong")
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    relay
+        .app
+        .client
+        .delete(format!("{}{route}", relay.app.url))
+        .header("cookie", &relay.cookie)
+        .header("x-csrf-token", csrf)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    let mut stream = relay.get("/chats/stream").response().await;
     stream.chunk().await.unwrap().unwrap();
-    assert_eq!(
-        request(Method::DELETE, &route, &relay.cookie, csrf)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NO_CONTENT
-    );
+    request(Method::DELETE, &route, &relay.cookie, csrf)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(Some(_)) = stream.chunk().await {}
     })
     .await
     .expect("forget must close the active tunnel and its streams");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     let installations: Value = request(Method::GET, "/api/installations", &relay.cookie, csrf)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(installations, json!([]));
     let member_installations: Value = request(
         Method::GET,
@@ -132,12 +97,8 @@ async fn only_the_owner_can_forget_an_installation_and_its_machine_keeps_its_dat
         &member_cookie,
         member_csrf,
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     assert_eq!(member_installations, json!([]));
     assert_eq!(
         relay
@@ -162,12 +123,8 @@ async fn only_the_owner_can_forget_an_installation_and_its_machine_keeps_its_dat
         &relay.cookie,
         csrf,
     )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    .response_json()
+    .await;
     // Follow the recovery workflow: stop the old connector, back up its private
     // identity and claim again in the manager's permanent identity directory.
     relay.stop.cancel();
@@ -215,9 +172,8 @@ async fn only_the_owner_can_forget_an_installation_and_its_machine_keeps_its_dat
                 .client
                 .get(&url)
                 .header("cookie", &relay.cookie)
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             if response.status() == StatusCode::OK {
                 assert_eq!(response.json::<Value>().await.unwrap()[0]["id"], chat["id"]);
                 break;
