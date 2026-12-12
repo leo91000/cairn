@@ -275,7 +275,7 @@ test('anchors an event-less question before an item ID is reused', async ({ page
   const retried = await workspace.api(`/api/chats/${chat.id}/side-questions`, 'POST', question)
   expect(retried.replyEventId).toBe(asked.replyEventId)
   workspace.service.store.seedEvents(run, Array.from({ length: 24 }, (_, i) => {
-    const text = `Later reply ${i}.`
+    const text = `Later reply ${i}. `.repeat(50)
     return { type: 'item.completed', text, payload: { item: { id: `later-${i}`, type: 'agent_message', text } } }
   }))
   await page.goto(workspacePath(`/chats/${chat.id}`))

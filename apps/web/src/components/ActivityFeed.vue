@@ -635,6 +635,13 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
   // The closing drawer restores its opener first. Focus the linked reply afterwards.
   void nextTick(() => {
     reply.focus({ preventScroll: true })
+    // Laying out older replies can move the browser's anchor. Start the smooth
+    // jump from that measured position so its first scroll never resumes following.
+    if (scroller.value) {
+      assigned = scroller.value.scrollTop
+      lastTop = assigned
+    }
+
     reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
   })
   reply.classList.add('side-question-target')
