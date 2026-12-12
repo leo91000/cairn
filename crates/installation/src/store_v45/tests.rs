@@ -596,6 +596,18 @@ async fn separate_deletions_keep_their_own_acknowledgements_and_new_preparation(
         {
             let conn = legacy_database(&config);
             let db = Db(&conn);
+            let plans = config.data_dir.join("runner-plans");
+            std::fs::create_dir_all(&plans).unwrap();
+            std::fs::write(plans.join(format!("{ATTEMPT}.json")), "{}").unwrap();
+            conn.execute(
+                "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+                 VALUES (?1,?2,?3,1,128,256,'runtime',1)",
+                params![ATTEMPT, RETAINED_RUN, crate::nodes::LOCAL_NODE_ID],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+                 VALUES (?1,1,0,1,0)", [ATTEMPT],
+            ).unwrap();
             for _ in 0..2 {
                 let receipt = id();
                 db.put(
@@ -608,6 +620,8 @@ async fn separate_deletions_keep_their_own_acknowledgements_and_new_preparation(
                         local: true,
                         fenced: true,
                         cleaned: true,
+                        manager_plans: vec![ATTEMPT.into()],
+                        retry_after: Some(i64::MAX),
                         ..Default::default()
                     })
                     .unwrap(),
@@ -635,7 +649,7 @@ async fn separate_deletions_keep_their_own_acknowledgements_and_new_preparation(
                     "environment-retirements",
                     &json!({
                         "id": extra, "runId": RETAINED_RUN, "expiredAt": 1, "nodes": [NODE],
-                        "isolated": false, "workspaces": [], "projects": [],
+                        "isolated": false, "workspaces": [], "projects": [], "managerPlans": [ATTEMPT],
                     }),
                 )
                 .unwrap();
@@ -664,7 +678,28 @@ async fn separate_deletions_keep_their_own_acknowledgements_and_new_preparation(
             })
             .await
             .unwrap();
+        let plan = service
+            .config
+            .data_dir
+            .join("runner-plans")
+            .join(format!("{ATTEMPT}.json"));
         service.retire_environments().await.unwrap();
+        assert!(plan.exists());
+        assert_eq!(service.store.list(deletions).await.unwrap().len(), 2);
+        service
+            .store
+            .transaction(|db| {
+                db.0.execute(
+                    "UPDATE records SET data=json_remove(data,'$.retryAfter')
+                          WHERE kind='environment-retirements'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.cleanup_retired_environments().await.unwrap();
+        assert!(!plan.exists());
         assert!(service.store.list(deletions).await.unwrap().is_empty());
         assert!(
             !service

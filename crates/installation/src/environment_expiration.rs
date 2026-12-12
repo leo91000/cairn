@@ -1823,16 +1823,34 @@ impl Service {
         }
         retirement.nodes = remaining;
         let released = serde_json::to_value(&retirement)?;
-        self.store
-            .write(move |db| db.put(RETIREMENTS, &released))
+        let run = retirement.run_id.clone();
+        let mut plans = if retirement.nodes.is_empty() {
+            retirement.plan_ids()
+        } else {
+            Vec::new()
+        };
+        // A bundled controller can still need a shared plan to find failed
+        // cleanup. Several retirements can capture the same attempt, so wait
+        // for every owner to acknowledge its disk before erasing that plan.
+        let plans = self
+            .store
+            .transaction(move |db| {
+                db.put(RETIREMENTS, &released)?;
+                if !plans.is_empty() {
+                    let pending = retirements(db, &run)?
+                        .into_iter()
+                        .filter(|entry| !entry.nodes.is_empty())
+                        .flat_map(|entry| entry.plan_ids())
+                        .collect::<std::collections::HashSet<_>>();
+                    plans.retain(|attempt| !pending.contains(attempt));
+                }
+                Ok(plans)
+            })
             .await?;
         self.worker.notify();
-        // A bundled controller can still need these shared plans to identify
-        // failed cleanup. Its durable acknowledgement precedes their removal.
-        if retirement.nodes.is_empty()
+        if !plans.is_empty()
             && let Err(error) =
-                crate::conversation_deletion::retired::erase_plans(self, &retirement.plan_ids())
-                    .await
+                crate::conversation_deletion::retired::erase_plans(self, &plans).await
         {
             failure.get_or_insert(error);
         }
