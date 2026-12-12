@@ -173,16 +173,12 @@ async fn native_restart_after_failed_stop_recovers_the_uid_without_a_flush_claim
     let attempt = crate::config::id();
     let marker = controller.file(&attempt, "active");
     let control = crate::background_jobs::controller::Control::default();
-    let retained = control.unstopped_uid.clone();
-    control.unstopped_uid.set(113).unwrap();
-    // The failed execution has dropped its control connection before the
-    // outer owner completes the systemd fence.
+    let error = controller.process_failure(&attempt, &control, 113).await;
+    assert!(error.message.contains("UID 113"));
+    // Simulate losing the in-memory owner during a stalled systemd stop,
+    // before the outer cleanup can make its second persistence attempt.
     drop(control);
-    let reason = controller
-        .preserve_process_failure(&attempt, &retained)
-        .await
-        .unwrap();
-    assert_eq!(reason, crate::runner::TerminalReason::UnstoppedProcess(113));
+    let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
     preserve_interrupted_exit(&marker).await.unwrap();
     let exit = controller.stopped_result(&attempt).await;
     let observed = crate::runner::fence_failure(&exit).unwrap();

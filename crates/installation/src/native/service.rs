@@ -523,13 +523,7 @@ impl Controller {
                     self.turn_finished(id, &control, &turn_id, code).await?;
                 }
                 Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
-                    let _ = control.unstopped_uid.set(uid);
-                    let reason = crate::runner::TerminalReason::UnstoppedProcess(uid);
-                    return Err(Error::coded(
-                        502,
-                        crate::background_jobs::protocol::CONTROL_INTERRUPTED,
-                        reason.message(),
-                    ));
+                    return Err(self.process_failure(id, &control, uid).await);
                 }
                 Some(EnvironmentEvent::TurnFailed { message, .. }) => {
                     return Err(Error::coded(
@@ -1375,6 +1369,27 @@ impl Controller {
                 crate::runner::CONTROLLER_FAILED
             }
         }
+    }
+
+    async fn process_failure(
+        &self,
+        id: &str,
+        control: &crate::background_jobs::controller::Control,
+        uid: u32,
+    ) -> Error {
+        let _ = control.unstopped_uid.set(uid);
+        // Persist before the first stop can stall. The outer owner retains
+        // the UID and retries after fencing if this bounded write is lost.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.preserve_process_failure(id, &control.unstopped_uid),
+        )
+        .await;
+        Error::coded(
+            502,
+            crate::background_jobs::protocol::CONTROL_INTERRUPTED,
+            crate::runner::TerminalReason::UnstoppedProcess(uid).message(),
+        )
     }
 
     async fn preserve_process_failure(

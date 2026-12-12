@@ -23,7 +23,9 @@ signals only direct children, verifying parentage and start time around
 `pidfd_open`. If procfs hides both start-time samples, a non-consuming
 `waitid(P_PIDFD)` must also confirm the pinned process is still a child.
 A change of visibility or identity requires a fresh inventory. VM and native administrator helpers may use the workload's existing
-passwordless sudo permission to send SIGKILL through that same pidfd. Protected
+passwordless sudo permission to send SIGKILL through the verified pidfds.
+A private Unix socket transfers those descriptors in batches to one privileged
+reader per adoption pass, within the original forced-stop budget. Protected
 native execution never requests sudo. No command can request wider authority.
 An unconfirmed stop still requires the outer fence. The controller can carry
 the numeric UID to the final diagnostic without recording process arguments.

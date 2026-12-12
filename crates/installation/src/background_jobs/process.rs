@@ -118,25 +118,41 @@ impl Process {
         Err(io::Error::last_os_error())
     }
 
-    /// Only VM and native administrator workloads have passwordless sudo.
-    /// Pass the already verified pidfd as stdin. No PID, command, environment
-    /// or interpreter search path from the job enters the elevated operation.
-    fn privileged_kill(&self, since: Instant) -> io::Result<()> {
+    /// One sudo invocation per adoption pass, even for servers with many
+    /// workers. Queue only verified pidfds, then close the sending end before
+    /// starting the privileged reader. The job cannot supply requests.
+    fn privileged_kill(children: &[(u32, &Self)], since: Instant) -> io::Result<()> {
+        const BATCH: usize = 128;
+        const KILL: &str = r#"import os, signal, socket
+with socket.socket(fileno=0) as control:
+    while True:
+        count, fds, flags, _ = socket.recv_fds(control, 1, 128)
+        if not count:
+            break
+        if flags & socket.MSG_CTRUNC or len(fds) != count[0]:
+            raise SystemExit(1)
+        for fd in fds:
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            finally:
+                os.close(fd)
+"#;
+        let (sender, receiver) = UnixStream::pair()?;
+        for batch in children.chunks(BATCH) {
+            send_pidfds(&sender, batch)?;
+        }
+        drop(sender);
+
         if since.elapsed() >= FORCE_BUDGET {
             return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
         let mut child = Command::new("/usr/bin/sudo")
-            .args([
-                "-n",
-                "--",
-                "/usr/bin/python3",
-                "-IS",
-                "-c",
-                "import signal; signal.pidfd_send_signal(0, signal.SIGKILL)",
-            ])
+            .args(["-n", "--", "/usr/bin/python3", "-IS", "-c", KILL])
             .env_clear()
             .current_dir("/")
-            .stdin(self.descriptor.try_clone()?)
+            .stdin(OwnedFd::from(receiver))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
@@ -172,6 +188,45 @@ impl Process {
         };
         (result == 0).then(|| unsafe { status.si_pid() > 0 })
     }
+}
+
+/// Each one-byte record carries its descriptor count. Never fall back to
+/// sending numeric PIDs, or block on a queue that cannot hold the batch.
+fn send_pidfds(socket: &UnixStream, batch: &[(u32, &Process)]) -> io::Result<()> {
+    let mut count = batch.len() as u8;
+    let size = (batch.len() * size_of::<RawFd>()) as u32;
+    let space = unsafe { libc::CMSG_SPACE(size) } as usize;
+    // Word alignment and CMSG_SPACE cover the header, payload and padding.
+    let mut control = vec![0usize; space.div_ceil(size_of::<usize>())];
+    let mut byte = libc::iovec {
+        iov_base: (&raw mut count).cast(),
+        iov_len: 1,
+    };
+    let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+    message.msg_iov = &raw mut byte;
+    message.msg_iovlen = 1;
+    message.msg_control = control.as_mut_ptr().cast();
+    message.msg_controllen = space;
+
+    let sent = unsafe {
+        let header = libc::CMSG_FIRSTHDR(&message);
+        (*header).cmsg_level = libc::SOL_SOCKET;
+        (*header).cmsg_type = libc::SCM_RIGHTS;
+        (*header).cmsg_len = libc::CMSG_LEN(size) as usize;
+        let descriptors = libc::CMSG_DATA(header).cast::<RawFd>();
+        for (index, (_, process)) in batch.iter().enumerate() {
+            descriptors.add(index).write(process.descriptor.as_raw_fd());
+        }
+        libc::sendmsg(
+            socket.as_raw_fd(),
+            &message,
+            libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+        )
+    };
+    if sent != 1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Blocking entry point, invoked before starting a runtime or helper threads.
@@ -688,6 +743,7 @@ fn supervise(
                 let started = force_started.get_or_insert_with(Instant::now);
                 check_force_deadline(started.elapsed(), &known)?;
             }
+            let mut denied = Vec::new();
             for (pid, process) in &known {
                 if wrapper_only {
                     if *pid != root || wrapper_signalled {
@@ -700,10 +756,8 @@ fn supervise(
                         if within_grace || process.exit_is_waitable() {
                             continue;
                         }
-                        if allow_sudo
-                            && force_started
-                                .is_some_and(|start| process.privileged_kill(start).is_ok())
-                        {
+                        if allow_sudo {
+                            denied.push((*pid, process));
                             continue;
                         }
                     }
@@ -711,6 +765,15 @@ fn supervise(
                         return Err(unstopped(*pid));
                     }
                 }
+            }
+            if !denied.is_empty()
+                && let Some(started) = force_started
+                && Process::privileged_kill(&denied, started).is_err()
+                && let Some((pid, _)) = denied
+                    .iter()
+                    .find(|(_, process)| !process.exit_is_waitable())
+            {
+                return Err(unstopped(*pid));
             }
         }
         let mut poll = libc::pollfd {
@@ -972,14 +1035,24 @@ mod tests {
         assert_ne!(unsafe { libc::geteuid() }, 0);
         let (child, control) = launch_with_helper(
             "pidfd_helper",
-            "/usr/bin/sudo -n /bin/sh -c 'setsid /bin/sleep 8 </dev/null >/dev/null 2>&1 & echo $!'",
+            // More than one packet of workers, all self-limiting on failure.
+            r#"/usr/bin/sudo -n /bin/sh -c '
+                i=0
+                while [ "$i" -lt 132 ]; do
+                    /bin/sleep 8 </dev/null >/dev/null 2>&1 &
+                    echo $!
+                    i=$((i+1))
+                done'"#,
             10_000,
             [(SUDO_FALLBACK.into(), "1".into())].into(),
         );
         let result = receipt(child, control);
         assert_eq!(result.exit_code, Some(0));
-        let pid = result.log_tail.trim().parse::<u32>().unwrap();
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        assert_eq!(result.log_tail.lines().count(), 132);
+        for line in result.log_tail.lines() {
+            let pid = line.parse::<u32>().unwrap();
+            assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        }
     }
 
     // Start the short fixture deadline after libtest has loaded the helper.
