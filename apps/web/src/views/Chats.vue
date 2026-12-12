@@ -735,7 +735,10 @@ function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
 }
 
 function validateProject() {
-  if (listStatus.projects.phase === 'ready' && !projects.value.some(project => project.value === projectId.value))
+  const allowed = selectedAgent.value?.access.projects
+  const restricted = allowed && !allowed.includes(projectId.value)
+  const missing = listStatus.projects.phase === 'ready' && !projects.value.some(project => project.value === projectId.value)
+  if (restricted || missing)
     projectId.value = ''
 }
 

@@ -4,7 +4,12 @@ import type {
   Skill,
 } from '../../../packages/contracts/contracts'
 import type { McpView } from '../../../packages/contracts/mcp'
-import { reactive, ref, watch } from 'vue'
+import {
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import { getInstallationOverview } from '../../../packages/contracts/generated/getInstallationOverview'
 import { listAgents } from '../../../packages/contracts/generated/listAgents'
 import { listMcps } from '../../../packages/contracts/generated/listMcps'
@@ -112,7 +117,7 @@ function connectionScope() {
 }
 
 const workspaceGeneration = ref(0)
-const recovered = ref(0)
+const recovered = shallowRef<Promise<void>>()
 const recoveries = new Map<string, {
   scope: string
   controller: AbortController
@@ -223,7 +228,7 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
     if (attempt.reconcile)
       await refresh()
     else
-      recovered.value++
+      recovered.value = promise
   }).catch((error) => {
     if (!signal.aborted && connectionScope() === scope && state.authenticated && !state.signingOut)
       state.error = (error as Error).message
@@ -338,13 +343,15 @@ async function requestOnce<T = any>(
   return data
 }
 
-async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false): Promise<T> {
+type OnRecovery = (probe: Promise<void>) => void
+
+async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false, onRecovery?: OnRecovery): Promise<T> {
   options = { ...options, signal: documentSignal(options.signal) }
   const measurement = clientPerformance.capture()
   const method = (options.method || 'GET').toUpperCase()
   const finish = clientPerformance.begin(method === 'GET' || method === 'HEAD' ? 'API_READ' : 'API_WRITE', measurement)
   try {
-    const result = await recoverableRequest<T>(url, options, account, measurement)
+    const result = await recoverableRequest<T>(url, options, account, measurement, onRecovery)
     options.signal?.throwIfAborted()
     finish?.('ok')
     return result
@@ -355,7 +362,13 @@ async function requestApi<T = any>(url: string, options: RequestInit = {}, accou
   }
 }
 
-async function recoverableRequest<T = any>(url: string, options: RequestInit, account: boolean, measurement: ReturnType<typeof clientPerformance.capture>): Promise<T> {
+async function recoverableRequest<T = any>(
+  url: string,
+  options: RequestInit,
+  account: boolean,
+  measurement: ReturnType<typeof clientPerformance.capture>,
+  onRecovery?: OnRecovery,
+): Promise<T> {
   const scope = connectionScope()
   while (true) {
     try {
@@ -376,6 +389,7 @@ async function recoverableRequest<T = any>(url: string, options: RequestInit, ac
         throw new ApiError('', 0)
       }
 
+      onRecovery?.(pending)
       await awaitRecovery(pending, options.signal)
       if (options.signal?.aborted)
         throw options.signal.reason
@@ -512,16 +526,23 @@ let workspaceRequest = 0
 
 // Each list can succeed independently. A later failed request must not discard
 // an earlier success, but an older response must never undo a newer success.
-function workspaceList<T>(read: () => Promise<T>, apply: (items: T) => void) {
+function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: T) => void) {
   const status = ref<ListStatus>({ phase: 'loading' })
   let started = 0
   let applied = 0
   let pending: Promise<void> | undefined
+  let retryAfter: Promise<void> | undefined
 
   async function load(request: number) {
+    retryAfter = undefined
+    const get: typeof api = (path, options) => requestApi(apiUrl(path), options, false, (probe) => {
+      if (request === started)
+        retryAfter = probe
+    })
+
     status.value = { phase: 'loading' }
     try {
-      const items = await read()
+      const items = await read(get)
       if (request > applied && state.authenticated && !state.signingOut) {
         apply(items)
         applied = request
@@ -549,6 +570,7 @@ function workspaceList<T>(read: () => Promise<T>, apply: (items: T) => void) {
     status,
     refresh,
     join: () => pending ?? refresh(),
+    recover: (probe: Promise<void>) => pending && retryAfter === probe ? pending : refresh(),
     fence() {
       applied = ++started
       pending = undefined
@@ -556,10 +578,10 @@ function workspaceList<T>(read: () => Promise<T>, apply: (items: T) => void) {
   }
 }
 
-const agents = workspaceList(() => listAgents(api, {}), output => state.agents = output.agents)
-const projects = workspaceList(() => listProjects(api, {}), output => state.projects = output.projects)
-const skills = workspaceList(() => listSkills(api, {}), items => state.skills = items)
-const usableAgents = workspaceList(() => listUsableAgents(api, {}), output => state.usableAgents = output.agentIds)
+const agents = workspaceList(get => listAgents(get, {}), output => state.agents = output.agents)
+const projects = workspaceList(get => listProjects(get, {}), output => state.projects = output.projects)
+const skills = workspaceList(get => listSkills(get, {}), items => state.skills = items)
+const usableAgents = workspaceList(get => listUsableAgents(get, {}), output => state.usableAgents = output.agentIds)
 export const refreshAgentList = agents.refresh
 export const refreshSkills = skills.refresh
 
@@ -584,8 +606,8 @@ function mcpListHistory() {
   return mcpHistory
 }
 
-async function readMcps() {
-  return state.installationRole === 'owner' ? (await listMcps(api, {})).mcps : []
+async function readMcps(get: typeof api) {
+  return state.installationRole === 'owner' ? (await listMcps(get, {})).mcps : []
 }
 
 const mcps = workspaceList(readMcps, (items) => {
@@ -700,10 +722,10 @@ export function refreshUsableAgents() {
   return usableAgents.join().catch(() => {})
 }
 
-async function loadWorkspace(recover: boolean) {
+async function loadWorkspace(probe?: Promise<void>) {
   const request = ++workspaceRequest
   const visibleLists = state.installationRole === 'member' ? [...lists, usableAgents] : lists
-  const reads = visibleLists.map(list => recover ? list.join() : list.refresh())
+  const reads = visibleLists.map(list => probe ? list.recover(probe) : list.refresh())
 
   try {
     await Promise.all(reads)
@@ -713,14 +735,14 @@ async function loadWorkspace(recover: boolean) {
   catch (error) {
     if (request === workspaceRequest)
       state.workspaceLoaded = false
-    if (recover)
+    if (probe)
       await Promise.allSettled(reads)
     throw error
   }
 }
 
 export function refresh() {
-  return loadWorkspace(false)
+  return loadWorkspace()
 }
 
 export function useWorkspaceRefresh() {
@@ -736,10 +758,10 @@ export function useWorkspaceRefresh() {
 
   // GETs already waiting on this probe retry themselves. Join them and
   // refresh the other lists once, even if a single endpoint stays down.
-  watch(recovered, () => {
-    if (!active() || recovery)
+  watch(recovered, (probe) => {
+    if (!probe || !active() || recovery)
       return
-    const pending = loadWorkspace(true).catch(() => {})
+    const pending = loadWorkspace(probe).catch(() => {})
     recovery = pending
     void pending.then(() => {
       if (recovery === pending)

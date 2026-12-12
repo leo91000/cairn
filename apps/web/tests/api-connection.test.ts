@@ -508,3 +508,27 @@ it('keeps the retry prompt when a pre-outage empty response arrives after a fail
   await pending
   expect(client.listStatus.agents).toEqual({ phase: 'error', message: 'Could not load agents' })
 })
+
+it('replaces an outstanding pre-outage read when a different list reconnects', async () => {
+  const previous = Promise.withResolvers<Response>()
+  const agents = [{ id: 'existing' }]
+  let down = true
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/agents'))
+      return down ? previous.promise : json({ agents })
+    if (url.endsWith('/projects') && down)
+      return json({ error: 'Installation unavailable' }, 503)
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.connectionLost).toBe(true)
+  down = false
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.agents).toEqual(agents)
+
+  previous.resolve(json({ agents: [] }))
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.state.agents).toEqual(agents)
+})
