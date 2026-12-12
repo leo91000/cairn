@@ -4054,11 +4054,18 @@ async fn agent_save_during_resume_acknowledgement_only_reauthorizes_the_relay() 
 
 #[tokio::test]
 async fn agent_save_during_oauth_rotation_does_not_repeat_the_exchange() {
-    check_rotated_credential(false).await;
-    check_rotated_credential(true).await;
+    check_rotated_credential(AfterRotation::Retry).await;
+    check_rotated_credential(AfterRotation::NewSignIn).await;
+    check_rotated_credential(AfterRotation::Disconnect).await;
 }
 
-async fn check_rotated_credential(replace_before_retry: bool) {
+enum AfterRotation {
+    Retry,
+    NewSignIn,
+    Disconnect,
+}
+
+async fn check_rotated_credential(next: AfterRotation) {
     use crate::{
         agent_fixture::AgentFixture,
         plugins::{connections, management, oauth, registry},
@@ -4098,24 +4105,37 @@ async fn check_rotated_credential(replace_before_retry: bool) {
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
     let saving = service.clone();
-    let (origin, server) = crate::common::serve_locally(Router::new().route(
-        "/token",
-        post(move || async move {
-            if count.fetch_add(1, Ordering::SeqCst) != 0 {
-                return Json(json!({ "error": "invalid_grant" }));
-            }
-            saving
-                .agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
-                .await
-                .unwrap();
-            Json(json!({
-                "token_type": "Bearer",
-                "access_token": "fixture-access",
-                "refresh_token": "replacement",
-                "expires_in": 3600,
-            }))
-        }),
-    ))
+    let (origin, server) = crate::common::serve_locally(
+        Router::new()
+            .route(
+                "/token",
+                post(move || async move {
+                    if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                        return Json(json!({ "error": "invalid_grant" }));
+                    }
+                    saving
+                        .agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
+                        .await
+                        .unwrap();
+                    Json(json!({
+                        "token_type": "Bearer",
+                        "access_token": "fixture-access",
+                        "refresh_token": "replacement",
+                        "expires_in": 3600,
+                    }))
+                }),
+            )
+            .route(
+                "/revoke",
+                post(|body: String| async move {
+                    if body == "token=replacement" {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::BAD_REQUEST
+                    }
+                }),
+            ),
+    )
     .await;
     service.plugins.route_http_to(Some(origin));
     let authority = async || {
@@ -4139,7 +4159,18 @@ async fn check_rotated_credential(replace_before_retry: bool) {
     assert!(error.stale_agent_revision);
     assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
 
-    if replace_before_retry {
+    if matches!(next, AfterRotation::Disconnect) {
+        let result = oauth::disconnect(&service, "gmail", &connection.id, |_| Ok(()), None)
+            .await
+            .unwrap();
+        assert_eq!(result["revoked"], true);
+        assert!(service.vault.get(&key).await.unwrap().is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        server.abort();
+        return;
+    }
+
+    if matches!(next, AfterRotation::NewSignIn) {
         // Even a new sign-in with identical metadata owns a different vault entry.
         service.vault.set(&key, &expired).await.unwrap();
         let current = authority().await;

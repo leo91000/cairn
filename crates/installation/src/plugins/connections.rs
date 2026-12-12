@@ -1336,6 +1336,7 @@ where
             db.audit("plugin.connection.deleted", &json!({ "id": connection_id }))
         })
         .await?;
+    s.plugins.oauth_flows.forget_rotation(&forgotten_instance);
     s.plugins.files.forget(&forgotten_instance);
     s.plugins.program_caches.forget(&forgotten_instance);
     s.plugins.changed.notify_one();

@@ -56,7 +56,6 @@ impl Flow {
 /// A provider may consume the previous refresh token before the local
 /// revision check fails. Keep only sealed values until a fresh caller can
 /// authorize publication for this exact instance, package and vault entry.
-#[derive(Clone)]
 struct PendingRotation {
     instance_revision: String,
     package_digest: String,
@@ -79,6 +78,29 @@ impl Flows {
             .lock()
             .unwrap()
             .retain(|_, rotation| rotation.expires > now());
+    }
+
+    fn rotated_credential(
+        &self,
+        connection: &connections::Connection,
+        digest: &str,
+        previous: &Value,
+    ) -> Option<Value> {
+        self.rotations
+            .lock()
+            .unwrap()
+            .get(&connection.id)
+            .filter(|rotation| {
+                rotation.expires > now()
+                    && rotation.instance_revision == connection.revision
+                    && rotation.package_digest == digest
+                    && &rotation.previous == previous
+            })
+            .map(|rotation| rotation.replacement.clone())
+    }
+
+    pub(crate) fn forget_rotation(&self, instance: &str) {
+        self.rotations.lock().unwrap().remove(instance);
     }
 
     fn prune(flows: &mut HashMap<String, Flow>) {
@@ -596,23 +618,15 @@ async fn access_token_with(
         .as_ref()
         .and_then(|c| c.oauth.as_ref())
         .ok_or_else(expired)?;
-    let pending = s
-        .plugins
-        .oauth_flows
-        .rotations
-        .lock()
-        .unwrap()
-        .get(&connection.id)
-        .filter(|rotation| {
-            !editing
-                && rotation.expires > now()
-                && rotation.instance_revision == connection.revision
-                && rotation.package_digest == package.digest
-                && rotation.previous == previous
-        })
-        .cloned();
+    let pending = if editing {
+        None
+    } else {
+        s.plugins
+            .oauth_flows
+            .rotated_credential(connection, &package.digest, &previous)
+    };
     let saved = match &pending {
-        Some(rotation) => s.vault.decrypt(&key, &rotation.replacement)?,
+        Some(replacement) => s.vault.decrypt(&key, replacement)?,
         None => saved,
     };
     let metadata = &saved["oauth"];
@@ -733,12 +747,7 @@ async fn access_token_with(
         }
         return Err(error);
     }
-    s.plugins
-        .oauth_flows
-        .rotations
-        .lock()
-        .unwrap()
-        .remove(&connection.id);
+    s.plugins.oauth_flows.forget_rotation(&connection.id);
     Ok(refreshed["token"].as_str().map(str::to_owned))
 }
 
@@ -800,19 +809,28 @@ where
         Ok(current)
     });
     let read = check.clone();
-    let vault = s.vault.clone();
     let saved = s
         .store
         .read(move |db| {
             let current = read(db)?;
-            let key = connections::credential_key(&current.id);
-            db.kv(&format!("mcp-secret:{key}"))?
-                .map(|value| vault.decrypt(&key, &value))
-                .transpose()
+            db.kv(&format!(
+                "mcp-secret:{}",
+                connections::credential_key(&current.id)
+            ))
         })
         .await?;
     let mut revoked = None;
-    if let (Some(endpoint), Some(saved)) = (&oauth.revocation_url, saved) {
+    if let (Some(endpoint), Some(previous)) = (&oauth.revocation_url, saved) {
+        // The provider may already have consumed the vault's refresh token.
+        // Revoke its exact replacement under the same disconnect proof and lock.
+        let sealed = s
+            .plugins
+            .oauth_flows
+            .rotated_credential(&connection, &package.digest, &previous)
+            .unwrap_or(previous);
+        let saved = s
+            .vault
+            .decrypt(&connections::credential_key(instance), &sealed)?;
         let token = saved["oauth"]["refreshToken"]
             .as_str()
             .or_else(|| saved["token"].as_str());
@@ -871,6 +889,7 @@ where
             Ok(())
         })
         .await?;
+    s.plugins.oauth_flows.forget_rotation(instance);
     drop(guard);
     s.plugins.changed.notify_one();
     s.plugins.files.forget(instance);
