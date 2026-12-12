@@ -140,8 +140,8 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
         (
-            "SELECT (data ->> '$.runId') || ':' || (data ->> '$.legacyRunId') || ':' || (data ->> '$.local') FROM records WHERE kind='environment-retirements' AND id='retirement'",
-            "00000000-0000-4000-8000-000000000001:run:1",
+            "SELECT (data ->> '$.runId') || ':' || (data ->> '$.legacyRunId') || ':' || (data ->> '$.local') || ':' || (data ->> '$.cause') FROM records WHERE kind='environment-retirements' AND id='retirement'",
+            "00000000-0000-4000-8000-000000000001:run:1:inactivity",
         ),
         (
             "SELECT status FROM chat_questions WHERE blocking=0",

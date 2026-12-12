@@ -558,6 +558,11 @@ async fn a_background_retirement_remains_the_only_owner_while_a_native_start_is_
                 .unwrap(),
             )
             .unwrap();
+            conn.execute(
+                "UPDATE records SET data=json_set(data,'$.cause','storage-migration') WHERE id=?1",
+                [&original],
+            )
+            .unwrap();
             let current = if version == 45 {
                 let duplicate = id();
                 db.put(
@@ -595,6 +600,9 @@ async fn a_background_retirement_remains_the_only_owner_while_a_native_start_is_
                 )?)?;
                 let current = db.run(RETAINED)?.unwrap();
                 assert_eq!(current["environmentRetirementId"], original);
+                let prior: Retirement = db.get_as("environment-retirements", &original)?.unwrap();
+                assert_eq!(prior.cause, Some(EnvironmentExpirationCause::Inactivity));
+                assert!(prior.background && !prior.fenced && !prior.local);
                 assert_eq!(
                     environment_expiration::retiring_nodes(db, RETAINED)?,
                     [NODE]

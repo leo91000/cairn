@@ -26,7 +26,21 @@ struct LegacyRunRow {
     checkpoint_raw: Option<String>,
 }
 
+// v40 translated this retired cause on run boundaries. Receipts for
+// offline nodes can survive that upgrade and still carry the v39 value.
+fn normalize_retirement_causes(db: &Db<'_>) -> Result<()> {
+    db.0.execute(
+        "UPDATE records SET data=json_set(data,'$.cause',?1)
+         WHERE kind IN ('environment-retirements','environment-expirations')
+           AND json_extract(data,'$.cause')='storage-migration'",
+        [EnvironmentExpirationCause::Inactivity.as_str()],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
+    normalize_retirement_causes(db)?;
+
     // Match the winner selected by INSERT OR REPLACE in schema_v45.sql.
     // Orphaned runs still own physical resources and have no replacement.
     let all_runs =
@@ -518,6 +532,8 @@ fn add_targets(entry: &mut Retirement, targets: &[String]) {
 /// v45 dropped the runs table, but the expiration boundary still names its
 /// retirement. Never infer ownership from a node or a timestamp.
 pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
+    normalize_retirement_causes(db)?;
+
     // If the pointer has been superseded, keep the old ID for physical
     // cleanup only. Never create an execution or guess another chat.
     let mut query = db.0.prepare(
