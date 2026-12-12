@@ -559,6 +559,19 @@ onBeforeUnmount(() => {
 })
 watch(() => props.canAsk, () => selectionChanged())
 
+// Measure the loaded rows before WebKit starts a keyboard scroll. Correcting the
+// anchor during the native animation would stop Home or Page Up partway through.
+function prepareKeyboardScroll(event: KeyboardEvent) {
+  const el = scroller.value
+  if (!el || !follow.value || event.defaultPrevented || event.isComposing)
+    return
+  const backwards = event.key === 'Home' || event.key === 'PageUp' || event.key === 'ArrowUp' || (event.shiftKey && event.key === ' ')
+  if (backwards && el.scrollTop > 60) {
+    follow.value = false
+    void retainReadingPosition('pause')
+  }
+}
+
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
 function scrolled() {
@@ -727,6 +740,7 @@ defineExpose({
             tabindex="0"
             role="region"
             aria-label="Activity output"
+            @keydown.self="prepareKeyboardScroll"
             @scroll="scrolled"
           >
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a

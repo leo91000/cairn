@@ -283,8 +283,9 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   const previous = page.locator('.activity-message').getByText('Keep this conversation saved', { exact: true }).first()
   await expect(previous).toBeAttached()
   const scroller = page.getByRole('region', { name: 'Activity output' })
-  // Read from the beginning so the browser has laid out the rows above the saved position.
-  await scroller.evaluate(element => element.scrollTop = 0)
+  // Pausing to read must let the browser finish scrolling to the beginning.
+  await scroller.press('Home')
+  await expect(scroller).toHaveJSProperty('scrollTop', 0)
   await expect(previous).toBeInViewport()
   await scroller.evaluate(element => element.scrollTop = 300)
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(300)
