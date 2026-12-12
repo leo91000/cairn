@@ -809,8 +809,12 @@ watch(agentId, () => {
   if (!projects.value.some(project => project.value === projectId.value))
     projectId.value = ''
 }, { flush: 'sync' })
+// A list-only batch reuses the previous chat. Reapplying it would undo a title
+// already saved here while its new conversation snapshot is still in flight.
+watch(() => live.snapshot.value?.chat, (chat) => {
+  detail.value = chat ?? null
+}, { immediate: true })
 watch(live.snapshot, (value) => {
-  detail.value = value?.chat ?? null
   if (value?.chats)
     publishChats(value.chats, { saved: live.restored.value, planTurnsEnabled: value.planTurnsEnabled })
 }, { immediate: true })
