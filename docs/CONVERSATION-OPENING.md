@@ -132,8 +132,11 @@ byte budget.
   outdated one, is kept: it resumes from its own cursor with its loaded pages and position.
   One read runs at a time; none runs offline. Opening the conversation stops its read ahead;
   on Android, pressing or swiping to a conversation waits only for a read ahead under way.
-- Conversation entries other than the last few use `content-visibility: auto` with an
-  intrinsic size the browser remembers, so off-screen entries skip layout and paint.
+- While following new output and until a scroll gesture ends, entries between
+  the first and last eight use `content-visibility: auto` to skip layout and paint
+  for off-screen rows. Pausing
+  keeps a visible row anchored while the browser measures the loaded rows. Saved
+  offsets and prepended pages then use actual heights when the reader returns.
   Collapsed calls, folded runs and unopened subagents render no details.
 - The Fil follows the list on the conversation's stream on the conversation page and on the
   list stream elsewhere, instead of polling every 30 seconds; the Fil page has no stream of
@@ -235,6 +238,6 @@ while scanning for recovered connection notices. User turn boundaries still clea
 pending notices; agent messages still count as recovery. Timeline folding, wire
 IDs, display keys, lazy rendering and native Markdown layout remain unchanged.
 
-The web keeps the whole loaded history in the document; entries out of view skip
-layout and paint through `content-visibility`. Full-document Markdown parsing remains
+The web keeps the whole loaded history in the document. While following, distant
+entries skip layout and paint through `content-visibility`. Full-document Markdown parsing remains
 linear in answer size; a giant native paragraph requires whole-paragraph layout.
