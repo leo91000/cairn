@@ -1,4 +1,5 @@
 //! Current durable continuation SQL. Plugin input and typed result snapshots are the JSON boundaries.
+use crate::store::columns;
 use crate::{
     error::{Error, Result},
     store::Db,
@@ -61,27 +62,10 @@ CREATE TABLE conversation_lineage(
 CREATE UNIQUE INDEX conversation_lineage_request ON conversation_lineage(requester_chat_id,request_id);
 ";
 
-fn decode<T: serde::de::DeserializeOwned>(
-    row: &Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    row.get::<_, Option<String>>(index)?
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()
-}
-
 fn progress(row: &Row<'_>, start: usize) -> rusqlite::Result<WaitMemberProgress> {
     Ok(WaitMemberProgress {
-        observation: decode(row, start)?,
-        display: decode(row, start + 1)?,
+        observation: columns::optional_json(row, start)?,
+        display: columns::optional_json(row, start + 1)?,
         next_check_at: row.get(start + 2)?,
         last_error: row.get(start + 3)?,
     })
@@ -151,7 +135,7 @@ fn condition_row(
             plugin_id: row.get(start + 3)?,
             condition_type: row.get(start + 4)?,
             project_id: row.get(start + 5)?,
-            input: decode::<PluginWaitData>(row, start + 6)?.unwrap(),
+            input: columns::optional_json::<PluginWaitData>(row, start + 6)?.unwrap(),
         },
     };
     Ok((condition, progress(row, start + 7)?))

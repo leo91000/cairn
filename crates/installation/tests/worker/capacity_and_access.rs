@@ -1,53 +1,103 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+struct ResumeProbe {
+    controller: Arc<Controller>,
+    server: tokio::task::JoinHandle<()>,
+    plan_received: Arc<AtomicBool>,
+    log_request_seen: Arc<AtomicBool>,
+}
+
+impl ResumeProbe {
+    async fn install(fixture: &mut Fixture) -> Self {
+        fixture.stop(false).await;
+        let controller = Arc::new(Controller {
+            hold: AtomicBool::new(true),
+            ..Controller::new(fixture)
+        });
+        let log_request_seen = Arc::new(AtomicBool::new(false));
+        let plan_received = Arc::new(AtomicBool::new(false));
+        let app = Router::new()
+            .fallback(any({
+                let log_request_seen = log_request_seen.clone();
+                let plan_received = plan_received.clone();
+                move |state: State<Arc<Controller>>, request: Request| {
+                    let log_request_seen = log_request_seen.clone();
+                    let plan_received = plan_received.clone();
+                    async move {
+                        let path = request.uri().path();
+                        if path.starts_with("/runs/") && path.ends_with("/logs") {
+                            log_request_seen.store(true, Ordering::Relaxed);
+                        }
+                        let is_plan_post = request.method() == axum::http::Method::POST
+                            && path.strip_prefix("/runs/").is_some_and(|attempt| {
+                                !attempt.is_empty() && !attempt.contains('/')
+                            });
+                        let response = serve_controller(state, request).await;
+                        if is_plan_post && response.status().is_success() {
+                            plan_received.store(true, Ordering::Relaxed);
+                        }
+                        response
+                    }
+                }
+            }))
+            .with_state(controller.clone());
+
+        let server = fixture.serve_runner(app).await;
+        Self {
+            controller,
+            server,
+            plan_received,
+            log_request_seen,
+        }
+    }
+
+    async fn start(
+        &self,
+        fixture: &mut Fixture,
+        agent_name: &str,
+        test: &'static str,
+    ) -> (String, String, String, Value) {
+        let s = &fixture.service;
+        let mut agent = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
+        agent["id"] = id().into();
+        agent["name"] = agent_name.into();
+        agent["provider"] = "opencode".into();
+        agent["model"] = "opencode/ling-3.1-flash-free".into();
+        agent["reasoning"] = "high".into();
+        agent["speed"] = "".into();
+        agent["access"]["sandbox"] = "yolo".into();
+        let agent = s.store.put_agent_fixture(agent).await.unwrap();
+        let chat = s
+            .chat_create(json!({ "agentId": text(&agent, "id") }))
+            .await
+            .unwrap();
+        let chat_id = text(&chat, "id").to_owned();
+        let mut sent = message("fixture:opencode-hang");
+        sent["provider"] = "opencode".into();
+        sent["model"] = "opencode/ling-3.1-flash-free".into();
+        sent["reasoning"] = "high".into();
+        let turn_id = text(&sent, "id").to_owned();
+        s.chat_send(&chat_id, sent).await.unwrap();
+        fixture.start().await;
+        let run_id = fixture.chat_run(&chat_id).await;
+        let running = await_opencode_resume_setup(
+            fixture,
+            &run_id,
+            test,
+            &self.plan_received,
+            &self.log_request_seen,
+        )
+        .await;
+        (chat_id, run_id, turn_id, running)
+    }
+}
 
 #[tokio::test]
 async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_validation() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let mut fixture = Fixture::with_opencode().await;
-    fixture.stop(false).await;
-    let data_dir = fixture.service.config.data_dir.clone();
-    let controller = Arc::new(Controller {
-        data: data_dir,
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: AtomicBool::new(true),
-    });
-    let log_request_seen = Arc::new(AtomicBool::new(false));
-    let plan_received = Arc::new(AtomicBool::new(false));
-    let app = Router::new()
-        .fallback(any({
-            let log_request_seen = log_request_seen.clone();
-            let plan_received = plan_received.clone();
-            move |state: State<Arc<Controller>>, request: Request| {
-                let log_request_seen = log_request_seen.clone();
-                let plan_received = plan_received.clone();
-                async move {
-                    let path = request.uri().path();
-                    if path.starts_with("/runs/") && path.ends_with("/logs") {
-                        log_request_seen.store(true, Ordering::Relaxed);
-                    }
-                    let is_plan_post = request.method() == axum::http::Method::POST
-                        && path
-                            .strip_prefix("/runs/")
-                            .is_some_and(|attempt| !attempt.is_empty() && !attempt.contains('/'));
-                    let response = serve_controller(state, request).await;
-                    if is_plan_post && response.status().is_success() {
-                        plan_received.store(true, Ordering::Relaxed);
-                    }
-                    response
-                }
-            }
-        }))
-        .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
+    let probe = ResumeProbe::install(&mut fixture).await;
     let s = fixture.service.clone();
-    let server = common::serve(listener, app);
     let account = s
         .accounts
         .connect_api_key(
@@ -80,36 +130,16 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
         .expect("the default catalog alias must expose a visible OpenCode route")
         .to_owned();
 
-    let mut agent = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
-    agent["id"] = id().into();
-    agent["name"] = "OpenCode resume fixture".into();
-    agent["provider"] = "opencode".into();
-    agent["model"] = "opencode/ling-3.1-flash-free".into();
-    agent["reasoning"] = "high".into();
-    agent["speed"] = "".into();
-    agent["access"]["sandbox"] = "yolo".into();
-    let agent = s.store.put_agent_fixture(agent).await.unwrap();
-    let chat = s
-        .chat_create(json!({ "agentId": text(&agent, "id") }))
-        .await
-        .unwrap();
-    let chat_id = text(&chat, "id").to_owned();
-    let mut sent = message("fixture:opencode-hang");
-    sent["provider"] = "opencode".into();
-    sent["model"] = "opencode/ling-3.1-flash-free".into();
-    sent["reasoning"] = "high".into();
-    let turn_id = text(&sent, "id").to_owned();
-    s.chat_send(&chat_id, sent).await.unwrap();
-    fixture.start().await;
-    let run_id = fixture.chat_run(&chat_id).await;
-    let running = await_opencode_resume_setup(
-        &fixture,
-        &run_id,
-        "opencode_catalog_default",
-        &plan_received,
-        &log_request_seen,
-    )
-    .await;
+    let (chat_id, run_id, turn_id, running) = probe
+        .start(
+            &mut fixture,
+            "OpenCode resume fixture",
+            "opencode_catalog_default",
+        )
+        .await;
+    let ResumeProbe {
+        controller, server, ..
+    } = probe;
     assert_eq!(running["snapshot"]["agent"]["provider"], "opencode");
     assert_eq!(running["snapshot"]["agent"]["access"]["sandbox"], "yolo");
 
@@ -262,53 +292,10 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
 
 #[tokio::test]
 async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pinned_route() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let mut fixture =
         Fixture::with_opencode_bin(2, common::fixture("opencode-hidden-default.mjs")).await;
-    fixture.stop(false).await;
-    let data_dir = fixture.service.config.data_dir.clone();
-    let controller = Arc::new(Controller {
-        data: data_dir,
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
-        hold: AtomicBool::new(true),
-    });
-    let log_request_seen = Arc::new(AtomicBool::new(false));
-    let plan_received = Arc::new(AtomicBool::new(false));
-    let runner = Router::new()
-        .fallback(any({
-            let log_request_seen = log_request_seen.clone();
-            let plan_received = plan_received.clone();
-            move |state: State<Arc<Controller>>, request: Request| {
-                let log_request_seen = log_request_seen.clone();
-                let plan_received = plan_received.clone();
-                async move {
-                    let path = request.uri().path();
-                    if path.starts_with("/runs/") && path.ends_with("/logs") {
-                        log_request_seen.store(true, Ordering::Relaxed);
-                    }
-                    let is_plan_post = request.method() == axum::http::Method::POST
-                        && path
-                            .strip_prefix("/runs/")
-                            .is_some_and(|attempt| !attempt.is_empty() && !attempt.contains('/'));
-                    let response = serve_controller(state, request).await;
-                    if is_plan_post && response.status().is_success() {
-                        plan_received.store(true, Ordering::Relaxed);
-                    }
-                    response
-                }
-            }
-        }))
-        .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
+    let probe = ResumeProbe::install(&mut fixture).await;
     let s = fixture.service.clone();
-    let server = common::serve(listener, runner);
     s.accounts
         .connect_api_key(
             &s,
@@ -336,36 +323,16 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     );
     assert_eq!(hidden_default["routes"][0]["hidden"], true);
 
-    let mut agent = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
-    agent["id"] = id().into();
-    agent["name"] = "OpenCode hidden default resume fixture".into();
-    agent["provider"] = "opencode".into();
-    agent["model"] = "opencode/ling-3.1-flash-free".into();
-    agent["reasoning"] = "high".into();
-    agent["speed"] = "".into();
-    agent["access"]["sandbox"] = "yolo".into();
-    let agent = s.store.put_agent_fixture(agent).await.unwrap();
-    let chat = s
-        .chat_create(json!({ "agentId": text(&agent, "id") }))
-        .await
-        .unwrap();
-    let chat_id = text(&chat, "id").to_owned();
-    let mut sent = message("fixture:opencode-hang");
-    sent["provider"] = "opencode".into();
-    sent["model"] = "opencode/ling-3.1-flash-free".into();
-    sent["reasoning"] = "high".into();
-    let turn_id = text(&sent, "id").to_owned();
-    s.chat_send(&chat_id, sent).await.unwrap();
-    fixture.start().await;
-    let run_id = fixture.chat_run(&chat_id).await;
-    let running = await_opencode_resume_setup(
-        &fixture,
-        &run_id,
-        "opencode_hidden_auto",
-        &plan_received,
-        &log_request_seen,
-    )
-    .await;
+    let (chat_id, run_id, turn_id, running) = probe
+        .start(
+            &mut fixture,
+            "OpenCode hidden default resume fixture",
+            "opencode_hidden_auto",
+        )
+        .await;
+    let ResumeProbe {
+        controller, server, ..
+    } = probe;
     assert_eq!(
         running["snapshot"]["agent"]["model"],
         "opencode/ling-3.1-flash-free"
@@ -607,28 +574,17 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
 
 #[tokio::test]
 async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan() {
-    use std::sync::atomic::AtomicBool;
-
     let mut fixture = Fixture::new().await;
     fixture.stop(false).await;
-    let data_dir = fixture.service.config.data_dir.clone();
     let controller = Arc::new(Controller {
-        data: data_dir,
-        plans: tokio::sync::Mutex::new(Vec::new()),
-        failures: 0,
-        slots: 4,
         hold: AtomicBool::new(true),
+        ..Controller::new(&fixture)
     });
     let app = Router::new()
         .fallback(any(serve_controller))
         .with_state(controller.clone());
-    let (listener, address) = common::bind().await;
-    common::reconfigure(&mut fixture.service, |config| {
-        config.runner_url = format!("http://{address}");
-    })
-    .await;
+    let server = fixture.serve_runner(app).await;
     let s = fixture.service.clone();
-    let server = common::serve(listener, app);
     let home = s.config.home.join(".codex");
     tokio::fs::create_dir_all(&home).await.unwrap();
     tokio::fs::write(home.join("auth.json"), "{}")

@@ -1,6 +1,7 @@
 //! Durable hook intake. Deliberately separate from the script event pump: the rule
 //! engine consumes these events, never plugin handlers or inbound messages.
 use super::{capabilities::Context, connections, registry};
+use crate::store::columns;
 use crate::{
     config::{id, now},
     error::{Error, Result},
@@ -84,13 +85,7 @@ impl Db<'_> {
                         package_digest: row.get(3)?,
                         external_id: row.get(4)?,
                         name: row.get(5)?,
-                        payload: serde_json::from_str(&payload).map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                6,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?,
+                        payload: columns::decode(6, &payload)?,
                         created_at: row.get(7)?,
                     })
                 },

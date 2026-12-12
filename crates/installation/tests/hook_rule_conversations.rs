@@ -4,88 +4,27 @@
 //! the rules of the key's creator.
 mod common;
 
-use axum::{body::Body, http::StatusCode};
+use axum::http::StatusCode;
 use cairn_contracts::EventKind;
-use cairn_installation::{
-    auth::{InstallationIdentity, InstallationRole},
-    config::MAIN_AGENT_ID,
-    rules::engine,
-    validation::text,
-};
+use cairn_installation::{config::MAIN_AGENT_ID, rules::engine, validation::text};
 use serde_json::{Value, json};
 
 #[path = "fixtures/plugin_grants.rs"]
 mod fixture;
 
+#[path = "fixtures/hook_rules.rs"]
+mod hooks;
+
+use hooks::{MEMBER, OWNER, granted};
+
 use common::agent_fixture::AgentFixture;
 use common::node_fixture::StoreNodeFixture;
-use fixture::{Fixture, contribution, support};
+use fixture::Fixture;
 
-const OWNER: &str = "fixture-owner";
-const MEMBER: &str = "member-account";
 const MAX_CHAIN_DEPTH: u64 = 8;
 
-async fn call(
-    f: &Fixture,
-    account: &str,
-    method: &str,
-    path: &str,
-    body: Value,
-) -> (StatusCode, Value) {
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let role = if account == OWNER {
-        InstallationRole::Owner
-    } else {
-        InstallationRole::Member
-    };
-    let request = common::request(method, path)
-        .extension(InstallationIdentity::trusted(role, account))
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    (response.status(), common::read_json(response).await)
-}
-
-async fn granted() -> Fixture {
-    let f = Fixture::new().await;
-    f.set(json!([
-        contribution("hook", "message", support()),
-        contribution("tool", "grant_probe_post", support()),
-    ]))
-    .await;
-    f
-}
-
 async fn emit(f: &Fixture, external: &str, payload: Value) {
-    let instance =
-        f.s.store
-            .plugin_instance(&f.instance)
-            .await
-            .unwrap()
-            .unwrap();
-    let package = cairn_installation::plugins::registry::active(&f.s, &instance.plugin_id)
-        .await
-        .unwrap();
-    let external = external.to_owned();
-    f.s.store
-        .transaction(move |db| {
-            db.0.execute(
-                "INSERT INTO plugin_hook_events VALUES(?1,?2,?3,?4,?5,'message',?6,?7)",
-                rusqlite::params![
-                    format!("queued-{external}"),
-                    instance.id,
-                    instance.revision,
-                    package.digest,
-                    external,
-                    payload.to_string(),
-                    cairn_installation::config::now(),
-                ],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
+    hooks::queue_on(f, &f.instance, external, payload).await;
 }
 
 fn message(author: &str, text: &str) -> Value {
@@ -147,22 +86,21 @@ async fn rule_on(
     steps: Value,
     limits: Value,
 ) -> String {
-    let (status, rule) = call(
-        f,
-        account,
-        "POST",
-        "/api/hook-rules",
-        json!({
-            "definition": {
-                "name": "Conversations",
-                "trigger": trigger,
-                "executionAgentId": MAIN_AGENT_ID,
-                "steps": &steps,
-                "limits": limits,
-            },
-        }),
-    )
-    .await;
+    let (status, rule) = f
+        .post(
+            account,
+            "/api/hook-rules",
+            json!({
+                "definition": {
+                    "name": "Conversations",
+                    "trigger": trigger,
+                    "executionAgentId": MAIN_AGENT_ID,
+                    "steps": &steps,
+                    "limits": limits,
+                },
+            }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{rule} {steps}");
     text(&rule, "id").to_owned()
 }
@@ -197,25 +135,18 @@ fn limits() -> Value {
 }
 
 async fn triggerings(f: &Fixture, rule: &str) -> Vec<Value> {
-    let (status, listed) = call(
-        f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}/triggerings"),
-        Value::Null,
-    )
-    .await;
+    let (status, listed) = f
+        .get(OWNER, &format!("/api/hook-rules/{rule}/triggerings"))
+        .await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let mut details = Vec::new();
     for triggering in listed["triggerings"].as_array().unwrap() {
-        let (_, detail) = call(
-            f,
-            OWNER,
-            "GET",
-            &format!("/api/hook-rule-triggerings/{}", text(triggering, "id")),
-            Value::Null,
-        )
-        .await;
+        let (_, detail) = f
+            .get(
+                OWNER,
+                &format!("/api/hook-rule-triggerings/{}", text(triggering, "id")),
+            )
+            .await;
         details.push(detail);
     }
     details
@@ -576,14 +507,7 @@ async fn progress_does_not_count_against_the_triggering_cap() {
     let history = triggerings(&f, &progress).await;
     assert_eq!(history.len(), 3, "{history:?}");
     assert!(history.iter().all(|t| t["status"] == "completed"));
-    let (_, rule) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{progress}"),
-        Value::Null,
-    )
-    .await;
+    let (_, rule) = f.get(OWNER, &format!("/api/hook-rules/{progress}")).await;
     assert_eq!(rule["blocks"], json!([]), "{rule}");
 }
 
@@ -623,7 +547,7 @@ async fn one_progress_waits_at_a_time_per_conversation() {
 #[tokio::test]
 async fn chains_followed_by_cairn_stop_at_their_documented_depth() {
     let f = granted().await;
-    let (_, catalog) = call(&f, OWNER, "GET", "/api/hook-rules/catalog", Value::Null).await;
+    let (_, catalog) = f.get(OWNER, "/api/hook-rules/catalog").await;
     assert_eq!(catalog["limits"]["maxChainDepth"], MAX_CHAIN_DEPTH);
 
     // A plugin payload cannot claim a depth: its fields stay under `payload`.
@@ -1057,28 +981,20 @@ async fn the_conversation_cap_suspends_a_rule_that_starts_too_many() {
     engine::tick(&f.s).await.unwrap();
     assert!(bound(&f, OWNER, "chat:alice").await.is_some());
     assert!(bound(&f, OWNER, "chat:bob").await.is_none());
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert_eq!(current["blocks"][0]["kind"], "budgetExhausted", "{current}");
 }
 
 /// A person writes in the conversation from the apps.
 async fn person_sends(f: &Fixture, chat: &str, text: &str) -> String {
     let id = uuid::Uuid::new_v4().to_string();
-    let (status, sent) = call(
-        f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({ "message": { "id": id, "text": text } }),
-    )
-    .await;
+    let (status, sent) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "message": { "id": id, "text": text } }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     id
 }
@@ -1813,14 +1729,9 @@ async fn a_rules_cancellation_never_takes_over_a_persons_pause_or_stop() {
     // A person's Stop still stopping the turn when a rule cancels it stays theirs.
     f.s.chat_pause(&chat, false).await.unwrap();
     set_status(&f, &run, cairn_contracts::RunStatus::Running).await;
-    let (status, stopped) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/stop"),
-        json!({}),
-    )
-    .await;
+    let (status, stopped) = f
+        .post(OWNER, &format!("/api/chats/{chat}/stop"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     emit(&f, "stop-again", message("alice", "stop")).await;
     engine::tick(&f.s).await.unwrap();
@@ -2132,14 +2043,9 @@ async fn a_cairn_hook_over_the_recorded_data_budget_is_counted_as_not_admitted()
     replied(&f, &run, &first_message(&f, &chat).await, &long).await;
     engine::tick(&f.s).await.unwrap();
 
-    let (status, listed) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{reply}/triggerings"),
-        Value::Null,
-    )
-    .await;
+    let (status, listed) = f
+        .get(OWNER, &format!("/api/hook-rules/{reply}/triggerings"))
+        .await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     assert_eq!(listed["triggerings"], json!([]), "{listed}");
     assert_eq!(listed["notAdmitted"], 1, "{listed}");
@@ -2620,14 +2526,9 @@ async fn explicit_resume_reports_each_startup_failure_and_stop_without_delivery(
         .change_run_fixture(&run, json!({ "recoveryPending": false }))
         .await
         .unwrap();
-    let (status, stopped) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/stop"),
-        json!({}),
-    )
-    .await;
+    let (status, stopped) = f
+        .post(OWNER, &format!("/api/chats/{chat}/stop"), json!({}))
+        .await;
     assert_eq!(status, StatusCode::OK, "{stopped}");
     for _ in 0..2 {
         engine::tick(&f.s).await.unwrap();
@@ -2652,14 +2553,9 @@ async fn explicit_start_author_tolerates_absence_but_not_evaluation_errors() {
             assert_eq!(history[0]["status"], status, "{:?}", history[0]);
         } else {
             assert!(history.is_empty(), "{history:?}");
-            let (_, listed) = call(
-                &f,
-                OWNER,
-                "GET",
-                &format!("/api/hook-rules/{rule}/triggerings"),
-                Value::Null,
-            )
-            .await;
+            let (_, listed) = f
+                .get(OWNER, &format!("/api/hook-rules/{rule}/triggerings"))
+                .await;
             assert_eq!(listed["withoutEffect"], 1, "{listed}");
         }
         assert_eq!(
@@ -2778,14 +2674,9 @@ async fn a_first_turn_ending_before_delivery_reports_its_admitted_cause_once() {
                 "recoveryPending": false,
             })).await.unwrap();
         } else {
-            let (status, stopped) = call(
-                &f,
-                OWNER,
-                "POST",
-                &format!("/api/chats/{chat}/stop"),
-                json!({}),
-            )
-            .await;
+            let (status, stopped) = f
+                .post(OWNER, &format!("/api/chats/{chat}/stop"), json!({}))
+                .await;
             assert_eq!(status, StatusCode::OK, "{stopped}");
             assert_eq!(f.s.store.run(&run).await.unwrap()["status"], "cancelled");
         }
@@ -2813,17 +2704,16 @@ async fn reply_ready_includes_the_proposed_plan_of_a_human_plan_turn() {
     for commentary in [false, true] {
         let f = granted().await;
         common::managed_codex_home(&f.s.config.home);
-        let (_, settings) = call(&f, OWNER, "GET", "/api/settings/chat-plan", Value::Null).await;
-        let (status, enabled) = call(
-            &f,
-            OWNER,
-            "PUT",
-            "/api/settings/chat-plan",
-            json!({
-                "enabled": true, "revision": settings["revision"],
-            }),
-        )
-        .await;
+        let (_, settings) = f.get(OWNER, "/api/settings/chat-plan").await;
+        let (status, enabled) = f
+            .put(
+                OWNER,
+                "/api/settings/chat-plan",
+                json!({
+                    "enabled": true, "revision": settings["revision"],
+                }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{enabled}");
         rule_on(&f, OWNER, plugin(&f), json!([start("start")]), limits()).await;
         let reply = remember_hook(&f, "replyReady", "reply", "reply", "text").await;
@@ -2852,16 +2742,15 @@ async fn reply_ready_includes_the_proposed_plan_of_a_human_plan_turn() {
             "completed": true, "launched": true, "prepared": { "workspace": "/saved/workspace" },
         })).await.unwrap();
         let message = uuid::Uuid::new_v4().to_string();
-        let (status, sent) = call(
-            &f,
-            OWNER,
-            "POST",
-            &format!("/api/chats/{chat}/messages"),
-            json!({
-                "message": { "id": message, "text": "Plan the next steps", "plan": true },
-            }),
-        )
-        .await;
+        let (status, sent) = f
+            .post(
+                OWNER,
+                &format!("/api/chats/{chat}/messages"),
+                json!({
+                    "message": { "id": message, "text": "Plan the next steps", "plan": true },
+                }),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{sent}");
         assert_eq!(launched(&f, &chat).await, run);
         assert_eq!(
@@ -3551,14 +3440,7 @@ async fn a_held_conversation_uses_no_conversation_slot() {
     engine::tick(&f.s).await.unwrap();
     let held = &triggerings(&f, &rule).await[0];
     assert_eq!(held["status"], "completed", "{held}");
-    let (_, current) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{rule}"),
-        Value::Null,
-    )
-    .await;
+    let (_, current) = f.get(OWNER, &format!("/api/hook-rules/{rule}")).await;
     assert_eq!(current["blocks"], json!([]), "{current}");
 }
 
@@ -3600,14 +3482,13 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
         .lock()
         .await
         .insert(run.clone(), tokio_util::sync::CancellationToken::new());
-    let (status, resumed) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/chats/{chat}/wait/resume"),
-        json!({ "wakeupId": wakeup }),
-    )
-    .await;
+    let (status, resumed) = f
+        .post(
+            OWNER,
+            &format!("/api/chats/{chat}/wait/resume"),
+            json!({ "wakeupId": wakeup }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{resumed}");
     assert_eq!(resumed["waitResume"]["state"], "stopping");
 

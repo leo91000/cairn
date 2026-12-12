@@ -3,9 +3,7 @@ use super::*;
 #[tokio::test]
 async fn plugin_setup_is_available_on_both_endpoints_without_granting_private_accounts() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let saved = common::save_plugin(
         &s,
         "onepassword",
@@ -18,7 +16,7 @@ async fn plugin_setup_is_available_on_both_endpoints_without_granting_private_ac
     .unwrap();
     for internal in [false, true] {
         let list = if internal {
-            call(&s, &configuration, "list_plugins", json!({})).await
+            client.call("list_plugins", json!({})).await
         } else {
             public_call(&s, &["read"], "list_plugins", json!({})).await
         };
@@ -32,7 +30,7 @@ async fn plugin_setup_is_available_on_both_endpoints_without_granting_private_ac
         assert!(!list.to_string().contains("ops_fixture_private"));
         let args = json!({ "pluginId": "gmail", "kind": "setup" });
         let setup = if internal {
-            call(&s, &configuration, "manage_plugin", args).await
+            client.call("manage_plugin", args).await
         } else {
             public_call(&s, &["manage"], "manage_plugin", args).await
         };
@@ -49,24 +47,20 @@ async fn plugin_setup_is_available_on_both_endpoints_without_granting_private_ac
             "data": { "agentIds": [MAIN_AGENT_ID] },
         });
         let denied = if internal {
-            call(&s, &configuration, "manage_plugin", forbidden).await
+            client.call("manage_plugin", forbidden).await
         } else {
             public_call(&s, &["manage"], "manage_plugin", forbidden).await
         };
         assert_eq!(denied["result"]["isError"], true, "{denied}");
     }
-    let denied = call(
-        &s,
-        &configuration,
-        "manage_plugin",
-        json!({ "pluginId": "onepassword", "kind": "view", "instanceId": saved["id"] }),
-    )
-    .await;
+    let denied = client
+        .call(
+            "manage_plugin",
+            json!({ "pluginId": "onepassword", "kind": "view", "instanceId": saved["id"] }),
+        )
+        .await;
     assert_eq!(denied["result"]["isError"], true, "{denied}");
-    let bypass = call(
-        &s,
-        &configuration,
-        "manage_plugin",
+    let bypass = client.call("manage_plugin",
         json!({ "pluginId": "onepassword", "kind": "form", "data": { "instance": saved["id"] } }),
     )
     .await;
@@ -82,9 +76,7 @@ async fn plugin_setup_is_available_on_both_endpoints_without_granting_private_ac
 #[tokio::test]
 async fn installation_agents_can_turn_owner_only_switches_off_but_never_on() {
     let root = TempDir::new().unwrap();
-    let s = service(&root).await;
-    let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (s, client) = main_client(&root).await;
     let saved = common::save_plugin(
         &s,
         "onepassword",
@@ -107,28 +99,23 @@ async fn installation_agents_can_turn_owner_only_switches_off_but_never_on() {
     };
 
     // Writing widens what granted agents may do: only the owner turns it on.
-    let widened = call(
-        &s,
-        &configuration,
-        "manage_plugin",
-        save(true, &saved["revision"]),
-    )
-    .await;
+    let widened = client
+        .call("manage_plugin", save(true, &saved["revision"]))
+        .await;
     assert_eq!(widened["result"]["isError"], true, "{widened}");
     assert!(widened.to_string().contains("Only the owner"), "{widened}");
-    let created = call(
-        &s,
-        &configuration,
-        "manage_plugin",
-        json!({
-            "pluginId": "onepassword", "kind": "save",
-            "data": {
-                "name": "Another", "enabled": true, "secrets": { "token": "ops_fixture" },
-                "settings": { "allowWrite": true },
-            },
-        }),
-    )
-    .await;
+    let created = client
+        .call(
+            "manage_plugin",
+            json!({
+                "pluginId": "onepassword", "kind": "save",
+                "data": {
+                    "name": "Another", "enabled": true, "secrets": { "token": "ops_fixture" },
+                    "settings": { "allowWrite": true },
+                },
+            }),
+        )
+        .await;
     assert_eq!(created["result"]["isError"], true, "{created}");
     assert!(created.to_string().contains("Only the owner"), "{created}");
     let current = s
@@ -149,29 +136,21 @@ async fn installation_agents_can_turn_owner_only_switches_off_but_never_on() {
     // Nor may it point the owner's approval at another service account.
     let mut swapped = save(true, &allowed["revision"]);
     swapped["data"]["secrets"] = json!({ "token": "ops_fixture_wider" });
-    let swapped = call(&s, &configuration, "manage_plugin", swapped).await;
+    let swapped = client.call("manage_plugin", swapped).await;
     assert_eq!(swapped["result"]["isError"], true, "{swapped}");
     assert!(
         swapped.to_string().contains("change the credential"),
         "{swapped}"
     );
-    let unchanged = call(
-        &s,
-        &configuration,
-        "manage_plugin",
-        save(true, &allowed["revision"]),
-    )
-    .await;
+    let unchanged = client
+        .call("manage_plugin", save(true, &allowed["revision"]))
+        .await;
     let unchanged = &result(&unchanged)["instance"];
     assert_eq!(unchanged["settings"]["allowWrite"], true, "{unchanged}");
 
-    let reduced = call(
-        &s,
-        &configuration,
-        "manage_plugin",
-        save(false, &unchanged["revision"]),
-    )
-    .await;
+    let reduced = client
+        .call("manage_plugin", save(false, &unchanged["revision"]))
+        .await;
     assert_eq!(
         result(&reduced)["instance"]["settings"]["allowWrite"],
         false,
@@ -190,7 +169,7 @@ async fn both_mcp_endpoints_can_pause_and_delete_instances_pending_package_reapp
     s.plugins
         .use_worker(std::path::PathBuf::from(env!("CARGO_BIN_EXE_cairn")));
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let installed = common::package_install(
         &s,
         &json!({
@@ -228,21 +207,20 @@ async fn both_mcp_endpoints_can_pause_and_delete_instances_pending_package_reapp
             "data": { "enabled": false },
         });
         let paused = if internal {
-            call(&s, &configuration, "manage_plugin", args).await
+            client.call("manage_plugin", args).await
         } else {
             public_call(&s, &["manage"], "manage_plugin", args).await
         };
         assert_eq!(result(&paused)["instance"]["enabled"], false, "{paused}");
     }
-    let removed = call(
-        &s,
-        &configuration,
-        "manage_plugin",
-        json!({
-            "pluginId": "pausable", "kind": "delete", "instanceId": saved["id"],
-        }),
-    )
-    .await;
+    let removed = client
+        .call(
+            "manage_plugin",
+            json!({
+                "pluginId": "pausable", "kind": "delete", "instanceId": saved["id"],
+            }),
+        )
+        .await;
     assert_ne!(removed["result"]["isError"], true, "{removed}");
     assert!(
         connections::get(&s, "pausable", text(&saved, "id"))
@@ -256,7 +234,7 @@ async fn both_mcp_endpoints_list_current_chat_account_waits() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (target, configuration) = active_run(&s, &main).await;
+    let (target, client) = active_run(&s, &main).await;
     let chat_id = text(&target, "taskId");
     for required in [None, Some(cairn_contracts::AgentProvider::Codex)] {
         s.store
@@ -275,7 +253,7 @@ async fn both_mcp_endpoints_list_current_chat_account_waits() {
         let detail = s.chat_detail(chat_id).await.unwrap();
         for internal in [false, true] {
             let response = if internal {
-                call(&s, &configuration, "list_chats", json!({})).await
+                client.call("list_chats", json!({})).await
             } else {
                 public_call(&s, &["read"], "list_chats", json!({})).await
             };
@@ -311,20 +289,8 @@ async fn both_mcp_endpoints_list_current_chat_account_waits() {
 async fn a_renamed_conversation_keeps_its_title_through_its_first_message() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        let main = enabled_main(&s).await;
-        let (_, configuration) = active_run(&s, &main).await;
-        let invoke = |name, args| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            async move {
-                if internal {
-                    call(&s, &configuration, name, args).await
-                } else {
-                    public_call(&s, &["read", "manage", "run"], name, args).await
-                }
-            }
-        };
+        let (s, client) = main_client(&root).await;
+        let invoke = client.caller(internal, &["read", "manage", "run"]);
         let created = invoke("create_chat", json!({})).await;
         let chat_id = result(&created)["id"].as_str().unwrap().to_owned();
         invoke(
@@ -381,20 +347,8 @@ async fn a_renamed_conversation_keeps_its_title_through_its_first_message() {
 async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
-        let s = service(&root).await;
-        let main = enabled_main(&s).await;
-        let (_, configuration) = active_run(&s, &main).await;
-        let invoke = |name, args| {
-            let s = s.clone();
-            let configuration = configuration.clone();
-            async move {
-                if internal {
-                    call(&s, &configuration, name, args).await
-                } else {
-                    public_call(&s, &["read", "manage", "run"], name, args).await
-                }
-            }
-        };
+        let (s, client) = main_client(&root).await;
+        let invoke = client.caller(internal, &["read", "manage", "run"]);
         let retention = invoke("get_conversation_retention", json!({})).await;
         assert_eq!(result(&retention)["inactivityDays"], 7);
         assert_eq!(result(&retention)["nativeStartReserve"], 2);
@@ -589,8 +543,8 @@ async fn chat_tools_preserve_scopes_caller_defaults_and_revocation() {
         )
         .await
         .unwrap();
-    let (run, configuration) = active_run(&s, &agent).await;
-    let created = call(&s, &configuration, "create_chat", json!({})).await;
+    let (run, client) = active_run(&s, &agent).await;
+    let created = client.call("create_chat", json!({})).await;
     let chat_id = result(&created)["id"].as_str().unwrap();
     assert_eq!(result(&created)["agentId"], agent["id"]);
     for (name, args) in [
@@ -618,9 +572,7 @@ async fn chat_tools_preserve_scopes_caller_defaults_and_revocation() {
         )
         .await
         .unwrap();
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
+    let token = client.token();
     for name in [
         "list_chats",
         "create_chat",
@@ -648,7 +600,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
     let chat_id = text(&target, "taskId");
     let artifact_id = uuid::Uuid::new_v4().to_string();
@@ -702,7 +654,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
         s.chat_detail(chat_id).await.unwrap()["environmentExpired"],
         true
     );
-    let detail = call(&s, &configuration, "get_chat", json!({ "chatId": chat_id })).await;
+    let detail = client.call("get_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
     let detail = public_call(&s, &["read"], "get_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
@@ -722,13 +674,13 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
             let detail = if public {
                 public_call(&s, &["read"], "get_chat", json!({ "chatId": chat_id })).await
             } else {
-                call(&s, &configuration, "get_chat", json!({ "chatId": chat_id })).await
+                client.call("get_chat", json!({ "chatId": chat_id })).await
             };
             assert_eq!(result(&detail)["chat"]["environmentExpirationCause"], cause);
             let list = if public {
                 public_call(&s, &["read"], "list_chats", json!({})).await
             } else {
-                call(&s, &configuration, "list_chats", json!({})).await
+                client.call("list_chats", json!({})).await
             };
             let chat = result(&list)["chats"]
                 .as_array()
@@ -739,13 +691,9 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
             assert_eq!(chat["environmentExpirationCause"], cause);
         }
     }
-    let listed = call(
-        &s,
-        &configuration,
-        "list_chat_artifacts",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
+    let listed = client
+        .call("list_chat_artifacts", json!({ "chatId": chat_id }))
+        .await;
     assert_eq!(result(&listed)["artifacts"][0]["visibility"], "private");
     let public_file = public_call(
         &s,
@@ -770,15 +718,14 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     let mut offset = 0;
     let mut received = Vec::new();
     loop {
-        let chunk = call(
-            &s,
-            &configuration,
-            "read_chat_artifact",
-            json!({
-                "chatId": chat_id, "artifactId": artifact_id, "offset": offset,
-            }),
-        )
-        .await;
+        let chunk = client
+            .call(
+                "read_chat_artifact",
+                json!({
+                    "chatId": chat_id, "artifactId": artifact_id, "offset": offset,
+                }),
+            )
+            .await;
         let chunk = result(&chunk);
         let bytes = STANDARD.decode(chunk["data"].as_str().unwrap()).unwrap();
         assert!(bytes.len() <= 192 * 1024);
@@ -789,78 +736,64 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
         offset = next;
     }
     assert_eq!(received, data);
-    let shared = call(
-        &s,
-        &configuration,
-        "set_chat_artifact_visibility",
-        json!({
-            "chatId": chat_id, "artifactId": artifact_id, "visibility": "public",
-        }),
-    )
-    .await;
+    let shared = client
+        .call(
+            "set_chat_artifact_visibility",
+            json!({
+                "chatId": chat_id, "artifactId": artifact_id, "visibility": "public",
+            }),
+        )
+        .await;
     assert!(
         result(&shared)["publicUrl"]
             .as_str()
             .unwrap()
             .starts_with("http://127.0.0.1:")
     );
-    let private = call(
-        &s,
-        &configuration,
-        "set_chat_artifact_visibility",
-        json!({
-            "chatId": chat_id, "artifactId": artifact_id, "visibility": "private",
-        }),
-    )
-    .await;
+    let private = client
+        .call(
+            "set_chat_artifact_visibility",
+            json!({
+                "chatId": chat_id, "artifactId": artifact_id, "visibility": "private",
+            }),
+        )
+        .await;
     assert!(result(&private)["publicUrl"].is_null());
     let other = s.chat_create(json!({})).await.unwrap();
-    let denied = call(
-        &s,
-        &configuration,
-        "read_chat_artifact",
-        json!({
-            "chatId": other["id"], "artifactId": artifact_id,
-        }),
-    )
-    .await;
+    let denied = client
+        .call(
+            "read_chat_artifact",
+            json!({
+                "chatId": other["id"], "artifactId": artifact_id,
+            }),
+        )
+        .await;
     assert_eq!(denied["result"]["isError"], true);
     let attachment_id = uuid::Uuid::new_v4().to_string();
     let upload = json!({
         "chatId": chat_id, "attachmentId": attachment_id, "name": "note.txt",
         "data": STANDARD.encode("Bonjour à tous"),
     });
-    let uploaded = call(&s, &configuration, "upload_chat_attachment", upload.clone()).await;
-    let retried = call(&s, &configuration, "upload_chat_attachment", upload).await;
+    let uploaded = client.call("upload_chat_attachment", upload.clone()).await;
+    let retried = client.call("upload_chat_attachment", upload).await;
     assert_eq!(result(&uploaded), result(&retried));
-    let attachments = call(
-        &s,
-        &configuration,
-        "list_chat_attachments",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
+    let attachments = client
+        .call("list_chat_attachments", json!({ "chatId": chat_id }))
+        .await;
     assert_eq!(result(&attachments)["attachments"][0]["id"], attachment_id);
-    let downloaded = call(
-        &s,
-        &configuration,
-        "read_chat_attachment",
-        json!({ "chatId": chat_id, "attachmentId": attachment_id }),
-    )
-    .await;
+    let downloaded = client
+        .call(
+            "read_chat_attachment",
+            json!({ "chatId": chat_id, "attachmentId": attachment_id }),
+        )
+        .await;
     assert_eq!(
         STANDARD
             .decode(result(&downloaded)["data"].as_str().unwrap())
             .unwrap(),
         "Bonjour à tous".as_bytes()
     );
-    let stopped = call(
-        &s,
-        &configuration,
-        "stop_chat",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
+    let stopped = client.call("stop_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&stopped)["paused"], true);
     assert_eq!(
         s.store.run(target["id"].as_str().unwrap()).await.unwrap()["status"],
@@ -873,7 +806,7 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
     let chat_id = text(&target, "taskId").to_owned();
     let question_id = "a".repeat(64);
@@ -886,24 +819,20 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
     )
     .await
     .unwrap();
-    let questions = call(
-        &s,
-        &configuration,
-        "list_chat_questions",
-        json!({ "chatId": chat_id }),
-    )
-    .await;
+    let questions = client
+        .call("list_chat_questions", json!({ "chatId": chat_id }))
+        .await;
     assert_eq!(result(&questions)["questions"][0]["status"], "pending");
     let answer = json!({
         "chatId": chat_id, "questionId": question_id,
         "answer": { "id": uuid::Uuid::new_v4().to_string().to_uppercase(), "answers": { "secret": { "selected": [], "comment": "fixture-private-answer" } } },
     });
-    let answered = call(&s, &configuration, "answer_chat_question", answer.clone()).await;
+    let answered = client.call("answer_chat_question", answer.clone()).await;
     assert_eq!(result(&answered)["status"], "answering");
-    let repeated = call(&s, &configuration, "answer_chat_question", answer).await;
+    let repeated = client.call("answer_chat_question", answer).await;
     assert_eq!(result(&answered), result(&repeated));
     for tool in ["get_chat", "read_chat_content", "list_chat_questions"] {
-        let response = call(&s, &configuration, tool, json!({ "chatId": chat_id })).await;
+        let response = client.call(tool, json!({ "chatId": chat_id })).await;
         result(&response);
         assert!(
             !response.to_string().contains("fixture-private-answer"),
@@ -914,13 +843,12 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
     s.question_receive(target["id"].as_str().unwrap(), json!({
         "id": obsolete, "blocking": false, "fields": [{ "id": "note", "title": "Still useful?" }],
     })).await.unwrap();
-    let withdrawn = call(
-        &s,
-        &configuration,
-        "cancel_chat_question",
-        json!({ "chatId": chat_id, "questionId": obsolete }),
-    )
-    .await;
+    let withdrawn = client
+        .call(
+            "cancel_chat_question",
+            json!({ "chatId": chat_id, "questionId": obsolete }),
+        )
+        .await;
     assert_eq!(result(&withdrawn)["status"], "cancelled");
     // Populate a long, entirely delivered history so pagination is limited by bytes,
     // independently of the undelivered-message queue limit.
@@ -937,18 +865,14 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
         })
         .await
         .unwrap();
-    let first = call(&s, &configuration, "get_chat", json!({ "chatId": chat_id })).await;
+    let first = client.call("get_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&first)["hasMore"], true);
     let mut offset = 0;
     let mut messages = Vec::new();
     loop {
-        let response = call(
-            &s,
-            &configuration,
-            "get_chat",
-            json!({ "chatId": chat_id, "offset": offset }),
-        )
-        .await;
+        let response = client
+            .call("get_chat", json!({ "chatId": chat_id, "offset": offset }))
+            .await;
         messages.extend(result(&response)["messages"].as_array().unwrap().clone());
         let Some(next) = result(&response)["nextOffset"].as_u64() else {
             break;
@@ -965,7 +889,7 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
         if !checksum.is_null() {
             args["sha256"] = checksum.clone();
         }
-        let response = call(&s, &configuration, "read_chat_content", args).await;
+        let response = client.call("read_chat_content", args).await;
         let chunk = result(&response);
         checksum = chunk["sha256"].clone();
         content.push_str(chunk["data"].as_str().unwrap());
@@ -976,21 +900,17 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
     }
     let decoded: Value = serde_json::from_str(&content).unwrap();
     assert_eq!(decoded["messages"].as_array().unwrap().len(), 9);
-    let renamed = call(
-        &s,
-        &configuration,
-        "rename_chat",
+    let renamed = client.call("rename_chat",
         json!({ "chatId": chat_id, "title": "Changed snapshot", "revision": s.store.conversation_boundary(&chat_id).await.unwrap().unwrap()["revision"] }),
     )
     .await;
     result(&renamed);
-    let stale = call(
-        &s,
-        &configuration,
-        "read_chat_content",
-        json!({ "chatId": chat_id, "offset": 1, "sha256": checksum }),
-    )
-    .await;
+    let stale = client
+        .call(
+            "read_chat_content",
+            json!({ "chatId": chat_id, "offset": 1, "sha256": checksum }),
+        )
+        .await;
     assert_eq!(stale["result"]["isError"], true);
 }
 
@@ -999,7 +919,7 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, configuration) = active_run(&s, &main).await;
+    let (_, client) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
     let run_id = target["id"].as_str().unwrap();
     s.store
@@ -1020,13 +940,9 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
         .unwrap();
     let chat_id = text(&target, "taskId").to_owned();
 
-    let timeline = call(
-        &s,
-        &configuration,
-        "read_run_timeline",
-        json!({"runId": run_id}),
-    )
-    .await;
+    let timeline = client
+        .call("read_run_timeline", json!({"runId": run_id}))
+        .await;
     let entry = result(&timeline)["entries"][0]["entry"].clone();
     let entry_id = entry["id"].as_str().unwrap().to_owned();
     let inputs = [
@@ -1034,14 +950,14 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
         json!({"runId":run_id, "entryId":entry_id, "timelineSnapshot":entry}),
     ];
     for input in &inputs {
-        result(&call(&s, &configuration, "read_run_content", input.clone()).await);
+        result(&client.call("read_run_content", input.clone()).await);
         result(&public_call(&s, &["read"], "read_run_content", input.clone()).await);
     }
 
-    let deleted = call(&s, &configuration, "delete_chat", json!({"chatId":chat_id})).await;
+    let deleted = client.call("delete_chat", json!({"chatId":chat_id})).await;
     assert_eq!(result(&deleted)["lifecycle"], "deleted");
     for input in inputs {
-        let installation = call(&s, &configuration, "read_run_content", input.clone()).await;
+        let installation = client.call("read_run_content", input.clone()).await;
         let public = public_call(&s, &["read"], "read_run_content", input).await;
         assert_eq!(installation["result"]["isError"], true);
         assert_eq!(public["result"]["isError"], true);
@@ -1053,7 +969,7 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (run, configuration) = active_run(&s, &main).await;
+    let (run, client) = active_run(&s, &main).await;
     let run_id = run["id"].as_str().unwrap();
     let record =
         |text: String| json!({"item": {"id":"bounded-reply", "type":"agent_message", "text":text}});
@@ -1066,13 +982,9 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
         )
         .await
         .unwrap();
-    let first = call(
-        &s,
-        &configuration,
-        "read_run_timeline",
-        json!({"runId":run_id}),
-    )
-    .await;
+    let first = client
+        .call("read_run_timeline", json!({"runId":run_id}))
+        .await;
     let entry = result(&first)["entries"]
         .as_array()
         .unwrap()
@@ -1096,7 +1008,7 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
         let response = if public {
             public_call(&s, &["read"], "read_run_timeline", args).await
         } else {
-            call(&s, &configuration, "read_run_timeline", args).await
+            client.call("read_run_timeline", args).await
         };
         let entries = result(&response)["entries"].as_array().unwrap();
         assert!(serde_json::to_vec(entries).unwrap().len() <= 256 * 1024);

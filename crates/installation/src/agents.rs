@@ -1,5 +1,6 @@
 //! Typed profiles with relational permissions. Snapshots are serialized only at
 //! unconverted run, plugin and node boundaries.
+use crate::store::columns;
 use crate::{
     config::{id, now},
     error::Result,
@@ -34,24 +35,11 @@ CREATE INDEX agents_updated ON agents(updated_at DESC,id);
 
 const COLUMNS: &str = "id,name,provider,description,model,reasoning,speed,instructions,timeout_minutes,revision,created_at,updated_at,avatar_status,avatar_revision,avatar_url,avatar_error";
 
-fn decode<T: serde::de::DeserializeOwned>(index: usize, value: &str) -> rusqlite::Result<T> {
-    serde_json::from_str(value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
 fn row(
     row: &rusqlite::Row<'_>,
     permissions: crate::agent_grants::Permissions,
 ) -> rusqlite::Result<Agent> {
-    let identifier: String = row.get(0)?;
-    let identifier = uuid::Uuid::parse_str(&identifier).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })?;
+    let identifier = columns::uuid(row, 0)?;
     let provider: String = row.get(2)?;
     let status: Option<String> = row.get(12)?;
     let crate::agent_grants::Permissions {
@@ -65,7 +53,7 @@ fn row(
         id: AgentId(identifier),
         settings: AgentSettings {
             name: row.get(1)?,
-            provider: decode(2, &serde_json::to_string(&provider).unwrap())?,
+            provider: columns::decode(2, &serde_json::to_string(&provider).unwrap())?,
             description: row.get(3)?,
             model: row.get(4)?,
             reasoning: row.get(5)?,

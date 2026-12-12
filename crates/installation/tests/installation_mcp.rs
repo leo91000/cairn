@@ -28,7 +28,14 @@ async fn service(root: &TempDir) -> Arc<Service> {
     s
 }
 
-async fn active_run(s: &Service, agent: &Value) -> (Value, Value) {
+async fn main_client(root: &TempDir) -> (Arc<Service>, RunClient) {
+    let service = service(root).await;
+    let main = enabled_main(&service).await;
+    let (_, client) = active_run(&service, &main).await;
+    (service, client)
+}
+
+async fn active_run(s: &Arc<Service>, agent: &Value) -> (Value, RunClient) {
     let chat = cairn_installation::config::id();
     let mut run = s
         .snapshot(json!({
@@ -42,8 +49,8 @@ async fn active_run(s: &Service, agent: &Value) -> (Value, Value) {
     run["status"] = json!(RunStatus::Running);
     add_conversation_run_fixture(&s.store, &mut run).await;
     let run = s.store.run(text(&run, "id")).await.unwrap();
-    let configuration = s.mcps.run_configuration(s, &run).await.unwrap();
-    (run, configuration)
+    let client = RunClient::new(s, &run).await;
+    (run, client)
 }
 
 async fn enabled_main(s: &Arc<Service>) -> Value {
@@ -62,14 +69,9 @@ async fn request(
     params: Value,
 ) -> (StatusCode, Value) {
     let app = cairn_installation::http::router(s.clone()).await.unwrap();
-    let body = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
-    let request = common::request("POST", "/mcp-installation")
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    let status = response.status();
-    (status, common::read_json(response).await)
+    McpEndpoint::installation(&app, token)
+        .request(method, params)
+        .await
 }
 
 fn create_profile(mut settings: Value) -> Value {
@@ -122,23 +124,65 @@ async fn replacement(s: &Service, args: Value) -> Value {
     json!({ "agentId": current.id, "revision": current.revision, "settings": settings, "review": review })
 }
 
-async fn call(s: &Arc<Service>, configuration: &Value, name: &str, args: Value) -> Value {
-    let args = if name == "save_agent" && args.get("settings").is_none() {
-        create_profile(args)
-    } else if name == "replace_agent" && args.get("settings").is_none() {
-        replacement(s, args).await
-    } else if name == "delete_agent" && args.get("id").is_some() {
-        json!({ "agentId": args["id"] })
-    } else {
-        args
-    };
-    let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
-        .as_str()
-        .unwrap();
-    let (status, result) =
-        request(s, token, "tools/call", common::mcp_arguments(name, &args)).await;
-    assert_eq!(status, StatusCode::OK, "{result}");
-    finish_resource_call(s, "/mcp-installation", token, name, result).await
+/// Keep the configuration issued at launch. Revocation tests must keep using
+/// that original grant, even when the run or its agent has changed since.
+#[derive(Clone)]
+struct RunClient {
+    service: Arc<Service>,
+    config: Value,
+}
+
+impl RunClient {
+    async fn new(s: &Arc<Service>, run: &Value) -> Self {
+        Self {
+            service: s.clone(),
+            config: s.mcps.run_configuration(s, run).await.unwrap(),
+        }
+    }
+
+    fn token(&self) -> &str {
+        self.config["env"]["CAIRN_MCP_RUN_TOKEN"].as_str().unwrap()
+    }
+
+    async fn call(&self, name: &str, args: Value) -> Value {
+        let s = &self.service;
+        let args = if name == "delete_agent" && args.get("id").is_some() {
+            json!({ "agentId": args["id"] })
+        } else {
+            agent_arguments(s, name, args).await
+        };
+        let token = self.token();
+        let (status, result) =
+            request(s, token, "tools/call", common::mcp_arguments(name, &args)).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        finish_resource_call(s, "/mcp-installation", token, name, result).await
+    }
+
+    // Some tests spawn the returned future while revoking the grant.
+    fn caller(
+        &self,
+        internal: bool,
+        public_scopes: &'static [&'static str],
+    ) -> impl Fn(&'static str, Value) -> futures_util::future::BoxFuture<'static, Value> {
+        move |name, args| {
+            let client = self.clone();
+            Box::pin(async move {
+                if internal {
+                    client.call(name, args).await
+                } else {
+                    public_call(&client.service, public_scopes, name, args).await
+                }
+            })
+        }
+    }
+}
+
+async fn agent_arguments(s: &Service, name: &str, args: Value) -> Value {
+    match name {
+        "save_agent" if args.get("settings").is_none() => create_profile(args),
+        "replace_agent" if args.get("settings").is_none() => replacement(s, args).await,
+        _ => args,
+    }
 }
 
 fn result(response: &Value) -> &Value {
@@ -146,25 +190,56 @@ fn result(response: &Value) -> &Value {
     &response["result"]["structuredContent"]["result"]
 }
 
-async fn node_management_call(
-    app: &axum::Router,
-    endpoint: &str,
-    token: &str,
-    name: &str,
-    args: Value,
-) -> (StatusCode, Value) {
-    let body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": common::mcp_arguments(name, &args),
-    });
-    let request = common::request("POST", endpoint)
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = common::send(app, request).await;
-    (response.status(), common::read_json(response).await)
+/// Raw JSON-RPC on an issued grant, including transport errors and pending operations.
+struct McpEndpoint<'a> {
+    app: &'a axum::Router,
+    path: &'a str,
+    token: &'a str,
+}
+
+impl<'a> McpEndpoint<'a> {
+    fn public(app: &'a axum::Router, token: &'a str) -> Self {
+        Self {
+            app,
+            path: "/mcp",
+            token,
+        }
+    }
+
+    fn installation(app: &'a axum::Router, token: &'a str) -> Self {
+        Self {
+            app,
+            path: "/mcp-installation",
+            token,
+        }
+    }
+
+    fn both(app: &'a axum::Router, public: &'a str, installation: &'a str) -> [Self; 2] {
+        [
+            Self::public(app, public),
+            Self::installation(app, installation),
+        ]
+    }
+
+    async fn call(&self, name: &str, args: Value) -> (StatusCode, Value) {
+        self.request("tools/call", common::mcp_arguments(name, &args))
+            .await
+    }
+
+    async fn request(&self, method: &str, params: Value) -> (StatusCode, Value) {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params,
+        });
+        let request = common::request("POST", self.path)
+            .header("authorization", format!("Bearer {}", self.token))
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let response = common::send(self.app, request).await;
+        (response.status(), common::read_json(response).await)
+    }
 }
 
 async fn enroll_management_node(app: &axum::Router, invitation: &Value) -> Value {
@@ -196,32 +271,15 @@ async fn enroll_management_node(app: &axum::Router, invitation: &Value) -> Value
 }
 
 async fn public_call(s: &Arc<Service>, scopes: &[&str], name: &str, args: Value) -> Value {
-    let args = if name == "save_agent" && args.get("settings").is_none() {
-        create_profile(args)
-    } else if name == "replace_agent" && args.get("settings").is_none() {
-        replacement(s, args).await
-    } else {
-        args
-    };
+    let args = agent_arguments(s, name, args).await;
     let token = common::relay_fixture::grant(s, scopes).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    let request = common::request("POST", "/mcp")
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::from(
-            json!({
-                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                "params": common::mcp_arguments(name, &args),
-            })
-            .to_string(),
-        ))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = common::read_json(response).await;
+    let (status, response) = McpEndpoint::public(&app, &token).call(name, args).await;
+    assert_eq!(status, StatusCode::OK);
     finish_resource_call(s, "/mcp", &token, name, response).await
 }
 
-async fn saved_run(s: &Service, agent: &Value) -> Value {
+async fn saved_run(s: &Arc<Service>, agent: &Value) -> Value {
     let (run, _) = active_run(s, agent).await;
     let id = text(&run, "id");
     common::set_checkpoint(
@@ -275,7 +333,7 @@ async fn finish_resource_call(
     endpoint: &str,
     token: &str,
     name: &str,
-    mut response: Value,
+    response: Value,
 ) -> Value {
     if !matches!(
         name,
@@ -284,85 +342,73 @@ async fn finish_resource_call(
             | "import_skill"
             | "get_skill_source_status"
             | "update_skill_source"
-    ) || response["result"]["isError"] == true
-    {
+    ) {
         return response;
     }
-    let id = result(&response)["operation"]
-        .as_str()
-        .expect("Resource preparation id")
-        .to_owned();
-    let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(90), async {
-        loop {
-            let (_, polled) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "get_plugin_operation",
-                json!({"operationId": id}),
-            )
-            .await;
-            if polled["result"]["isError"] == true {
-                return polled;
-            }
-            let state = result(&polled);
-            match text(state, "state") {
-                "completed" => {
-                    let value = common::resource_output(&state["result"]);
-                    response["result"]["structuredContent"]["result"] = value.clone();
-                    response["result"]["content"][0]["text"] = value.to_string().into();
-                    return response;
-                }
-                "failed" | "cancelled" => {
-                    response["result"]["isError"] = true.into();
-                    response["result"]["content"][0]["text"] = state["error"].clone();
-                    return response;
-                }
-                _ => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
-            }
-        }
-    })
-    .await
-    .expect("Resource tool preparation did not finish")
+    finish_operation(s, endpoint, token, response, Operation::Preparation).await
 }
 
 async fn finish_plugin_resource_call(
     s: &Arc<Service>,
     endpoint: &str,
     token: &str,
+    response: Value,
+) -> Value {
+    finish_operation(s, endpoint, token, response, Operation::ResourceRead).await
+}
+
+enum Operation {
+    Preparation,
+    ResourceRead,
+}
+
+async fn finish_operation(
+    s: &Arc<Service>,
+    endpoint: &str,
+    token: &str,
     mut response: Value,
+    operation: Operation,
 ) -> Value {
     if response["result"]["isError"] == true {
         return response;
     }
+
     let id = result(&response)["operation"]
         .as_str()
-        .expect("Resource read operation")
+        .expect("operation id")
         .to_owned();
+    let (method, interval) = match operation {
+        Operation::Preparation => ("get_plugin_operation", 5),
+        Operation::ResourceRead => ("get_plugin_resource_operation", 100),
+    };
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let rpc = McpEndpoint {
+        app: &app,
+        path: endpoint,
+        token,
+    };
     tokio::time::timeout(std::time::Duration::from_secs(90), async {
         loop {
-            let (status, polled) = node_management_call(
-                &app,
-                endpoint,
-                token,
-                "get_plugin_resource_operation",
-                json!({"operationId":id}),
-            )
-            .await;
-            if !status.is_success()
-                || polled["error"].is_object()
-                || polled["result"]["isError"] == true
-            {
-                response["result"]["isError"] = true.into();
-                response["result"]["content"][0]["text"] = polled.to_string().into();
-                return response;
+            let (status, polled) = rpc.call(method, json!({ "operationId": id })).await;
+            let tool_error = polled["result"]["isError"] == true;
+            match operation {
+                Operation::Preparation if tool_error => return polled,
+                Operation::ResourceRead
+                    if !status.is_success() || polled["error"].is_object() || tool_error =>
+                {
+                    response["result"]["isError"] = true.into();
+                    response["result"]["content"][0]["text"] = polled.to_string().into();
+                    return response;
+                }
+                _ => {}
             }
             let state = result(&polled);
             match text(state, "state") {
                 "completed" => {
-                    let value = resource_read_output(&state["result"]);
+                    let value = match operation {
+                        Operation::Preparation => common::resource_output(&state["result"]),
+                        Operation::ResourceRead => resource_read_output(&state["result"]),
+                    };
                     response["result"]["structuredContent"]["result"] = value.clone();
                     response["result"]["content"][0]["text"] = value.to_string().into();
                     return response;
@@ -372,12 +418,12 @@ async fn finish_plugin_resource_call(
                     response["result"]["content"][0]["text"] = state["error"].clone();
                     return response;
                 }
-                _ => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                _ => tokio::time::sleep(std::time::Duration::from_millis(interval)).await,
             }
         }
     })
     .await
-    .expect("Resource read operation did not finish")
+    .unwrap_or_else(|_| panic!("{method} did not finish"))
 }
 
 fn resource_read_output(value: &Value) -> Value {

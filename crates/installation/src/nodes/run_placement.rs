@@ -1,4 +1,5 @@
 //! Placement decisions retained with a run, independently of the A11 disk boundary.
+use crate::store::columns;
 use crate::{
     error::{Error, Result},
     store::Db,
@@ -68,24 +69,6 @@ impl RunPlacement {
 
 pub(crate) const COLUMNS: &str = "placement_node_id,placement_node_state,placement_pinned_node_id,placement_preferred_node_id,placement_target_node_id,placement_required_tags,placement_resources,placement_native_mode,placement_native_mode_interruption,placement_execution_backend,placement_suspended_by_exclusive";
 
-fn json<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    let value: Option<String> = row.get(index)?;
-    value
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()
-}
-
 pub(crate) fn row(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<RunPlacement> {
     Ok(RunPlacement {
         node_id: row.get(start)?,
@@ -93,12 +76,12 @@ pub(crate) fn row(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Run
         pinned_node_id: row.get(start + 2)?,
         preferred_node_id: row.get(start + 3)?,
         target_node_id: row.get(start + 4)?,
-        required_tags: json(row, start + 5)?,
-        resources: json(row, start + 6)?,
-        native_mode: json(row, start + 7)?,
+        required_tags: columns::optional_json(row, start + 5)?,
+        resources: columns::optional_json(row, start + 6)?,
+        native_mode: columns::optional_json(row, start + 7)?,
         native_mode_interruption: row.get(start + 8)?,
         execution_backend: row.get(start + 9)?,
-        suspended_by_exclusive: json(row, start + 10)?,
+        suspended_by_exclusive: columns::optional_json(row, start + 10)?,
     })
 }
 

@@ -2,45 +2,15 @@
 use crate::*;
 use std::collections::BTreeMap;
 
-/// Deletion is immediate and irreversible (ADR-0096): a deleted conversation is
-/// hidden until its cleanup claims it, then purging until its records are gone.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum ConversationLifecycle {
-    #[default]
-    Active,
-    Deleted,
-    Purging,
-}
-
-impl ConversationLifecycle {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Active => "active",
-            Self::Deleted => "deleted",
-            Self::Purging => "purging",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "active" => Self::Active,
-            "deleted" => Self::Deleted,
-            "purging" => Self::Purging,
-            _ => return None,
-        })
-    }
-}
-
-impl From<ConversationLifecycle> for serde_json::Value {
-    fn from(value: ConversationLifecycle) -> Self {
-        value.as_str().into()
-    }
-}
-
-impl PartialEq<ConversationLifecycle> for serde_json::Value {
-    fn eq(&self, value: &ConversationLifecycle) -> bool {
-        self.as_str() == Some(value.as_str())
+wire_status! {
+    /// Deletion is immediate and irreversible (ADR-0096): a deleted conversation is
+    /// hidden until its cleanup claims it, then purging until its records are gone.
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum ConversationLifecycle {
+        #[default]
+        Active => "active",
+        Deleted => "deleted",
+        Purging => "purging",
     }
 }
 
@@ -81,83 +51,23 @@ impl EnvironmentExpirationCause {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum MessageMode {
-    #[default]
-    Queue,
-    Steer,
-}
-
-impl MessageMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queue => "queue",
-            Self::Steer => "steer",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "queue" => Self::Queue,
-            "steer" => Self::Steer,
-            _ => return None,
-        })
+wire_status! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum MessageMode {
+        #[default]
+        Queue => "queue",
+        Steer => "steer",
     }
 }
 
-impl From<MessageMode> for serde_json::Value {
-    fn from(value: MessageMode) -> Self {
-        value.as_str().into()
-    }
-}
-
-impl PartialEq<MessageMode> for serde_json::Value {
-    fn eq(&self, value: &MessageMode) -> bool {
-        self.as_str() == Some(value.as_str())
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "lowercase")]
-pub enum MessageStatus {
-    #[default]
-    Queued,
-    Sending,
-    Delivered,
-    Cancelled,
-}
-
-impl MessageStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Queued => "queued",
-            Self::Sending => "sending",
-            Self::Delivered => "delivered",
-            Self::Cancelled => "cancelled",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
-            "queued" => Self::Queued,
-            "sending" => Self::Sending,
-            "delivered" => Self::Delivered,
-            "cancelled" => Self::Cancelled,
-            _ => return None,
-        })
-    }
-}
-
-impl From<MessageStatus> for serde_json::Value {
-    fn from(value: MessageStatus) -> Self {
-        value.as_str().into()
-    }
-}
-
-impl PartialEq<MessageStatus> for serde_json::Value {
-    fn eq(&self, value: &MessageStatus) -> bool {
-        self.as_str() == Some(value.as_str())
+wire_status! {
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, TS)]
+    pub enum MessageStatus {
+        #[default]
+        Queued => "queued",
+        Sending => "sending",
+        Delivered => "delivered",
+        Cancelled => "cancelled",
     }
 }
 

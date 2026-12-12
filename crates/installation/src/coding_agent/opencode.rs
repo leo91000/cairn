@@ -8,12 +8,11 @@ use crate::{
     error::{Error, Result},
     process::Environment,
     service::Service,
-    skills::private_dir,
     validation::text,
 };
 use cairn_contracts::EventKind;
 use serde_json::{Map, Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -31,10 +30,6 @@ impl ExecutionAdapter for Opencode {
 
     fn state_directory(&self) -> &'static str {
         ".opencode"
-    }
-
-    fn state_home(&self, directory: &Path, _isolated: bool) -> PathBuf {
-        directory.join("home/.opencode")
     }
 
     fn isolate_environment(&self, env: &mut Environment, home: &Path) {
@@ -129,35 +124,6 @@ impl ExecutionAdapter for Opencode {
             "args": [],
             "opencodeConfig": { "mcp": servers, "permission": permissions },
         }))
-    }
-
-    async fn prepare_isolated_home(
-        &self,
-        _config: &Config,
-        home: &Path,
-        _account_home: Option<&Path>,
-    ) -> Result<()> {
-        private_dir(&home.join(".opencode")).await
-    }
-
-    async fn prepare_home(
-        &self,
-        _s: &Service,
-        home: &Path,
-        _isolated: bool,
-        _account: Option<&mut Lease>,
-    ) -> Result<()> {
-        private_dir(home).await
-    }
-
-    async fn rotate_account(
-        &self,
-        s: &Service,
-        account: &mut Lease,
-        previous_home: &Path,
-        _isolated: bool,
-    ) -> Result<()> {
-        s.accounts.relocate(s, account, previous_home).await
     }
 
     async fn configure_plan(

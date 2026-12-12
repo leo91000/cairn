@@ -15,6 +15,8 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
+pub(crate) mod columns;
+
 mod performance;
 
 type Job = Box<dyn FnOnce(&mut Connection) -> performance::Completed + Send>;

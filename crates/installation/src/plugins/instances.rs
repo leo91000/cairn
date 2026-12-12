@@ -1,6 +1,7 @@
 //! SQL persistence for configured instances. Manifest values and typed approval
 //! snapshots are JSON; identity, delegation policy and live grants are relational.
 use super::connections::{AccessMode, Connection, Label};
+use crate::store::columns;
 use crate::{
     error::Result,
     store::{Db, Store},
@@ -48,20 +49,6 @@ CREATE TABLE instance_people(
 
 const SELECT: &str = "SELECT i.id,i.plugin_id,i.name,i.enabled,i.revision,i.settings,i.secret_keys,i.owner_access_id,i.updated_at,d.agent_id,d.project_id,d.granted_access,d.native_authority,d.access_mode,d.max_messages_per_hour,d.max_per_person_per_hour FROM plugin_instances i LEFT JOIN external_delegations d ON d.instance_id=i.id";
 
-fn json<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<T> {
-    let value: String = row.get(index)?;
-    serde_json::from_str(&value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Connection> {
     let mode: Option<String> = row.get(13)?;
     Ok(Connection {
@@ -70,34 +57,14 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Connection> {
         name: row.get(2)?,
         enabled: row.get(3)?,
         revision: row.get(4)?,
-        settings: json(row, 5)?,
-        secret_keys: json(row, 6)?,
+        settings: columns::json(row, 5)?,
+        secret_keys: columns::json(row, 6)?,
         owner_access_id: row.get(7)?,
         updated_at: row.get(8)?,
         agent_id: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
         project_id: row.get(10)?,
-        granted_access: row
-            .get::<_, Option<String>>(11)?
-            .map(|value| serde_json::from_str(&value))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    11,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
-        native_authority: row
-            .get::<_, Option<String>>(12)?
-            .map(|value| serde_json::from_str(&value))
-            .transpose()
-            .map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    12,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })?,
+        granted_access: columns::optional_json(row, 11)?,
+        native_authority: columns::optional_json(row, 12)?,
         access_mode: match mode.as_deref() {
             Some("requests") => AccessMode::Requests,
             Some("everyone") => AccessMode::Everyone,
@@ -245,15 +212,7 @@ db.0.prepare_cached("INSERT INTO plugin_instances(id,plugin_id,name,enabled,revi
             .prepare_cached("SELECT id,state,state_message FROM plugin_instances")?;
         Ok(statement
             .query_map([], |row| {
-                let state: String = row.get(1)?;
-                let state =
-                    serde_json::from_value(serde_json::Value::String(state)).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            1,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?;
+                let state = columns::tag(row, 1)?;
                 Ok((
                     row.get(0)?,
                     cairn_contracts::PluginStatus {

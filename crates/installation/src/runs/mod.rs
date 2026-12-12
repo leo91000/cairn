@@ -1,4 +1,5 @@
 //! Typed run lifecycle stored in named columns on the existing SQLite actors.
+use crate::store::columns;
 use crate::{
     error::{Error, Result, required},
     store::{Db, Store},
@@ -223,27 +224,10 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
         account_wait_reason: row.get(18)?,
         account_required: row
             .get::<_, Option<String>>(19)?
-            .map(|s| serde_json::from_value(Value::String(s)))
-            .transpose()
-            .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    19,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?,
+            .map(|tag| columns::decode_tag(19, tag))
+            .transpose()?,
         capacity_wait_until: row.get(20)?,
-        requested_by: row
-            .get::<_, Option<String>>(27)?
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    27,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?,
+        requested_by: columns::optional_json(row, 27)?,
         retry: match row.get::<_, Option<u32>>(21)? {
             None => None,
             Some(attempt) => Some(Retry {
@@ -252,13 +236,7 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
                 next_attempt_at: row.get(23)?,
                 started_at: row.get(24)?,
                 deadline_at: row.get(25)?,
-                cause: serde_json::from_str(&row.get::<_, String>(26)?).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        26,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?,
+                cause: columns::json(row, 26)?,
             }),
         },
     })
@@ -272,13 +250,7 @@ fn record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         state: state_row(row)?,
         placement: Box::new(crate::nodes::run_placement::row(row, 30)?),
         snapshot: row.get(28)?,
-        boundary: serde_json::from_str(&boundary).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                29,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?,
+        boundary: columns::decode(29, &boundary)?,
     })
 }
 

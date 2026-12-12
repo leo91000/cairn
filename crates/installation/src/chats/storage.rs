@@ -1,4 +1,5 @@
 //! Current conversation SQL. Waits/questions and native provenance have explicit owning boundaries.
+use crate::store::columns;
 use crate::{
     config::{id, now},
     error::{Error, Result},
@@ -176,24 +177,6 @@ CREATE TABLE message_attachments(
 
 const COLUMNS: &str = "id,slug,title,agent_id,project_id,run_id,paused,lifecycle,created_at,updated_at,last_activity_at,revision,retry_after,lifecycle_error,cancelled_by_deletion,agent_name,project_name,NULL,NULL,native_principals,native_authority_nodes,native_parent_run_id,native_parent_access,native_provenance_unknown,native_plugin_grants,environment_expired,environment_expired_at,environment_error,environment_retry_after";
 
-fn decode<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    let value: Option<String> = row.get(index)?;
-    value
-        .map(|value| {
-            serde_json::from_str(&value).map_err(|error| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(error),
-                )
-            })
-        })
-        .transpose()
-}
-
 fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
     Ok(Conversation {
         id: r.get(0)?,
@@ -213,14 +196,14 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Conversation> {
         cancelled_by_deletion: r.get(14)?,
         agent_name: r.get(15)?,
         project_name: r.get(16)?,
-        requested_by: decode(r, 17)?,
-        wakeup: decode(r, 18)?,
-        native_principals: decode(r, 19)?,
-        native_authority_nodes: decode(r, 20)?,
+        requested_by: columns::optional_json(r, 17)?,
+        wakeup: columns::optional_json(r, 18)?,
+        native_principals: columns::optional_json(r, 19)?,
+        native_authority_nodes: columns::optional_json(r, 20)?,
         native_parent_run_id: r.get(21)?,
         native_parent_access: r.get(22)?,
         native_provenance_unknown: r.get(23)?,
-        native_plugin_grants: decode(r, 24)?,
+        native_plugin_grants: columns::optional_json(r, 24)?,
         environment_expired: r.get(25)?,
         environment_expired_at: r.get(26)?,
         environment_error: r.get(27)?,
@@ -524,7 +507,7 @@ let filter = if message.is_some() {
                         plan: r.get(13)?,
                         returned_to: r.get(14)?,
                     },
-                    decode::<std::collections::BTreeMap<String, MessageAnswer>>(r, 12)?,
+                    columns::optional_json::<std::collections::BTreeMap<String, MessageAnswer>>(r, 12)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

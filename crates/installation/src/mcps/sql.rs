@@ -1,5 +1,6 @@
 //! Current connection state. No records/kv adapter or historical reader.
 use super::record::{GrantScope, McpServer, PendingAuthorization, RunGrant};
+use crate::store::columns;
 use crate::{
     config::now,
     error::Result,
@@ -46,38 +47,14 @@ CREATE INDEX mcp_pending_server_session ON mcp_pending_oauth(server_id,session);
 
 const COLUMNS: &str = "id,name,transport,url,command,auth,client_id,allow_private_network,enabled,all_tools,created_at,revision,state,checked_at,error";
 
-fn enum_column<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<T> {
-    let value: String = row.get(column)?;
-    serde_json::from_value(value.into()).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
-    })
-}
-
-fn json_column<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<T> {
-    let value: String = row.get(column)?;
-    serde_json::from_str(&value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            column,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
     Ok(McpServer {
         id: row.get(0)?,
         name: row.get(1)?,
-        transport: enum_column(row, 2)?,
+        transport: columns::tag(row, 2)?,
         url: row.get(3)?,
         command: row.get(4)?,
-        auth: enum_column(row, 5)?,
+        auth: columns::tag(row, 5)?,
         client_id: row.get(6)?,
         allow_private_network: row.get(7)?,
         enabled: row.get(8)?,
@@ -88,10 +65,10 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
         },
         created_at: row.get(10)?,
         revision: row.get::<_, i64>(11)? as u64,
-        state: enum_column(row, 12)?,
+        state: columns::tag(row, 12)?,
         checked_at: row.get(13)?,
         error: row.get(14)?,
-        tools: json_column(row, 15)?,
+        tools: columns::json(row, 15)?,
         ..Default::default()
     })
 }
@@ -110,10 +87,10 @@ impl Db<'_> {
             .prepare_cached(&query)?
             .query_row([id], |record| {
                 let mut server = row(record)?;
-                server.args = json_column(record, 16)?;
+                server.args = columns::json(record, 16)?;
                 server.scopes = record.get(17)?;
                 if server.enabled_tools.is_some() {
-                    server.enabled_tools = Some(json_column(record, 18)?);
+                    server.enabled_tools = Some(columns::json(record, 18)?);
                 }
                 Ok(server)
             })
