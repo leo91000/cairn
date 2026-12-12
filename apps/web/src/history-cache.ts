@@ -17,6 +17,26 @@ export interface CachedHistory {
   savedAt: number
   position?: ReadingPosition
 }
+/**
+ * A saved conversation is current when the Fil shows nothing new since it was saved: the same
+ * finished turn, no work in progress and no later change. One the Fil does not list may have
+ * been deleted meanwhile: it says it is updating until its stream answers.
+ */
+export function savedIsCurrent(saved: CachedHistory, chats: ChatView[]) {
+  const chat = saved.state.chat
+  if (!chat || !chats.length)
+    return true
+  const known = chats.find(item => item.id === chat.id)
+  if (!known)
+    return false
+  const run = saved.state.run
+  return known.runId === (run?.id ?? null)
+    && known.status === (run?.status ?? 'idle')
+    && known.status !== 'queued' && known.status !== 'running'
+    && (known.finishedAt ?? null) === (run?.finishedAt ?? null)
+    && known.updatedAt <= chat.updatedAt
+}
+
 // Serialized entries: a read parses its own copy, and trimming needs no re-serialization.
 const memory = new Map<string, { text: string, size: number }>()
 // Conversations deleted while this page is open: a reader leaving one never saves it again.
@@ -63,14 +83,15 @@ function valid(value: CachedHistory): boolean {
 // Saved conversations indexed by age and size for bounded eviction. Entries hold
 // conversations without the list or the chat's duplicated run, and the list apart.
 // Use a new database for incompatible snapshots so a rolled-back client can
-// still open its own database at version 1.
-const DATABASE = 'cairn-history-v4'
+// still open its own database at version 1. Version 5 holds summarized calls: copies
+// saved before hold whole events and are dropped.
+const DATABASE = 'cairn-history-v5'
 let discardPreviousCache = true
 
 function db() {
   return new Promise<IDBDatabase>((resolve, reject) => {
     if (discardPreviousCache) {
-      indexedDB.deleteDatabase('cairn-history-v3')
+      indexedDB.deleteDatabase('cairn-history-v4')
       discardPreviousCache = false
     }
 

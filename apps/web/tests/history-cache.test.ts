@@ -211,3 +211,31 @@ it('never saves a forgotten conversation again in this page', async () => {
   await writeHistory('session', '/chats/kept/stream', record())
   expect(await readHistory('session', '/chats/kept/stream')).toBeDefined()
 })
+
+it('drops copies saved before calls arrived summarized, keeping summarized copies in their own database', async () => {
+  const opened: string[] = []
+  const deleted: string[] = []
+  vi.stubGlobal('indexedDB', {
+    deleteDatabase: (name: string) => deleted.push(name),
+    open(name: string) {
+      opened.push(name)
+      const request: { error: Error, onerror?: () => void } = { error: new Error('Unavailable') }
+      queueMicrotask(() => request.onerror?.())
+      return request
+    },
+  })
+  try {
+    await clearHistoryCache()
+    expect(deleted).toEqual(['cairn-history-v4'])
+    expect(opened).toEqual(['cairn-history-v5'])
+
+    // Only the first use removes the previous database.
+    const scope = await cacheScope('version-session')
+    await readHistory(scope, '/chats/missing/stream')
+    expect(deleted).toEqual(['cairn-history-v4'])
+    expect(opened).toEqual(['cairn-history-v5', 'cairn-history-v5'])
+  }
+  finally {
+    vi.unstubAllGlobals()
+  }
+})

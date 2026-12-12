@@ -1,5 +1,7 @@
 package build.cairn.app.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -7,6 +9,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -30,6 +34,9 @@ import kotlinx.serialization.json.*
 
 /** How long a revalidation of a saved conversation may take before the reader is told. */
 internal const val SLOW_UPDATE_MILLIS = 1000L
+
+/** How long opening a conversation waits for the copy read ahead of it before streaming. */
+internal const val READ_AHEAD_WAIT_MILLIS = 3000L
 
 @Composable
 fun rememberLive(
@@ -101,6 +108,29 @@ fun rememberLive(
                     savedCopy = it.takeIf { streaming }
                     value = session.snapshot
                 }
+            // A conversation never saved opens on the copy read ahead of it: when its Fil row was
+            // pressed, or as the pager's neighbour, instead of a stream of its own.
+            val chatId = Regex("^/chats/([^/]+)/stream$").matchEntire(path)?.groupValues?.get(1)
+            if (session.path != path && chatId != null) {
+                val ahead =
+                    vm.pendingReadAhead(path)
+                        ?: if (streaming) null
+                        else vm.readAhead(java.net.URLDecoder.decode(chatId, "UTF-8"))
+                // The selected conversation waits a moment for it, never longer than a stream
+                // would.
+                val copy =
+                    if (ahead == null) null
+                    else if (streaming)
+                        kotlinx.coroutines.withTimeoutOrNull(READ_AHEAD_WAIT_MILLIS) {
+                            ahead.copyOrNull()
+                        }
+                    else ahead.copyOrNull()
+                copy?.let {
+                    session.restore(it, path, api.streamGeneration.get())
+                    savedCopy = it.takeIf { streaming }
+                    value = session.snapshot
+                }
+            }
             val replay = session.snapshot
             try {
                 owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -265,7 +295,48 @@ fun rememberLive(
         },
         followLatest = { session.followsLatest = it },
         reconnect = { reconnectGeneration++ },
+        expandFolded = expand@{ folded, calls, generation ->
+                val expanded = pages.expand(folded, calls, value) ?: return@expand false
+                value = expanded
+                val history = expanded.history
+                val detail = expanded.state
+                // Saved with the history like any page the reader loaded.
+                if (history != null && detail != null)
+                    cacheWriter?.offer(
+                        CachedHistory(
+                            expanded.cursor,
+                            history,
+                            detail,
+                            expanded.events,
+                            expanded.entries,
+                            oldest = expanded.oldest,
+                            hasOlder = expanded.hasOlder,
+                        ),
+                        expectedGeneration = generation,
+                    )
+                true
+            },
     )
+}
+
+/**
+ * Runs [action] as a finger lands, before the press becomes a tap, a long press or a scroll; the
+ * gesture itself is left to the row. Android reads a conversation ahead of opening it this way,
+ * where the web does on hover.
+ */
+internal fun Modifier.onPressDown(action: (() -> Unit)?): Modifier =
+    if (action == null) this
+    else
+        pointerInput(action) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                action()
+            }
+        }
+
+/** Reads a conversation of the Fil ahead of opening it, when it has no saved copy. */
+internal fun CairnViewModel.readAheadOnPress(chatId: String) {
+    readAhead(chatId, press = true)
 }
 
 /**
@@ -322,7 +393,12 @@ internal fun TimelineRow(
                 val events =
                     entry.events.map { event ->
                         entry.notices[event.id]?.let { presentNotice(it, event) }
-                            ?: presentActivity(event)
+                            ?: presentActivity(event).let { p ->
+                                // A call keeps its first event's place; its details are its
+                                // latest event's.
+                                val latest = entry.sourceIds[event.id]?.lastOrNull()
+                                if (latest == null) p else p.copy(eventId = latest)
+                            }
                     }
                 val notice = (entry.card?.content as? TimelineContent.C)?.notice
                 if (notice == null) events else events + presentNotice(notice)
