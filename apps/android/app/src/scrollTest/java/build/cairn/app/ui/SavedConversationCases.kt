@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.flow.first
 import okhttp3.mockwebserver.*
+import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 
@@ -65,7 +66,8 @@ abstract class SavedConversationCases {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val endpoint = request.requestUrl!!.encodedPath
                         if (endpoint.endsWith(path)) {
-                            val fresh = fromCache || requests.getAndIncrement() > 0
+                            val firstRequest = requests.getAndIncrement() == 0
+                            val fresh = fromCache || !firstRequest
                             if (fresh) {
                                 requested.countDown()
                                 check(release.await(30, TimeUnit.SECONDS))
@@ -180,6 +182,8 @@ abstract class SavedConversationCases {
                 compose.waitForIdle()
                 compose.waitUntil(10000) { vm.api.streamCalls.isEmpty() }
                 compose.runOnIdle {
+                    if (fromCache) assertEquals("Cached preview opened a stream", 0, requests.get())
+
                     known = known.copy(finishedAt = 30, updatedAt = 11)
                     selected = true
                 }
@@ -195,6 +199,8 @@ abstract class SavedConversationCases {
                     compose.onAllNodesWithText("Current output").fetchSemanticsNodes().isNotEmpty()
                 }
                 compose.onNodeWithText("Current output").assertIsDisplayed()
+                if (fromCache)
+                    assertEquals("Only selection should open a stream", 1, requests.get())
                 compose
                     .onNodeWithText("Updating saved output", substring = true)
                     .assertDoesNotExist()

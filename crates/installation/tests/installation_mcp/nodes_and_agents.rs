@@ -1208,6 +1208,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "list_runs",
         "get_run",
         "read_run_history",
+        "read_run_activity",
         "read_run_timeline",
         "read_run_content",
     ]);
@@ -1454,6 +1455,85 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     )
     .await;
     assert_eq!(result(&chunk)["runId"], run["id"]);
+
+    // A subagent's steps and a folded run read as the apps open them, summarized.
+    let run_id = run["id"].as_str().unwrap();
+    for (index, item) in [
+        json!({"id": "agent", "type": "subagent", "name": "Reviewer", "status": "in_progress"}),
+        json!({"id": "step", "parent_id": "agent", "type": "command_execution", "command": "cargo test", "aggregated_output": "x".repeat(4_000), "exit_code": 0, "status": "completed"}),
+        json!({"id": "own", "type": "command_execution", "command": "ls", "aggregated_output": "a\nb", "exit_code": 0, "status": "completed"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        s.store
+            .event(
+                run_id,
+                &EventKind::ItemCompleted,
+                &format!("item {index}"),
+                Some(json!({ "type": "item.completed", "item": item })),
+            )
+            .await
+            .unwrap();
+    }
+    let all = call(&s, &configuration, "get_run", json!({ "runId": run_id })).await;
+    let ids: Vec<i64> = ["agent", "step", "own"]
+        .iter()
+        .map(|item| {
+            result(&all)["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|record| record["event"]["payload"]["item"]["id"] == *item)
+                .unwrap()["event"]["id"]
+                .as_i64()
+                .unwrap()
+        })
+        .collect();
+    let steps = call(
+        &s,
+        &configuration,
+        "read_run_activity",
+        json!({ "runId": run_id, "parentIds": ["agent"] }),
+    )
+    .await;
+    let steps = result(&steps);
+    assert_eq!(steps["hasMore"], false);
+    let step = &steps["events"].as_array().unwrap()[0];
+    assert_eq!(step["id"], ids[1]);
+    assert_eq!(step["payload"]["item"]["detail_omitted"], true);
+    assert!(step["payload"]["item"].get("aggregated_output").is_none());
+    let own = call(
+        &s,
+        &configuration,
+        "read_run_activity",
+        json!({ "runId": run_id, "after": ids[0] - 1, "before": ids[2] + 1 }),
+    )
+    .await;
+    let own: Vec<Value> = result(&own)["events"].as_array().unwrap().clone();
+    assert_eq!(
+        own.iter()
+            .map(|event| event["id"].clone())
+            .collect::<Vec<_>>(),
+        [json!(ids[0]), json!(ids[2])]
+    );
+    for public in [false, true] {
+        let args = json!({ "runId": run_id, "parentIds": ["agent"] });
+        let response = if public {
+            public_call(&s, &["read"], "read_run_activity", args).await
+        } else {
+            call(&s, &configuration, "read_run_activity", args).await
+        };
+        assert_eq!(result(&response)["events"][0]["id"], ids[1]);
+    }
+    let invalid = call(
+        &s,
+        &configuration,
+        "read_run_activity",
+        json!({ "runId": run_id, "after": 5, "before": 5 }),
+    )
+    .await;
+    assert_eq!(invalid["result"]["isError"], true);
 }
 
 #[tokio::test]

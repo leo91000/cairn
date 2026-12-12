@@ -12036,6 +12036,55 @@
       ],
       "type": "object"
     },
+    "ReadRunActivityInput": {
+      "additionalProperties": false,
+      "description": "Activity a conversation reader opens: a folded run of finished calls (events\nstrictly between two IDs) or the steps of subagents (their item IDs).",
+      "properties": {
+        "after": {
+          "default": 0,
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "before": {
+          "default": 9007199254740991,
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "finishedFrom": {
+          "description": "A folded run's `first`: only the calls that finished from it on, which are the run's\nown. The range itself starts earlier, at its calls' starts.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "parentIds": {
+          "description": "The subagent's item ID, and the IDs it replaced. Without them, the agent's own activity.",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "runId": {
+          "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "runId",
+        "after",
+        "before"
+      ],
+      "type": "object"
+    },
     "ReadRunArtifactInput": {
       "additionalProperties": false,
       "properties": {
@@ -14153,6 +14202,30 @@
         "id",
         "taskId",
         "status"
+      ],
+      "type": "object"
+    },
+    "RunActivityPage": {
+      "description": "Summarized activity in event order. Continue from `nextAfter` while `hasMore`;\nread an event's full details with read_run_content.",
+      "properties": {
+        "events": {
+          "items": {
+            "$ref": "#/definitions/RunEvent"
+          },
+          "type": "array"
+        },
+        "hasMore": {
+          "type": "boolean"
+        },
+        "nextAfter": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "events",
+        "nextAfter",
+        "hasMore"
       ],
       "type": "object"
     },

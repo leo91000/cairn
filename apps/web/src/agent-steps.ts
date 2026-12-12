@@ -56,6 +56,8 @@ export function agentSteps(artifacts: ActivityArtifact[]): AgentStep[] {
 /** "Read 2 files, searched once, edited 2 files, ran 1 command". */
 export function actionSentence(artifacts: ActivityArtifact[]): string {
   const count = (value: number, one: string, many: string) => value === 1 ? one : many.replace('#', value.toLocaleString())
+  // A folded run of finished calls counts its calls by item type.
+  const folded = (...types: string[]) => artifacts.reduce((total, item) => total + types.reduce((sum, type) => sum + (item.folded?.kinds[type] ?? 0), 0), 0)
   const parts: string[] = []
   const reads = artifacts.filter(item => item.kind === 'read').reduce((total, item) => total + Math.max(1, item.files.length), 0)
   if (reads)
@@ -63,16 +65,16 @@ export function actionSentence(artifacts: ActivityArtifact[]): string {
   const browses = artifacts.filter(item => item.kind === 'browse').length
   if (browses)
     parts.push(count(browses, 'browsed files', 'browsed files # times'))
-  const searches = artifacts.filter(item => item.kind === 'search').length
+  const searches = artifacts.filter(item => item.kind === 'search').length + folded('web_search')
   if (searches)
     parts.push(count(searches, 'searched once', 'searched # times'))
-  const edits = artifacts.filter(item => item.kind === 'files').reduce((total, item) => total + Math.max(1, item.files.length), 0)
+  const edits = artifacts.filter(item => item.kind === 'files').reduce((total, item) => total + Math.max(1, item.files.length), 0) + folded('file_change')
   if (edits)
     parts.push(count(edits, 'edited 1 file', 'edited # files'))
-  const commands = artifacts.filter(item => item.kind === 'command' || item.kind === 'output').length
+  const commands = artifacts.filter(item => item.kind === 'command' || item.kind === 'output').length + folded('command_execution')
   if (commands)
     parts.push(count(commands, 'ran 1 command', 'ran # commands'))
-  const tools = artifacts.filter(item => item.kind === 'tool').length
+  const tools = artifacts.filter(item => item.kind === 'tool').length + folded('mcp_tool_call', 'collab_tool_call')
   if (tools)
     parts.push(count(tools, 'used 1 tool', 'used # tools'))
   if (artifacts.some(item => item.kind === 'plan'))
@@ -82,5 +84,5 @@ export function actionSentence(artifacts: ActivityArtifact[]): string {
     return sentence[0]!.toUpperCase() + sentence.slice(1)
   }
 
-  return artifacts.some(item => item.kind === 'thinking') ? 'Thought it through' : 'Followed the run'
+  return artifacts.some(item => item.kind === 'thinking' || !!item.folded?.kinds.reasoning) ? 'Thought it through' : 'Followed the run'
 }

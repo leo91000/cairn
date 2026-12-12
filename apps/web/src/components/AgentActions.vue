@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import type { ActivityArtifact } from '../activity'
-import { computed, ref, useId } from 'vue'
+import {
+  computed,
+  inject,
+  ref,
+  useId,
+} from 'vue'
+import { expandFoldedKey } from '../activity-details'
 import { actionSentence, agentSteps } from '../agent-steps'
 import {
   Check,
@@ -10,6 +16,8 @@ import {
   FileText,
   Folder,
   GitFork,
+  Layers,
+  LoaderCircle,
   Pencil,
   Plug,
   Search,
@@ -23,7 +31,8 @@ import Modal from './Modal.vue'
 
 // The agent's actions between two messages, as on Android: a one-sentence summary that expands
 // into a timeline; each step opens its full detail. While the agent works, the step in progress
-// is left to the working indicator below.
+// is left to the working indicator below. A folded run of finished calls is one step until it
+// opens: the calls it stands for are then read and take its place.
 const props = defineProps<{ artifacts: ActivityArtifact[], active: boolean, suspended?: boolean }>()
 const expanded = ref(false)
 const opened = ref<number | null>(null)
@@ -33,7 +42,18 @@ const shown = computed(() => props.artifacts.filter(artifact => !running(artifac
 const steps = computed(() => agentSteps(shown.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
 const failures = computed(() => steps.value.filter(step => step.failed).length)
-const kinds = computed(() => [...new Set(shown.value.map(artifact => artifact.kind))].filter(kind => kind !== 'notice').slice(0, 4))
+// A folded run shows the kinds of the calls it stands for.
+const foldedKinds: Record<string, ActivityArtifact['kind']> = {
+  command_execution: 'command',
+  file_change: 'files',
+  mcp_tool_call: 'tool',
+  collab_tool_call: 'tool',
+  web_search: 'search',
+  reasoning: 'thinking',
+}
+const kinds = computed(() => [...new Set(shown.value.flatMap(artifact => artifact.folded
+  ? Object.keys(artifact.folded.kinds).map(kind => foldedKinds[kind] ?? 'folded')
+  : [artifact.kind]))].filter(kind => kind !== 'notice').slice(0, 4))
 const glyphs = {
   command: Terminal,
   output: Terminal,
@@ -46,10 +66,39 @@ const glyphs = {
   tool: Plug,
   notice: Clock,
   subagent: GitFork,
+  folded: Layers,
 }
 const openedStep = computed(() => opened.value === null ? undefined : steps.value[opened.value])
+const expandFolded = inject(expandFoldedKey, null)
+// Folded runs being read, or the error that stopped them, by step.
+const unfolding = ref(new Map<string, string>())
+
+async function openStep(index: number) {
+  const step = steps.value[index]!
+  const folded = step.items[0]!.folded
+  if (!folded) {
+    opened.value = index
+    return
+  }
+
+  if (!expandFolded || unfolding.value.get(step.id) === '')
+    return
+  unfolding.value = new Map(unfolding.value).set(step.id, '')
+  try {
+    await expandFolded(folded)
+    const next = new Map(unfolding.value)
+    next.delete(step.id)
+    unfolding.value = next
+  }
+  catch (e) {
+    unfolding.value = new Map(unfolding.value).set(step.id, e instanceof Error ? e.message : 'Unable to load these actions')
+  }
+}
 
 function status(step: (typeof steps.value)[number]) {
+  const unfold = unfolding.value.get(step.id)
+  if (unfold !== undefined)
+    return unfold ? 'Retry' : 'Loading…'
   if (step.failed) {
     const code = step.items.find(item => item.exitCode !== undefined && item.exitCode !== 0)?.exitCode
     return code === undefined ? 'Failed' : `Exit ${code}`
@@ -108,7 +157,9 @@ function stepState(step: (typeof steps.value)[number]) {
           class="flex w-full rounded-xl text-left hover:bg-hover/60"
           data-testid="agent-step"
           :aria-label="[step.title, status(step), step.detail].filter(Boolean).join(', ')"
-          @click="opened = index"
+          :aria-expanded="step.items[0]!.folded ? false : undefined"
+          :aria-busy="unfolding.get(step.id) === '' ? true : undefined"
+          @click="openStep(index)"
         >
           <span class="flex shrink-0 flex-col items-center self-stretch">
             <span class="grid size-6.5 shrink-0 place-items-center rounded-full" :class="step.failed ? 'bg-coral-soft text-coral' : step.running ? 'bg-accent text-surface' : 'bg-variant text-muted'"><Icon :name="glyphs[step.items[0]!.kind]" :size="13" /></span>
@@ -117,7 +168,19 @@ function stepState(step: (typeof steps.value)[number]) {
           <span class="ml-3 min-w-0 flex-1 pt-0.75" :class="index < steps.length - 1 ? 'pb-3' : 'pb-0.5'">
             <span class="flex items-center gap-2">
               <span class="min-w-0 flex-1 truncate text-base font-semibold text-ink">{{ step.title }}</span>
-              <span v-if="status(step)" class="shrink-0 text-2xs font-bold" :class="step.failed ? 'text-coral' : 'text-accent'">{{ status(step) }}</span>
+              <Icon
+                v-if="unfolding.get(step.id) === ''"
+                :name="LoaderCircle"
+                :size="13"
+                class="shrink-0 text-accent [animation:activity-spin_1.5s_linear_infinite] [@media(prefers-reduced-motion:_reduce)]:[animation:none]"
+              />
+              <span v-if="status(step)" class="shrink-0 text-2xs font-bold" :class="step.failed || unfolding.get(step.id) ? 'text-coral' : 'text-accent'">{{ status(step) }}</span>
+              <Icon
+                v-else-if="step.items[0]!.folded"
+                :name="ChevronDown"
+                :size="14"
+                class="shrink-0 text-muted/60"
+              />
               <Icon
                 v-else
                 :name="ChevronRight"
@@ -125,7 +188,8 @@ function stepState(step: (typeof steps.value)[number]) {
                 class="shrink-0 text-muted/60"
               />
             </span>
-            <span v-if="step.detail" class="block truncate text-2xs text-muted" :class="step.items[0]!.kind === 'thinking' || step.items[0]!.kind === 'notice' ? '' : 'font-mono'">{{ step.detail }}</span>
+            <span v-if="step.detail" class="block truncate text-2xs text-muted" :class="['thinking', 'notice', 'folded'].includes(step.items[0]!.kind) ? '' : 'font-mono'">{{ step.detail }}</span>
+            <span v-if="unfolding.get(step.id)" class="block text-2xs text-coral" role="alert">{{ unfolding.get(step.id) }}</span>
           </span>
         </button>
       </li>

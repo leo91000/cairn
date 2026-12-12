@@ -117,6 +117,7 @@ fun RunScreen(
     openRun: (String) -> Unit,
 ) {
     val live = rememberLive(vm, state, "/runs/${segment(id)}/stream", streaming = selected)
+    val activityReader = rememberActivityReader(vm, state, "/runs/${segment(id)}/stream", live)
     val run = live.state?.run
     val waiting = run?.status == "waiting" || (run?.status == "succeeded" && run.wakeup != null)
     val pausedWait = live.state?.runConversationPaused == true
@@ -339,83 +340,91 @@ fun RunScreen(
                     1 -> {
                         if (more) LinearProgressIndicator(Modifier.fillMaxWidth())
                         Box(Modifier.weight(1f).fillMaxWidth()) {
-                            LazyColumn(
-                                Modifier.fillMaxSize()
-                                    .historyVisibility(positionReady)
-                                    .historyFollowGesture(followGesture),
-                                state = logState,
-                                overscrollEffect = rememberHistoryOverscroll(),
-                                contentPadding = PaddingValues(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(12.dp, Alignment.Bottom),
-                            ) {
-                                items(timeline, key = { it.key }) { entry ->
-                                    CompositionLocalProvider(
-                                        LocalLiveWait provides
-                                            LiveWait(
-                                                current.wakeup,
-                                                paused = pausedWait,
-                                                settled = waiting,
-                                                canPause = false,
-                                                openRun = openRun,
-                                                openChat = openChat,
+                            CompositionLocalProvider(LocalActivityReader provides activityReader) {
+                                LazyColumn(
+                                    Modifier.fillMaxSize()
+                                        .historyVisibility(positionReady)
+                                        .historyFollowGesture(followGesture),
+                                    state = logState,
+                                    overscrollEffect = rememberHistoryOverscroll(),
+                                    contentPadding = PaddingValues(16.dp),
+                                    verticalArrangement =
+                                        Arrangement.spacedBy(12.dp, Alignment.Bottom),
+                                ) {
+                                    items(timeline, key = { it.key }) { entry ->
+                                        CompositionLocalProvider(
+                                            LocalLiveWait provides
+                                                LiveWait(
+                                                    current.wakeup,
+                                                    paused = pausedWait,
+                                                    settled = waiting,
+                                                    canPause = false,
+                                                    openRun = openRun,
+                                                    openChat = openChat,
+                                                )
+                                        ) {
+                                            TimelineRow(
+                                                vm,
+                                                entry,
+                                                current.snapshot?.agent?.name.orEmpty().ifBlank {
+                                                    "Cairn"
+                                                },
+                                                rendering,
+                                                hideRunning = current.status == "running",
+                                                active = current.active && !waiting,
+                                                livePlan = livePlan,
                                             )
-                                    ) {
-                                        TimelineRow(
-                                            vm,
-                                            entry,
-                                            current.snapshot?.agent?.name.orEmpty().ifBlank {
-                                                "Cairn"
-                                            },
-                                            rendering,
-                                            hideRunning = current.status == "running",
-                                            active = current.active && !waiting,
-                                            livePlan = livePlan,
-                                        )
-                                    }
-                                }
-                                if (!current.active)
-                                    current.outcome
-                                        ?.takeIf { current.status == "succeeded" }
-                                        ?.let { outcome ->
-                                            item(key = "outcome:${outcome.reportedAt}") {
-                                                CompletionEvidence(
-                                                    outcome,
-                                                    current.snapshot?.agent?.name.orEmpty(),
-                                                )
-                                            }
                                         }
-                                if (
-                                    current.status == "running" &&
-                                        current.suspendedByExclusive != null
-                                )
-                                    item(key = "exclusive-suspended") {
-                                        Text(
-                                            "Suspendue (exclusivité) · ${current.suspendedByExclusive.reason}",
-                                            color = signal.warning,
-                                        )
                                     }
-                                else if (waiting)
-                                    item(key = "run-waiting") {
-                                        Text(
-                                            if (pausedWait) "Reprise programmée en pause"
-                                            else
-                                                "Attente programmée · ${current.wakeup?.reason.orEmpty()}"
-                                        )
-                                    }
-                                else if (current.active)
-                                    item(key = "agent-working") {
-                                        WorkingIndicator(
-                                            remember(events, current.status, current.startedAt) {
-                                                workingStep(
-                                                    events,
-                                                    current.snapshot?.agent?.name.orEmpty(),
-                                                    current.startedAt,
-                                                    queued = current.status == "queued",
-                                                )
+                                    if (!current.active)
+                                        current.outcome
+                                            ?.takeIf { current.status == "succeeded" }
+                                            ?.let { outcome ->
+                                                item(key = "outcome:${outcome.reportedAt}") {
+                                                    CompletionEvidence(
+                                                        outcome,
+                                                        current.snapshot?.agent?.name.orEmpty(),
+                                                    )
+                                                }
                                             }
-                                        )
-                                    }
-                                if (events.isEmpty()) item { Text("L’activité apparaîtra ici.") }
+                                    if (
+                                        current.status == "running" &&
+                                            current.suspendedByExclusive != null
+                                    )
+                                        item(key = "exclusive-suspended") {
+                                            Text(
+                                                "Suspendue (exclusivité) · ${current.suspendedByExclusive.reason}",
+                                                color = signal.warning,
+                                            )
+                                        }
+                                    else if (waiting)
+                                        item(key = "run-waiting") {
+                                            Text(
+                                                if (pausedWait) "Reprise programmée en pause"
+                                                else
+                                                    "Attente programmée · ${current.wakeup?.reason.orEmpty()}"
+                                            )
+                                        }
+                                    else if (current.active)
+                                        item(key = "agent-working") {
+                                            WorkingIndicator(
+                                                remember(
+                                                    events,
+                                                    current.status,
+                                                    current.startedAt,
+                                                ) {
+                                                    workingStep(
+                                                        events,
+                                                        current.snapshot?.agent?.name.orEmpty(),
+                                                        current.startedAt,
+                                                        queued = current.status == "queued",
+                                                    )
+                                                }
+                                            )
+                                        }
+                                    if (events.isEmpty())
+                                        item { Text("L’activité apparaîtra ici.") }
+                                }
                             }
                             HistoryStatus(
                                 live,

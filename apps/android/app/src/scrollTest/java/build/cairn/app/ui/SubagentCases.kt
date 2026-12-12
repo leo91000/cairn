@@ -41,6 +41,10 @@ abstract class SubagentCases {
         compose.waitUntil(5000) {
             compose.onAllNodesWithTag("subagent-sheet").fetchSemanticsNodes().isNotEmpty()
         }
+        // The history carries the subagent's latest step only: its steps load as it opens.
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithTag("subagent-steps").fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("Rechercher dans les fichiers").assertIsDisplayed()
         compose.onNodeWithText("Dernier message").assertIsDisplayed()
         capture("subagent-sheet")
@@ -112,10 +116,10 @@ abstract class SubagentCases {
                     title = "Audit des webhooks",
                     agentId = MAIN_AGENT_ID,
                     agentName = "Agent principal",
-                    runId = "run",
+                    runId = RUN_ID,
                     run =
                         Run(
-                            id = "run",
+                            id = RUN_ID,
                             status = "running",
                             startedAt = now - 90_000,
                             taskId = "",
@@ -129,7 +133,7 @@ abstract class SubagentCases {
                     type = type,
                     text = "",
                     payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
-                    runId = "run",
+                    runId = RUN_ID,
                 )
             fun item(type: String, at: Long, body: JsonObjectBuilder.() -> Unit) =
                 event(type, at, buildJsonObject { put("item", buildJsonObject(body)) })
@@ -174,6 +178,19 @@ abstract class SubagentCases {
                     },
                 )
             val events = if (withSubagents) subagentEvents else emptyList()
+            // A subagent's steps, read when the person opens it.
+            fun steps(input: build.cairn.contracts.ReadRunActivityInput): List<RunEvent> =
+                events.filter { event ->
+                    val parent =
+                        (event.payload?.get("item") as? JsonObject)
+                            ?.get("parent_id")
+                            ?.jsonPrimitive
+                            ?.contentOrNull
+                    event.id > input.after &&
+                        event.id < input.before &&
+                        parent != null &&
+                        parent in input.parentIds.orEmpty()
+                }
             val current = AtomicReference(chat)
             val initial = AtomicBoolean(true)
             server.dispatcher =
@@ -201,6 +218,22 @@ abstract class SubagentCases {
 
                         val body =
                             when (path) {
+                                "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/activity" -> {
+                                    val input =
+                                        wireJson.decodeFromString<
+                                            build.cairn.contracts.ReadRunActivityInput
+                                        >(
+                                            request.body.readUtf8()
+                                        )
+                                    val opened = steps(input)
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.RunActivityPage(
+                                            events = opened,
+                                            hasMore = false,
+                                            nextAfter = opened.lastOrNull()?.id ?: input.after,
+                                        )
+                                    )
+                                }
                                 "/api/account/session" -> beaconAccountFixture()
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/installations/fixture/api/agents" ->
@@ -293,6 +326,9 @@ abstract class SubagentCases {
         }
     }
 }
+
+/** Activity requests name their run, which is a UUID. */
+private const val RUN_ID = "7d0f3a2e-5b1c-4e8f-9a6d-2c4b8e1f0a35"
 
 private class SubagentVault : SessionVault {
     override fun read(origin: String): String? = null
