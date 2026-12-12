@@ -179,6 +179,13 @@ def native_fixture(filesystem='ext4'):
         # Never recursively erase a fixture with an uncertain live consumer.
         # Failure retains the owned backing image and an explicit non-green result.
         if mounted:
+            # The loop device and its writeback settings outlive this fixture.
+            # Restore the kernel defaults before a later fixture reuses it.
+            device = pool.stat().st_dev
+            bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
+            if os.path.ismount(pool) and os.major(device) == 7 and (bdi / 'strict_limit').exists():
+                (bdi / 'strict_limit').write_text('0')
+                (bdi / 'max_ratio').write_text('100')
             command('umount', str(pool))
         mounts = Path('/proc/self/mountinfo').read_text()
         assert not any(line.split()[4].startswith(str(root) + '/') for line in mounts.splitlines()), 'Fixture still owns mounts; retained for diagnosis.'
@@ -908,6 +915,16 @@ def main():
                     device = (state / 'native-data').stat().st_dev
                     line = next(value for value in io.splitlines() if value.startswith(f'{os.major(device)}:{os.minor(device)} '))
                     assert 'rbps=67108864' in line and 'wbps=67108864' in line, 'Missing native IO rate caps.'
+                    # The candidate controller bounds the pool's dirty pages so a
+                    # whole-pool syncfs never waits for gigabytes of other attempts'
+                    # writes. The connector reference runs the reference binary.
+                    if not connector_reference:
+                        bdi = Path('/sys/dev/block') / f'{os.major(device)}:{os.minor(device)}' / 'bdi'
+                        bound = {name: (bdi / name).read_text().strip() for name in ('strict_limit', 'max_ratio_fine', 'max_bytes')}
+                        metrics.setdefault('poolWritebackBound', []).append(bound)
+                        assert bound['strict_limit'] == '1', 'Native pool writeback is not strictly bounded.'
+                        assert int(bound['max_ratio_fine']) < 1_000_000, 'Native pool writeback bound is missing.'
+                        assert 0 < int(bound['max_bytes']) <= 1024**3, 'Native pool writeback bound is too large.'
                 assert api('/runs/' + attempt + '/artifact', dict(runId=run, path='/tmp/native-artifact'), raw=True) == b'temporary-artifact'
             if measure:
                 before = manager('metrics')['remoteRequests']
