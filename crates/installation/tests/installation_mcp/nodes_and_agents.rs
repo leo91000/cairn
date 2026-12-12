@@ -1083,6 +1083,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "list_chat_artifacts",
         "read_chat_artifact",
         "set_chat_artifact_visibility",
+        "delete_chat_artifacts",
     ]);
     public_names.insert("manage_plugin");
     public_names.extend([

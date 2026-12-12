@@ -137,6 +137,8 @@ fn main() {
         ReadChatArtifactInput,
         ReadChatArtifactOutput,
         SetChatArtifactVisibilityInput,
+        DeleteChatArtifactsInput,
+        DeleteChatArtifactsOutput,
         Deliverable,
         ReadSkillInput,
         SkillInput,
@@ -356,6 +358,7 @@ fn main() {
         NodeInput,
     );
     clients!(root, "chat-clients.json",
+        POST "/chats/{chatId}/delete-artifacts" => deleteChatArtifacts(DeleteChatArtifactsInput) -> DeleteChatArtifactsOutput;
         GET "/chats/{chatId}/share" => getChatShare(ChatInput) -> ChatShare;
         PUT "/chats/{chatId}/share" => setChatShare(SetChatShareInput) -> ChatShare;
         DELETE "/chats/{chatId}/share" => revokeChatShare(ChatInput) -> ChatShare;

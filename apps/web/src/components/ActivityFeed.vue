@@ -1005,6 +1005,7 @@ defineExpose({
     v-if="artifactViewer !== null"
     :items="deliverables ?? []"
     :initial="artifactViewer"
+    conversation-gallery
     @close="artifactViewer = null"
   />
 </template>

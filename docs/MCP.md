@@ -253,7 +253,7 @@ freely composed ordinary messages.
 | Scope | Conversation operations |
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
+| `manage` | `create_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
 | `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
@@ -362,6 +362,16 @@ private unless public sharing is requested explicitly. This management tool work
 across the installation; the workspace tool remains limited to its current run.
 Installation grants are rechecked with database reads and mutations, and again
 following asynchronous file reads/uploads and public-link preparation.
+
+`delete_chat_artifacts` requires `manage` on public MCP or a current installation
+grant through `cairn_installation`. Only delete files on explicit request. Pass
+`chatId` and `latestArtifactIds`, an array of 1–500 distinct UUIDs. Read every
+page of `list_chat_artifacts` and use the ID with the highest `version` for each
+selected `key`. To clear the conversation, supply every such ID. The operation
+deletes all versions of those files and revokes their public links. It returns
+`deletedArtifacts`, `deletedVersions` and `deletedBytes` (original file sizes).
+An unknown, cross-chat or superseded ID rejects the entire selection. Refresh
+the list before trying again. A new key published after selection is kept.
 
 ## Authorization
 

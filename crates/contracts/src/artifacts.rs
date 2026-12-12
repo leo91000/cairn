@@ -119,6 +119,24 @@ pub struct ReadChatArtifactOutput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteChatArtifactsInput {
+    pub chat_id: ConversationId,
+    /// One latest version ID per file. Supply every latest ID to empty the conversation.
+    #[schemars(length(min = 1, max = 500))]
+    pub latest_artifact_ids: Vec<uuid::Uuid>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeleteChatArtifactsOutput {
+    pub deleted_artifacts: u32,
+    pub deleted_versions: u32,
+    #[ts(type = "number")]
+    pub deleted_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetChatArtifactVisibilityInput {
     pub chat_id: ConversationId,
     pub artifact_id: uuid::Uuid,
