@@ -985,6 +985,25 @@ class PoolMigrationTests(unittest.TestCase):
                     self.assertRaisesRegex(host.MigrationError, 'root-owned'):
                 self.require_root_path(image)
 
+    def test_boot_accepts_growth_of_the_migrated_image_on_the_same_inode(self):
+        image = self.root / 'data.xfs'
+        with image.open('wb') as original:
+            os.posix_fallocate(original.fileno(), 0, 4096)
+            identity = host.image_identity(original.fileno())
+            host.save_migration(dict(phase='complete', target={'image': str(image), 'size': 4096},
+                                     uuid='f00d', imageLoop=identity))
+            os.posix_fallocate(original.fileno(), 4096, 4096)
+        self.assertEqual(image.stat().st_size, 8192)
+        device = Path('/dev/synthetic')
+        with patch.object(host, 'attached_loop', return_value=device), \
+                patch.object(host, 'pin_image_loop', return_value=(42, True)), \
+                patch.object(host, 'filesystem_uuid', return_value='f00d'), \
+                patch.object(host, 'configure_image_loop') as configure, \
+                patch.object(host, 'image_device_link', return_value=self.root / 'device'):
+            host.boot_image_loop('attach', str(image), 'f00d', str(host.migration_directory() / 'state.json'))
+        configure.assert_called_once_with(device, True)
+        self.assertEqual((self.root / 'device').readlink(), device)
+
     def test_boot_rejects_a_replaced_image_before_looking_for_any_loop(self):
         image = self.root / 'data.xfs'
         image.touch()

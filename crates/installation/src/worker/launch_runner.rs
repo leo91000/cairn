@@ -920,10 +920,14 @@ impl Execution<'_> {
                         Ok(())
                     })
                     .await?;
-                return Err(Error::unavailable(format!(
-                    "{} has capacity to stage this native workspace. Source files are preserved.",
-                    placement::NO_CAPACITY,
-                )));
+                return Err(Error::coded(
+                    503,
+                    crate::native::ingress::CAPACITY_REFUSAL,
+                    format!(
+                        "{} can stage this native workspace yet. Waiting for a new measurement of the staging reserve and shared disk budget. Source files are preserved.",
+                        placement::NO_CAPACITY,
+                    ),
+                ));
             }
             if status == 504 {
                 return Err(Error::unavailable(

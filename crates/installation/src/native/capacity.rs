@@ -765,18 +765,21 @@ impl Capacity {
             // Sample its commitment first so materialized bytes are never omitted.
             let usage = measure_usage()?;
             let used_bytes = usage.total;
-            let exclusive_pool_usage = if active_only && !reflink_pool && !attempts.is_empty() {
+            let mut stable = true;
+            let exclusive_pool_usage = if active_only && reflink.is_some() && !attempts.is_empty() {
                 usage.dedicated_pool.and_then(|pool_used| {
                     let owners = attempts
                         .iter()
                         .map(|(id, attempt)| (id.clone(), attempt.run.clone()));
-                    super::quota::exclusive_usage(&state, owners, pool_used)
-                        .ok()
-                        .flatten()
-                        .map(|mut basis| {
-                            basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
-                            basis
-                        })
+                    super::quota::exclusive_usage(&state, owners, pool_used, |id, bytes| {
+                        stable &= owned_bytes.get(id) == Some(&bytes);
+                    })
+                    .ok()
+                    .flatten()
+                    .map(|mut basis| {
+                        basis.outside_pool_bytes = used_bytes.saturating_sub(pool_used);
+                        basis
+                    })
                 })
             } else {
                 None
@@ -797,6 +800,18 @@ impl Capacity {
                 // Retain only the lower quota attribution around that reading.
                 bound_owned_bytes(&mut owned_bytes, |id| {
                     owned_backing(&state, &attempts[id]).unwrap_or(0)
+                });
+            }
+            if reflink_pool && !attempts.is_empty() {
+                // Metadata and shared extents can mask late writes entirely in
+                // the physical credit. Require matching counters at inventory
+                // and after the free-space read for reservation-based expiry.
+                stable &= exclusive_pool_usage.as_ref().is_some_and(|basis| {
+                    basis.consistent_reads(used_bytes, free_bytes)
+                        && basis.matched_attempts.len() == attempts.len()
+                        && attempts.iter().all(|(id, attempt)| {
+                            owned_backing(&state, attempt).ok().as_ref() == owned_bytes.get(id)
+                        })
                 });
             }
             let max_retained = targets
@@ -836,7 +851,7 @@ impl Capacity {
                 measuring_reclaimable,
                 can_measure_reclaimable,
                 reflink_pool,
-                reflink_pool_verified: reflink == Some(true),
+                reflink_pool_verified: reflink == Some(true) && stable,
                 exclusive_pool_usage,
                 retained_inventory_busy,
                 preparation_bytes: prepares.workloads,

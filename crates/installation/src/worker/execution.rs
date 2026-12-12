@@ -549,6 +549,9 @@ async fn record_failure_for_revision(
     let cancel = cancel.clone();
     let shutdown = s.shutdown.clone();
     let capacity_detail = error.message.clone();
+    // A recovered attempt can fail during staging while the checkpoint
+    // still records a previous launch. Its selected node is already known.
+    let staging_refused = error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL);
     let capacity_wait = checkpoint
         .decide(move |saved, db| {
             let run = db
@@ -576,7 +579,13 @@ async fn record_failure_for_revision(
                         ..Default::default()
                     },
                 )?;
-                let detail = if selection_replaced { "The destination or backend changed during preparation. Retrying its first admission.".to_owned() } else { capacity_detail };
+                let detail = if selection_replaced {
+                    "The destination or backend changed during preparation. Retrying its first admission.".to_owned()
+                } else if staging_refused || saved.start_rejected == Some(true) {
+                    super::schedule::controller_wait_detail(db, saved, &capacity_detail)?
+                } else {
+                    capacity_detail
+                };
                 return Ok(Some(detail));
             }
             let switch_account = !cancelled

@@ -982,6 +982,9 @@ Native disk capacity: web and Android show the same `list_nodes` disk-accounting
 breakdown of local usage, unused disk allocations and host free space.
 Android uses French Material text; web uses an English capacity section.
 Both explain overlapping figures. VM nodes omit the breakdown.
+In queued conversations both clients display the manager's `accountWaitReason`
+verbatim for capacity waits, including the node, limiting resource and any
+measured disk shortfall in decimal GB.
 The public MCP and built-in installation tool return the same inventory fields.
 
 | Area | Native Android implementation | Validation |
