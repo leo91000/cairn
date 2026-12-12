@@ -732,14 +732,20 @@ test('following the latest output resumes a long backlog on the recent window, w
 
   // Following viewers skip the backlog: the cached lines give way to the latest window.
   await page.goto(workspacePath(`${workspace.url}/agents`))
-  write(40, 300)
+  // Exceed the 300-event opening window, leaving line 150 on the older page.
+  write(40, 500)
   streams.length = 0
   await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
-  await expect(line(299)).toBeVisible()
+  await expect(line(499)).toBeVisible()
   expect(new URL(streams[0]).searchParams.get('recent')).toBe('1')
   await expect(line(39)).toHaveCount(0)
   await expectFollowing(page)
   const scroller = page.getByRole('region', { name: 'Activity output' })
+  // Pausing to read keeps the last rows in place as older entries acquire their real heights.
+  await scroller.evaluate(el => el.scrollTop -= 160)
+  await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+  await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
+
   // Older messages load from the window's boundary.
   await expect.poll(async () => {
     await scroller.evaluate(el => el.scrollTop = 0)
@@ -762,10 +768,10 @@ test('following the latest output resumes a long backlog on the recent window, w
   const anchorTop = async () => (await line(anchor).boundingBox())?.y ?? Number.NaN
   const before = await anchorTop()
   await page.goto(workspacePath(`${workspace.url}/agents`))
-  write(300, 560)
+  write(500, 960)
   streams.length = 0
   await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
-  await expect(line(559)).toBeAttached()
+  await expect(line(959)).toBeAttached()
   expect(new URL(streams[0]).searchParams.get('recent')).toBeNull()
   await expect.poll(async () => Math.abs(await anchorTop() - before)).toBeLessThan(2)
   await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
@@ -784,14 +790,15 @@ test('recent history loads older pages without moving the reader and survives a 
   })
 
   const previousEventId = workspace.service.store.events(original.id).at(-1)?.id ?? 0
-  const events = Array.from({ length: 350 }, (_, i) => {
+  // Keep the first 250 messages outside the 300-event opening window.
+  const events = Array.from({ length: 550 }, (_, i) => {
     const text = `Paged line ${String(i).padStart(3, '0')}. A paragraph to retain a stable reading position.`
     return { type: 'item.completed', text, payload: { item: { id: `page-${i}`, type: 'agent_message', text } } }
   })
   workspace.service.store.seedEvents(run.id, events)
 
   const savedEvents = workspace.service.store.events(run.id)
-  expect(savedEvents).toHaveLength(350)
+  expect(savedEvents).toHaveLength(550)
   expect(savedEvents.map(({
     runId,
     type,
@@ -806,13 +813,13 @@ test('recent history loads older pages without moving the reader and survives a 
     events.map(event => ({ runId: run.id, ...event })),
   )
   expect(savedEvents[0].id).toBeGreaterThan(previousEventId)
-  expect(new Set(savedEvents.map(event => event.id)).size).toBe(350)
+  expect(new Set(savedEvents.map(event => event.id)).size).toBe(550)
   expect(savedEvents.every((event, index) => index === 0 || event.id > savedEvents[index - 1].id)).toBe(true)
 
   await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: /^Conversation/ }).click()
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 249' })).toHaveCount(0)
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
@@ -854,7 +861,7 @@ test('recent history loads older pages without moving the reader and survives a 
         const request = tx.objectStore('entries').getAll()
         request.onsuccess = () => resolve(request.result.some((entry) => {
           const saved = JSON.parse(entry.text)
-          return saved.state?.run?.id === runId && saved.entries.length >= 350 && saved.hasOlder === false
+          return saved.state?.run?.id === runId && saved.entries.length >= 550 && saved.hasOlder === false
         }))
         tx.oncomplete = () => db.close()
       }
@@ -862,7 +869,7 @@ test('recent history loads older pages without moving the reader and survives a 
   }).toBe(true)
   // Move back to the latest content and let its bounded disk snapshot commit.
   await page.getByRole('button', { name: 'Latest activity', exact: true }).click()
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
     const open = indexedDB.open('cairn-history-v5')
     open.onsuccess = () => {
@@ -872,7 +879,7 @@ test('recent history loads older pages without moving the reader and survives a 
       request.onsuccess = () => resolve(Math.max(0, ...request.result.map(e => JSON.parse(e.text).entries?.length ?? 0)))
       tx.oncomplete = () => db.close()
     }
-  }))).toBeGreaterThanOrEqual(350)
+  }))).toBeGreaterThanOrEqual(550)
   let repeatedHistoryReads = 0
   page.on('request', (request) => {
     if (request.url().includes(`/runs/${run.id}/history?`) || request.url().includes(`/runs/${run.id}/events?`))
@@ -881,7 +888,7 @@ test('recent history loads older pages without moving the reader and survives a 
   await page.route(`**/api/runs/${run.id}/stream?**`, route => route.abort())
   await page.reload()
   await page.getByRole('button', { name: /^Conversation/ }).click()
-  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
+  await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 549' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 000' })).toBeAttached()
   await scroller.evaluate(el => el.scrollTop = 0)
   await page.waitForTimeout(750)

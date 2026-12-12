@@ -422,11 +422,13 @@ function loadOlder() {
   emit('load')
 }
 
-watch([() => props.events, () => props.loadingOlder], async () => {
-  if (props.loadingOlder || !prependPending)
+watch([() => props.events, () => props.loadingOlder, follow], async ([events, loading, following], [oldEvents, wasLoading, wasFollowing]) => {
+  const paused = wasFollowing && !following
+  const prepended = prependPending && !loading && (wasLoading || events !== oldEvents)
+  if (!paused && !prepended)
     return
-  // A large prepend can suppress native scroll anchoring. Retain a visible row's
-  // actual offset, correcting only the movement the browser did not absorb.
+  // Pausing replaces estimated row heights above the reader. A large prepend can
+  // also suppress native anchoring. Correct only the movement the browser missed.
   // Measure just before rendering: the reader may have scrolled during the request.
   const el = scroller.value
   let anchor: {
@@ -459,14 +461,15 @@ watch([() => props.events, () => props.loadingOlder], async () => {
   }
 
   await nextTick()
-  if (el && anchor && !props.olderError) {
+  if (el && anchor && (paused || !props.olderError)) {
     const top = anchor.element?.isConnected
       ? el.scrollTop + anchor.element.getBoundingClientRect().top - anchor.offset
       : anchor.top + el.scrollHeight - anchor.height
     setScroll(el, top)
   }
 
-  prependPending = false
+  if (prepended)
+    prependPending = false
   savePosition()
   schedulePaging()
 })
@@ -713,7 +716,7 @@ defineExpose({
           >
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a
                  run's short activity sits at the bottom, next to the latest step. -->
-            <div ref="conversation" :class="chat ? '' : 'mt-auto'" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
+            <div ref="conversation" :class="{ 'mt-auto': !chat, 'is-following': follow }" class="activity-conversation w-full max-w-205 pt-5 pb-7 px-9 mx-auto my-0 phone:px-4 phone:py-6">
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
