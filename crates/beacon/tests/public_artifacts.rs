@@ -602,6 +602,21 @@ async fn public_file_is_an_beacon_read_only_link_with_security_headers_revocatio
         .expect_status(StatusCode::NOT_FOUND)
         .await;
 
+    let unavailable = relay
+        .app
+        .client
+        .get(public)
+        .header("accept", "text/html")
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    assert!(
+        unavailable
+            .text()
+            .await
+            .unwrap()
+            .contains("deleted or its public link revoked")
+    );
+
     let next = visibility(&relay, &run, &artifact, "public").await;
     assert_ne!(next["publicUrl"], shared["publicUrl"]);
 

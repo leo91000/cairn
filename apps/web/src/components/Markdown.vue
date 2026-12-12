@@ -22,6 +22,7 @@ const ArtifactViewer = defineAsyncComponent(() => import('./ArtifactViewer.vue')
 const DiagramViewer = defineAsyncComponent(() => import('./DiagramViewer.vue'))
 const opening = ref<{ items: Deliverable[], id: string }>()
 const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
+const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
 const highlights = new HighlightCache()
@@ -64,6 +65,7 @@ function diagramAction(event: MouseEvent) {
   }
   else if (kind === 'expand') {
     error.value = ''
+    unavailable.value = false
     viewing.value = { source, returnFocus: button }
   }
 
@@ -87,13 +89,18 @@ async function openLink(event: MouseEvent) {
   const controller = new AbortController()
   request = controller
   loading.value = true
+  unavailable.value = false
   error.value = ''
   try {
     const items = await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
-    if (!items.some(item => item.id === target.id && item.chatId === target.chatId))
-      throw new Error('This file is no longer available.')
-    if (!controller.signal.aborted)
-      opening.value = { items, id: target.id }
+    if (controller.signal.aborted)
+      return
+    if (!items.some(item => item.id === target.id && item.chatId === target.chatId)) {
+      unavailable.value = true
+      return
+    }
+
+    opening.value = { items, id: target.id }
   }
   catch (e) {
     if (!controller.signal.aborted)
@@ -269,6 +276,9 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   <p v-if="loading" role="status" class="text-sm text-muted">
     Opening file…
   </p>
+  <p v-if="unavailable" role="status" class="text-sm text-muted">
+    This file is no longer available. It may have been deleted.
+  </p>
   <p v-if="error" role="alert" class="text-sm text-danger">
     {{ error }}
   </p>
@@ -284,7 +294,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     :source="viewing.source"
     :return-focus="viewing.returnFocus"
     :opening-link="loading"
-    :link-error="error"
+    :link-error="unavailable ? 'This file is no longer available.' : error"
     @open-link="openLink"
     @close="viewing = undefined"
   />
