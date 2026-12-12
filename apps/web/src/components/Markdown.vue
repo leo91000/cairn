@@ -27,6 +27,8 @@ const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
 const loading = ref(false)
 const error = ref('')
+// Live snapshots may replace the file list without changing a failed media source.
+const failedPreviews = new Set<string>()
 const highlights = new HighlightCache()
 const diagrams = new DiagramCache()
 // Sources whose figure shows its code; re-renders while streaming keep the reader's choice.
@@ -144,7 +146,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   let rawHtml = false
   // Streaming fences stay code until their closing fence arrives, so drawings never flicker.
   const codeRenderer = new Renderer()
-  const renderMedia = markdownMedia(codeRenderer)
+  const renderMedia = markdownMedia(codeRenderer, failedPreviews)
   const closedFenceAttribute = `data-diagram-${crypto.randomUUID()}`
   let hasDiagrams = false
   const renderCode = codeRenderer.code.bind(codeRenderer)

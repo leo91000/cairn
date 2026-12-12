@@ -535,18 +535,26 @@ abstract class ChatJourneyCases {
             waitText("1 question · Répondre")
             if (inlineMedia) {
                 val history = compose.onNodeWithTag("conversation-history")
+                history.performScrollToNode(hasTestTag("proposed-plan"))
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Plan mobile")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
                 history.performScrollToNode(hasText("Autre · Fichier indisponible"))
                 compose.onNodeWithText("Invalide · Fichier indisponible").assertExists()
                 compose.waitUntil(10000) {
                     compose
-                        .onAllNodes(
-                            hasContentDescription("Vue mobile") or
-                                hasContentDescription("Plan mobile")
-                        )
+                        .onAllNodesWithContentDescription("Vue mobile")
                         .fetchSemanticsNodes()
-                        .size == 2
+                        .isNotEmpty()
                 }
-                compose.onNodeWithContentDescription("Vue mobile").performClick()
+                compose
+                    .onNodeWithContentDescription("Vue mobile")
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .performClick()
                 waitText("projet.png")
                 compose.onNodeWithTag("artifact-page:image").assertIsSelected()
                 assertFalse(calls.any { it.second.contains("foreign") })

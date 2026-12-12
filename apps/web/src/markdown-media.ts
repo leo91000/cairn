@@ -7,7 +7,7 @@ export type ArtifactResolver = (id: string) => Deliverable | undefined
 
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
-export function markdownMedia(renderer: Renderer) {
+export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
   const marker = `data-media-${crypto.randomUUID()}`
   const references: { destination: string, alt: string }[] = []
   const image = renderer.image.bind(renderer)
@@ -56,11 +56,20 @@ export function markdownMedia(renderer: Renderer) {
         placeholder.replaceWith(media, link)
       }
 
-      media.addEventListener('error', () => {
+      const src = artifactUrl(item, item.kind === 'image' && item.previewStatus === 'ready' ? 'preview' : undefined)
+      const fallback = () => {
+        failedPreviews.add(src)
         media.remove()
         link.textContent = `Preview unavailable · Open ${label}`
-      }, { once: true })
-      media.src = artifactUrl(item, item.kind === 'image' && item.previewStatus === 'ready' ? 'preview' : undefined)
+      }
+
+      if (failedPreviews.has(src)) {
+        fallback()
+        continue
+      }
+
+      media.addEventListener('error', fallback, { once: true })
+      media.src = src
     }
   }
 }
