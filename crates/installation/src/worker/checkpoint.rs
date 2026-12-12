@@ -48,6 +48,15 @@ pub(crate) struct AntigravityManualResume {
     pub(crate) attempt_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct PausedNativeInput {
+    message_id: String,
+    /// Only preparation is free of controller retries. Keep the input binding
+    /// after dispatch so recovery still requires the provider's saved history.
+    awaiting_dispatch: bool,
+}
+
 /// Restart state persisted once in `run_checkpoints`, serialized from this type.
 ///
 /// Unconverted chat/node boundaries still serialize these named fields. Nullable
@@ -166,6 +175,13 @@ pub struct RunCheckpoint {
     /// Exact controller turn whose authenticated receipt may settle native dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_recovery_turn: Option<String>,
+    /// An exact, fully drained stop. Consumed on the next execution.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_native_turn: Option<crate::background_jobs::controller::TurnReceipt>,
+    /// The paused input stays bound across replacement preparation, even
+    /// after the old runner's receipt has been consumed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) paused_native_input: Option<PausedNativeInput>,
     /// The current native adapter acknowledged this continuation's input.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_steering_ready: Option<bool>,
@@ -324,9 +340,17 @@ pub struct Settled {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub(crate) enum NativeResume {
-    Preparing { deadline: i64 },
-    WaitingForStorage { deadline: i64 },
-    Dispatched { deadline: i64 },
+    Preparing {
+        deadline: i64,
+    },
+    WaitingForStorage {
+        deadline: i64,
+    },
+    /// A replacement of a paused first turn has no inherited hold deadline.
+    /// Its dispatch still requires proof before another automatic launch.
+    Dispatched {
+        deadline: Option<i64>,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -664,7 +688,12 @@ impl RunCheckpoint {
     }
 
     /// A native continuation is marked Running before its provider relay is admitted.
-    pub(crate) fn held_steering_blocked_in(db: &Db<'_>, run_id: &str, at: i64) -> Result<bool> {
+    pub(crate) fn held_steering_blocked_in(
+        db: &Db<'_>,
+        run_id: &str,
+        message: Option<&str>,
+        at: i64,
+    ) -> Result<bool> {
         let blocked =
             db.0.prepare_cached(
                 "SELECT COALESCE(json_extract(state,'$.heldEnvironment.expiresAt') <= ?2 OR (
@@ -673,11 +702,17 @@ impl RunCheckpoint {
                 AND json_extract(state,'$.prepared.backend') = 'native'
             ) OR json_extract(state,'$.nativeResume.state') IN ('preparing','waiting_for_storage')
               OR (
+                json_extract(state,'$.pausedNativeInput.awaitingDispatch') = 1
+                AND json_extract(state,'$.pausedNativeInput.messageId') = ?3
+              )
+              OR (
                 json_extract(state,'$.nativeRecoveryTurn') IS NOT NULL
                 AND COALESCE(json_extract(state,'$.nativeSteeringReady'), 0) = 0
               ), 0) FROM run_checkpoints WHERE run_id=?1",
             )?
-            .query_row(rusqlite::params![run_id, at], |row| row.get::<_, bool>(0))
+            .query_row(rusqlite::params![run_id, at, message], |row| {
+                row.get::<_, bool>(0)
+            })
             .optional()?;
         Ok(blocked.unwrap_or(false))
     }
@@ -793,8 +828,147 @@ impl RunCheckpoint {
         Ok(())
     }
 
+    /// The native supervisor has not been sent its start command. Keep
+    /// previous launch evidence intact, including a prior use of this input.
+    pub(super) fn defer_native_admission(&mut self) {
+        self.turn_pending = Some(true);
+        self.start_rejected = Some(true);
+        self.restore_rejected_manual_antigravity_resume();
+    }
+
+    pub(super) fn native_admission_deferred(&self) -> bool {
+        self.turn_pending == Some(true)
+            && self.start_rejected == Some(true)
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "native")
+    }
+
+    pub(super) fn native_turn_paused(&self) -> bool {
+        self.paused_native_turn.as_ref().is_some_and(|receipt| {
+            self.runner_id() == Some(receipt.attempt_id.as_str())
+                && receipt.code == crate::background_jobs::environment::NATIVE_TURN_PAUSED
+        })
+    }
+
+    /// Keep the input marked as launched. A stopped provider must continue its
+    /// saved conversation, never take the path for an unsent message.
+    pub(super) fn record_native_pause(
+        &mut self,
+        run: &Value,
+        execution: &str,
+        dispatched: Option<NativeResume>,
+        receipt: crate::background_jobs::controller::TurnReceipt,
+    ) {
+        let Some(message) = run["chatExecution"]["messageId"].as_str() else {
+            return;
+        };
+        if self.runner_id() != Some(&receipt.attempt_id)
+            || receipt.code != crate::background_jobs::environment::NATIVE_TURN_PAUSED
+            || self
+                .progress
+                .as_ref()
+                .is_none_or(|progress| progress.execution_id != execution)
+            || !run["sessionId"].is_string()
+            || !run["cancelRequestedAt"].is_null()
+            || self.wait_launch_claimed(run)
+            || self.completed()
+            || self.provider_failed()
+            || self.output_error().is_some()
+            || self.finalization_error().is_some()
+            || self.settled().is_some()
+        {
+            return;
+        }
+        let antigravity = self.antigravity_controller_turn.as_deref();
+        if antigravity.is_some()
+            && (antigravity != Some(&receipt.turn_id)
+                || self.antigravity_stop_observed_for.as_deref() != Some(execution)
+                || self.antigravity_replay_refused(Some(message)))
+        {
+            return;
+        }
+        // An exact no-send disposition already restored the prior input and
+        // cleared the live dispatch. Keep its original cutoff, and never turn
+        // a previous submission of this same input into a fresh send.
+        let unsent = self.start_rejected == Some(true);
+        if unsent {
+            // A second pause can stop an already authorized history resume
+            // before submission. Rearm only that exact bound attempt.
+            let unsent_resume = self.launched_turn.as_deref() == Some(message)
+                && self
+                    .antigravity_manual_resume
+                    .as_ref()
+                    .is_some_and(|resume| {
+                        resume.message_id == message
+                            && resume.attempt_id.as_deref() == Some(execution)
+                    });
+            if antigravity.is_none()
+                || !(self.antigravity_turn_never_started(message) || unsent_resume)
+                || run["retry"].is_object()
+            {
+                return;
+            }
+        } else if self.launched_turn.as_deref() != Some(message) {
+            return;
+        }
+
+        if let Some(resume) = dispatched {
+            let NativeResume::Dispatched { deadline } = resume else {
+                return;
+            };
+            if !unsent && self.native_recovery_turn.as_deref() != Some(&receipt.turn_id) {
+                return;
+            }
+            self.native_resume = deadline.map(|deadline| NativeResume::Preparing { deadline });
+            self.native_recovery_turn = None;
+            self.native_steering_ready = None;
+        }
+        if antigravity.is_some() {
+            // Reuse the same single-use, session-bound continuation as Resume.
+            // ACP must still verify delivery before continuing from history.
+            self.antigravity_manual_resume = Some(AntigravityManualResume {
+                message_id: message.to_owned(),
+                attempt_id: None,
+            });
+        }
+        self.paused_native_input = Some(PausedNativeInput {
+            message_id: message.to_owned(),
+            awaiting_dispatch: true,
+        });
+        self.paused_native_turn = Some(receipt);
+    }
+
+    pub(super) fn resumes_paused_native_input(&self, run: &Value) -> bool {
+        self.paused_native_input
+            .as_ref()
+            .is_some_and(|input| run["chatExecution"]["messageId"] == input.message_id)
+    }
+
+    pub(crate) fn preparing_paused_native_input(&self, run: &Value) -> bool {
+        self.resumes_paused_native_input(run)
+            && self
+                .paused_native_input
+                .as_ref()
+                .is_some_and(|input| input.awaiting_dispatch)
+    }
+
+    /// Called only when the replacement was proved unsent.
+    pub(super) fn restore_paused_native_preparation(&mut self) {
+        if let Some(input) = &mut self.paused_native_input {
+            input.awaiting_dispatch = true;
+        }
+    }
+
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
         self.native_initial_turn = None;
+        if let Some(input) = &mut self.paused_native_input {
+            if Some(input.message_id.as_str()) == turn.as_deref() {
+                input.awaiting_dispatch = false;
+            } else {
+                self.paused_native_input = None;
+            }
+        }
         self.launched_before = Some(self.launched());
         self.terminal_disk_failure_in_budget = None;
         self.native_resume = None;
@@ -816,9 +990,23 @@ impl RunCheckpoint {
         self.launched_turn = turn;
     }
 
+    pub(crate) fn record_native_dispatch(
+        &mut self,
+        message: Option<String>,
+        turn: String,
+        deadline: Option<i64>,
+    ) {
+        self.record_launch(message);
+        self.native_resume = Some(NativeResume::Dispatched { deadline });
+        self.native_recovery_turn = Some(turn);
+    }
+
     pub(super) fn native_resume_refused(&mut self, prior: Option<NativeResume>) {
-        if matches!(self.native_resume, Some(NativeResume::Dispatched { .. })) {
+        if let Some(NativeResume::Dispatched { deadline }) = self.native_resume {
             self.launched_turn = self.launched_turn_before.take();
+            if deadline.is_none() || matches!(prior, Some(NativeResume::Preparing { .. })) {
+                self.restore_paused_native_preparation();
+            }
         }
         self.native_resume = prior;
         self.native_recovery_turn = None;
@@ -844,9 +1032,9 @@ impl RunCheckpoint {
             self.refund_provisional_native_recovery(&refusal.attempt_id);
         }
         self.native_resume_refused(
-            refusal
-                .capacity
-                .then_some(NativeResume::Preparing { deadline }),
+            deadline
+                .filter(|_| refusal.capacity)
+                .map(|deadline| NativeResume::Preparing { deadline }),
         );
         self.start_rejected = Some(true);
         if refusal.capacity {
@@ -876,7 +1064,11 @@ impl RunCheckpoint {
     pub(super) fn native_recovery_capacity_refused(&self) -> bool {
         self.start_rejected == Some(true)
             && self.native_preparation_refused_at.is_some()
-            && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
+            && (matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
+                || self
+                    .paused_native_input
+                    .as_ref()
+                    .is_some_and(|input| input.awaiting_dispatch))
     }
 
     /// Refusing the current attempt cannot undo an older delivery claim.
@@ -1468,6 +1660,19 @@ impl RunCheckpoint {
         Ok(finishing.unwrap_or_default())
     }
 
+    pub(super) fn supervision_error(&self) -> Option<&str> {
+        let failure = self.controller_failure.as_ref()?;
+        (self.runner_id() == Some(failure.attempt.as_str())
+            && matches!(
+                failure.reason,
+                crate::runner::TerminalReason::UnstoppedProcess(_)
+            )
+            && self.turn_pending != Some(true)
+            && !self.provider_failed()
+            && !self.last_error().is_empty())
+        .then(|| self.last_error())
+    }
+
     pub fn finalization_error(&self) -> Option<&str> {
         if self.runner_id().is_some()
             && self.runner_id() == self.finalization_failure_attempt.as_deref()
@@ -1475,6 +1680,9 @@ impl RunCheckpoint {
             return Some(self.last_error().strip_prefix("Native cleanup: ").unwrap_or(
                 "The filesystem could not be flushed. Working files were preserved; automatic replay was stopped.",
             ));
+        }
+        if let Some(message) = self.supervision_error() {
+            return Some(message);
         }
         if !self.managed()
             || !self.completed()
@@ -1701,17 +1909,46 @@ impl RunCheckpoint {
             }
         }
         if let Some(result) = result
-            && result.code == crate::runner::CONTROLLER_FAILED
-            && result.physical_finalized
-            && !result.finalization_failed
-            && self
-                .prepared()
-                .is_some_and(|prepared| prepared["backend"] == "native")
+            && result.code != 0
+            && result.native_cleanup.is_none()
             && let Some(reason) = result.terminal_reason
-            && !self
-                .controller_failure
-                .as_ref()
-                .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
+            && (matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+                || (result.code == crate::runner::CONTROLLER_FAILED
+                    && !result.finalization_failed
+                    && result.physical_finalized
+                    && self
+                        .prepared()
+                        .is_some_and(|prepared| prepared["backend"] == "native")))
+        {
+            if self.native_cleanup_failure()
+                && result.physical_finalized
+                && matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
+            {
+                // A later DELETE can confirm retirement after /wait reported
+                // pending cleanup. Preserve the attempt's no-replay marker.
+                self.last_error = Some(Some(format!(
+                    "Native cleanup: Native disk cleanup completed. {}",
+                    reason.message()
+                )));
+            }
+            self.record_terminal_reason(db, id, attempt, reason)?;
+        }
+        Ok(())
+    }
+
+    /// The caller has verified the attempt. A pending disk close can carry
+    /// a process failure before its physical retirement is known.
+    pub(crate) fn record_terminal_reason(
+        &mut self,
+        db: &Db<'_>,
+        id: &str,
+        attempt: &str,
+        reason: crate::runner::TerminalReason,
+    ) -> Result<()> {
+        if !self
+            .controller_failure
+            .as_ref()
+            .is_some_and(|failure| failure.attempt == attempt && failure.reason == reason)
         {
             let message = reason.message();
             let payload = serde_json::json!({
@@ -1721,7 +1958,7 @@ impl RunCheckpoint {
             db.event(
                 id,
                 &cairn_contracts::EventKind::RunnerFailed,
-                message,
+                &message,
                 Some(&payload),
             )?;
             self.controller_failure = Some(ControllerFailure {
@@ -1729,10 +1966,14 @@ impl RunCheckpoint {
                 reason,
                 consumed: false,
             });
-            // The provider's earlier error remains authoritative. This adds
-            // diagnostics without changing cancellation or controller retries.
-            if !self.provider_failed() && self.last_error().is_empty() {
-                self.last_error = Some(Some(message.to_owned()));
+            // A confirmed process failure supersedes a generic relay error.
+            // Keep the provider's own failure authoritative.
+            if !self.provider_failed()
+                && self.finalization_failure_attempt.as_deref() != Some(attempt)
+                && (self.last_error().is_empty()
+                    || matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_)))
+            {
+                self.last_error = Some(Some(message));
             }
         }
         Ok(())
@@ -2988,6 +3229,96 @@ mod tests {
             .unwrap();
         assert_eq!(started["antigravityManualResume"], true);
         assert!(started["antigravityInputNeverStarted"].is_null());
+    }
+
+    #[test]
+    fn planned_native_pause_requires_the_current_safe_antigravity_disposition() {
+        let run = serde_json::json!({
+            "sessionId": "session",
+            "chatExecution": { "messageId": "message" },
+        });
+        let receipt = crate::background_jobs::controller::TurnReceipt {
+            attempt_id: "runner".into(),
+            generation: "generation".into(),
+            turn_id: "turn".into(),
+            code: crate::background_jobs::environment::NATIVE_TURN_PAUSED,
+            log_start: 10,
+            log_end: 20,
+        };
+        let saved = RunCheckpoint {
+            progress: Some(super::super::progress::Progress::launched(
+                "execution".into(),
+                Some("runner".into()),
+                None,
+                Some("message".into()),
+                0,
+            )),
+            runner_id: Some(Some("runner".into())),
+            launched_turn: Some("message".into()),
+            native_resume: Some(NativeResume::Dispatched {
+                deadline: Some(now() + 60_000),
+            }),
+            native_recovery_turn: Some("turn".into()),
+            antigravity_controller_turn: Some("turn".into()),
+            antigravity_stop_observed_for: Some("execution".into()),
+            ..Default::default()
+        };
+        let mut confirmed = saved.clone();
+        confirmed.record_native_pause(&run, "execution", saved.native_resume, receipt.clone());
+        assert!(confirmed.native_turn_paused());
+        assert!(confirmed.bind_manual_antigravity_resume("message", "replacement"));
+        assert!(!confirmed.bind_manual_antigravity_resume("message", "another"));
+
+        let mut replacement = confirmed.clone();
+        let other = serde_json::json!({ "chatExecution": { "messageId": "other" } });
+        assert!(replacement.preparing_paused_native_input(&run));
+        assert!(!replacement.preparing_paused_native_input(&other));
+        let preparation = replacement.native_resume;
+        replacement.record_launch(Some("message".into()));
+        replacement.native_resume = saved.native_resume;
+        assert!(replacement.resumes_paused_native_input(&run));
+        assert!(!replacement.preparing_paused_native_input(&run));
+        replacement.native_resume_refused(preparation);
+        assert!(replacement.preparing_paused_native_input(&run));
+        replacement.record_launch(Some("other".into()));
+        assert!(!replacement.resumes_paused_native_input(&run));
+
+        let mut repeated = saved.clone();
+        repeated.start_rejected = Some(true);
+        repeated.record_native_pause(&run, "execution", saved.native_resume, receipt.clone());
+        assert!(!repeated.native_turn_paused());
+        assert!(repeated.native_replay_refused());
+
+        for reason in [
+            "missing",
+            "stale",
+            "unconfirmed",
+            "cancelled",
+            "wait",
+            "failed",
+            "signal",
+        ] {
+            let mut interrupted = saved.clone();
+            let mut current = run.clone();
+            let mut proof = receipt.clone();
+            match reason {
+                "missing" => interrupted.antigravity_stop_observed_for = None,
+                "stale" => interrupted.antigravity_stop_observed_for = Some("old".into()),
+                "unconfirmed" => interrupted.antigravity_fresh_input_for = Some("message".into()),
+                "cancelled" => current["cancelRequestedAt"] = now().into(),
+                "wait" => current["waitInputId"] = "message".into(),
+                "failed" => interrupted.provider_failed = Some(true),
+                "signal" => proof.code = 143,
+                _ => unreachable!(),
+            }
+            interrupted.record_native_pause(&current, "execution", saved.native_resume, proof);
+            assert!(!interrupted.native_turn_paused(), "{reason}");
+            assert!(interrupted.native_replay_refused(), "{reason}");
+            assert!(
+                !interrupted.manual_antigravity_resume_pending("message"),
+                "{reason}"
+            );
+        }
     }
 
     #[test]

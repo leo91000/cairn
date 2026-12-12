@@ -29,6 +29,11 @@ use crate::{
     validation::text,
 };
 
+/// Only a native adapter that handled cancellation and flushed its output
+/// may return this status. The supervisor must independently confirm the stop.
+pub const NATIVE_TURN_PAUSED: i32 = 76;
+pub const ADAPTER_STOPPED: &str = "adapter_stopped";
+
 pub struct Launch {
     pub program: String,
     pub args: Vec<String>,
@@ -43,6 +48,7 @@ type Preparation = Pin<Box<dyn Future<Output = Result<Launch>> + Send>>;
 struct TurnStop {
     cancel: CancellationToken,
     graceful: CancellationToken,
+    pause: CancellationToken,
     unstarted_output: Option<String>,
 }
 
@@ -137,6 +143,43 @@ impl Drop for TurnCredentials {
     }
 }
 
+/// Keep the unsent suffix of one bounded frame across cancellation. A
+/// diagnostic can follow only a complete frame, within the same write budget.
+struct ControllerWriter {
+    writer: Option<tokio::net::unix::OwnedWriteHalf>,
+    pending: bytes::Bytes,
+}
+
+impl ControllerWriter {
+    fn new(writer: tokio::net::unix::OwnedWriteHalf) -> Self {
+        Self {
+            writer: Some(writer),
+            pending: bytes::Bytes::new(),
+        }
+    }
+
+    async fn send(&mut self, event: &Event) -> Result<()> {
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| Error::unavailable("Controller stream closed."))?;
+        self.pending = wire::encode(event)?;
+        wire::write_frame(writer, &mut self.pending).await
+    }
+
+    async fn report_failure(&mut self, poisoned: &super::registry::Poison) {
+        if let Some(&uid) = poisoned.uid.get()
+            && let Some(mut writer) = self.writer.take()
+        {
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                wire::write_frame(&mut writer, &mut self.pending).await?;
+                wire::write(&mut writer, &Event::ProcessUnstopped { uid }).await
+            })
+            .await;
+        }
+    }
+}
+
 /// Must be called inside the admitted execution namespaces and workload UID.
 /// The private controller socket outlives any individual provider process.
 pub async fn serve(
@@ -146,6 +189,25 @@ pub async fn serve(
     stop: CancellationToken,
     prepare: impl Fn(&Value) -> Preparation,
 ) -> Result<()> {
+    serve_with_activity(
+        stream,
+        initial,
+        jobs,
+        stop,
+        prepare,
+        crate::native::docker::lifecycle::active_current,
+    )
+    .await
+}
+
+async fn serve_with_activity<F: Future<Output = Result<bool>>>(
+    stream: UnixStream,
+    initial: Value,
+    mut jobs: Registry,
+    stop: CancellationToken,
+    prepare: impl Fn(&Value) -> Preparation,
+    activity: impl Fn(bool) -> F,
+) -> Result<()> {
     let attempt = initial["id"]
         .as_str()
         .ok_or_else(|| Error::bad("Missing environment attempt."))?
@@ -153,6 +215,9 @@ pub async fn serve(
     let generation = uuid::Uuid::new_v4().to_string();
     let policy = immutable_policy(&initial);
     let deadline = jobs.deadline_boot_ms();
+    let allow_sudo = initial["backend"] == "firecracker"
+        || (initial["backend"] == "native" && initial["nativeMode"]["mode"] == "administrator");
+    jobs.allow_sudo = allow_sudo;
     let poisoned = jobs.poisoned();
     let executable = jobs.executable().to_owned();
     let jobs = Arc::new(Mutex::new(jobs));
@@ -205,15 +270,17 @@ pub async fn serve(
         initial["chat"]["planning"] != true && initial["chat"]["sandbox"] != "read-only";
     let mut turn = None;
     let mut turn_stop = TurnStop::default();
+    let mut controller = ControllerWriter::new(write);
     let operation = async {
         loop {
             tokio::select! {
                 () = stop.cancelled() => break Ok(()),
                 event = received.recv() => {
                     let Some(event) = event else { break Err(Error::unavailable("Environment event channel closed.")); };
+                    if poisoned.stop.is_cancelled() { break Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")); }
                     let failed = matches!(event, Event::TurnFailed { .. } | Event::JobChanged { outcome: super::Outcome::Unknown { .. }, .. });
                     if matches!(event, Event::TurnFinished { .. }) { turn = None; }
-                    if let Err(error) = wire::write(&mut write, &event).await { break Err(error); }
+                    if let Err(error) = controller.send(&event).await { break Err(error); }
                     if failed { break Err(Error::unavailable("Workload termination was not confirmed; environment fencing is required.")); }
                 }
                 message = pending_requests.recv() => {
@@ -226,8 +293,9 @@ pub async fn serve(
                     let response = match decoded {
                         Err(error) => break Err(error),
                         Ok(Request::StartJob { request_id, name, command }) => {
+                            if poisoned.stop.is_cancelled() { break Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")); }
                             if !job_admission {
-                                wire::write(&mut write, &Event::Refused { request_id, message: "Background jobs require a writable non-planning provider turn.".into() }).await?;
+                                controller.send(&Event::Refused { request_id, message: "Background jobs require a writable non-planning provider turn.".into() }).await?;
                                 continue;
                             }
                             let mut jobs = jobs.lock().await;
@@ -259,7 +327,11 @@ pub async fn serve(
                         }
                         Ok(Request::Activity { request_id }) => {
                             let active = jobs.lock().await.active();
-                            match crate::native::docker::lifecycle::active_current(initial["backend"] == "firecracker").await {
+                            let probe = activity(initial["backend"] == "firecracker");
+                            let Some(containers) = poisoned.stop.run_until_cancelled(probe).await else {
+                                continue;
+                            };
+                            match containers {
                                 Ok(containers) => Event::Activity { request_id, jobs: active, containers, disk: None },
                                 Err(error) => Event::Refused { request_id, message: error.message },
                             }
@@ -294,30 +366,34 @@ pub async fn serve(
                                     && plan["chat"]["sandbox"] != initial["sandbox"]) {
                                 Event::Refused { request_id, message: "Environment is busy, full or its execution policy changed.".into() }
                             } else {
-                                match prepare(&plan).await {
+                                let Some(prepared) = poisoned.stop.run_until_cancelled(prepare(&plan)).await else {
+                                    continue;
+                                };
+                                match prepared {
                                     Err(error) => before_submit(request_id, error.message),
                                     Ok(command) => {
-                                        if poisoned.is_cancelled() { return Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")); }
+                                        if poisoned.stop.is_cancelled() { break Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")); }
                                         let credentials = TurnCredentials::capture(&plan, &command)?;
                                         if expired() {
-                                            wire::write(&mut write, &deadline_refusal(request_id)).await?;
+                                            controller.send(&deadline_refusal(request_id)).await?;
                                             continue;
                                         }
                                         // Publish the boundary before spawning: the controller must
                                         // record the log cursor before any provider output arrives.
-                                        wire::write(&mut write, &Event::TurnStarted { turn_id: turn_id.clone() }).await?;
+                                        controller.send(&Event::TurnStarted { turn_id: turn_id.clone() }).await?;
                                         if expired() {
-                                            wire::write(&mut write, &Event::TurnFinished {
+                                            controller.send(&Event::TurnFinished {
                                                 turn_id: turn_id.clone(),
                                                 code: 124,
                                                 provider_never_started: true,
                                             }).await?;
-                                            wire::write(&mut write, &deadline_refusal(request_id)).await?;
+                                            controller.send(&deadline_refusal(request_id)).await?;
                                             continue;
                                         }
                                         turn_stop = TurnStop {
                                             cancel: lifetime.child_token(),
                                             graceful: CancellationToken::new(),
+                                            pause: CancellationToken::new(),
                                             unstarted_output: unstarted_turn_output(&plan),
                                         };
                                         let startup_project = (start_before_boot_ms.is_some()
@@ -328,13 +404,26 @@ pub async fn serve(
                                         } else {
                                             None
                                         };
-                                        let helper = spawn_turn((command, credentials), &executable, (deadline, start_before_boot_ms, startup_project, startup_space), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
+                                        let helper = spawn_turn((command, credentials), (&executable, allow_sudo), (deadline, start_before_boot_ms, startup_project, startup_space), turn_id.clone(), events.clone(), turn_stop.clone(), poisoned.clone())?;
                                         turn = Some((turn_id.clone(), helper));
                                         job_admission = plan["chat"]["planning"] != true && plan["chat"]["sandbox"] != "read-only";
                                         turns.insert(turn_id, plan);
                                         Event::Accepted { request_id }
                                     }
                                 }
+                            }
+                        }
+                        Ok(Request::PauseTurn { request_id, turn_id }) => {
+                            if initial["backend"] == "native"
+                                && !turn_stop.cancel.is_cancelled()
+                                && turn.as_ref().is_some_and(|(active, _)| *active == turn_id)
+                            {
+                                job_admission = false;
+                                turn_stop.pause.cancel();
+                                turn_stop.cancel.cancel();
+                                Event::Accepted { request_id }
+                            } else {
+                                Event::Refused { request_id, message: "No active native turn to pause.".into() }
                             }
                         }
                         Ok(Request::CancelTurn { request_id, turn_id }) => {
@@ -350,11 +439,11 @@ pub async fn serve(
                             }
                         }
                         Ok(Request::Close { request_id }) => {
-                            wire::write(&mut write, &Event::Accepted { request_id }).await?;
+                            controller.send(&Event::Accepted { request_id }).await?;
                             break Ok(());
                         }
                     };
-                    wire::write(&mut write, &response).await?;
+                    controller.send(&response).await?;
                 }
             }
         }
@@ -362,26 +451,29 @@ pub async fn serve(
     let result = tokio::select! {
         biased;
         () = disconnected.cancelled() => Err(Error::unavailable("Environment controller disconnected; workload fencing is required.")),
-        () = poisoned.cancelled() => Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")),
+        () = poisoned.stop.cancelled() => Err(Error::unavailable("Workload ownership is unknown; environment fencing is required.")),
         () = lifetime.cancelled() => Ok(()),
         result = operation => result,
     };
     watchdog.abort();
     reader.abort();
     turn_stop.cancel.cancel();
+    controller.report_failure(&poisoned).await;
     let jobs_closed = jobs.lock().await.close().await;
+    controller.report_failure(&poisoned).await;
     let provider_closed = if let Some((_, turn)) = turn {
-        tokio::time::timeout(Duration::from_secs(4), turn)
-            .await
-            .map_err(|_| {
-                Error::unavailable(
-                    "Provider termination is unknown; environment fencing is required.",
-                )
-            })?
-            .map_err(Error::internal)?
+        match tokio::time::timeout(Duration::from_secs(4), turn).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(error)) => Err(Error::internal(error)),
+            Err(_) => Err(Error::unavailable(
+                "Provider termination is unknown; environment fencing is required.",
+            )),
+        }
     } else {
         Ok(())
     };
+    // Close and deadline can both start the drain before a helper fails.
+    controller.report_failure(&poisoned).await;
     result.and(jobs_closed).and(provider_closed)
 }
 
@@ -405,7 +497,7 @@ fn native_resume_cutoff(plan: &Value) -> Option<u64> {
 
 fn spawn_turn(
     prepared: (Launch, TurnCredentials),
-    executable: &std::path::Path,
+    (executable, allow_sudo): (&std::path::Path, bool),
     admission: (
         u64,
         Option<u64>,
@@ -415,7 +507,7 @@ fn spawn_turn(
     turn_id: String,
     events: mpsc::Sender<Event>,
     stop: TurnStop,
-    poisoned: CancellationToken,
+    poisoned: super::registry::Poison,
 ) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let (launch, credentials) = prepared;
     let (deadline_boot_ms, start_before_boot_ms, startup_project, native_startup_space) = admission;
@@ -430,6 +522,9 @@ fn spawn_turn(
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LANG", "C.UTF-8");
+    if allow_sudo {
+        helper.env(super::process::SUDO_FALLBACK, "1");
+    }
     helper.current_dir(launch.cwd);
     unsafe {
         helper.pre_exec(move || {
@@ -512,7 +607,7 @@ fn spawn_turn(
             return Ok(());
         }
         if !matches!(delivered, Some(Ok(()))) {
-            poisoned.cancel();
+            poisoned.stop.cancel();
             let _ = control.shutdown().await;
             let _ = events
                 .send(Event::TurnFailed {
@@ -544,7 +639,9 @@ fn spawn_turn(
         let result = tokio::select! {
             result = &mut receiving => result,
             () = stop.cancel.cancelled() => {
-                if stop.graceful.is_cancelled() {
+                if stop.pause.is_cancelled() {
+                    let _ = write.write_all(super::process::PAUSE_PROVIDER).await;
+                } else if stop.graceful.is_cancelled() {
                     let _ = write.write_all(super::process::GRACEFUL_PROVIDER_STOP).await;
                 }
                 let _ = write.shutdown().await;
@@ -553,6 +650,9 @@ fn spawn_turn(
         };
         let status = child.wait().await;
         stdin.abort();
+        if status.as_ref().is_ok_and(|status| !status.success()) {
+            poisoned.report(&receipt);
+        }
         let receipt = result
             .ok()
             .and_then(|_| serde_json::from_slice::<super::Receipt>(&receipt).ok());
@@ -560,6 +660,19 @@ fn spawn_turn(
             .as_ref()
             .and_then(|receipt| receipt.exit_code)
             .unwrap_or(143);
+        // An ordinary exit, lost supervisor or expired lease cannot certify a pause.
+        let code = if code == NATIVE_TURN_PAUSED
+            && !(stop.pause.is_cancelled()
+                && receipt
+                    .as_ref()
+                    .is_some_and(|r| r.stopped && !r.timed_out && r.signal.is_none()))
+        {
+            // The chat wrapper also handles ordinary Stop. Keep its failure
+            // status on that path without issuing a pause receipt.
+            1
+        } else {
+            code
+        };
         let confirmed = receipt.is_some() && status.is_ok_and(|status| status.success());
         let readers = async {
             out.await.map_err(Error::internal)??;
@@ -574,7 +687,7 @@ fn spawn_turn(
                 Ok(Ok(()))
             );
         if !closed {
-            poisoned.cancel();
+            poisoned.stop.cancel();
         }
         let no_spawn = closed
             && receipt.as_ref().is_some_and(|receipt| {
@@ -615,7 +728,7 @@ fn spawn_turn(
             Ok(Ok(()))
         );
         if !delivered {
-            poisoned.cancel();
+            poisoned.stop.cancel();
         }
         if closed && delivered {
             Ok(())
@@ -656,6 +769,149 @@ mod credential_tests {
     use super::*;
 
     #[tokio::test]
+    async fn backpressure_preserves_the_partial_frame_before_the_uid_diagnostic() {
+        let (receiver, sender) = UnixStream::pair().unwrap();
+        let size: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    sender.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_SNDBUF,
+                    (&raw const size).cast(),
+                    std::mem::size_of_val(&size) as libc::socklen_t,
+                )
+            },
+            0
+        );
+
+        let mut controller = ControllerWriter::new(sender.into_split().1);
+        let event = Event::Output {
+            turn_id: "turn".into(),
+            stderr: false,
+            data: "x".repeat(256 * 1024),
+        };
+        // Cancel only once the socket has accepted part of this frame.
+        tokio::select! {
+            result = controller.send(&event) => panic!("expected backpressure, got {result:?}"),
+            result = receiver.readable() => result.unwrap(),
+        }
+        assert!(!controller.pending.is_empty());
+
+        let poison = super::super::registry::Poison::default();
+        poison.report(br#"{"uid":113}"#);
+        let drain = async {
+            let mut reader = BufReader::new(receiver);
+            let output = wire::read(&mut reader).await.unwrap().unwrap();
+            assert!(output == serde_json::to_value(event).unwrap());
+            let diagnostic = wire::read(&mut reader).await.unwrap().unwrap();
+            assert_eq!(
+                diagnostic,
+                serde_json::to_value(Event::ProcessUnstopped { uid: 113 }).unwrap()
+            );
+            assert!(wire::read(&mut reader).await.unwrap().is_none());
+        };
+        tokio::join!(controller.report_failure(&poison), drain);
+    }
+
+    #[tokio::test]
+    async fn deadline_forwards_a_failure_reported_only_after_shutdown() {
+        use super::super::channel::Channel;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("helper");
+        std::fs::write(
+            &executable,
+            r#"#!/bin/sh
+read -r request <&3
+read -r stop <&3
+echo '{"uid":113}' >&3
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let (controller, workload) = UnixStream::pair().unwrap();
+        let jobs = Registry::new(
+            &executable,
+            dir.path(),
+            crate::process::Environment::new(),
+            super::super::boot_ms().unwrap() + 1500,
+        );
+        let serving = tokio::spawn(serve(
+            workload,
+            serde_json::json!({ "id": "attempt" }),
+            jobs,
+            CancellationToken::new(),
+            |_| unreachable!(),
+        ));
+        let (channel, mut events) = Channel::attach(controller);
+        assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+        let reply = channel
+            .request(Request::StartJob {
+                request_id: "job".into(),
+                name: "test".into(),
+                command: "true".into(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(reply, Event::JobStarted { .. }));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap(),
+            Some(Event::ProcessUnstopped { uid: 113 })
+        ));
+        assert!(serving.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_stalled_container_probe_cannot_hide_a_termination_failure() {
+        use super::super::channel::Channel;
+        let (controller, workload) = UnixStream::pair().unwrap();
+        let jobs = Registry::new(
+            std::path::Path::new("/unused"),
+            std::path::Path::new("/"),
+            crate::process::Environment::new(),
+            super::super::boot_ms().unwrap() + 10_000,
+        );
+        let poison = jobs.poisoned();
+        let probing = Arc::new(tokio::sync::Notify::new());
+        let started = probing.clone();
+        let serving = tokio::spawn(serve_with_activity(
+            workload,
+            serde_json::json!({ "id": "attempt" }),
+            jobs,
+            CancellationToken::new(),
+            |_| unreachable!(),
+            move |_| {
+                started.notify_one();
+                std::future::pending()
+            },
+        ));
+        let (channel, mut events) = Channel::attach(controller);
+        assert!(matches!(events.recv().await, Some(Event::Ready { .. })));
+        let query = tokio::spawn(async move {
+            channel
+                .request(Request::Activity {
+                    request_id: "probe".into(),
+                })
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), probing.notified())
+            .await
+            .unwrap();
+        poison.report(br#"{"uid":113}"#);
+        assert!(matches!(
+            events.recv().await,
+            Some(Event::ProcessUnstopped { uid: 113 })
+        ));
+        assert!(serving.await.unwrap().is_err());
+        assert!(query.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
     async fn stopped_launch_reports_that_the_provider_wrapper_never_started() {
         let directory = tempfile::tempdir().unwrap();
         let plan = serde_json::json!({
@@ -674,10 +930,10 @@ mod credential_tests {
             prompt: String::new(),
         };
         let (events, mut output) = mpsc::channel(4);
-        let poisoned = CancellationToken::new();
+        let poisoned = super::super::registry::Poison::default();
         let turn = spawn_turn(
             (launch, TurnCredentials(None)),
-            &std::env::current_exe().unwrap(),
+            (&std::env::current_exe().unwrap(), false),
             (
                 super::super::process::boot_ms().unwrap() + 5000,
                 None,
@@ -710,7 +966,7 @@ mod credential_tests {
             output.recv().await,
             Some(Event::TurnFinished { code: 143, .. })
         ));
-        assert!(!poisoned.is_cancelled());
+        assert!(!poisoned.stop.is_cancelled());
     }
 
     #[test]

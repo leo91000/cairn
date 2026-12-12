@@ -688,6 +688,10 @@ struct Turn<'a> {
 
 #[derive(Default)]
 struct StopEvidence {
+    // Stream-json accepts several inputs before the first user step. Keep
+    // each one pending even if cancellation drops a write or the turn future.
+    pending_headless: HashSet<String>,
+    awaiting_acp_cancellation: bool,
     submitted: bool,
     unconfirmed: bool,
     saving_acp_admission: bool,
@@ -696,6 +700,7 @@ struct StopEvidence {
 impl StopEvidence {
     fn requires_fresh_input(&self, recovering_previous_input: bool) -> bool {
         self.unconfirmed
+            || !self.pending_headless.is_empty()
             || (self.saving_acp_admission && (self.submitted || recovering_previous_input))
     }
 }
@@ -717,7 +722,7 @@ async fn prepare_before_stop<T>(
 ) -> Result<T> {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(Error::bad_gateway(STOPPED)),
+        () = cancel.cancelled() => Err(crate::coding_agent::stopped(502, STOPPED)),
         result = preparation => result,
     }
 }
@@ -766,10 +771,16 @@ impl Turn<'_> {
         if acp_admitted || chat_delivered {
             self.receipt.save(&self.receipt_path).await?;
         }
+        self.stop.pending_headless.remove(id);
         if acp_admitted {
             self.stop.unconfirmed = false;
         }
-        if chat_delivered {
+        // The worker gates steering on admission by this replacement. A
+        // previous delivery in the saved history cannot open that gate.
+        let resumed = self.plan["antigravityManualResume"] == true
+            && id == self.receipt.message_id
+            && !operational;
+        if chat_delivered || resumed {
             emit(
                 &self.events,
                 json!({ "type": "chat.delivered", "messageId": id }),
@@ -787,7 +798,7 @@ impl Turn<'_> {
         errors: &mut mpsc::Receiver<ProviderDiagnostic>,
     ) -> Result<()> {
         if self.cancel.is_cancelled() {
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         let inbox = Path::new(text(self.plan, "inputDirectory"));
         let acp_prompt = if let Transport::Acp(session) = &mut self.transport {
@@ -797,7 +808,7 @@ impl Turn<'_> {
             None
         };
         if self.cancel.is_cancelled() {
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         let previous_preparation = self.receipt.prepared_session.take();
         let previous_refusal = self.receipt.acp_refusal.take();
@@ -830,7 +841,7 @@ impl Turn<'_> {
             self.receipt.pending_acp_admission = previous_admission;
             self.receipt.save(&self.receipt_path).await?;
             self.stop.saving_acp_admission = false;
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         self.submission_started = true;
         // A dropped dispatch future can still have sent bytes. Record the
@@ -839,6 +850,11 @@ impl Turn<'_> {
         self.stop.unconfirmed = std::mem::take(&mut self.stop.saving_acp_admission);
         match &mut self.transport {
             Transport::Headless(stdin) => {
+                if self.plan["backend"] == "native"
+                    && !self.receipt.operational_notices.contains(id)
+                {
+                    self.stop.pending_headless.insert(id.to_owned());
+                }
                 let mut line = serde_json::to_vec(&json!({
                     "event": "user",
                     "message": { "content": input(body, attachments, inbox) },
@@ -851,6 +867,7 @@ impl Turn<'_> {
                 stdin.flush().await?;
             }
             Transport::Acp(session) => {
+                self.stop.awaiting_acp_cancellation = true;
                 session
                     .dispatch(acp_prompt.expect("prepared ACP prompt"))
                     .await?;
@@ -1267,8 +1284,10 @@ pub async fn run(
             biased;
             result = &mut execution => result,
             () = cancel.cancelled() => {
-                let _ = tokio::time::timeout(Duration::from_millis(1200), &mut execution).await;
-                Err(Error::bad_gateway(STOPPED))
+                // Only the adapter can confirm interruption. Preserve a
+                // terminal outcome or lost transport observed during drain.
+                tokio::time::timeout(Duration::from_millis(1200), &mut execution)
+                    .await.unwrap_or_else(|_| Err(Error::bad_gateway(STOPPED)))
             }
         }
     };
@@ -1283,6 +1302,13 @@ pub async fn run(
         let _ = tokio::time::timeout(Duration::from_millis(100), emit(&events, event)).await;
     }
     result.map_err(|mut error| {
+        // Explicit Stop still reports delivery and permits the same manual
+        // actions. Only an interrupted prompt can certify an automatic pause.
+        if error.code.as_deref() == Some(crate::background_jobs::environment::ADAPTER_STOPPED)
+            && (stop.awaiting_acp_cancellation || !stop.pending_headless.is_empty())
+        {
+            error.code = None;
+        }
         if retry_authorized
             && !stop.submitted
             && !matches!(
@@ -1390,7 +1416,10 @@ async fn execute(
     let headless_receipt = saved.as_ref().is_some_and(|receipt| {
         !receipt.last_submission_acp.unwrap_or(receipt.acp) && !receipt.submissions.is_empty()
     });
-    let restricted_headless = requires_headless(&plan)
+    // Native recovery needs the manager's exact stop proof even when
+    // restrictions keep this conversation on the same headless transport.
+    let restricted_headless = plan["backend"] != "native"
+        && requires_headless(&plan)
         && headless_receipt
         && saved.as_ref().is_some_and(|receipt| !receipt.acp);
     if unproven_recovery && (prepared_input || (headless_receipt && !restricted_headless)) {
@@ -1513,7 +1542,7 @@ async fn execute(
     let mut attachments = plan["execution"]["attachments"].clone();
     for renewal in 0.. {
         if cancel.is_cancelled() {
-            return Err(Error::bad_gateway(STOPPED));
+            return Err(crate::coding_agent::stopped(502, STOPPED));
         }
         let (state, credentials) = credentials(config).await?;
         // A plan turn runs in a fresh native HOME with only its conversation.
@@ -1670,7 +1699,7 @@ async fn execute(
                     .await?;
             }
             if cancel.is_cancelled() {
-                return Err(Error::bad_gateway(STOPPED));
+                return Err(crate::coding_agent::stopped(502, STOPPED));
             }
             turn.submit(initial, &message, &attachments, &mut error_rx)
                 .await
@@ -2050,6 +2079,9 @@ async fn drive_acp(
                 )
                 .await;
 
+                if drain.cancelled {
+                    turn.stop.awaiting_acp_cancellation = false;
+                }
                 if drain.admitted
                     && let Some(id) = turn.unconfirmed.pop_front()
                 {
@@ -2067,7 +2099,7 @@ async fn drive_acp(
                     turn.on_step(&step).await?;
                 }
                 turn.finish_interrupted_acp_prompt(true).await?;
-                return Err(Error::bad_gateway(STOPPED));
+                return Err(crate::coding_agent::stopped(502, STOPPED));
             }
             _ = timer.tick() => {
                 turn.group.refresh();
@@ -2180,10 +2212,28 @@ async fn drive(
 ) -> Result<Outcome> {
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     let mut stdout_complete = true;
+    let mut remaining = lines.max_capacity();
     loop {
+        // Keep processing queued progress and terminal frames on cancellation.
+        // Do not fetch new messages or wait indefinitely for a noisy stream.
+        let stopping = cancel.is_cancelled();
+        if stopping {
+            if lines.is_empty() || remaining == 0 {
+                if child.try_wait()?.is_some() {
+                    turn.group.exited();
+                    return Err(Error::bad_gateway(STOPPED));
+                }
+                if lines.is_closed() || !lines.is_empty() || !errors.is_empty() || !stdout_complete
+                {
+                    return Err(Error::bad_gateway(STOPPED));
+                }
+                return Err(crate::coding_agent::stopped(502, STOPPED));
+            }
+            remaining -= 1;
+        }
         tokio::select! {
-            () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
-            _ = timer.tick() => {
+            () = cancel.cancelled(), if !stopping => continue,
+            _ = timer.tick(), if !stopping => {
                 turn.group.refresh();
                 turn.poll_inbox(errors).await?;
                 turn.sides.settle().await?;
@@ -2200,6 +2250,7 @@ async fn drive(
                                     first_error.get_or_insert(error);
                                 }
                             }
+                            // EOF preceded cancellation. The outcome is unknown.
                             () = cancel.cancelled() => return Err(Error::bad_gateway(STOPPED)),
                         }
                     };
@@ -2249,7 +2300,9 @@ async fn drive(
                             )
                             .await?
                         {
-                            turn.poll_inbox(errors).await?;
+                            if !cancel.is_cancelled() {
+                                turn.poll_inbox(errors).await?;
+                            }
                             if turn.unanswered.is_empty() {
                                 turn.complete().await?;
                                 return Ok(Outcome::Complete);

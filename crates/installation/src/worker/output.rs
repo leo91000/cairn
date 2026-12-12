@@ -97,7 +97,7 @@ fn record_start_rejection(
     }
     let input_refused = ((native_plan && rejection.native_workspace) || wait_start_refused)
         && saved.launched_turn.as_deref() == Some(message_id);
-    let recovered_deadline = match saved.native_resume {
+    let recovered_dispatch = match saved.native_resume {
         Some(super::checkpoint::NativeResume::Dispatched { deadline })
             if native_plan && input_refused =>
         {
@@ -131,7 +131,7 @@ fn record_start_rejection(
     } else {
         !rejection.attempt.antigravity_adapter || rejection.capacity
     });
-    saved.native_preparation_refused_at = (recovered_deadline.is_some()
+    saved.native_preparation_refused_at = (recovered_dispatch.is_some()
         || (first_rejected
             && rejection.capacity
             && crate::native::policy::native(&run["snapshot"]["agent"])
@@ -147,14 +147,17 @@ fn record_start_rejection(
     if first_rejected || input_refused {
         saved.launched = Some(rejection.attempt.previously_launched);
     }
-    if let Some(deadline) = recovered_deadline {
-        saved.native_resume_refused(Some(super::checkpoint::NativeResume::Preparing {
-            deadline,
-        }));
+    if let Some(deadline) = recovered_dispatch {
+        saved.native_resume_refused(
+            deadline.map(|deadline| super::checkpoint::NativeResume::Preparing { deadline }),
+        );
     } else if first_rejected
         || input_refused
         || (canonical_antigravity && saved.launched_turn_before.is_some())
     {
+        if input_refused || canonical_antigravity {
+            saved.restore_paused_native_preparation();
+        }
         // Keep any earlier launch of this same input intact.
         saved.launched_turn = saved.launched_turn_before.take();
     }
@@ -165,7 +168,7 @@ fn record_start_rejection(
         db.update_run_boundary(id, &json!({ "chatExecution": execution }))?;
     }
     let restored_stop =
-        restored_stop || (recovered_deadline.is_some() && !run["cancelRequestedAt"].is_null());
+        restored_stop || (recovered_dispatch.is_some() && !run["cancelRequestedAt"].is_null());
     if (paid_retry_rejected || restored_stop)
         && run["sessionId"].is_string()
         && !saved.antigravity_replay_refused_for(&run)

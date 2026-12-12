@@ -58,7 +58,9 @@ the cache; session IDs prevent confusing later invocations with old reports.
 ## Reconciliation cost
 
 The controller counts positive seed allocation requests admitted during
-copy or extraction and the seed entries assigned before publication.
+copy or extraction, seed entries assigned and seed directories successfully
+synced before publication. Seed directory syncs are distinct from ownership
+journal directory syncs.
 The real reconciler records marker matches, replay/new transitions, entries seen
 and changed, batches published, entries applied, pending JSON bytes read/written,
 successful syncfs, pending retirements and completed directory synchronizations.

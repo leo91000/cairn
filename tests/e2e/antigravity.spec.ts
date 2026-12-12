@@ -11,6 +11,7 @@ import {
   test,
   workspacePath,
 } from './fixtures'
+import { openSettings } from './navigation'
 
 const termsWarning = 'Google’s Antigravity terms prohibit signing in with a consumer Google account from third-party applications such as Cairn; Google may suspend the account. Prefer a Gemini API key or Google Cloud credentials.'
 
@@ -80,8 +81,12 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
     }, { timeout: 30000 }).toMatchObject({ state: 'ready', activeRunIds: [] })
   }
 
-  await page.goto(workspacePath('/agents'))
+  // Replacing the document here can interrupt Beacon's availability poll in WebKit.
+  const documentTimeOrigin = await page.evaluate(() => performance.timeOrigin)
+  await openSettings(page, 'Agents')
   await page.getByRole('link', { name: 'New agent', exact: true }).click()
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentTimeOrigin)
+
   await page.getByLabel('Name', { exact: true }).fill('Antigravity workspace helper')
   await grantFullAccess(page)
   await openAgentSection(page, 'Coding agent & model')

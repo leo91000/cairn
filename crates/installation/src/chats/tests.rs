@@ -975,6 +975,52 @@ async fn a_dispatched_wait_cannot_replay_when_switching_coding_agents() {
 }
 
 #[tokio::test]
+async fn planned_native_pause_does_not_bind_a_provider_handoff_to_the_old_session() {
+    for provider in ["claude", "antigravity"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(move |db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "accountWaitReason": format!("Waiting for a {provider} account with available usage."),
+                "sessionId": "saved-session",
+                "chatExecution": { "messageId": "input", "text": "Continue", "attachments": [] },
+                "snapshot": { "agent": {
+                    "id": crate::config::MAIN_AGENT_ID, "provider": provider,
+                    "access": { "backend": "native" },
+                } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary("run", &json!({
+                "launched": true, "launchedTurn": "input",
+                "prepared": { "cwd": "/saved", "backend": "native", "isolated": true },
+                "pausedNativeInput": { "messageId": "input", "awaitingDispatch": true },
+                "antigravityManualResume": (provider == "antigravity").then(|| json!({ "messageId": "input" })),
+            }))?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            let mut replacement = run.clone();
+            replacement["snapshot"]["agent"]["provider"] = "codex".into();
+            assert!(super::coding_agent::provider_blocked(db, &run)?);
+            continue_run(db, &chat, &run, &replacement, serde_json::from_value(run["chatExecution"].clone())?)?;
+
+            let switched = db.run("run")?.unwrap();
+            assert_eq!(switched["snapshot"]["agent"]["provider"], "codex");
+            assert!(switched["sessionId"].is_null());
+            assert_eq!(switched["chatExecution"]["messageId"], "input");
+            let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+            assert_eq!(saved.launched_turn.as_deref(), Some("input"));
+            assert!(saved.paused_native_input.is_none());
+            assert!(saved.antigravity_manual_resume.is_none());
+            Ok(())
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn switching_before_wait_dispatch_keeps_the_receipt_binding() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
@@ -1187,13 +1233,18 @@ async fn a_new_message_supersedes_an_uncertain_native_wakeup() {
 
 #[tokio::test]
 async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
+    check_recovered_native_steering(true).await;
+    check_recovered_native_steering(false).await;
+}
+
+async fn check_recovered_native_steering(retained: bool) {
     use crate::conversation_writers::{EntryWriter, record_message};
     use crate::worker::checkpoint::NativeResume;
 
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store
-        .transaction(|db| {
+        .transaction(move |db| {
             let run = db.add_run_fixture(&json!({
                 "id": "run", "taskId": "chat", "status": "running",
                 "sessionId": "saved-session", "startedAt": 1,
@@ -1208,15 +1259,30 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
             record_message(db, "chat", "fresh", &EntryWriter::Person("alice".into()))?;
 
             let deadline = now() + 60_000;
-            let mut saved = RunCheckpoint::from_value(json!({
+            let mut state = json!({
                 "runnerId": "replacement", "launched": true, "launchedTurn": "wake",
-                "prepared": {"backend": "native", "isolated": true},
-            }))?;
-            saved.native_resume = Some(NativeResume::Preparing { deadline });
-            saved.store_in(db, "run")?;
+                "prepared": { "backend": "native", "isolated": true },
+            });
+            if retained {
+                state["nativeResume"] = json!(NativeResume::Preparing { deadline });
+            } else {
+                state["pausedNativeInput"] =
+                    json!({ "messageId": "prior", "awaitingDispatch": true });
+                RunCheckpoint::from_value(state.clone())?.store_in(db, "run")?;
+                assert!(steering_run(db, &run)?.is_some());
+
+                state["pausedNativeInput"]["messageId"] = "wake".into();
+            }
+            let preparing = RunCheckpoint::from_value(state)?;
+            preparing.store_in(db, "run")?;
             assert!(steering_run(db, &run)?.is_none());
-            saved.native_resume = Some(NativeResume::Dispatched { deadline });
-            saved.native_recovery_turn = Some("controller-turn".into());
+
+            let mut saved = preparing.clone();
+            saved.record_native_dispatch(
+                Some("wake".into()),
+                "controller-turn".into(),
+                retained.then_some(deadline),
+            );
             saved.store_in(db, "run")?;
             assert!(steering_run(db, &run)?.is_none());
 
@@ -1234,6 +1300,16 @@ async fn steering_waits_for_the_recovered_native_turn_to_acknowledge_input() {
                 },
             )?;
             let failed = db.run("run")?.unwrap();
+            if !retained {
+                preparing.store_in(db, "run")?;
+                assert_eq!(
+                    super::turns::unsent(db, "chat", &failed)?
+                        .held
+                        .first()
+                        .map(|message| message.id.as_str()),
+                    Some("fresh")
+                );
+            }
             for state in [
                 NativeResume::Preparing { deadline },
                 NativeResume::WaitingForStorage { deadline },

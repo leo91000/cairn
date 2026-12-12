@@ -1043,6 +1043,12 @@ else {
     }
 
     out(value)
+    if (prompt.includes('fixture:queued-result')) {
+      complete('Already finished', false, correlation)
+      writeFileSync(path.join(process.cwd(), 'queued-result'), 'finished')
+      return
+    }
+
     if (prompt.includes('fixture:shell-environment')) {
       const tool = prompt.includes('read-tool') ? 'Read' : prompt.includes('monitor-tool') ? 'Monitor' : 'Bash'
       const id = `shell-${process.pid}`

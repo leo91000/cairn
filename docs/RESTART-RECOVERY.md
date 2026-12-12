@@ -1,10 +1,26 @@
 # Restart recovery
 
-Active runs pause during graceful shutdown and automatically resume when the worker starts again. Unexpected process/container loss follows the same recovery path. The run ID, activity log, Codex conversation, workspace (including uncommitted changes), agent policy and selected skills survive. The browser retries failed activity requests automatically.
+Active runs pause during graceful shutdown and automatically resume when the worker starts again. After unexpected process or container loss, recovery first checks whether continuation is safe. The run ID, activity log, agent conversation, workspace (including uncommitted changes), agent policy and selected skills survive. The browser retries failed activity requests automatically.
 
 Recovery uses the account with the most available usage at the time of resumption. If no account is available, the run waits. Downtime does not consume the remaining execution budget. The worker checkpoints this budget every five seconds and during transitions; a hard crash can restore up to five seconds of budget since the last checkpoint. Explicitly choosing **Resume** gives the conversation a new timeout budget.
 
 Explicit cancellations stay stopped. Failed and cancelled runs with retained history offer **Resume** in the run view. **Run again** starts a separate run with current task instructions. Runs that completed before shutdown are finalized from their checkpoint without starting another model turn. A missing checkpoint or lost retained session requires manual review.
+
+## Native turns during planned restarts
+
+During worker shutdown or node maintenance, the worker asks the controller to
+stop the active provider turn while the relay is still connected. It drains the
+output and saves the matching stop receipt before the environment is fenced.
+Recovery continues the saved session with the same input marked as launched.
+It preserves the original native admission deadline and quota checks. A planned
+pause does not spend a controller failure retry.
+
+Antigravity also has to report the disposition of the interrupted input. For
+an acknowledged ACP prompt, the adapter continues from saved history. Pending
+deliveries still require confirmation. A crash, a lost node, an older controller
+or a forced stop can leave a dispatched continuation without proof. In that case
+Cairn asks for a new message when it cannot establish a safe continuation. A
+scheduled wakeup already dispatched remains subject to its own replay guard.
 
 ## Process and container ownership
 

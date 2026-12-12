@@ -76,6 +76,7 @@ impl Phase {
 pub(super) enum Counter {
     SeedAllocations,
     SeedEntries,
+    SeedDirectoriesSynced,
     MarkerMatch,
     NewTransition,
     ReplayTransition,
@@ -91,9 +92,10 @@ pub(super) enum Counter {
 }
 
 impl Counter {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::SeedAllocations,
         Self::SeedEntries,
+        Self::SeedDirectoriesSynced,
         Self::MarkerMatch,
         Self::NewTransition,
         Self::ReplayTransition,
@@ -656,6 +658,7 @@ impl Registry {
             |counter: Counter| observation.counters[counter as usize].load(Ordering::Relaxed);
         let allocations = count(Counter::SeedAllocations);
         let seed = count(Counter::SeedEntries);
+        let directories = count(Counter::SeedDirectoriesSynced);
         let seen = count(Counter::EntriesSeen);
         let synced = count(Counter::SyncfsCompleted);
         let applied = count(Counter::EntriesApplied);
@@ -664,12 +667,13 @@ impl Registry {
             tracing::info!(
                 target: "cairn_performance",
                 operation = "native_preparation_wait", attempt, ?phase, elapsed_ms = elapsed,
-                seed_allocations = allocations, seed_entries = seed, entries_seen = seen, entries_applied = applied,
+                seed_allocations = allocations, seed_entries = seed, seed_directories_synced = directories,
+                entries_seen = seen, entries_applied = applied,
                 syncfs_completed = synced, "Waiting for native workload preparation"
             );
         });
         Some(
-            [allocations, seed, seen, synced, applied]
+            [allocations, seed, directories, seen, synced, applied]
                 .into_iter()
                 .fold(u64::from(milestones), u64::saturating_add),
         )
@@ -1123,6 +1127,8 @@ mod tests {
         trace.phase(Phase::IdentityReconcile);
         trace.add(Counter::EntriesApplied, 32);
         assert_eq!(registry.preparation_progress(&id), Some(baseline + 34));
+        trace.add(Counter::SeedDirectoriesSynced, 2);
+        assert_eq!(registry.preparation_progress(&id), Some(baseline + 36));
         scope.submitted();
         assert_eq!(registry.preparation_progress(&id), None);
     }

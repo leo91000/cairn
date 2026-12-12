@@ -487,6 +487,25 @@ fn restart_receipt_transport(path: &str) -> bool {
         || (path.starts_with("/internal/execution/") && path.ends_with("/disk-receipts"))
 }
 
+/// The node still fetches the runtime seed and plan for a retained
+/// admission already in flight, and can report its final result. Each
+/// callback keeps the ordinary node and attempt authorization.
+fn drain_transport(path: &str) -> bool {
+    restart_receipt_transport(path)
+        || path == "/internal/nodes/heartbeat"
+        || path.starts_with("/internal/execution/")
+        || path
+            .strip_prefix("/internal/node-workspace/")
+            .and_then(|path| path.split_once('/'))
+            .is_some_and(|(attempt, operation)| {
+                !attempt.is_empty()
+                    && matches!(
+                        operation,
+                        "lease" | "plan" | "seed" | "archive" | "inbox" | "auth" | "result"
+                    )
+            })
+}
+
 async fn serve<F, Fut>(stop: CancellationToken, make_router: F) -> Result<()>
 where
     F: FnOnce(Arc<Service>) -> Fut,
@@ -507,12 +526,18 @@ where
         tokio::net::TcpListener::bind((service.config.host.as_str(), service.config.port)).await?;
     let ready = CancellationToken::new();
     let router_ready = ready.clone();
+    let draining = service.shutdown.clone();
     let router = make_router(service.clone())
         .await?
         .layer(axum::middleware::from_fn(
             move |request: Request, next: Next| {
                 let ready = router_ready.clone();
+                let closing = draining.is_cancelled();
                 async move {
+                    let path = request.uri().path();
+                    if closing && !drain_transport(path) {
+                        return Error::unavailable("Cairn is restarting.").into_response();
+                    }
                     if ready.is_cancelled() || restart_receipt_transport(request.uri().path()) {
                         next.run(request).await
                     } else {
@@ -541,9 +566,13 @@ where
         }
     }
 
+    // Gateway-backed nodes carry execution traffic through the installation
+    // relay. Their WebSocket and direct channels must outlive the worker drain.
+    let relay_shutdown = CancellationToken::new();
+    let _relay_guard = relay_shutdown.clone().drop_guard();
     if identity_exists || tokio::fs::try_exists(relay_directory.join("identity.json")).await? {
         let relay_router = router.clone();
-        let relay_stop = service.shutdown.clone();
+        let relay_stop = relay_shutdown.clone();
         let relay_service = service.clone();
         background.push(tokio::spawn(async move {
             if cairn_installation::relay::connect(
@@ -567,6 +596,9 @@ where
     let closing = async move {
         stop.cancelled().await;
         s.shutdown.cancel();
+        // Keep the authenticated node relay listening while workers cancel
+        // their exact turns, drain their output and fence the environments.
+        s.worker.close().await;
     };
     let serving = axum::serve(
         listener,
@@ -606,6 +638,7 @@ where
     service.shutdown.cancel();
     service.avatars.close().await;
     service.worker.close().await;
+    relay_shutdown.cancel();
     if let Err(error) = service.accounts.cancel(&service).await {
         tracing::warn!(error = %error, "Account shutdown failed");
     }
@@ -716,12 +749,33 @@ async fn chat(config: &Config, plan: Value, stop: CancellationToken) -> Result<i
     }
     drop(tx);
     output.await.map_err(Error::internal)??;
+    if native
+        && stop.is_cancelled()
+        && result.as_ref().is_err_and(|error| {
+            error.code.as_deref()
+                == Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED)
+        })
+    {
+        return Ok(cairn_installation::background_jobs::environment::NATIVE_TURN_PAUSED);
+    }
     Ok(i32::from(result.is_err()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_native_drain_keeps_in_flight_workspace_callbacks() {
+        for operation in ["seed", "plan", "lease", "auth", "result"] {
+            let path = format!("/internal/node-workspace/attempt/{operation}");
+            assert!(drain_transport(&path));
+            assert!(!restart_receipt_transport(&path));
+        }
+        assert!(drain_transport("/internal/nodes/reply"));
+        assert!(!drain_transport("/api/chats"));
+        assert!(!drain_transport("/internal/node-workspace/attempt/mcp"));
+    }
 
     #[tokio::test]
     async fn isolated_antigravity_launch_uses_the_runner_executable_configuration() {

@@ -1232,10 +1232,27 @@ pub(super) async fn request_tracking_dispatch(
     .await
 }
 
+pub(super) const PAUSE_DURING_ADMISSION: &str = "pause_during_admission";
+
+pub(super) async fn wait_for_pause(
+    s: &crate::service::Service,
+    maintenance: Option<&mut tokio::sync::watch::Receiver<()>>,
+) {
+    if let Some(pause) = maintenance {
+        tokio::select! {
+            () = s.shutdown.cancelled() => {},
+            _ = pause.changed() => {},
+        }
+    } else {
+        s.shutdown.cancelled().await;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RequestControl<'a> {
     pub cancel: Option<&'a CancellationToken>,
     pub attempted: Option<&'a mut bool>,
+    pub maintenance: Option<tokio::sync::watch::Receiver<()>>,
     pub deadline: Option<Instant>,
 }
 
@@ -1253,6 +1270,7 @@ async fn request_after_preparation(
     let RequestControl {
         cancel,
         attempted,
+        mut maintenance,
         deadline,
     } = control;
     let deadline_elapsed = || Error::conflict("The native continuation deadline elapsed.");
@@ -1306,7 +1324,9 @@ async fn request_after_preparation(
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => Err(Error::conflict("Execution stopped during native continuation.")),
-                () = s.shutdown.cancelled() => Err(Error::conflict("Execution stopped during retained continuation.")),
+                () = wait_for_pause(s, maintenance.as_mut()) => Err(Error::coded(
+                    409, PAUSE_DURING_ADMISSION, "Execution stopped during retained continuation.",
+                )),
                 result = response => result,
             }
         } else {

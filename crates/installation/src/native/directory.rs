@@ -216,11 +216,12 @@ where
         }
         let marker = data.join(".cairn-seed-complete");
         let publication = async {
-            workspace::sync_directories(&data).await?;
-            admit.lock().map_err(Error::internal)?(5120)?;
-            if let Some(owner) = &owner {
-                owner.trace.phase(super::bootstrap::Phase::SeedWriteback);
+            let trace = owner.as_ref().map(|owner| owner.trace);
+            if let Some(trace) = trace {
+                trace.phase(super::bootstrap::Phase::SeedWriteback);
             }
+            workspace::sync_directories(&data, trace).await?;
+            admit.lock().map_err(Error::internal)?(5120)?;
             // Only a durable seed may suppress extraction after a crash.
             sync_opened(writeback).await?;
             atomic_write(&marker, run.as_bytes()).await

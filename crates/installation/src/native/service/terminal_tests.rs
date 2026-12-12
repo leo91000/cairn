@@ -139,6 +139,54 @@ async fn terminal_metadata_write_failure_preserves_the_original_guard_error() {
     assert!(controller.terminal_reason(&id).await.is_none());
 }
 
+#[tokio::test]
+async fn native_exit_drains_the_last_process_failure_before_writing_the_receipt() {
+    let control = crate::background_jobs::controller::Control::default();
+    let uid = control.unstopped_uid.clone();
+    let reader = tokio::spawn(async move {
+        tokio::task::yield_now().await;
+        control.unstopped_uid.set(113).unwrap();
+    });
+    drain_environment(reader).await;
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    controller
+        .preserve_process_failure(&id, &uid)
+        .await
+        .unwrap();
+    let receipt: Value = serde_json::from_str(&exit_record(
+        143,
+        false,
+        controller.terminal_reason(&id).await,
+    ))
+    .unwrap();
+    let observed = crate::runner::fence_failure(&receipt).unwrap();
+    assert_eq!(
+        observed.terminal_reason,
+        Some(crate::runner::TerminalReason::UnstoppedProcess(113))
+    );
+}
+
+#[tokio::test]
+async fn native_restart_after_failed_stop_recovers_the_uid_without_a_flush_claim() {
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    let marker = controller.file(&attempt, "active");
+    let control = crate::background_jobs::controller::Control::default();
+    let error = controller.process_failure(&attempt, &control, 113).await;
+    assert!(error.message.contains("UID 113"));
+    // Simulate losing the in-memory owner during a stalled systemd stop,
+    // before the outer cleanup can make its second persistence attempt.
+    drop(control);
+    let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+    preserve_interrupted_exit(&marker).await.unwrap();
+    let exit = controller.stopped_result(&attempt).await;
+    let observed = crate::runner::fence_failure(&exit).unwrap();
+    assert_eq!(observed.code, crate::runner::CONTROLLER_INTERRUPTED);
+    assert_eq!(observed.terminal_reason, Some(reason));
+    assert!(!observed.physical_finalized);
+}
+
 #[test]
 fn finalization_and_other_exit_codes_cannot_carry_a_budget_reason() {
     use crate::runner::TerminalReason::NativeOutputLimit;

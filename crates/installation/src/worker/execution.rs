@@ -220,6 +220,7 @@ pub(super) async fn reconcile(
         return Ok(());
     }
     if !saved.managed()
+        || saved.native_turn_paused()
         || saved.terminal_code.is_some()
         || saved.start_rejected == Some(true)
         || checkpoint.expired()
@@ -551,6 +552,7 @@ async fn record_failure_for_revision(
     };
     let cancel = cancel.clone();
     let shutdown = s.shutdown.clone();
+    let paused_before_dispatch = error.code.as_deref() == Some(super::held::PAUSE_DURING_ADMISSION);
     let capacity_detail = error.message.clone();
     // A recovered attempt can fail during staging while the checkpoint
     // still records a previous launch. Its selected node is already known.
@@ -621,11 +623,15 @@ async fn record_failure_for_revision(
                 saved.controller_recoveries = Some(saved.controller_recoveries() + 1);
                 saved.controller_recovery_reservation = saved.runner_id().map(str::to_owned);
             }
+            let paused = saved.native_turn_paused() || (paused_before_dispatch
+                && saved.turn_pending == Some(true)
+                && (matches!(saved.native_resume, Some(super::checkpoint::NativeResume::Preparing { .. }))
+                    || saved.native_admission_deferred()));
             let status = if cancelled {
                 RunStatus::Cancelled
             } else if expired {
                 RunStatus::Failed
-            } else if shutdown.is_cancelled() || recover_controller {
+            } else if shutdown.is_cancelled() || paused || recover_controller {
                 RunStatus::Queued
             } else {
                 RunStatus::Failed
@@ -644,6 +650,8 @@ async fn record_failure_for_revision(
                 "Run stopped. You can resume this conversation."
             } else if expired && !saved.confirmed_disk_failure_before_expiry() {
                 "Run exceeded its time limit."
+            } else if paused {
+                "Native turn paused. The saved conversation will resume automatically."
             } else if native_uncertain {
                 super::checkpoint::NativeResume::UNCERTAIN_MESSAGE
             } else {
@@ -654,16 +662,20 @@ async fn record_failure_for_revision(
                 saved.settled = Some(Some(Settled::failure(status, message)));
             }
             let mut patch = failure_changes(status, needs_fence, message);
+            if status == RunStatus::Queued && saved.native_admission_deferred() {
+                // A planned stop before dispatch cannot spend a paid retry.
+                patch.retry = saved.restore_capacity_rejection(&run.state).map(Some);
+            }
             if replay_refused {
                 patch.resume_available = Some(false);
             }
-            let kind = if shutdown.is_cancelled() {
+            let kind = if shutdown.is_cancelled() || paused {
                 EventKind::Status
             } else {
                 EventKind::Error
             };
             db.change_run(&id, patch)?;
-            if unavailable && !cancelled && !expired && !shutdown.is_cancelled() && saved.native_start_outcome_unknown() {
+            if unavailable && !paused && !cancelled && !expired && !shutdown.is_cancelled() && saved.native_start_outcome_unknown() {
                 saved.pending_native_start_error = Some(message.to_owned());
             } else {
                 db.event(&id, &kind, message, None)?;
@@ -696,6 +708,7 @@ fn can_recover_controller(
         || saved.controller_recoveries() < MAX_CONTROLLER_RECOVERIES
         || saved.has_controller_recovery_reservation();
     unavailable
+        && !saved.native_turn_paused()
         && saved.managed()
         && saved
             .native_resume
