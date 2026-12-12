@@ -1,6 +1,7 @@
 //! Conversation capabilities shared by HTTP and both management tools.
 use super::{ResumeContext, decode};
 use crate::{
+    chats::Delivery,
     error::{Error, Result},
     service::Service,
 };
@@ -45,7 +46,7 @@ crate::capabilities::operations! {
     "create_chat", "manage", CreateChatInput => Chat,
         "Create an empty conversation for an agent and optional project. Send a message separately to start execution.";
     "send_chat_message", "run", SendChatMessageInput => ChatMessage,
-        "Send a message to a conversation. Supply a fresh UUID message.id; reuse it with identical content for safe retries, unless the message was cancelled or returned: send it again with a new id. Queue waits for the current turn; steer joins it. Starts agent work with its configured permissions. After a failed or stopped turn that holds nothing, a new message starts the next turn; after a stop, send the message first, then call set_chat_paused(false). If the turn still holds a message (one the agent may have received, including steering or an answer claimed after Stop, an answer, or a rule's or agent's message from before it ended), the conversation is paused and set_chat_paused(false) replays that turn first, then sends what was written since. If Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Ordinary messages a person wrote that a failed or stopped turn never delivered are cancelled and returned to them (returnedTo); others stay queued behind a pause.";
+        "Send a message to a conversation. Supply a fresh UUID message.id; reuse it with identical content for safe retries, unless the message was cancelled or returned: send it again with a new id. By default message.mode is 'steer' to guide the running reply immediately. Set message.mode to 'queue' to wait for the next turn. If steering is unavailable (no running reply, preparation, pause, stop, compaction, unsupported provider or incompatible settings), Cairn queues the message and returns steeringFallback=true. Read mode for the saved route ('steer' or 'queue'). Delivery is asynchronous: status starts as 'queued' for either route. If the reply finishes first, pending input waits for a later turn. Plan approvals always require queue. Starts agent work with its configured permissions. After a failed or stopped turn that holds nothing, a new message starts the next turn; after a stop, send the message first, then call set_chat_paused(false). If the turn still holds a message (one the agent may have received, including steering or an answer claimed after Stop, an answer, or a rule's or agent's message from before it ended), the conversation is paused and set_chat_paused(false) replays that turn first, then sends what was written since. If Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Ordinary messages a person wrote that a failed or stopped turn never delivered are cancelled and returned to them (returnedTo); others stay queued behind a pause.";
     "edit_chat_message", "run", EditChatMessageInput => ChatMessage,
         "Replace a queued message before delivery. Delivered or sending messages cannot be edited.";
     "delete_chat_message", "run", ChatMessageReference => DeleteChatMessageOutput,
@@ -75,6 +76,21 @@ crate::capabilities::operations! {
 }
 
 impl ChatOperation {
+    pub(crate) fn mcp_descriptor(&self) -> Value {
+        let mut operation = self.descriptor();
+        if self.name == "send_chat_message" {
+            // The generated HTTP contract retains its queue default.
+            let mode = &mut operation["inputSchema"]["definitions"]["ChatMessageInput"]["properties"]
+                ["mode"];
+            mode["default"] = json!(MessageMode::Steer);
+            operation["outputSchema"]["properties"]["steeringFallback"] = json!({
+                "type": "boolean",
+                "description": "True when steering was requested or defaulted and the saved mode is queue.",
+            });
+        }
+        operation
+    }
+
     fn annotations(&self) -> Value {
         crate::capabilities::standard_annotations(self.scope == "read")
     }
@@ -92,6 +108,8 @@ impl ChatOperation {
         ) {
             return crate::conversation_sharing::manage(s, self.name, input, context).await;
         }
+        let mcp_send =
+            self.name == "send_chat_message" && !matches!(context, ResumeContext::Human(_));
         let reader = super::personal::listing_reader(&context);
         let (bearer, origin) = match context {
             ResumeContext::Human(account) => (None, crate::native::policy::Origin::Human(account)),
@@ -147,6 +165,7 @@ impl ChatOperation {
                 .await?;
             return Ok(serde_json::to_value(attachment)?);
         }
+        let mut delivery = Delivery::AsRequested;
         let args = match self.name {
             "list_chat_questions" => {
                 let input: GetChatInput = decode(input)?;
@@ -229,7 +248,15 @@ impl ChatOperation {
                 serde_json::to_value(input)?
             }
             "send_chat_message" => {
+                // Decoding fills an omitted mode with the apps' queue default.
+                let omitted = input["message"].get("mode").is_none();
                 let input: SendChatMessageInput = decode(input)?;
+                if mcp_send
+                    && input.message.plan_approval.is_none()
+                    && (omitted || input.message.mode == MessageMode::Steer)
+                {
+                    delivery = Delivery::PreferSteer;
+                }
                 serde_json::to_value(input)?
             }
             "edit_chat_message" => {
@@ -324,7 +351,7 @@ impl ChatOperation {
                 )
                 .await;
         }
-        let result = crate::native::policy::DELEGATION
+        let mut result = crate::native::policy::DELEGATION
             .scope(origin, async {
                 crate::mcp_server::chat_tools::invoke(
                     s,
@@ -333,10 +360,15 @@ impl ChatOperation {
                     bearer.as_deref(),
                     reader,
                     member_account,
+                    delivery,
                 )
                 .await
             })
             .await?;
+        if mcp_send {
+            result["steeringFallback"] =
+                json!(delivery == Delivery::PreferSteer && result["mode"] == MessageMode::Queue);
+        }
         if matches!(
             self.name,
             "create_chat"

@@ -415,6 +415,7 @@ pub(crate) async fn invoke(
     bearer: Option<&str>,
     reader: Option<String>,
     member_account: Option<String>,
+    delivery: chats::Delivery,
 ) -> Result<Value> {
     let origin = crate::native::policy::origin();
     let control = matches!(
@@ -752,12 +753,13 @@ pub(crate) async fn invoke(
             let id = text(&args, "chatId");
             match name.as_str() {
                 "create_chat" => chats::create_as(db, args, &origin),
-                "send_chat_message" => chats::send(
+                "send_chat_message" => chats::send_with_delivery(
                     db,
                     id,
                     chats::parse_message(args["message"].clone())?,
                     None,
                     &origin,
+                    delivery,
                 ),
                 "edit_chat_message" => {
                     let mut message = args["message"].clone();

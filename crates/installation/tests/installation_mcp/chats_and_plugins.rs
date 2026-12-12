@@ -1,6 +1,179 @@
 use super::*;
 
 #[tokio::test]
+async fn both_mcp_endpoints_steer_by_default_and_keep_explicit_queue_out_of_the_inbox() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        let main = enabled_main(&s).await;
+        let (_, client) = active_run(&s, &main).await;
+        let (target, _) = active_run(&s, &main).await;
+        let chat_id = text(&target, "chatId");
+        common::set_checkpoint(
+            &s.store,
+            chat_id,
+            json!({ "launched": true, "launchedTurn": "current" }),
+        )
+        .await;
+        s.store
+            .update_run_boundary(
+                chat_id,
+                json!({ "chatExecution": { "messageId": "current" } }),
+            )
+            .await
+            .unwrap();
+        let invoke = client.caller(internal, &["run"]);
+        let queued = invoke(
+            "send_chat_message",
+            json!({
+                "chatId": chat_id,
+                "message": { "id": uuid::Uuid::new_v4(), "text": "Later", "mode": "queue" },
+            }),
+        )
+        .await;
+        assert_eq!(result(&queued)["mode"], "queue");
+
+        let args = json!({
+            "chatId": chat_id,
+            "message": { "id": uuid::Uuid::new_v4(), "text": "Change the merge rule now" },
+        });
+        let sent = invoke("send_chat_message", args.clone()).await;
+        assert_eq!(result(&sent)["mode"], "steer");
+        assert_eq!(result(&sent)["steeringFallback"], false);
+        assert_eq!(result(&queued)["steeringFallback"], false);
+
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let path = s
+            .config
+            .data_dir
+            .join("runs")
+            .join(chat_id)
+            .join("chat-input/messages.json");
+        let inbox: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["id"], args["message"]["id"]);
+        assert_eq!(inbox[0]["inboxTurn"], "current");
+
+        s.store
+            .change_run(
+                chat_id,
+                cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
+            )
+            .await
+            .unwrap();
+        let retry = invoke("send_chat_message", args).await;
+        assert_eq!(result(&retry)["mode"], "steer");
+        assert_eq!(result(&retry)["status"], "sending");
+    }
+}
+
+#[tokio::test]
+async fn both_mcp_endpoints_report_queue_fallback_without_retargeting_retries() {
+    use cairn_installation::runs::RunChanges;
+
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (_, client) = active_run(&s, &main).await;
+    let (target, _) = active_run(&s, &main).await;
+    let chat_id = text(&target, "chatId");
+    common::set_checkpoint(&s.store, chat_id, json!({ "launched": true })).await;
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["run"]);
+        let schema = invoke(
+            "search",
+            json!({
+                "names": ["send_chat_message"],
+                "detail": "schema",
+            }),
+        )
+        .await;
+        let operation = &result(&schema)["operations"][0];
+        let mode =
+            &operation["inputSchema"]["definitions"]["ChatMessageInput"]["properties"]["mode"];
+        assert_eq!(mode["default"], "steer");
+
+        s.store
+            .change_run(chat_id, RunChanges::status(RunStatus::Queued))
+            .await
+            .unwrap();
+        let request = json!({
+            "chatId": chat_id,
+            "message": { "id": uuid::Uuid::new_v4(), "text": "While preparing", "mode": "steer" },
+        });
+        let pending = invoke("send_chat_message", request.clone()).await;
+        assert_eq!(result(&pending)["mode"], "queue");
+        assert_eq!(result(&pending)["steeringFallback"], true);
+
+        s.store
+            .change_run(chat_id, RunChanges::status(RunStatus::Running))
+            .await
+            .unwrap();
+        let retry = invoke("send_chat_message", request).await;
+        assert_eq!(result(&retry), result(&pending));
+
+        let changed = invoke(
+            "send_chat_message",
+            json!({
+                "chatId": chat_id,
+                "message": { "id": uuid::Uuid::new_v4(), "text": "Another model", "model": "other" },
+            }),
+        ).await;
+        assert_eq!(result(&changed)["mode"], "queue");
+        assert_eq!(result(&changed)["steeringFallback"], true);
+    }
+}
+
+#[tokio::test]
+async fn http_keeps_its_queue_default_while_mcp_waits_for_provider_launch() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (target, _) = active_run(&s, &main).await;
+    let chat_id = text(&target, "chatId");
+    let send = || {
+        public_call(
+            &s,
+            &["run"],
+            "send_chat_message",
+            json!({
+                "chatId": chat_id,
+                "message": { "id": uuid::Uuid::new_v4(), "text": "Guide this turn" },
+            }),
+        )
+    };
+    common::set_checkpoint(&s.store, chat_id, json!({ "launched": false })).await;
+    let preparing = send().await;
+    assert_eq!(result(&preparing)["mode"], "queue");
+    assert_eq!(result(&preparing)["steeringFallback"], true);
+
+    common::set_checkpoint(&s.store, chat_id, json!({ "launched": true })).await;
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let request = owner
+        .authorize(common::request(
+            "POST",
+            &format!("/api/chats/{chat_id}/messages"),
+        ))
+        .body(Body::from(
+            json!({
+                "id": uuid::Uuid::new_v4(),
+                "text": "From the app",
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = common::send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = common::read_json(response).await;
+    assert_eq!(saved["mode"], "queue");
+    assert!(saved.get("steeringFallback").is_none());
+    assert_eq!(result(&send().await)["mode"], "steer");
+}
+
+#[tokio::test]
 async fn plugin_setup_is_available_on_both_endpoints_without_granting_private_accounts() {
     let root = TempDir::new().unwrap();
     let (s, client) = main_client(&root).await;

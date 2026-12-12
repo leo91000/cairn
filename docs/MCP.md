@@ -234,13 +234,45 @@ Public MCP clients and agents with installation access share the same chat opera
 discovered with `search` and invoked through `execute` as `await cairn.<name>(args)`.
 `create_chat` defaults to Main for external clients and to the calling agent for
 `cairn_installation`. Its optional `projectId` must be allowed by the selected
-agent. Creating an empty chat does not start execution. `send_chat_message` accepts
-the same provider, model, reasoning, plan, attachments and queue/steer settings as the
-apps. `plan: true` requests a [plan turn](chats.md#plan-turns); during such a turn,
-`cairn_installation` only lists and runs `read` operations. Supply a UUID in `message.id` and reuse it with identical content on retries.
-A message starts work with the target agent's permissions.
+agent. Creating an empty chat does not start execution. A message starts work with
+the target agent's permissions. Supply a UUID in `message.id` and reuse it with
+identical content on retries. Retrying preserves the saved delivery mode.
 
-To approve a reviewed approach with the same freshness check as the apps, supply
+`send_chat_message` defaults to `message.mode: "steer"` on both MCP endpoints.
+It sends guidance to the running reply even when other messages are waiting.
+To wait for the next turn, set `message.mode` to `"queue"` explicitly.
+
+```ts
+const response = await client.callTool({
+  name: 'execute',
+  arguments: {
+    input: { chatId, messageId },
+    code: `
+      const sent = await cairn.send_chat_message({
+        chatId: input.chatId,
+        message: { id: input.messageId, text: "Wait for my review before merging." },
+      });
+      return { mode: sent.mode, steeringFallback: sent.steeringFallback, status: sent.status };
+    `,
+  },
+})
+```
+
+Read the returned `mode` to see which route Cairn chose. A `steer` targets the
+current reply. A `queue` waits for the next available turn, which can start
+immediately in an idle chat. `steeringFallback: true` means Cairn queued a
+requested or default steer. This happens when no reply can receive it, including
+during preparation, a pause, a stop or compaction, when the provider lacks
+steering, or when the message would change the running provider, model, reasoning,
+speed or require a read-only plan on a working turn.
+
+Delivery is asynchronous. Both routes initially report `status: "queued"`.
+If the reply ends before the agent accepts a steer, the pending message can
+carry over to a later turn. Check the message in `get_chat` for delivery progress.
+`message.plan: true` requests a [plan turn](chats.md#plan-turns). During such a
+turn, `cairn_installation` only lists and runs `read` operations.
+
+Plan approvals use queue mode. To approve a reviewed approach with the same freshness check as the apps, supply
 `message.planApproval: {sourceId: "<chatId>:<completed-event-id>", revision: "<chat-revision>"}`.
 Use the raw event ID of the latest completed root `proposed_plan` event from
 `read_chat_history`, `read_chat_timeline` or `read_chat_content`. Its `payload.item.request_id` must identify the

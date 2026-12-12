@@ -936,12 +936,97 @@ fn require_current_proposal(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    AsRequested,
+    PreferSteer,
+}
+
+/// Decide in the insertion transaction. A fallback must stay queued even if
+/// the provider starts accepting steering before the next worker tick.
+fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<bool> {
+    use crate::worker::progress::Phase;
+
+    let Some(run) = db.run(&chat.id)? else {
+        return Ok(false);
+    };
+    if chat.paused
+        || run["status"] != RunStatus::Running
+        || !run["cancelRequestedAt"].is_null()
+        || run["providerTurnTerminal"] == true
+        || continuation::suspended(&run)
+        || run["sideQuestionsClosed"] == true
+        || run["sideQuestionsCompacting"] == true
+        || is_compaction(&run)
+        || crate::environment_expiration::pending(db, &chat.id)?
+        || db
+            .engine_switch(&chat.id)?
+            .is_some_and(|switch| switch.pending)
+    {
+        return Ok(false);
+    }
+
+    let Ok(provider) = Provider::of_run(&run) else {
+        return Ok(false);
+    };
+    // A resumed message can retain its previous launch while a replacement
+    // prepares. Only this attempt's provider can receive steering.
+    let checkpoint = RunCheckpoint::load_in(db, &chat.id)?;
+    if checkpoint
+        .as_ref()
+        .is_some_and(|saved| saved.turn_pending == Some(true))
+    {
+        return Ok(false);
+    }
+    if let Some(progress) = checkpoint.and_then(|saved| saved.progress) {
+        if !progress.bound_in(db, &chat.id)? || progress.phase == Phase::Finalizing {
+            return Ok(false);
+        }
+        // A replayed receipt can produce completed items without starting a
+        // provider. Claude announces side question availability (even false)
+        // at session initialization instead of emitting turn.started.
+        let started = match provider {
+            Provider::Claude => run["sideQuestions"].is_boolean(),
+            Provider::Codex | Provider::Opencode | Provider::Antigravity => {
+                continuation::latest_turn_boundary(db, &chat.id)?.is_some_and(|(_, kind, at)| {
+                    kind == "turn.started" && at >= progress.started_at
+                })
+            }
+        };
+        if !started {
+            return Ok(false);
+        }
+    } else if never_received(db, &run)? {
+        return Ok(false);
+    }
+
+    Ok(can_join_current_turn(db, &run)?
+        && !RunCheckpoint::held_steering_blocked_in(
+            db,
+            &chat.id,
+            crate::waits::execution_id(&run).as_str(),
+            now(),
+        )?
+        && steering_fits_turn(db, message, &run)?)
+}
+
 pub(crate) fn send(
+    db: &Db<'_>,
+    chat_id: &str,
+    values: Value,
+    answer: Option<(Question, Value)>,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    send_with_delivery(db, chat_id, values, answer, origin, Delivery::AsRequested)
+}
+
+pub(crate) fn send_with_delivery(
     db: &Db<'_>,
     chat_id: &str,
     mut values: Value,
     answer: Option<(Question, Value)>,
     origin: &crate::native::policy::Origin,
+    delivery: Delivery,
 ) -> Result<Value> {
     let mut chat = conversation(db, chat_id)?;
     authorize_conversation(db, &mut chat, origin)?;
@@ -980,6 +1065,12 @@ pub(crate) fn send(
     // Questionnaire answers continue an accepted plan turn even if the feature was disabled.
     if values.plan && answer.is_none() {
         crate::chat_plan_settings::require_enabled(db)?;
+    }
+    if delivery == Delivery::PreferSteer {
+        values.mode = MessageMode::Steer;
+        if !can_steer_now(db, &chat, &values)? {
+            values.mode = MessageMode::Queue;
+        }
     }
     validate_speed(db, &chat, &values)?;
     validate_steer(db, &chat, &values)?;
