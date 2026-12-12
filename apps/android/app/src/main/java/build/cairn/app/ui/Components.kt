@@ -451,11 +451,13 @@ fun Markdown(content: String) {
     val context = LocalContext.current
     val color = MaterialTheme.colorScheme.onSurface.toArgb()
     val linkColor = MaterialTheme.colorScheme.primary.toArgb()
+    val api = LocalMessageFiles.current?.vm?.api
     val markwon =
-        remember(context) {
+        remember(context, api) {
             Markwon.builder(context)
                 .usePlugin(TablePlugin.create(context))
                 .usePlugin(StrikethroughPlugin.create())
+                .usePlugin(MarkdownImages(api?.origin, api?.installationId))
                 .usePlugin(
                     object : io.noties.markwon.AbstractMarkwonPlugin() {
                         override fun configureConfiguration(
@@ -516,7 +518,9 @@ fun Markdown(content: String) {
         blocks.forEachIndexed { index, block ->
             key(index) {
                 val diagram = block.diagram
-                if (diagram != null) {
+                if (block.artifact != null) {
+                    InlineArtifact(block.artifact, block.text.toString())
+                } else if (diagram != null) {
                     DiagramFigure(
                         diagram,
                         showSource = sourceViews[diagram.source] == true,

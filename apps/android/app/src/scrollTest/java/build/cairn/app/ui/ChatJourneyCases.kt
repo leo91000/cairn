@@ -40,7 +40,11 @@ abstract class ChatJourneyCases {
         androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
     }
 
-    protected fun exercise(sharingOnly: Boolean, reopenDraftFromRail: Boolean = false) {
+    protected fun exercise(
+        sharingOnly: Boolean,
+        reopenDraftFromRail: Boolean = false,
+        inlineMedia: Boolean = false,
+    ) {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000088"
             val calls = CopyOnWriteArrayList<Triple<String, String, String>>()
@@ -170,7 +174,10 @@ abstract class ChatJourneyCases {
                                         put("type", "agent_message")
                                         put(
                                             "text",
-                                            "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/chats/$chatId/artifacts/report-v2).",
+                                            if (inlineMedia)
+                                                "Voici la capture.\n\n![Vue mobile](artifact:image)\n\n![Autre](artifact:foreign)\n\n![Invalide](artifact:../image)"
+                                            else
+                                                "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/chats/$chatId/artifacts/report-v2).",
                                         )
                                     }
                             )
@@ -333,7 +340,7 @@ abstract class ChatJourneyCases {
                                                     picture,
                                                 ),
                                         ),
-                                        listOf(
+                                        listOfNotNull(
                                             ChatEvent(
                                                 id = 9,
                                                 createdAt = 1789315189000,
@@ -351,6 +358,25 @@ abstract class ChatJourneyCases {
                                             // snapshot: its output loads when it is opened.
                                             summarizedCommand,
                                             event.copy(id = 13),
+                                            if (inlineMedia)
+                                                event.copy(
+                                                    id = 14,
+                                                    payload =
+                                                        buildJsonObject {
+                                                            put(
+                                                                "item",
+                                                                buildJsonObject {
+                                                                    put("id", "plan")
+                                                                    put("type", "proposed_plan")
+                                                                    put(
+                                                                        "text",
+                                                                        "![Plan mobile](artifact:image)",
+                                                                    )
+                                                                },
+                                                            )
+                                                        },
+                                                )
+                                            else null,
                                         ),
                                     )
                                 "/api/installations/fixture/api/chats/$chatId/event-content" -> {
@@ -507,6 +533,35 @@ abstract class ChatJourneyCases {
             compose.onNodeWithText("Terminé").performClick()
             compose.onNodeWithContentDescription("Envoyer").performClick()
             waitText("1 question · Répondre")
+            if (inlineMedia) {
+                val history = compose.onNodeWithTag("conversation-history")
+                history.performScrollToNode(hasTestTag("proposed-plan"))
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Plan mobile")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                history.performScrollToNode(hasText("Autre · Fichier indisponible"))
+                compose.onNodeWithText("Invalide · Fichier indisponible").assertExists()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Vue mobile")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose
+                    .onNodeWithContentDescription("Vue mobile")
+                    .performScrollTo()
+                    .assertIsDisplayed()
+                    .performClick()
+                waitText("projet.png")
+                compose.onNodeWithTag("artifact-page:image").assertIsSelected()
+                assertFalse(calls.any { it.second.contains("foreign") })
+                compose.onNodeWithContentDescription("Fermer le fichier").performClick()
+                vm.api.closeStreams()
+                return@use
+            }
             if (sharingOnly) {
                 shareConversation()
                 vm.api.closeStreams()
