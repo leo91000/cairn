@@ -455,7 +455,7 @@ async fn describe_plan(
     credentials_only: bool,
 ) -> Result<Value> {
     let AuthorizedWorkspace { run, mut plan } = workspace;
-    let root = s.config.data_dir.join("runs").join(text(&run, "id"));
+    let root = s.config.data_dir.join("runs").join(text(&run, "chatId"));
     let credential_files = crate::execution::credential_files(&root).await;
     if credentials_only {
         return Ok(json!({ "credentialFiles": credential_files }));
@@ -480,7 +480,7 @@ async fn describe_plan(
     }
     if let Some(wait_input) = wait_input {
         let (run_id, node, attempt) = (
-            text(&run, "id").to_owned(),
+            text(&run, "chatId").to_owned(),
             node.to_owned(),
             attempt.to_owned(),
         );
@@ -531,7 +531,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
         .await;
     }
     let AuthorizedWorkspace { run, plan } = authorize(s, &node, attempt).await?;
-    let root = s.config.data_dir.join("runs").join(text(&run, "id"));
+    let root = s.config.data_dir.join("runs").join(text(&run, "chatId"));
     match *operation {
         "lease" => {
             let lease_ms = renew_lease(s, attempt).await?;
@@ -603,7 +603,7 @@ pub async fn handle(State(app): State<App>, request: Request) -> Result<Response
             let value = relay_auth(&socket, &input.body).await?;
             Ok(Json(value).into_response())
         }
-        "mcp" => crate::mcps::channel::relayed(s, text(&run, "id"), &input.body).await,
+        "mcp" => crate::mcps::channel::relayed(s, text(&run, "chatId"), &input.body).await,
         "result" => {
             let result = text(&input.body, "result");
             if result.len() > MAX_RESULT_BYTES {

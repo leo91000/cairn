@@ -3,7 +3,7 @@
 //! base UI reads that carried every reply snapshot. The candidate writes each event
 //! with its timeline card and reads windows of UI events plus their cards.
 use super::{allocation_delta, allocations, connection, cpu, distribution, measured};
-use cairn_contracts::{EventKind, RunState};
+use cairn_contracts::{EventKind, ExecutionState};
 use cairn_installation::store::{Db, Store};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -194,9 +194,11 @@ async fn timeline_storage_layouts() {
                     db.execute_batch("DROP TABLE timeline_entries; DROP TABLE timeline_state;")
                         .unwrap();
                 }
-                let state: RunState =
-                    serde_json::from_value(json!({"id":RUN,"taskId":"task","status":"running"}))
-                        .unwrap();
+                Db(&db)
+                    .save_conversation_boundary(&json!({"id": RUN}))
+                    .unwrap();
+                let state: ExecutionState =
+                    serde_json::from_value(json!({"chatId":RUN,"status":"running"})).unwrap();
                 Db(&db).admit_run(&state, None, &json!({})).unwrap();
                 let tx = db.unchecked_transaction().unwrap();
                 let allocated_before = allocations();

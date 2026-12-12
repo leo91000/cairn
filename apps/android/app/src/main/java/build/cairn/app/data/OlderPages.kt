@@ -2,14 +2,14 @@ package build.cairn.app.data
 
 /** Older pages belong to one displayed history/epoch, independently of stream collection. */
 internal class OlderPages {
-    private var events = emptyList<RunEvent>()
+    private var events = emptyList<ChatEvent>()
     private var cards = emptyList<TimelineCard>()
     private var history: String? = null
     private var epoch = 0
     private var oldest: Long? = null
     private var hasOlder = false
     /** Folded runs the reader expanded, by the folded event's ID, with the calls they stood for. */
-    private var expanded = emptyMap<Long, List<RunEvent>>()
+    private var expanded = emptyMap<Long, List<ChatEvent>>()
 
     private fun revalidate(snapshot: LiveSnapshot) {
         if (snapshot.history != history || snapshot.epoch != epoch) {
@@ -40,7 +40,7 @@ internal class OlderPages {
      * Replaces a folded run by the calls it stood for, wherever it was loaded: in the stream's
      * window or an older page. Return null when the history has since been replaced.
      */
-    fun expand(folded: Long, calls: List<RunEvent>, snapshot: LiveSnapshot): LiveSnapshot? {
+    fun expand(folded: Long, calls: List<ChatEvent>, snapshot: LiveSnapshot): LiveSnapshot? {
         if (snapshot.events.none { it.id == folded && it.type == FOLDED_ACTIVITY }) return null
         revalidate(snapshot)
         expanded = expanded + (folded to calls)

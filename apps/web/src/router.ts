@@ -95,8 +95,6 @@ export function workspaceRouter(base = '/') {
       { path: '/rules', component: () => import('./views/Rules.vue') },
       { path: '/rules/new', component: () => import('./views/RuleEditor.vue') },
       { path: '/rules/:id/edit', component: () => import('./views/RuleEditor.vue') },
-      { path: '/runs', component: () => import('./views/Runs.vue') },
-      { path: '/runs/:id', name: 'run-detail', component: () => import('./views/RunDetail.vue') },
       {
         path: '/agents',
         component: () => import('./views/Resources.vue'),

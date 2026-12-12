@@ -62,7 +62,6 @@ import {
   resetFilView,
 } from './fil-view'
 import {
-  Activity,
   ArrowLeft,
   Check,
   Inbox,
@@ -205,7 +204,7 @@ watch([routerReady, () => route.hash, conversationView], async ([ready, hash, vi
     await view.focusNewComposer()
 }, { flush: 'post' })
 
-// One sidebar holds the whole navigation: the installation, new work, search, Rules, the run journal
+// One sidebar holds the whole navigation: the installation, new work, search, Rules
 // and the Fil, with the account at its foot. The Settings mode replaces it with what equips the
 // agents and configures Cairn. Phones keep their dock with the Fil, Rules and Settings.
 const installation = inject(installationKey, null)
@@ -513,11 +512,6 @@ async function onPhone() {
   focusResponsiveNav(document, source, () => {
     if (settingsMode.value && !phone.value && focusAndReveal(sidebarBackLink.value))
       return
-    // On phone workspace pages, the Run history entry is reached through Settings.
-    if (!settingsMode.value && phone.value && source.getAttribute('data-responsive-nav') === '/runs'
-      && focusAndReveal(document.querySelector<HTMLElement>('.dock [data-responsive-nav="/settings"]'))) {
-      return
-    }
 
     if (!focusPageHeading(mainScroller.value))
       focusMain()
@@ -765,10 +759,10 @@ watch(() => route.path, async () => {
   if (!filWorkspace.value)
     mainScroller.value?.scrollTo(0, 0)
 }, { flush: 'post' })
-const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value || route.path.startsWith('/runs') ? 2 : -1)
+const place = computed(() => filWorkspace.value ? 0 : route.path.startsWith('/rules') ? 1 : settingsMode.value ? 2 : -1)
 // Reading screens take the whole phone; the dock returns on the three places.
 // The agent and MCP pages keep their own save bar at the bottom.
-const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || /^\/runs\/./.test(route.path) || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
+const reading = computed(() => route.path.startsWith('/chats') || route.path.startsWith('/agents/') || route.path.startsWith('/mcps/') || route.path === '/authorize' || route.path.startsWith('/settings/') || route.path.startsWith('/rules/'))
 const chats = useChatList()
 const routeChatId = computed(() => route.path.startsWith('/chats/') && typeof route.params.id === 'string' ? route.params.id : undefined)
 
@@ -1016,7 +1010,7 @@ function submitSnooze() {
     </p>
     <aside ref="workspaceSidebar" class="sidebar z-30 flex w-68 shrink-0 flex-col border-r border-line bg-sidebar phone:hidden" aria-label="Sidebar">
       <template v-if="!settingsMode">
-        <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin]">
+        <div data-fil-scroller class="flex min-h-0 flex-1 flex-col short:overflow-y-auto short:[scrollbar-width:thin] short:scroll-pb-2">
           <div class="shrink-0 px-3.5 pb-2 pt-3.5">
             <InstallationHeader v-if="installation?.current.value" sidebar />
             <RouterLink
@@ -1066,20 +1060,6 @@ function submitSnooze() {
                 data-responsive-nav="/rules"
                 @click="followWorkspacePage($event, navigate, '/rules')"
               ><Icon :name="Zap" :size="16" />Rules</a>
-            </RouterLink>
-            <RouterLink
-              v-slot="{ href, navigate }"
-              to="/runs"
-              custom
-            >
-              <a
-                :href="href"
-                class="sidebar-item"
-                :class="{ 'sidebar-item-current': route.path.startsWith('/runs') }"
-                :aria-current="route.path.startsWith('/runs') ? 'page' : undefined"
-                data-responsive-nav="/runs"
-                @click="followWorkspacePage($event, navigate, '/runs')"
-              ><Icon :name="Activity" :size="16" />Runs</a>
             </RouterLink>
           </nav>
           <div class="mx-3.5 mt-2.5 shrink-0 border-t border-line" />
@@ -1185,11 +1165,10 @@ function submitSnooze() {
       <div
         ref="mainScroller"
         tabindex="-1"
-        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-run]:flex [&.page-run]:flex-col [&.page-run]:overflow-hidden [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
+        class="page flex-1 min-h-0 min-w-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scroll-padding-bottom:var(--editor-save-clearance,0px)] [&.page-default]:mx-auto [&.page-default]:w-full [&.page-default]:max-w-340 [&.page-default]:px-9 [&.page-default]:pt-8 [&.page-default]:pb-7 tablet:[&.page-default]:px-6 phone:[&.page-default]:px-3 phone:[&.page-default]:pt-[max(14px,env(safe-area-inset-top))] phone:[&.page-default]:pb-32 [&.page-tasks]:flex [&.page-tasks]:flex-col [&.page-tasks]:overflow-hidden phone:[&.page-tasks]:pb-24 [&.page-fil]:overflow-hidden [&.page-flush]:pb-0!"
         :class="{
           'page-fil': filPage,
           'page-tasks': route.path === '/rules',
-          'page-run': /^\/runs\/./.test(route.path),
           'flex overflow-hidden': filWorkspace,
           'page-chat': route.path.startsWith('/chats'),
           'page-default': !filPage && !route.path.startsWith('/chats'),
@@ -1338,7 +1317,7 @@ function submitSnooze() {
     </nav>
     <Transition name="signal-pop">
       <p v-if="chordHint" class="fixed bottom-6 left-1/2 z-40 m-0 flex -translate-x-1/2 items-center gap-2 rounded-full bg-bubble px-4 py-2 text-xs font-semibold text-on-bubble shadow-lift" role="status">
-        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">U</kbd> Runs · <kbd class="keycap">S</kbd> Settings
+        <kbd class="keycap">G</kbd> then <kbd class="keycap">F</kbd> Fil · <kbd class="keycap">R</kbd> Rules · <kbd class="keycap">S</kbd> Settings
       </p>
     </Transition>
   </div>

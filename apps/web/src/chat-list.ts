@@ -7,7 +7,6 @@ import {
   cacheScope,
   forgetHistory,
   readChatList,
-  removeRunLogs,
   writeChatList,
 } from './history-cache'
 import { cacheSession, useLiveRun } from './use-live-run'
@@ -84,8 +83,6 @@ function forgetRemoved(previous: ChatView[], chats: ChatView[], spareRecent = fa
       for (const key of new Set([chat.slug || chat.id, chat.id]))
         void forgetHistory(scope, `/chats/${key}/stream`)
     }
-
-    void removeRunLogs(scope)
   }).catch(() => {})
 }
 

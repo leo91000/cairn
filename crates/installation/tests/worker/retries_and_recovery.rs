@@ -188,7 +188,7 @@ async fn controller_interruptions_resume_saved_threads_and_stop_after_three_reco
         fixture.seed_codex_home().await;
         fixture.start().await;
         let run = fixture.enqueue("Inspect the VM fixture").await;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         let completed = fixture.until_finished(run_id).await;
         let (expected, attempts) = if failures == 1 {
             (RunStatus::Succeeded, 2)
@@ -261,7 +261,7 @@ async fn controller_evidence_is_reconciled_before_replay_or_terminal_failure() {
         let run = fixture
             .enqueue("Reconcile only this disposable controller attempt")
             .await;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         fixture
             .service
             .store
@@ -316,7 +316,7 @@ async fn interrupted_controller_output_after_healthy_exit_never_replays_the_turn
         let controller = Arc::new(Controller::new(&fixture));
         fixture.seed_codex_home().await;
         let run = fixture.enqueue("Test interrupted controller output").await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let delivery =
             json!({ "type": "chat.delivered", "messageId": run["chatExecution"]["messageId"] });
         let wait_returned = Arc::new(AtomicBool::new(false));
@@ -526,7 +526,7 @@ async fn active_observation_expiring_during_result_persistence_fails_without_rep
     let run = fixture
         .enqueue("Test expiry during controller result persistence")
         .await;
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     fixture
         .service
         .store
@@ -630,7 +630,7 @@ async fn manager_shutdown_between_turn_completion_and_wait_preserves_same_attemp
         let run = fixture
             .enqueue("Stop only this disposable manager after turn.completed")
             .await;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         fixture
             .service
             .store
@@ -1314,7 +1314,6 @@ async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
     let api = common::relay_fixture::router(s.clone()).await.unwrap();
     let switch_id = id();
     let switch = json!({
-        "runId": run_id,
         "turnId": turn_id,
         "requestId": switch_id,
         "provider": "claude",
@@ -1371,7 +1370,6 @@ async fn manual_resume_cancels_a_staged_switch_during_worker_fencing() {
         .post(format!("{}/api/chats/{chat_id}/resume", fixture.url))
         .header("x-test-relay-token", relay_token)
         .json(&json!({
-            "runId": run_id,
             "turnId": turn_id,
             "selection": {
                 "model": "gpt-6-luna",

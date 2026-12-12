@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/generated/typescript/RunEvent'
+import type { ChatEvent } from '../../../packages/contracts/generated/typescript/ChatEvent'
 import Ajv from 'ajv'
 import { expect, it } from 'vitest'
 import { contractSchema } from '../../../packages/contracts/schema'
@@ -6,10 +6,10 @@ import corpus from '../../../tests/fixtures/event-contracts.json'
 
 it('qualifies generated durable events, unknown engine frames and history cursors', () => {
   const ajv = new Ajv({ strict: false })
-  const event = ajv.compile(contractSchema('RunEvent'))
+  const event = ajv.compile(contractSchema('ChatEvent'))
   const history = ajv.compile(contractSchema('HistoryPage'))
-  const window = ajv.compile(contractSchema('RunHistoryWindowOutput'))
-  const values: RunEvent[] = corpus.events
+  const window = ajv.compile(contractSchema('ChatHistoryWindowOutput'))
+  const values: ChatEvent[] = corpus.events
   for (const value of values)
     expect(event(value), JSON.stringify(event.errors)).toBe(true)
   for (const value of corpus.invalidEvents)
@@ -19,7 +19,7 @@ it('qualifies generated durable events, unknown engine frames and history cursor
 })
 
 it('uses the generated GET client with escaped history cursors', async () => {
-  const { readRunHistory } = await import('../../../packages/contracts/generated/readRunHistory')
+  const { readChatHistory } = await import('../../../packages/contracts/generated/readChatHistory')
   const calls: [string, RequestInit][] = []
   const request = async <T>(path: string, options: RequestInit): Promise<T> => {
     calls.push([path, options])
@@ -27,10 +27,10 @@ it('uses the generated GET client with escaped history cursors', async () => {
   }
 
   const history = `${corpus.window.history}&next=?`
-  await readRunHistory(request, { ...corpus.window, history })
+  await readChatHistory(request, { ...corpus.window, history })
   const [path, options] = calls[0]!
   const url = new URL(path, 'https://fixture.test')
-  expect(url.pathname).toBe(`/runs/${corpus.window.runId}/history`)
+  expect(url.pathname).toBe(`/chats/${corpus.window.chatId}/history`)
   expect(url.searchParams.get('before')).toBe('100')
   expect(url.searchParams.get('history')).toBe(history)
   expect(options).toEqual({ method: 'GET' })

@@ -60,7 +60,7 @@ abstract class PlanTurnCases {
     @Test
     fun attachmentOnlyPlanRequestKeepsItsIndicator() {
         withPlanServer { server ->
-            val chat = Chat(id = CHAT, title = "Plan joint", runId = "run", agentId = MAIN_AGENT_ID)
+            val chat = Chat(id = CHAT, title = "Plan joint", agentId = MAIN_AGENT_ID)
             val attachment =
                 ChatAttachment(
                     id = "00000000-0000-4000-8000-0000000000a1",
@@ -68,9 +68,9 @@ abstract class PlanTurnCases {
                     kind = "file",
                 )
             val event =
-                RunEvent(
+                ChatEvent(
                     id = 1,
-                    runId = "run",
+                    chatId = CHAT,
                     createdAt = 1789315189000,
                     type = "chat.user",
                     text = "",
@@ -115,12 +115,12 @@ abstract class PlanTurnCases {
                     id = CHAT,
                     title = "Plan avec pièce refusée",
                     agentId = MAIN_AGENT_ID,
-                    run = Run(id = "run", taskId = CHAT, status = "succeeded"),
+                    execution = ConversationExecution(chatId = CHAT, status = "succeeded"),
                 )
             val proposal =
-                RunEvent(
+                ChatEvent(
                     id = 1,
-                    runId = "run",
+                    chatId = CHAT,
                     createdAt = 1789315189000,
                     type = "item.completed",
                     text = "",
@@ -187,16 +187,14 @@ abstract class PlanTurnCases {
                     revision = "reviewed-revision",
                     agentId = MAIN_AGENT_ID,
                     agentName = "Agent principal",
-                    runId = "run",
-                    run =
-                        Run(
-                            id = "run",
-                            taskId = CHAT,
+                    execution =
+                        ConversationExecution(
+                            chatId = CHAT,
                             status = "succeeded",
                             snapshot =
                                 Snapshot(
                                     task =
-                                        build.cairn.contracts.RunTaskSnapshot(
+                                        build.cairn.contracts.ConversationTaskSnapshot(
                                             agentId = MAIN_AGENT_ID,
                                             id = "00000000-0000-4000-8000-000000000000",
                                             name = "Composeur",
@@ -208,9 +206,9 @@ abstract class PlanTurnCases {
                         ),
                 )
             fun proposalEvent(eventId: Long, kind: String) =
-                RunEvent(
+                ChatEvent(
                     id = eventId,
-                    runId = "run",
+                    chatId = CHAT,
                     createdAt = 1789315189000 + eventId * 1000,
                     type = kind,
                     text = "",
@@ -236,7 +234,7 @@ abstract class PlanTurnCases {
             val completedSource = if (steeringBeforeCompletion) 5L else 4L
             val events =
                 listOfNotNull(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = 1789315189000,
                         type = "chat.user",
@@ -248,12 +246,12 @@ abstract class PlanTurnCases {
                                 put("plan", true)
                             },
                     ),
-                    RunEvent(id = 2, createdAt = 1789315190000, type = "turn.started", text = ""),
+                    ChatEvent(id = 2, createdAt = 1789315190000, type = "turn.started", text = ""),
                     proposalEvent(3, "item.started"),
                     if (steeringBeforeCompletion)
-                        RunEvent(
+                        ChatEvent(
                             id = 4,
-                            runId = "run",
+                            chatId = CHAT,
                             createdAt = 1789315192500,
                             type = "chat.user",
                             text = "Clarifie aussi les tests",
@@ -266,7 +264,7 @@ abstract class PlanTurnCases {
                         )
                     else null,
                     proposalEvent(completedSource, "item.completed"),
-                    RunEvent(
+                    ChatEvent(
                         id = completedSource + 1,
                         createdAt = 1789315195000,
                         type = "turn.completed",
@@ -314,7 +312,7 @@ abstract class PlanTurnCases {
             assertEquals(false, implementing["plan"]?.jsonPrimitive?.boolean)
             val approval = implementing["planApproval"]!!.jsonObject
             assertEquals("reviewed-revision", approval["revision"]!!.jsonPrimitive.content)
-            assertEquals("run:$completedSource", approval["sourceId"]!!.jsonPrimitive.content)
+            assertEquals("$CHAT:$completedSource", approval["sourceId"]!!.jsonPrimitive.content)
             assertEquals(
                 "Implémente le plan que tu as proposé.",
                 implementing["text"]?.jsonPrimitive?.content,
@@ -369,16 +367,14 @@ abstract class PlanTurnCases {
                     title = "Intention Plan",
                     agentId = MAIN_AGENT_ID,
                     agentName = "Agent principal",
-                    runId = "run",
-                    run =
-                        Run(
-                            id = "run",
-                            taskId = CHAT,
+                    execution =
+                        ConversationExecution(
+                            chatId = CHAT,
                             status = "succeeded",
                             snapshot =
                                 Snapshot(
                                     task =
-                                        build.cairn.contracts.RunTaskSnapshot(
+                                        build.cairn.contracts.ConversationTaskSnapshot(
                                             agentId = MAIN_AGENT_ID,
                                             id = "00000000-0000-4000-8000-000000000000",
                                             name = "Intention Plan",
@@ -501,12 +497,12 @@ abstract class PlanTurnCases {
                     id = CHAT,
                     title = "Reprise du plan",
                     agentId = MAIN_AGENT_ID,
-                    run = Run(id = "run", taskId = CHAT, status = "succeeded"),
+                    execution = ConversationExecution(chatId = CHAT, status = "succeeded"),
                 )
             fun proposal(id: Long) =
-                RunEvent(
+                ChatEvent(
                     id = id,
-                    runId = "run",
+                    chatId = CHAT,
                     createdAt = id,
                     type = "item.completed",
                     text = "",
@@ -524,9 +520,9 @@ abstract class PlanTurnCases {
                         },
                 )
             val clarification =
-                RunEvent(
+                ChatEvent(
                     id = 5,
-                    runId = "run",
+                    chatId = CHAT,
                     createdAt = 5,
                     type = "chat.user",
                     text = "Clarifie le plan",
@@ -548,7 +544,7 @@ abstract class PlanTurnCases {
                         },
                 )
             fun boundary(id: Long, type: String) =
-                RunEvent(id = id, runId = "run", createdAt = id, type = type, text = "")
+                ChatEvent(id = id, chatId = CHAT, createdAt = id, type = type, text = "")
             val vm =
                 mountPlanChat(
                     server,
@@ -587,7 +583,7 @@ abstract class PlanTurnCases {
                     title = "Révision du plan",
                     agentId = MAIN_AGENT_ID,
                     paused = status == "queued",
-                    run = Run(id = "run", taskId = CHAT, status = runStatus),
+                    execution = ConversationExecution(chatId = CHAT, status = runStatus),
                     messages =
                         if (status == null) emptyList()
                         else
@@ -604,8 +600,9 @@ abstract class PlanTurnCases {
                 )
             val events =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
+                        chatId = CHAT,
                         createdAt = 1789315191000,
                         type = "item.completed",
                         text = "",
@@ -622,7 +619,13 @@ abstract class PlanTurnCases {
                                 )
                             },
                     ),
-                    RunEvent(id = 2, createdAt = 1789315192000, type = "turn.completed", text = ""),
+                    ChatEvent(
+                        id = 2,
+                        chatId = CHAT,
+                        createdAt = 1789315192000,
+                        type = "turn.completed",
+                        text = "",
+                    ),
                 )
             val vm = mountPlanChat(server, chat, events, calls)
             try {
@@ -734,7 +737,7 @@ abstract class PlanTurnCases {
     private fun mountPlanChat(
         server: MockWebServer,
         chat: Chat,
-        events: List<RunEvent>,
+        events: List<ChatEvent>,
         calls: CopyOnWriteArrayList<String>,
         savedDraft: ChatDraft? = null,
         initialSnapshot: CountDownLatch? = null,
@@ -758,7 +761,7 @@ abstract class PlanTurnCases {
                     build.cairn.contracts.TimelineChange.A(
                         TimelineCard(
                             id = "user:${event.id}",
-                            runId = "run",
+                            chatId = CHAT,
                             position = event.id,
                             revision = event.id,
                             source = event.id,
@@ -845,7 +848,7 @@ abstract class PlanTurnCases {
                                                     id = MAIN_AGENT_ID,
                                                     name = "Agent principal",
                                                     provider =
-                                                        chat.run?.snapshot?.agent?.provider
+                                                        chat.execution?.snapshot?.agent?.provider
                                                             ?: "claude",
                                                 )
                                         )
@@ -906,7 +909,6 @@ abstract class PlanTurnCases {
                                     state,
                                     CHAT,
                                     openChat = {},
-                                    openRun = {},
                                     back = {},
                                 )
                             }

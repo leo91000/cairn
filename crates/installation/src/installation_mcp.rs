@@ -184,23 +184,18 @@ async fn record_reading(s: &Service, run: &Value, name: &str, args: &Value) -> R
         name,
         "list_chat_side_questions" | "ask_chat_side_question" | "cancel_chat_side_question"
     );
-    let run_id = text(run, "id").to_owned();
-    let (chat, target_run) = (
-        args["chatId"].as_str().map(str::to_owned),
-        args["runId"].as_str().map(str::to_owned),
-    );
+    let run_id = text(run, "chatId").to_owned();
+    let chat = args["chatId"].as_str().map(str::to_owned);
     s.store
         .transaction(move |db| {
-            let Some(own) = db.conversation_for_run(&run_id)? else {
+            let Some(own) = db.conversation(&run_id)? else {
                 return Ok(());
             };
             // Side questions have no writer attestation, even in this conversation.
             // Listing, cancellation and idempotent asks can return retained text or
             // answers from another person or an agent.
-            let only_own = !unattested_side_questions
-                && (chat.is_some() || target_run.is_some())
-                && chat.as_ref().is_none_or(|chat| *chat == own.id)
-                && target_run.as_ref().is_none_or(|run| *run == run_id);
+            let only_own =
+                !unattested_side_questions && chat.as_ref().is_some_and(|chat| *chat == own.id);
             if !only_own {
                 crate::conversation_writers::record_entry(
                     db,
@@ -336,11 +331,9 @@ pub(crate) async fn operation(
 
     let context = crate::capabilities::ResumeContext::Installation(bearer.to_owned());
     let call = crate::mcp_server::operation(s, context, name, args);
-    if crate::capabilities::node_operation(name).is_some()
-        || crate::capabilities::run_operation(name).is_some()
-    {
+    if crate::capabilities::node_operation(name).is_some() {
         return crate::native::policy::PARENT
-            .scope(text(&run, "id").to_owned(), Box::pin(call))
+            .scope(text(&run, "chatId").to_owned(), Box::pin(call))
             .await;
     }
     call.await
@@ -355,7 +348,7 @@ pub(crate) async fn invoke(
     let run = authorize(s, bearer).await?;
     crate::native::policy::PARENT
         .scope(
-            text(&run, "id").to_owned(),
+            text(&run, "chatId").to_owned(),
             crate::mcp_server::invoke(s, name, args, Some(bearer)),
         )
         .await

@@ -39,14 +39,11 @@ fn backend(agent: &Value) -> &'static str {
 /// This is only a structural check; principal, node and revocation decisions
 /// remain with each caller's existing transaction-local authorization.
 pub(crate) fn require_lineage(db: &Db<'_>, run: &Value) -> Result<()> {
-    policy::require_acyclic_parent(db, text(run, "id"), run)
+    policy::require_acyclic_parent(db, text(run, "chatId"), run)
 }
 
 fn subject(db: &Db<'_>, key: &str) -> Result<Value> {
     if let Some(chat) = db.conversation_boundary(key)? {
-        return Ok(chat);
-    }
-    if let Some(chat) = crate::chats::chat_for_run(db, key)? {
         return Ok(chat);
     }
     Err(Error::not_found("Conversation not found"))
@@ -65,7 +62,7 @@ fn save_subject(db: &Db<'_>, chat: &Value) -> Result<()> {
 fn chat_run(db: &Db<'_>, chat_id: &str) -> Result<(Value, Value, Value, bool)> {
     let chat = subject(db, chat_id)?;
     require_active(&chat)?;
-    let run = required(db.run(text(&chat, "runId"))?, "Run not found")?;
+    let run = required(db.run(text(&chat, "id"))?, "Run not found")?;
     let mut agent = required(
         db.agent_snapshot(text(&chat, "agentId"))?,
         "Agent not found",
@@ -133,7 +130,7 @@ pub(crate) fn migration_grant(
     source: &Origin,
 ) -> Result<Value> {
     let retained;
-    let source = if matches!(source, Origin::Run(id) if run["id"] == *id) {
+    let source = if matches!(source, Origin::Run(id) if run["chatId"] == *id) {
         retained = Origin::Stored(run.clone());
         &retained
     } else {
@@ -143,7 +140,7 @@ pub(crate) fn migration_grant(
     // Initial/expired migration and the final conversion commit all construct
     // this grant inside their writer transaction. Owner adoption is explicit;
     // delegated callers must not make the target depend on its own descendant.
-    policy::require_acyclic_parent(db, text(run, "id"), &grant)?;
+    policy::require_acyclic_parent(db, text(run, "chatId"), &grant)?;
     if matches!(source, Origin::Human(_)) {
         return Ok(grant);
     }
@@ -152,8 +149,8 @@ pub(crate) fn migration_grant(
     if run["nativeProvenanceUnknown"] != false
         || policy::principals(run).as_array().is_none_or(Vec::is_empty)
         || grant["nativeProvenanceUnknown"] != false
-        || (run["nativeParentRunId"].is_string()
-            && run["nativeParentRunId"] != grant["nativeParentRunId"])
+        || (run["nativeParentChatId"].is_string()
+            && run["nativeParentChatId"] != grant["nativeParentChatId"])
     {
         return Err(Error::forbidden(
             "An installation owner must explicitly adopt this conversation before a delegated agent can migrate it.",
@@ -209,7 +206,7 @@ fn change_expired_backend(
     node: &Value,
     required_tags: &Value,
 ) -> Result<()> {
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     if crate::environment_expiration::pending(db, run_id)? {
         let run = required(db.run_state(run_id)?, "Run not found")?;
         let completing_chat =
@@ -288,18 +285,12 @@ fn change_expired_backend(
     Ok(())
 }
 
-pub(crate) async fn chat_id(s: &Service, run: &str) -> Result<String> {
-    let run = run.to_owned();
-    s.store
-        .read(move |db| {
-            Ok(crate::chats::chat_for_run(db, &run)?
-                .map_or(run, |chat| text(&chat, "id").to_owned()))
-        })
-        .await
+pub(crate) async fn chat_id(_s: &Service, chat: &str) -> Result<String> {
+    Ok(chat.to_owned())
 }
 
 async fn refresh_authority(s: &Service, chat: &Value) -> Result<()> {
-    let run = s.store.run(text(chat, "runId")).await?;
+    let run = s.store.run(text(chat, "id")).await?;
     let agent = s.agent_snapshot(text(chat, "agentId")).await?;
     if policy::native(&run["snapshot"]["agent"]) || policy::supports(&agent, "native") {
         policy::refresh(s).await?;
@@ -365,7 +356,7 @@ pub(crate) async fn preview_live(
                 "warning": if expired { Value::Null } else { WARNING.into() },
                 "nodes": nodes,
                 "reason": reason,
-                "pending": crate::environment_expiration::pending(db, text(&run, "id"))?,
+                "pending": crate::environment_expiration::pending(db, text(&run, "chatId"))?,
             }))
         })
         .await
@@ -386,16 +377,6 @@ impl Service {
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
         authorize.recheck().await?;
-        let mut input = input;
-        if let Some(run_id) = input
-            .as_object_mut()
-            .and_then(|input| input.remove("runId"))
-        {
-            if input.get("chatId").is_some() {
-                return Err(Error::bad("Choose chatId or runId, not both."));
-            }
-            input["chatId"] = run_id;
-        }
         let input = parse("mcp:migrate_chat_backend", input)?;
         let chat_id = text(&input, "chatId").to_owned();
         // Check management authority before contacting Beacon or a controller.
@@ -404,7 +385,7 @@ impl Service {
         let chat = load_subject(self, &chat_id).await?;
         refresh_authority(self, &chat).await?;
         authorize.recheck().await?;
-        let retained = self.store.run(text(&chat, "runId")).await?;
+        let retained = self.store.run(text(&chat, "id")).await?;
         let source = origin();
         let chosen = self.node_boundary(text(&input, "nodeId")).await?;
         if chosen["capabilities"]["backend"] != input["backend"] {
@@ -472,7 +453,7 @@ impl Service {
             self.worker.notify();
             return Ok(json!({ "status": "migrated", "chatId": chat_id }));
         }
-        let run_id = text(&retained, "id").to_owned();
+        let run_id = text(&retained, "chatId").to_owned();
         let node_id = text(&input, "nodeId").to_owned();
         let expiration = Expiration {
             cause: EnvironmentExpirationCause::NodeChange,
@@ -498,7 +479,7 @@ fn change_backend(
     node: &Value,
     required_tags: &Value,
 ) -> Result<()> {
-    let run_id = text(&chat, "runId").to_owned();
+    let run_id = text(&chat, "id").to_owned();
     let to = backend(&proposed["snapshot"]["agent"]);
     let mut boundary = json!({});
     policy::apply(&mut boundary, proposed);
@@ -592,7 +573,7 @@ mod tests {
                     }
                     let error = change_expired_backend(
                         db,
-                        json!({ "runId": run }),
+                        json!({ "id": run }),
                         &Value::Null,
                         &Value::Null,
                         &Value::Null,
@@ -644,9 +625,9 @@ mod tests {
             historical["nativePrincipals"] = json!(["editor"]);
             historical["nativeAuthorityNodes"] = json!([node]);
             historical["nativeProvenanceUnknown"] = false.into();
-            historical["nativeParentRunId"] = id().into();
+            historical["nativeParentChatId"] = id().into();
             assert!(prospective(db, &historical, &agent, &origin).is_err());
-            historical["nativeParentRunId"] = parent.clone().into();
+            historical["nativeParentChatId"] = parent.clone().into();
             let candidate = prospective(db, &historical, &agent, &origin)?;
             // The run's speed carries over; a run without one keeps none, whatever the profile's.
             assert!(candidate["snapshot"]["agent"].get("speed").is_none());
@@ -658,10 +639,10 @@ mod tests {
             fast["snapshot"]["agent"]["speed"] = "priority".into();
             assert_eq!(prospective(db, &fast, &agent, &origin)?["snapshot"]["agent"]["speed"], "priority");
             assert_eq!(candidate["nativePrincipals"], json!(["editor", "owner"]));
-            assert_eq!(candidate["nativeParentRunId"], parent);
+            assert_eq!(candidate["nativeParentChatId"], parent);
             assert!(allowed(db, &candidate, &db.node_boundary(&node)?.unwrap())?);
             let mut plugin_bound = historical.clone();
-            plugin_bound["nativeParentRunId"] = Value::Null;
+            plugin_bound["nativeParentChatId"] = Value::Null;
             plugin_bound["nativePluginGrants"] = json!([{
                 "connectionId": id(), "revision": id(), "authorId": "external-person"
             }]);

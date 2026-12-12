@@ -46,8 +46,8 @@
     }
   ],
   "overviews": [
-    { "runsByStatus": { "succeeded": 12, "failed": 1 }, "agents": 3, "projects": 2, "hookRules": 5, "concurrency": 4 },
-    { "runsByStatus": {}, "agents": 0, "projects": 0, "hookRules": 0, "concurrency": 1 }
+    { "chatsByStatus": { "succeeded": 12, "failed": 1 }, "agents": 3, "projects": 2, "hookRules": 5, "concurrency": 4 },
+    { "chatsByStatus": {}, "agents": 0, "projects": 0, "hookRules": 0, "concurrency": 1 }
   ],
   "audits": [
     {

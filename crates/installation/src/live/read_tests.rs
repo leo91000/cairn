@@ -4,7 +4,7 @@ use super::*;
 fn a_reference_invalidates_the_streamed_reply_baseline() {
     let card = |revision: i64, text: &str| -> TimelineEntry {
         serde_json::from_value(serde_json::json!({
-            "id": "message:1:a", "runId": "run", "position": 1, "revision": revision,
+            "id": "message:1:a", "chatId": "run", "position": 1, "revision": revision,
             "source": revision, "turn": 1, "attempt": 0, "createdAt": 1, "updatedAt": revision,
             "content": {"kind": "agentMessage", "itemId": "a", "text": text, "state": "running"}
         }))
@@ -44,7 +44,7 @@ async fn measure_conversation_reads_by_count_and_snapshot_size() {
         for kib in [0, 128, 512] {
             let root = tempfile::tempdir().unwrap();
             let store = crate::store::Store::open(root.path()).unwrap();
-            let snapshot = cairn_contracts::RunSnapshot {
+            let snapshot = cairn_contracts::ConversationSnapshot {
                 native_configuration: None,
                 task: serde_json::from_value(json!({
                     "id": "00000000-0000-4000-8000-000000000003",
@@ -69,18 +69,17 @@ async fn measure_conversation_reads_by_count_and_snapshot_size() {
             store
                 .transaction(move |db| {
                     for index in 0..count {
-                        let run = format!("run-{index}");
                         let chat = format!("chat-{index}");
-                        let state = serde_json::from_value(json!({
-                            "id": run, "taskId": chat, "status": "running",
-                        }))?;
-                        db.admit_run(&state, Some(&snapshot), &json!({}))?;
                         db.save_conversation_boundary(&json!({
-                            "id": chat, "runId": run, "title": "Measured conversation",
+                            "id": chat, "title": "Measured conversation",
                             "agentId": crate::config::MAIN_AGENT_ID,
                         }))?;
+                        let state = serde_json::from_value(json!({
+                            "chatId": chat, "status": "running",
+                        }))?;
+                        db.admit_run(&state, Some(&snapshot), &json!({}))?;
                         db.event(
-                            &run,
+                            &chat,
                             &cairn_contracts::EventKind::Output,
                             "Measured output",
                             None,
@@ -96,14 +95,14 @@ async fn measure_conversation_reads_by_count_and_snapshot_size() {
             let db = Db(&connection);
             let snapshot_bytes: i64 = connection
                 .query_row(
-                    "SELECT length(CAST(snapshot AS BLOB)) FROM runs WHERE id='run-0'",
+                    "SELECT length(CAST(snapshot AS BLOB)) FROM conversation_snapshots WHERE chat_id='chat-0'",
                     [],
                     |row| row.get(0),
                 )
                 .unwrap();
-            let list_scope = Scope::new("chats", "", "measured-account");
+            let list_scope = Scope::new("", "measured-account");
             let lists = ConversationLists::default();
-            let mut scope = Scope::new("chats", "chat-0", "measured-account");
+            let mut scope = Scope::new("chat-0", "measured-account");
 
             for operation in ["list_rebuild", "live_page", "live_page_cached_list"] {
                 scope.with_list = operation == "live_page_cached_list";
@@ -180,7 +179,7 @@ async fn measure_conversation_reads_by_count_and_snapshot_size() {
 fn a_streaming_reply_resends_non_text_changes_whole() {
     let reply = |revision: i64, text: &str, echo: bool| TimelineEntry {
         id: "message:1:a".into(),
-        run_id: "run".into(),
+        chat_id: "run".into(),
         position: 1,
         revision,
         source: revision,
@@ -220,7 +219,7 @@ async fn list_cache_coalesces_revisions_and_preserves_account_and_external_refre
     db.save_conversation_boundary(&serde_json::json!({ "id": "chat", "title": "before" }))
         .unwrap();
     let lists = ConversationLists::default();
-    let scope = Scope::new("chats", "", "first-account");
+    let scope = Scope::new("", "first-account");
     let frozen = Instant::now();
     let clock = || frozen;
     let (initial, deadline) = lists.get_with_clock(&db, &scope, 1, clock).unwrap();
@@ -231,7 +230,7 @@ async fn list_cache_coalesces_revisions_and_preserves_account_and_external_refre
     let (coalesced, deadline) = lists.get_with_clock(&db, &scope, 2, clock).unwrap();
     assert_eq!(coalesced[0]["title"], "before");
     assert!(deadline.is_some());
-    let other = Scope::new("chats", "", "second-account");
+    let other = Scope::new("", "second-account");
     assert_eq!(
         lists.get_with_clock(&db, &other, 2, clock).unwrap().0[0]["title"],
         "after"
@@ -272,7 +271,7 @@ async fn concurrent_list_subscribers_share_one_rebuild_without_blocking_sqlite_a
         let store = store.clone();
         let lists = lists.clone();
         readers.spawn(async move {
-            let scope = Scope::new("chats", "", "same-account");
+            let scope = Scope::new("", "same-account");
             let gate = lists.gate(&scope.account);
             let _permit = gate.lock().await;
             store
@@ -296,10 +295,10 @@ async fn a_blocked_conversation_read_does_not_block_another_tabs_events() {
     store.transaction(|db| {
         db.save_conversation_boundary(&serde_json::json!({ "id": "slow" }))?;
         db.put_message(&serde_json::json!({ "id": "message", "chatId": "slow", "text": "body", "status": "queued" }))?;
-        let state = serde_json::from_value(serde_json::json!({ "id": "fast-run", "taskId": "fast", "status": "running" }))?;
+        db.save_conversation_boundary(&serde_json::json!({ "id": "fast" }))?;
+        let state = serde_json::from_value(serde_json::json!({ "chatId": "fast", "status": "running" }))?;
         db.admit_run(&state, None, &serde_json::json!({}))?;
-        db.save_conversation_boundary(&serde_json::json!({ "id": "fast", "runId": "fast-run" }))?;
-        db.event("fast-run", &cairn_contracts::EventKind::Output, "new output", None)?;
+        db.event("fast", &cairn_contracts::EventKind::Output, "new output", None)?;
         Ok(())
     }).await.unwrap();
     let path = root.path().join("manager.db");
@@ -338,7 +337,7 @@ CREATE VIEW chat_messages AS SELECT rowid AS rowid,id,chat_id,revision,
             .unwrap();
         let scope = Scope {
             with_list: true,
-            ..Scope::new("chats", "slow", "account")
+            ..Scope::new("slow", "account")
         };
         let tx = connection.unchecked_transaction().unwrap();
         read_page(
@@ -381,7 +380,7 @@ CREATE VIEW chat_messages AS SELECT rowid AS rowid,id,chat_id,revision,
             .unwrap();
         let scope = Scope {
             with_list: true,
-            ..Scope::new("chats", "fast", "account")
+            ..Scope::new("fast", "account")
         };
         let tx = connection.unchecked_transaction().unwrap();
         read_page(
@@ -418,9 +417,8 @@ async fn opening_window_includes_an_older_active_background_wait_once() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = serde_json::from_value(
-                json!({"id":"wait-run", "taskId":"task", "status":"running"}),
-            )?;
+            db.save_conversation_boundary(&json!({"id": "wait-run"}))?;
+            let run = serde_json::from_value(json!({"chatId":"wait-run", "status":"running"}))?;
             db.admit_run(&run, None, &json!({}))?;
             db.event(
                 "wait-run",
@@ -469,7 +467,7 @@ async fn opening_window_includes_an_older_active_background_wait_once() {
 #[test]
 fn oversized_wait_reference_omits_source_owned_tasks_and_ids() {
     let card: TimelineEntry = serde_json::from_value(serde_json::json!({
-        "id":"notice:1", "runId":"run", "position":1, "revision":1, "source":1,
+        "id":"notice:1", "chatId":"run", "position":1, "revision":1, "source":1,
         "turn":0, "attempt":0, "createdAt":1, "updatedAt":1,
         "content":{"kind":"notice", "notice":{
             "code":"backgroundTasks", "state":"info", "prominent":false,
@@ -494,7 +492,8 @@ async fn oversized_wait_reference_rehydrates_task_ids_from_the_source() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
     store.transaction(|db| {
-        let run = serde_json::from_value(json!({"id":"large-wait", "taskId":"task", "status":"running"}))?;
+        db.save_conversation_boundary(&json!({"id": "large-wait"}))?;
+        let run = serde_json::from_value(json!({"chatId":"large-wait", "status":"running"}))?;
         db.admit_run(&run, None, &json!({}))?;
         db.event("large-wait", &EventKind::TurnWaiting, "", Some(&json!({"tasks":[{"id":"y".repeat(300_000), "description":"x".repeat(300_000)}]})))?;
         Ok(())
@@ -527,9 +526,8 @@ async fn oversized_plan_user_reference_restores_provenance_from_source() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = serde_json::from_value(
-                json!({"id":"large-plan", "taskId":"task", "status":"running"}),
-            )?;
+            db.save_conversation_boundary(&json!({"id": "large-plan"}))?;
+            let run = serde_json::from_value(json!({"chatId":"large-plan", "status":"running"}))?;
             db.admit_run(&run, None, &json!({}))?;
             db.event(
                 "large-plan",
@@ -576,8 +574,13 @@ async fn opening_a_tool_heavy_conversation_stays_within_its_byte_budget() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
+            let chat: crate::chats::Conversation = serde_json::from_value(json!({
+                "id": RUN, "slug": RUN, "title": "Heavy", "agentId": "agent",
+                "createdAt": 1, "updatedAt": 1, "revision": "r1",
+            }))?;
+            db.save_conversation(&chat)?;
             let state = serde_json::from_value(json!({
-                "id": RUN, "taskId": "heavy-chat", "status": "running",
+                "id": RUN, "chatId": RUN, "status": "running",
             }))?;
             db.admit_run(&state, None, &json!({}))?;
             let item = |db: &Db<'_>, kind: EventKind, item: Value| {
@@ -684,8 +687,13 @@ async fn older_pages_skip_long_runs_of_subagent_steps_in_few_reads() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
+            let chat: crate::chats::Conversation = serde_json::from_value(json!({
+                "id": RUN, "slug": RUN, "title": "Steps", "agentId": "agent",
+                "createdAt": 1, "updatedAt": 1, "revision": "r1",
+            }))?;
+            db.save_conversation(&chat)?;
             let state = serde_json::from_value(json!({
-                "id": RUN, "taskId": "steps-chat", "status": "running",
+                "id": RUN, "chatId": RUN, "status": "running",
             }))?;
             db.admit_run(&state, None, &json!({}))?;
             db.event(RUN, &EventKind::ChatUser, "Review everything", None)?;
@@ -736,8 +744,13 @@ async fn older_pages_cut_to_their_budget_leave_no_gap() {
     let store = crate::store::Store::open(root.path()).unwrap();
     let ids = store
         .transaction(|db| {
+            let chat: crate::chats::Conversation = serde_json::from_value(json!({
+                "id": RUN, "slug": RUN, "title": "Large", "agentId": "agent",
+                "createdAt": 1, "updatedAt": 1, "revision": "r1",
+            }))?;
+            db.save_conversation(&chat)?;
             let state = serde_json::from_value(json!({
-                "id": RUN, "taskId": "large-chat", "status": "running",
+                "id": RUN, "chatId": RUN, "status": "running",
             }))?;
             db.admit_run(&state, None, &json!({}))?;
             // Replies arrive whole: incompressible ones fill the budget in a few events.
@@ -787,7 +800,7 @@ async fn older_pages_cut_to_their_budget_leave_no_gap() {
 /// events arrive as references within the page size.
 #[tokio::test]
 async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
-    use cairn_contracts::{EventKind, ReadRunActivityInput};
+    use cairn_contracts::{EventKind, ReadChatActivityInput};
     use serde_json::json;
 
     const RUN: &str = "00000000-0000-4000-8000-00000000f01d";
@@ -795,8 +808,13 @@ async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
+            let chat: crate::chats::Conversation = serde_json::from_value(json!({
+                "id": RUN, "slug": RUN, "title": "Fold", "agentId": "agent",
+                "createdAt": 1, "updatedAt": 1, "revision": "r1",
+            }))?;
+            db.save_conversation(&chat)?;
             let state = serde_json::from_value(json!({
-                "id": RUN, "taskId": "fold-chat", "status": "running",
+                "id": RUN, "chatId": RUN, "status": "running",
             }))?;
             db.admit_run(&state, None, &json!({}))?;
             db.event(
@@ -832,8 +850,8 @@ async fn opened_folded_runs_keep_starts_across_pages_and_stay_bounded() {
             let mut after = events[1].id - 1;
             let mut pages = Vec::new();
             loop {
-                let input: ReadRunActivityInput = serde_json::from_value(json!({
-                    "runId": RUN, "after": after, "finishedFrom": first,
+                let input: ReadChatActivityInput = serde_json::from_value(json!({
+                    "chatId": RUN, "after": after, "finishedFrom": first,
                 }))?;
                 let page = activity_page(db, &input)?;
                 assert!(crate::validation::encoded_size(&page)? <= PAGE_BYTES + 1024);
@@ -1007,9 +1025,14 @@ fn measure_summarized_activity_storage() {
                 .unwrap();
         }
         let db = Db(&connection);
+        let chat: crate::chats::Conversation = serde_json::from_value(json!({
+            "id": RUN, "slug": RUN, "title": "Measure", "agentId": "agent",
+            "createdAt": 1, "updatedAt": 1, "revision": "r1",
+        }))
+        .unwrap();
+        db.save_conversation(&chat).unwrap();
         let state =
-            serde_json::from_value(json!({"id": RUN, "taskId": "chat", "status": "running"}))
-                .unwrap();
+            serde_json::from_value(json!({"id": RUN, "chatId": RUN, "status": "running"})).unwrap();
         db.admit_run(&state, None, &json!({})).unwrap();
 
         // Writes: one transaction per event, as the writer actor commits them.
@@ -1020,9 +1043,11 @@ fn measure_summarized_activity_storage() {
         }
         let write_cpu = cpu_micros() - cpu_before;
         let events: i64 = connection
-            .query_row("SELECT count(*) FROM events WHERE run_id=?", [RUN], |row| {
-                row.get(0)
-            })
+            .query_row(
+                "SELECT count(*) FROM events WHERE chat_id=?",
+                [RUN],
+                |row| row.get(0),
+            )
             .unwrap();
         let file_bytes = std::fs::metadata(&path).unwrap().len()
             + std::fs::metadata(root.path().join("manager.db-wal")).map_or(0, |m| m.len());
@@ -1091,7 +1116,7 @@ fn measure_summarized_activity_storage() {
             if reference {
                 let mut statement =
                     db.0.prepare(
-                        "SELECT id,created_at,type,text,payload FROM events WHERE run_id=?1
+                        "SELECT id,created_at,type,text,payload FROM events WHERE chat_id=?1
                            AND json_extract(payload,'$.item.parent_id')='agent-10' ORDER BY id",
                     )
                     .unwrap();
@@ -1106,7 +1131,7 @@ fn measure_summarized_activity_storage() {
                                 serde_json::value::RawValue::from_string(payload).unwrap()
                             }),
                             display_id: None,
-                            run_id: RUN.to_owned(),
+                            chat_id: RUN.to_owned(),
                             timeline: false,
                         })
                     })
@@ -1118,8 +1143,8 @@ fn measure_summarized_activity_storage() {
             let mut after = 0;
             let mut pages = Vec::new();
             loop {
-                let input: cairn_contracts::ReadRunActivityInput = serde_json::from_value(
-                    json!({"runId": RUN, "after": after, "parentIds": ["agent-10"]}),
+                let input: cairn_contracts::ReadChatActivityInput = serde_json::from_value(
+                    json!({"chatId": RUN, "after": after, "parentIds": ["agent-10"]}),
                 )
                 .unwrap();
                 let page = activity_page(db, &input).unwrap();
@@ -1142,7 +1167,9 @@ fn measure_summarized_activity_storage() {
                 .unwrap();
             let started = Instant::now();
             connection
-                .execute_batch(include_str!("../schema_v44.sql"))
+                .execute_batch(
+                    "CREATE INDEX IF NOT EXISTS events_steps ON events(chat_id,json_extract(payload,'$.item.parent_id'),id) WHERE json_extract(payload,'$.item.parent_id') IS NOT NULL;",
+                )
                 .unwrap();
             eprintln!(
                 "candidate index build over {events} events: {} µs",

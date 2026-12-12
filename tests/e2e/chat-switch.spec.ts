@@ -32,12 +32,12 @@ for (const change of ['start', 'stop'] as const) {
     try {
       for (const [chat, text] of [[first, 'Saved navigation conversation'], [second, 'Current navigation conversation']] as const) {
         await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-        await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+        await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
       }
 
       if (change === 'stop') {
         await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep working. fixture:chat-hang' })
-        await expect.poll(() => workspace.service.chats.detail(second.id).run?.status).toBe('running')
+        await expect.poll(() => workspace.service.chats.detail(second.id).execution?.status).toBe('running')
       }
 
       const firstDetail = await workspace.api(`/api/chats/${first.id}`)
@@ -96,7 +96,7 @@ for (const view of ['conversation', 'fil'] as const) {
     const chat = await workspace.api('/api/chats', 'POST', {})
     try {
       await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Saved offline navigation conversation' })
-      await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+      await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
       const detail = await workspace.api(`/api/chats/${chat.id}`)
       const path = view === 'conversation' ? `/chats/${detail.slug}` : '/'
       // The Fil saves only its list; a conversation saves its own history.
@@ -143,7 +143,7 @@ test('returning from the Fil restores a saved conversation before its stream res
   const pending = new Promise<void>(resolve => release = resolve)
   try {
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Saved across the Fil' })
-    await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     await page.setViewportSize({ width: 1440, height: 900 })
     await page.goto(workspacePath(`/chats/${detail.slug}`))
@@ -222,8 +222,8 @@ test('switching conversations never shows the previous one and reopens saved one
   const second = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${first.id}/messages`, 'POST', { id: randomUUID(), text: 'First conversation message' })
   await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: randomUUID(), text: 'Second conversation message' })
-  await expect.poll(() => workspace.service.chats.detail(first.id).run?.status).toBe('succeeded')
-  await expect.poll(() => workspace.service.chats.detail(second.id).run?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(first.id).execution?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(second.id).execution?.status).toBe('succeeded')
   workspace.service.store.put('chats', { ...workspace.service.chats.detail(first.id), title: 'Alpha conversation' })
   workspace.service.store.put('chats', { ...workspace.service.chats.detail(second.id), title: 'Beta conversation' })
   await page.setViewportSize({ width: 1440, height: 900 })
@@ -268,13 +268,12 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   const second = await workspace.api('/api/chats', 'POST', {})
   for (const [chat, text] of [[first, 'Keep this conversation saved'], [second, 'Slow target conversation']] as const) {
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-    await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   }
 
-  const firstRun = workspace.service.chats.detail(first.id).run!
   for (let index = 0; index < 30; index++) {
     const text = `Reading paragraph ${index}. Keep the reading position while the next conversation loads.`
-    workspace.service.store.event(firstRun.id, 'item.completed', text, { item: { id: `reading-${index}`, type: 'agent_message', text } })
+    workspace.service.store.event(first.id, 'item.completed', text, { item: { id: `reading-${index}`, type: 'agent_message', text } })
   }
 
   await page.clock.install()
@@ -352,7 +351,7 @@ test('an outdated saved conversation shows at once and says it is updating', asy
   const second = await workspace.api('/api/chats', 'POST', {})
   for (const [chat, text] of [[first, 'Outdated conversation question'], [second, 'Another conversation']] as const) {
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-    await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   }
 
   await page.goto(workspacePath(`/chats/${first.slug}`))
@@ -365,7 +364,7 @@ test('an outdated saved conversation shows at once and says it is updating', asy
   // The first conversation finishes another turn while the reader is elsewhere.
   await workspace.api(`/api/chats/${first.id}/messages`, 'POST', { id: randomUUID(), text: 'A later question' })
   await expect.poll(() => workspace.service.chats.detail(first.id).messages.some(message => message.text === 'A later question' && message.status === 'delivered')).toBe(true)
-  await expect.poll(() => workspace.service.chats.detail(first.id).run?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(first.id).execution?.status).toBe('succeeded')
   // The Fil's list stream reports the finished turn the reader has not opened yet.
   const row = page.locator(`[data-fil-key="chat:${first.id}"][data-unread]`)
   await expect(row).toBeAttached()
@@ -404,8 +403,8 @@ test('opening a failed conversation from another conversation keeps the Fil moun
   await page.setViewportSize({ width: 1440, height: 900 })
   const failed = await workspace.api('/api/chats', 'POST', {})
   workspace.service.store.put('chats', { id: failed.id, title: 'Navigation failure' })
-  const run = workspace.service.chatRun(failed.id, 'Navigation failure')
-  workspace.service.store.updateRun(run.id, { status: 'failed', error: 'Navigation fixture' })
+  workspace.service.chatRun(failed.id, 'Navigation failure')
+  workspace.service.store.updateRun(failed.id, { status: 'failed', error: 'Navigation fixture' })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Navigation shell proof' })
   await page.goto(workspacePath(`/chats/${chat.slug}`))

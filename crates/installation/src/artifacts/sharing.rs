@@ -38,7 +38,7 @@ pub(super) fn apply(
     origin: &str,
 ) -> Result<()> {
     if visibility == "public" {
-        crate::conversation_lifecycle::require_active_run(db, &record.run_id)?;
+        crate::conversation_lifecycle::require_active_run(db, &record.chat_id)?;
         let token = record
             .public_token
             .clone()
@@ -69,7 +69,7 @@ pub async fn set(
     set_authorized(s, run, artifact, value, move |db| {
         if let Some(token) = bearer {
             let authorized = crate::project_workspaces::authorize_in(db, &token)?;
-            if authorized["id"] != expected_run {
+            if authorized["chatId"] != expected_run {
                 return Err(Error::forbidden("Artifact is outside this run."));
             }
         }
@@ -133,7 +133,7 @@ pub async fn for_agent(s: &Service, bearer: &str, args: &Value) -> Result<Value>
     let run = crate::project_workspaces::authorize(s, bearer).await?;
     set(
         s,
-        text(&run, "id"),
+        text(&run, "chatId"),
         text(args, "artifactId"),
         visibility(args)?,
         Some(bearer),
@@ -156,8 +156,8 @@ pub async fn http(s: &Service, token: &str, request: Request) -> Result<Response
         .store
         .read(move |db| {
             let record = required(db.public_artifact(&token)?, NOT_FOUND)?;
-            required(db.run(&record.run_id)?, NOT_FOUND)?;
-            crate::conversation_lifecycle::require_active_run(db, &record.run_id)
+            required(db.run(&record.chat_id)?, NOT_FOUND)?;
+            crate::conversation_lifecycle::require_active_run(db, &record.chat_id)
                 .map_err(|_| Error::not_found(NOT_FOUND))?;
             Ok(record)
         })

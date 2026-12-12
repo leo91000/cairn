@@ -9,7 +9,6 @@ data class ConversationRequester(
     val chatId: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val requestId: String? = null,
-    val runId: String,
 ) {
     init {}
 }

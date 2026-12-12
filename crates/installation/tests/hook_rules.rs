@@ -794,7 +794,7 @@ async fn next_person_turn(f: &Fixture, chat: &str) -> String {
     let detail = f.s.chat_detail(chat).await.unwrap();
     f.s.store
         .change_run(
-            text(&detail["run"], "id"),
+            text(&detail["execution"], "chatId"),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
@@ -1165,7 +1165,7 @@ async fn any_other_writer_or_unrecorded_write_closes_the_conversation_for_good()
 
     // So does any operation that may return another conversation, run or task.
     let (_, bearer) = person_conversation(&f, OWNER).await;
-    let runs = agent(&f, &bearer, "list_runs", json!({})).await;
+    let runs = agent(&f, &bearer, "list_chats", json!({})).await;
     assert!(!refused(&runs), "{runs}");
     refused_because(
         &agent(&f, &bearer, "create_hook_rule", write.clone()).await,
@@ -1199,7 +1199,11 @@ async fn any_other_writer_or_unrecorded_write_closes_the_conversation_for_good()
     // A relaunch of the same turn is not launched by the person's entry.
     let (chat, _) = person_conversation(&f, OWNER).await;
     let detail = f.s.chat_detail(&chat).await.unwrap();
-    let run = f.s.store.run(text(&detail["run"], "id")).await.unwrap();
+    let run =
+        f.s.store
+            .run(text(&detail["execution"], "chatId"))
+            .await
+            .unwrap();
     let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
     let relaunched = text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned();
     refused_because(
@@ -1285,7 +1289,11 @@ async fn inherited_instructions_keep_their_own_writer_and_history() {
     native_instructions(&f, "Installation instructions", None).await;
     let (chat, bearer) = person_conversation(&f, OWNER).await;
     let detail = f.s.chat_detail(&chat).await.unwrap();
-    let run = f.s.store.run(text(&detail["run"], "id")).await.unwrap();
+    let run =
+        f.s.store
+            .run(text(&detail["execution"], "chatId"))
+            .await
+            .unwrap();
     assert_eq!(
         run["snapshot"]["agent"]["instructions"],
         "Installation instructions"
@@ -1451,7 +1459,7 @@ async fn unrecorded_skill_replacements_during_save_are_never_attested() {
         assert_eq!(status, StatusCode::OK, "{saved}");
         assert_eq!(observed.load(std::sync::atomic::Ordering::SeqCst), replace);
         let (chat, bearer) = person_conversation(&f, OWNER).await;
-        let run = f.s.chat_detail(&chat).await.unwrap()["run"].clone();
+        let run = f.s.chat_detail(&chat).await.unwrap()["execution"].clone();
         assert_eq!(run["snapshot"]["skills"][0]["name"], "raced");
         if replace {
             assert_eq!(
@@ -1497,7 +1505,7 @@ async fn deleting_a_changed_skill_never_restores_conversation_eligibility() {
     let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
     assert!(!refused(&created), "{created}");
     let detail = f.s.chat_detail(&chat).await.unwrap();
-    let run_id = text(&detail["run"], "id").to_owned();
+    let run_id = text(&detail["execution"], "chatId").to_owned();
     let before = f.s.store.run(&run_id).await.unwrap();
     assert_eq!(before["snapshot"]["skills"][0]["name"], "support");
     let edited = agent(
@@ -1862,11 +1870,11 @@ async fn unsafe_instructions_from_an_earlier_turn_never_stop_blocking() {
     native_configuration(&f, "opencode", None, "{}", None).await;
     person_instructions(&f, "New human instructions").await;
     let old = f.s.chat_detail(&chat).await.unwrap();
-    let old_run = text(&old["run"], "id").to_owned();
+    let old_run = text(&old["execution"], "chatId").to_owned();
     f.s.store
         .transaction(move |db| {
             db.0.execute(
-                "DELETE FROM conversation_turn_entries WHERE run_id=?",
+                "DELETE FROM conversation_turn_entries WHERE chat_id=?",
                 [old_run],
             )?;
             Ok(())
@@ -1875,7 +1883,11 @@ async fn unsafe_instructions_from_an_earlier_turn_never_stop_blocking() {
         .unwrap();
     let later = next_person_turn(&f, &chat).await;
     let detail = f.s.chat_detail(&chat).await.unwrap();
-    let run = f.s.store.run(text(&detail["run"], "id")).await.unwrap();
+    let run =
+        f.s.store
+            .run(text(&detail["execution"], "chatId"))
+            .await
+            .unwrap();
     assert_eq!(
         run["snapshot"]["agent"]["instructions"],
         "New human instructions"
@@ -2067,7 +2079,7 @@ async fn engine_changes_record_who_rewrote_the_native_document() {
 
 async fn finish_turn(f: &Fixture, chat: &str) -> String {
     let detail = f.s.chat_detail(chat).await.unwrap();
-    let run = text(&detail["run"], "id").to_owned();
+    let run = text(&detail["execution"], "chatId").to_owned();
     f.s.store
         .change_run(
             &run,
@@ -2093,7 +2105,7 @@ async fn side_question_content_closes_rule_authority_for_good(operation: &str) {
             &agent(&f, &bearer, "create_hook_rule", write.clone()).await
         ));
         let detail = f.s.chat_detail(&chat).await.unwrap();
-        let run = text(&detail["run"], "id").to_owned();
+        let run = text(&detail["execution"], "chatId").to_owned();
         f.s.side_questions_available(&run, true).await.unwrap();
         f.s.store
             .event(
@@ -2282,7 +2294,7 @@ async fn engine_switches_record_the_instructions_they_freeze_for_good() {
     let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
     assert!(!refused(&created), "{created}");
     let detail = f.s.chat_detail(&chat).await.unwrap();
-    let run = text(&detail["run"], "id").to_owned();
+    let run = text(&detail["execution"], "chatId").to_owned();
     let turn = f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"].clone();
     f.s.store
         .change_run(
@@ -2316,7 +2328,6 @@ async fn engine_switches_record_the_instructions_they_freeze_for_good() {
             &format!("/api/chats/{chat}/coding-agent"),
             json!({
                 "requestId": cairn_installation::config::id(),
-                "runId": run,
                 "turnId": turn,
                 "provider": "claude",
             }),
@@ -2383,7 +2394,7 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
         let created = agent(&f, &bearer, "create_hook_rule", write.clone()).await;
         assert!(!refused(&created), "{created}");
         let detail = f.s.chat_detail(&chat).await.unwrap();
-        let run = text(&detail["run"], "id").to_owned();
+        let run = text(&detail["execution"], "chatId").to_owned();
         let turn = f.s.store.run(&run).await.unwrap()["chatExecution"]["messageId"].clone();
         f.s.store
             .change_run(
@@ -2414,7 +2425,6 @@ async fn engine_switch_requesters_reach_the_conversation_for_good() {
         let input = json!({
             "chatId": chat,
             "requestId": cairn_installation::config::id(),
-            "runId": run,
             "turnId": turn,
             "provider": "claude",
         });

@@ -88,7 +88,7 @@ async fn an_owner_approved_bot_can_submit_to_its_native_agent() {
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run = f.service.store.run(text(&chat, "runId")).await.unwrap();
+    let run = f.service.store.run(text(&chat, "id")).await.unwrap();
     assert_eq!(run["nativePrincipals"], json!(["fixture-owner"]));
     assert_eq!(run["nativeProvenanceUnknown"], false);
     let check = run.clone();
@@ -292,7 +292,7 @@ async fn public_mcp_preserves_the_trusted_native_caller_and_automatic_priority()
             .conversation_boundary(text(chat, "id"))
             .await
             .unwrap();
-        let run = f.service.store.run(text(&chat, "runId")).await.unwrap();
+        let run = f.service.store.run(text(&chat, "id")).await.unwrap();
         assert_eq!(run["nativePrincipals"], json!([TRUSTED]));
         assert_eq!(run["nativeProvenanceUnknown"], false);
         let placed = placement::reserve(&f.service, &run, &id()).await.unwrap();
@@ -441,7 +441,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
             vm_id
         };
         assert_eq!(placement["nodeId"], expected, "{scenario}");
-        let saved = f.service.store.run(text(&run, "id")).await.unwrap();
+        let saved = f.service.store.run(text(&run, "chatId")).await.unwrap();
         let backend = if matches!(scenario, "preferred" | "no-controller") {
             "native"
         } else {
@@ -454,7 +454,7 @@ async fn automatic_placement_uses_agent_priorities_and_falls_back_without_conver
         if scenario == "existing-vm" {
             f.service
                 .store
-                .update_run_boundary_fixture(text(&saved, "id"), json!({ "nodeId": vm_id }))
+                .update_run_boundary_fixture(text(&saved, "chatId"), json!({ "nodeId": vm_id }))
                 .await
                 .unwrap();
         }
@@ -525,7 +525,7 @@ async fn automatic_profiles_offer_optional_conversion_to_the_other_environment()
         f.service
             .store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges::snapshot(
                     serde_json::from_value(snapshot).unwrap(),
                 ),
@@ -537,7 +537,7 @@ async fn automatic_profiles_offer_optional_conversion_to_the_other_environment()
                 "GET",
                 &format!(
                     "/api/nodes/placement/{}/backend-migration",
-                    text(&run, "id")
+                    text(&run, "chatId")
                 ),
                 Value::Null,
             )
@@ -571,7 +571,7 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
         let vm = f.vm_node().await;
         let (chat, run) = f.conversation().await;
         let chat_id = text(&chat, "id").to_owned();
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let from = if destination_backend == "native" {
             "firecracker"
         } else {
@@ -749,10 +749,7 @@ async fn expired_conversations_explicitly_change_backend_without_recovering_dele
             continued["snapshot"]["agent"]["access"]["backend"],
             destination_backend
         );
-        assert_eq!(
-            f.service.conversation_boundary(&chat_id).await.unwrap()["runId"],
-            run_id
-        );
+        assert_eq!(continued["chatId"], chat_id);
         let admission = placement::reserve(&f.service, &continued, &id())
             .await
             .unwrap();
@@ -859,12 +856,12 @@ async fn native_authority_outage_preserves_automatic_vm_admission_and_vm_continu
         assert!(membership_requests.load(Ordering::SeqCst) > membership_before);
         assert_eq!(native_requests.load(Ordering::SeqCst), before);
 
-        let mut saved = f.service.store.run(text(&run, "id")).await.unwrap();
+        let mut saved = f.service.store.run(text(&run, "chatId")).await.unwrap();
         saved["snapshot"]["agent"]["access"]["backend"] = "native".into();
         f.service
             .store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges::snapshot(
                     serde_json::from_value(saved["snapshot"].clone()).unwrap(),
                 ),

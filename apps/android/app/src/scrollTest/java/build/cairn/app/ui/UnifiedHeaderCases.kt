@@ -51,13 +51,11 @@ abstract class UnifiedHeaderCases {
             title = "Orchestration de la release",
             agentName = "Agent principal",
             projectName = "Cairn",
-            runId = "run",
-            run =
-                Run(
-                    id = "run",
+            execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "succeeded",
                     startedAt = now - 60_000,
-                    taskId = "",
                 ),
             updatedAt = now,
             provider = "claude",
@@ -94,7 +92,7 @@ abstract class UnifiedHeaderCases {
                                         (1..4).map {
                                             Deliverable(
                                                 id = "a$it",
-                                                runId = "run",
+                                                chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                                                 key = "a$it",
                                                 name = "a$it",
                                             )

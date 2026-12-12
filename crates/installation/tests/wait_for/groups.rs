@@ -29,7 +29,7 @@ impl Fixture {
         self.s
             .store
             .change_run(
-                text(run, "id"),
+                text(run, "chatId"),
                 cairn_installation::runs::RunChanges::finished(
                     cairn_contracts::RunStatus::parse(status).unwrap(),
                     now(),
@@ -42,7 +42,7 @@ impl Fixture {
     async fn save_dependency(&self, run: &Value, condition: Value) {
         let mut chat = self
             .s
-            .conversation_boundary(text(run, "taskId"))
+            .conversation_boundary(text(run, "chatId"))
             .await
             .unwrap();
         chat["wakeup"] = json!(complete_wakeup_fixture(&json!({
@@ -71,7 +71,7 @@ impl Fixture {
 }
 
 fn run_condition(run: &Value) -> Value {
-    json!({ "type": "run_finished", "runId": run["id"] })
+    json!({ "type": "task_finished", "chatId": run["chatId"] })
 }
 
 #[tokio::test]
@@ -97,7 +97,7 @@ async fn all_records_each_result_and_resumes_once_every_condition_has_one() {
     assert!(wakeup["members"][1].get("observation").is_none());
     assert!(wakeup["observation"].is_null());
     assert!(f.ready_events().await.is_empty());
-    assert_eq!(f.tick().await["run"]["status"], "succeeded");
+    assert_eq!(f.tick().await["execution"]["status"], "succeeded");
 
     f.set_status(&second, "succeeded").await;
     f.record_groups().await;
@@ -113,9 +113,9 @@ async fn all_records_each_result_and_resumes_once_every_condition_has_one() {
     assert_eq!(f.ready_events().await, vec![event]);
 
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     let prompt = f.resumed_observation().await;
-    assert!(prompt.contains(text(&first, "id")) && prompt.contains(text(&second, "id")));
+    assert!(prompt.contains(text(&first, "chatId")) && prompt.contains(text(&second, "chatId")));
     assert!(resumed["wakeup"].is_null());
     assert_eq!(f.calls().len(), 0, "Internal conditions never query GitHub");
 }
@@ -135,12 +135,12 @@ async fn any_resumes_at_the_first_result_and_leaves_the_others_without_one() {
     assert!(members[1].get("nextCheckAt").is_none());
     assert!(wait["wakeup"].get("nextCheckAt").is_none());
     f.finish().await;
-    assert_eq!(f.tick().await["run"]["status"], "succeeded");
+    assert_eq!(f.tick().await["execution"]["status"], "succeeded");
 
     // Without waiting for progress to be recorded, the scheduler sees the first result.
     f.set_status(&first, "cancelled").await;
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""mode":"any""#));
     assert!(prompt.contains(r#""result":null"#));
@@ -243,7 +243,7 @@ async fn plugin_results_in_a_group_are_recorded_one_by_one() {
     f.s.store.save_conversation_boundary(chat).await.unwrap();
     conditions::poll_once(&f.s).await.unwrap();
     assert_eq!(f.calls().len(), probes + 1);
-    assert_eq!(f.tick().await["run"]["status"], "succeeded");
+    assert_eq!(f.tick().await["execution"]["status"], "succeeded");
 
     f.set_status(&first, "succeeded").await;
     f.record_groups().await;
@@ -253,7 +253,7 @@ async fn plugin_results_in_a_group_are_recorded_one_by_one() {
         observation["members"][0]["result"]["pluginResult"]["conclusion"],
         "success"
     );
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
 }
 
 #[tokio::test]
@@ -269,7 +269,7 @@ async fn the_group_deadline_reports_the_results_received_so_far() {
     chat["wakeup"]["wakeAt"] = now().into();
     f.s.store.save_conversation_boundary(chat).await.unwrap();
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""state":"timed_out""#));
     assert!(prompt.contains(r#""status":"succeeded""#));
@@ -306,7 +306,7 @@ async fn groups_already_complete_return_their_results_without_waiting() {
     f.finish().await;
     f.set_status(&second, "failed").await;
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     let prompt = f.resumed_observation().await;
     assert!(prompt.contains(r#""status":"succeeded""#) && prompt.contains(r#""status":"failed""#));
 }
@@ -361,6 +361,13 @@ async fn invalid_groups_are_refused() {
         ),
         (
             request(
+                json!([run_condition(&first), { "type": "task_finished", "chatId": f.chat }]),
+                json!({}),
+            ),
+            404,
+        ),
+        (
+            request(
                 json!([run_condition(&first), { "type": "group", "mode": "any", "conditions": both }]),
                 json!({}),
             ),
@@ -385,15 +392,16 @@ async fn cycles_through_grouped_dependencies_are_rejected() {
     .await
     .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let target = f.s.chat_detail(other_id).await.unwrap()["run"].clone();
+    let target = f.s.chat_detail(other_id).await.unwrap()["execution"].clone();
     let unrelated = f.target().await;
     let mut other = f.s.conversation_boundary(other_id).await.unwrap();
+    other["requestedBy"] = json!({ "chatId": f.chat });
     other["wakeup"] = json!({
         "id": id(), "messageId": target["chatExecution"]["messageId"],
         "reason": "Dependency fixture", "seconds": 420, "createdAt": now(),
         "condition": {
             "type": "group", "mode": "any",
-            "conditions": [run_condition(&unrelated), { "type": "run_finished", "runId": f.run }],
+            "conditions": [run_condition(&unrelated), { "type": "task_finished", "chatId": f.chat }],
         },
         "members": [{}, {}],
         "wakeAt": now() + 420_000,
@@ -401,7 +409,7 @@ async fn cycles_through_grouped_dependencies_are_rejected() {
     f.s.store.save_conversation_boundary(other).await.unwrap();
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
@@ -442,10 +450,10 @@ async fn initial_unavailable_plugin_results_count_without_aborting_the_group() {
                 "unavailable"
             );
             f.finish().await;
-            assert_eq!(f.tick().await["run"]["status"], "succeeded");
+            assert_eq!(f.tick().await["execution"]["status"], "succeeded");
             f.set_status(&target, "succeeded").await;
             let resumed = f.tick().await;
-            assert_eq!(resumed["run"]["status"], "queued");
+            assert_eq!(resumed["execution"]["status"], "queued");
             assert!(f.resumed_observation().await.contains("unavailable"));
         }
     }
@@ -490,7 +498,7 @@ async fn recorded_member_and_final_group_results_recheck_authorization_before_re
                     .unwrap();
             }
             let resumed = f.tick().await;
-            assert_eq!(resumed["run"]["status"], "queued");
+            assert_eq!(resumed["execution"]["status"], "queued");
             let prompt = f.resumed_observation().await;
             assert!(prompt.contains(r#""state":"unavailable""#));
             assert!(!prompt.contains(r#""conclusion":"success""#));
@@ -721,7 +729,7 @@ async fn long_dependency_chains_are_allowed_but_cycles_at_the_end_are_rejected()
     );
     f.save_dependency(
         &targets[39],
-        json!({ "type": "run_finished", "runId": f.run }),
+        json!({ "type": "task_finished", "chatId": f.chat }),
     )
     .await;
     assert_eq!(f.group("any", sources).await.unwrap_err(), 409);

@@ -15,14 +15,14 @@ agents at work.
   skills, **Integrations** (Connections, Plugins, MCPs), nodes, installation,
   account and the sensitive zone. On wide screens it replaces the workspace sidebar
   with the settings sidebar (**Back to Cairn** returns to the workspace); on phones
-  it opens as its own grouped screen (including the run journal).
+  it opens as its own grouped screen.
 
 Desktop and tablet use one workspace sidebar with the installation switcher,
-**New conversation**, **Search**, **Rules**, **Runs**, the Fil, and a footer with
+**New conversation**, **Search**, **Rules**, the Fil, and a footer with
 the account menu and **Settings** (a fallback topbar appears only when an
 installation update is required or a protocol error occurs). Phones use a floating
 dock (**Fil**, **Rules**, **Settings**, plus **New conversation**) that hides
-while reading a conversation, a run or a settings section. Conversations opened
+while reading a conversation or a settings section. Conversations opened
 from the Fil return to it.
 
 ## Keyboard

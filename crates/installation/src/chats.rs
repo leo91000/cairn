@@ -109,8 +109,8 @@ pub(crate) fn conversation(db: &Db<'_>, id: &str) -> Result<Conversation> {
     required(db.conversation(id)?, "Chat not found")
 }
 
-pub(crate) fn chat_for_run(db: &Db<'_>, run_id: &str) -> Result<Option<Value>> {
-    db.conversation_for_run(run_id)?
+pub(crate) fn chat_for_run(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
+    db.conversation(chat_id)?
         .map(serde_json::to_value)
         .transpose()
         .map_err(Into::into)
@@ -146,7 +146,7 @@ fn can_join_current_turn(db: &Db<'_>, run: &Value) -> Result<bool> {
     if !run_is_active(run) {
         return Ok(false);
     }
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     if run["recoveryPending"] == true
         && RunCheckpoint::load_in(db, id)?.is_some_and(|saved| saved.settled().is_some())
     {
@@ -181,7 +181,7 @@ pub(crate) fn view(db: &Db<'_>, chat: Value) -> Result<Value> {
 }
 
 fn conversation_view(db: &Db<'_>, chat: Conversation) -> Result<cairn_contracts::Chat> {
-    let run = db.conversation_run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.conversation_run(&chat.id)?;
     conversation_view_with_run(db, chat, run.as_ref())
 }
 
@@ -295,7 +295,7 @@ fn conversation_view_with_run(
     let needs_wait_run = unfinished_wait || conditional_wait;
     let wait_run_owned = match run {
         Some(run) if needs_wait_run && !run["snapshot"]["agent"]["id"].is_string() => {
-            db.run(text(run, "id"))?
+            db.run(text(run, "chatId"))?
         }
         _ => None,
     };
@@ -336,7 +336,7 @@ fn conversation_view_with_run(
     let mut view = Chat {
         next_selection: None,
         turn_returned: run
-            .map(|run| turn_returned(db, text(run, "id")))
+            .map(|run| turn_returned(db, text(run, "chatId")))
             .transpose()?
             .unwrap_or(false),
         finished_at: serde_json::from_value(run_field("finishedAt"))?,
@@ -353,7 +353,6 @@ fn conversation_view_with_run(
         title: chat.title,
         agent_id: chat.agent_id,
         project_id: chat.project_id,
-        run_id: chat.run_id,
         paused: chat.paused,
         lifecycle: chat.lifecycle,
         created_at: chat.created_at,
@@ -396,7 +395,7 @@ fn conversation_view_with_run(
         questions: Vec::new(),
         side_questions: Vec::new(),
         messages: Vec::new(),
-        run: None,
+        execution: None,
     };
     side_questions::view(db, &mut view, run)?;
     Ok(view)
@@ -465,10 +464,7 @@ fn compaction_blocker(
             "Continue or resolve the last turn before compacting.".into(),
         ));
     }
-    if let Err(error) = require_workspace_not_cleaned(run) {
-        return Ok(Some(error.message));
-    }
-    if RunCheckpoint::held_deadline_elapsed_in(db, text(run, "id"), now())? {
+    if RunCheckpoint::held_deadline_elapsed_in(db, text(run, "chatId"), now())? {
         return Ok(Some(
             "Wait for the previous environment to stop before compacting.".into(),
         ));
@@ -503,7 +499,7 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
     let mut chat = conversation(db, chat_id)?;
     authorize_conversation(db, &mut chat, origin)?;
     require_live(&chat)?;
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     if run
         .as_ref()
         .is_some_and(|run| run_is_active(run) && is_compaction(run))
@@ -533,7 +529,7 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
     };
     continue_run(db, &chat, &run, &run, execution, None)?;
     db.event(
-        text(&run, "id"),
+        text(&run, "chatId"),
         &EventKind::Status,
         "Compacting the conversation context",
         Some(&json!({ "chatOperation": COMPACT })),
@@ -544,10 +540,18 @@ fn compact(db: &Db<'_>, chat_id: &str, origin: &crate::native::policy::Origin) -
 
 /// Active conversations. Deleted ones are skipped before their view is built.
 pub(crate) fn list(db: &Db<'_>) -> Result<Vec<Value>> {
+    let mut runs = db.active_conversation_runs()?;
     db.conversations()?
         .into_iter()
         .filter(|chat| chat.lifecycle == cairn_contracts::ConversationLifecycle::Active)
-        .map(|chat| Ok(serde_json::to_value(conversation_view(db, chat)?)?))
+        .map(|chat| {
+            let run = runs.remove(&chat.id);
+            Ok(serde_json::to_value(conversation_view_with_run(
+                db,
+                chat,
+                run.as_ref(),
+            )?)?)
+        })
         .collect()
 }
 
@@ -564,8 +568,8 @@ pub(crate) fn detail(db: &Db<'_>, id: &str) -> Result<Value> {
 
 fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     let chat = conversation(db, id)?;
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
-    // A run can have history without an execution assignment.
+    let run = db.run(&chat.id)?;
+    // An execution can have history without a frozen snapshot.
     let can_select = run.as_ref().is_none_or(|run| run["snapshot"].is_object());
     let next_selection =
         if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && can_select {
@@ -581,7 +585,7 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         result["questions"] = json!([]);
         result["sideQuestions"] = json!([]);
         result["messages"] = json!([]);
-        result["run"] = Value::Null;
+        result["execution"] = Value::Null;
         result["pendingQuestions"] = 0.into();
         result["pendingSideQuestions"] = 0.into();
         return Ok(result);
@@ -594,10 +598,7 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
         db.messages(id)?
     }
     .into();
-    result["run"] = run.unwrap_or(Value::Null);
-    if result["wakeup"].is_object() && result["run"].is_object() {
-        result["run"]["wakeup"] = result["wakeup"].clone();
-    }
+    result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }
 
@@ -635,13 +636,14 @@ pub(crate) fn public_stream_detail(db: &Db<'_>, id: &str, window: bool) -> Resul
     Ok(result)
 }
 
-/// The run whose history an active conversation shows, without the rest of its detail.
+/// The conversation ID if an active conversation has execution history, empty otherwise.
 pub(crate) fn history_run(db: &Db<'_>, id: &str) -> Result<String> {
     let chat = conversation(db, id)?;
-    let run = chat.run_id.as_deref().unwrap_or("");
     Ok(
-        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active && db.has_run(run)? {
-            run.to_owned()
+        if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
+            && db.has_run(&chat.id)?
+        {
+            chat.id
         } else {
             String::new()
         },
@@ -688,7 +690,7 @@ fn message_provider(db: &Db<'_>, chat: &Conversation, message: &Message) -> Resu
     if !message.provider.is_empty() {
         return Ok(message.provider.clone());
     }
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     if steering_requested(db, message)?
         && let Some(run) = run.as_ref()
         && can_join_current_turn(db, run)?
@@ -737,7 +739,7 @@ fn validate_steer(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result
     if !steering_requested(db, message)? {
         return Ok(());
     }
-    let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? else {
+    let Some(run) = db.run(&chat.id)? else {
         return Ok(());
     };
     if !can_join_current_turn(db, &run)? {
@@ -831,26 +833,10 @@ fn require_sendable(
     )?;
     crate::nodes::require_node(&agent)?;
     chat_projects(&agent, &serde_json::to_value(chat)?, &db.projects()?)?;
-    if let Some(run) = db.run(chat.run_id.as_deref().unwrap_or(""))? {
-        require_workspace_not_cleaned(&run)?;
-    }
-    Ok(())
-}
-
-pub(crate) fn require_workspace_not_cleaned(run: &Value) -> Result<()> {
-    if !run["workspaceCleanedAt"].is_null() {
-        let message = if run["workspace"].is_string() {
-            "Workspace cleanup is in progress or incomplete. Finish cleanup before continuing."
-        } else {
-            "This workspace has been cleaned up. Start a new chat."
-        };
-        return Err(Error::conflict(message));
-    }
     Ok(())
 }
 
 pub(crate) fn require_workspace_access(run: &Value, agent: &Value) -> Result<()> {
-    require_workspace_not_cleaned(run)?;
     // The workspace retains what earlier turns could reach.
     if !crate::service::covers(agent, &run["snapshot"]["agent"]) {
         return Err(Error::conflict(
@@ -889,8 +875,8 @@ fn require_current_proposal(
     {
         return Err(stale());
     }
-    let run_id = chat.run_id.as_deref().ok_or_else(stale)?;
-    let run = db.run(run_id)?.ok_or_else(stale)?;
+    let chat_id = chat.id.as_str();
+    let run = db.run(chat_id)?.ok_or_else(stale)?;
     if run_is_active(&run) || run["recoveryPending"] == true {
         return Err(stale());
     }
@@ -900,12 +886,12 @@ fn require_current_proposal(
          THEN length(trim(json_extract(payload,'$.item.text'),char(9)||char(10)||char(13)||' '))>0
          ELSE 0 END,CASE WHEN json_type(payload,'$.item.request_id')='text'
          THEN json_extract(payload,'$.item.request_id') END
-         FROM events WHERE run_id=?
+         FROM events WHERE chat_id=?
          AND type IN ('item.started','item.updated','item.completed')
          AND json_extract(payload,'$.item.type')='proposed_plan'
          AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
          ORDER BY id DESC LIMIT 1",
-            [run_id],
+            [chat_id],
             |row| {
                 Ok(Proposal {
                     event_id: row.get(0)?,
@@ -924,7 +910,7 @@ fn require_current_proposal(
     } = event.ok_or_else(stale)?;
     if kind != "item.completed"
         || !has_content
-        || approval.source_id != format!("{run_id}:{event_id}")
+        || approval.source_id != format!("{chat_id}:{event_id}")
     {
         return Err(stale());
     }
@@ -937,8 +923,8 @@ fn require_current_proposal(
         db.0.query_row(
             "SELECT id,CASE WHEN json_type(payload,'$.messageId')='text'
              THEN json_extract(payload,'$.messageId') END
-             FROM events WHERE run_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
-            [run_id],
+             FROM events WHERE chat_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
+            [chat_id],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -1011,23 +997,18 @@ pub(crate) fn send(
     }
     touch(&mut chat);
     let created_at = now();
-    let retired_followup = if let Some(run_id) = chat.run_id.as_deref()
-        && RunCheckpoint::retained_input_deadline_in(db, run_id)?
-            .is_some_and(|deadline| created_at >= deadline)
+    let retired_followup = if RunCheckpoint::retained_input_deadline_in(db, &chat.id)?
+        .is_some_and(|deadline| created_at >= deadline)
     {
-        RunCheckpoint::held_deadline_elapsed_in(db, run_id, created_at)?
+        RunCheckpoint::held_deadline_elapsed_in(db, &chat.id, created_at)?
             || db
-                .run_state(run_id)?
+                .run_state(&chat.id)?
                 .is_some_and(|run| run.recovery_pending)
     } else {
         false
     };
-    let expiry_owns_wait = match (&chat.wakeup, chat.run_id.as_deref()) {
-        (Some(_), Some(run_id)) => {
-            RunCheckpoint::expired_hold_owns_wait_in(db, run_id, created_at)?
-        }
-        _ => false,
-    };
+    let expiry_owns_wait = chat.wakeup.is_some()
+        && RunCheckpoint::expired_hold_owns_wait_in(db, &chat.id, created_at)?;
     if !expiry_owns_wait {
         continuation::supersede_retired_wait(db, &chat)?;
         chat.wakeup = None;
@@ -1158,8 +1139,7 @@ pub(crate) fn edit_as(
         return Err(Error::conflict("This message is already being sent."));
     }
     crate::conversation_writers::record_message_before_change(db, &current)?;
-    if let Some(run_id) = chat.run_id.as_deref()
-        && let Some(run) = db.run(run_id)?
+    if let Some(run) = db.run(&chat.id)?
         && run["chatExecution"]["messageId"] == current.id
         && (run["chatMessageDigest"].is_string()
             || Provider::of_run(&run).ok() == Some(Provider::Antigravity))
@@ -1167,7 +1147,7 @@ pub(crate) fn edit_as(
         // Reusing an ID or reverting an edit does not restore the execution
         // that froze the earlier input and its writer.
         db.change_run(
-            run_id,
+            &chat.id,
             crate::runs::RunChanges {
                 boundary: Some(json!({ "chatMessageChanged": true })),
                 ..Default::default()
@@ -1217,10 +1197,10 @@ pub(crate) fn edit_as(
     require_plan_support(db, &chat, &current)?;
     // Steering joins the running turn: like a new message, it replaces the scheduled wait.
     if steering_requested(db, &current)?
-        && let (Some(_), Some(run_id)) = (&chat.wakeup, chat.run_id.as_deref())
-        && let Some(run) = db.run(run_id)?
+        && chat.wakeup.is_some()
+        && let Some(run) = db.run(&chat.id)?
         && can_join_current_turn(db, &run)?
-        && !RunCheckpoint::expired_hold_owns_wait_in(db, run_id, now())?
+        && !RunCheckpoint::expired_hold_owns_wait_in(db, &chat.id, now())?
     {
         continuation::supersede_wakeup(db, chat_id)?;
     }
@@ -1280,7 +1260,6 @@ pub(crate) fn create_as_writer(
         "title": "New chat",
         "agentId": input.agent_id,
         "projectId": input.project_id,
-        "runId": null,
         "paused": false,
         "createdAt": created_at,
         "updatedAt": created_at,
@@ -1309,8 +1288,7 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     // Resume can arrive between the terminal update and the next tick.
     // Settle now so the tick cannot undo the accepted unpause.
     if !paused
-        && let Some(run_id) = &chat.run_id
-        && let Some(run) = db.run(run_id)?
+        && let Some(run) = db.run(id)?
         && needs_attention(&chat, Some(&run))
         && resume_native_queue(db, &run)?
     {

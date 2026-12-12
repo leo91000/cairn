@@ -2,9 +2,9 @@
 
 export interface InstallationOverview {
 /**
- * Retained runs by status.
+ * Retained conversations with execution state by status.
  */
-  runsByStatus: { [key in string]: number }
+  chatsByStatus: { [key in string]: number }
   agents: number
   projects: number
   hookRules: number

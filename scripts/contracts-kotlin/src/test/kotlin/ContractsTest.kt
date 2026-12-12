@@ -56,16 +56,15 @@ class ContractsTest {
                 .jsonObject
         for (value in corpus.getValue("allocations").jsonArray) {
             val allocation = json.decodeFromJsonElement<ExecutionResources>(value)
-            val run =
-                json.decodeFromJsonElement<Run>(
+            val execution =
+                json.decodeFromJsonElement<ConversationExecution>(
                     buildJsonObject {
-                        put("id", "allocation-run")
-                        put("taskId", "mission")
+                        put("chatId", "allocation-chat")
                         put("status", "running")
                         put("resources", value)
                     }
                 )
-            assertEquals(allocation, run.resources)
+            assertEquals(allocation, execution.resources)
             assertFails { json.decodeFromJsonElement<NodeResources>(value) }
         }
         for (value in corpus.getValue("views").jsonArray) {
@@ -160,13 +159,13 @@ class ContractsTest {
         for (event in corpus.getValue("events").jsonArray) {
             assertEquals(
                 event,
-                json.encodeToJsonElement(json.decodeFromJsonElement<RunEvent>(event)),
+                json.encodeToJsonElement(json.decodeFromJsonElement<ChatEvent>(event)),
             )
         }
         val window = corpus.getValue("windowOutput")
         assertEquals(
             window,
-            json.encodeToJsonElement(json.decodeFromJsonElement<RunHistoryWindowOutput>(window)),
+            json.encodeToJsonElement(json.decodeFromJsonElement<ChatHistoryWindowOutput>(window)),
         )
         val history = corpus.getValue("history")
         assertEquals(
@@ -174,7 +173,7 @@ class ContractsTest {
             json.encodeToJsonElement(json.decodeFromJsonElement<HistoryPage>(history)),
         )
         corpus.getValue("invalidEvents").jsonArray.forEach { value ->
-            assertFails(value.toString()) { json.decodeFromJsonElement<RunEvent>(value) }
+            assertFails(value.toString()) { json.decodeFromJsonElement<ChatEvent>(value) }
         }
     }
 
@@ -202,7 +201,7 @@ class ContractsTest {
         val window = corpus.getValue("window")
         assertEquals(
             window,
-            json.encodeToJsonElement(json.decodeFromJsonElement<RunTimelineOutput>(window)),
+            json.encodeToJsonElement(json.decodeFromJsonElement<ChatTimelineOutput>(window)),
         )
         corpus.getValue("invalidEntries").jsonArray.forEach { value ->
             assertFails(value.toString()) { json.decodeFromJsonElement<TimelineEntry>(value) }
@@ -210,7 +209,7 @@ class ContractsTest {
     }
 
     @Test
-    fun runDefaultsStatesAndRetryMatchRust() {
+    fun executionStatesAndRetryMatchRust() {
         val root = File(System.getProperty("cairn.contractWire")).parentFile
         val corpus =
             json
@@ -220,39 +219,20 @@ class ContractsTest {
                 .jsonObject
         val wire = json.parseToJsonElement(File(root, "run-wire.json").readText()).jsonObject
         val decoder = Json { explicitNulls = false }
-        corpus.getValue("commands").jsonArray.forEach { value ->
-            assertEquals(
-                value,
-                json.encodeToJsonElement(decoder.decodeFromJsonElement<RunInput>(value)),
-            )
-        }
-        corpus.getValue("invalidCommands").jsonArray.forEach { value ->
-            assertFails(value.toString()) { json.decodeFromJsonElement<RunInput>(value) }
-        }
-        corpus.getValue("lists").jsonArray.forEachIndexed { index, value ->
-            assertEquals(
-                wire.getValue("lists").jsonArray[index],
-                json.encodeToJsonElement(decoder.decodeFromJsonElement<ListRunsInput>(value)),
-            )
-        }
-        corpus.getValue("invalidLists").jsonArray.forEach { value ->
-            // kotlinx accepts numeric strings; Rust remains authoritative, as in B1.
-            if (value.jsonObject["offset"]?.toString() != "\"1\"") {
-                assertFails(value.toString()) { json.decodeFromJsonElement<ListRunsInput>(value) }
-            }
-        }
         for (field in listOf("states", "retries")) {
             corpus.getValue(field).jsonArray.forEachIndexed { index, value ->
                 val encoded =
                     if (field == "states")
-                        json.encodeToJsonElement(decoder.decodeFromJsonElement<RunState>(value))
+                        json.encodeToJsonElement(
+                            decoder.decodeFromJsonElement<ExecutionState>(value)
+                        )
                     else json.encodeToJsonElement(decoder.decodeFromJsonElement<Retry>(value))
                 // Nullable timestamp defaults are omitted by the generated decoder contract.
                 // Decode the Rust wire and require the same value rather than key presence.
                 val expected =
                     if (field == "states")
                         json.encodeToJsonElement(
-                            decoder.decodeFromJsonElement<RunState>(
+                            decoder.decodeFromJsonElement<ExecutionState>(
                                 wire.getValue(field).jsonArray[index]
                             )
                         )
@@ -434,14 +414,14 @@ class ContractsTest {
                 json.decodeFromJsonElement<QualificationFixture>(value)
             }
         }
-        val input = json.decodeFromString<ResumeRunInput>("""{"runId":"${valid[0].id}"}""")
+        val input = json.decodeFromString<ResumeChatInput>("""{"chatId":"${valid[0].id}"}""")
         assertEquals(
-            input.runId,
+            input.chatId,
             json
-                .decodeFromString<ResumeRunOutput>(
-                    json.encodeToString(ResumeRunOutput(input.runId))
+                .decodeFromString<ResumeChatInput>(
+                    json.encodeToString(ResumeChatInput(input.chatId))
                 )
-                .runId,
+                .chatId,
         )
     }
 

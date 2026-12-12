@@ -216,7 +216,7 @@ impl Fixture {
                 Some(_) => "other_public_error",
             };
             let queued = db.0.query_row(
-                "SELECT COUNT(*) FROM runs WHERE status='queued' AND provider='codex'",
+                "SELECT COUNT(*) FROM conversation_executions WHERE status='queued' AND provider='codex'",
                 [],
                 |row| row.get::<_, i64>(0),
             )?;
@@ -911,12 +911,12 @@ async fn accepted_portraits_survive_normal_completion_but_not_revocation_before_
         let caller = crate::installation_mcp::authorize(&f.s, &bearer)
             .await
             .unwrap();
-        let source = text(&caller, "id").to_owned();
+        let source = text(&caller, "chatId").to_owned();
         let chat =
             f.s.store
                 .read({
                     let source = source.clone();
-                    move |db| db.conversation_for_run(&source)
+                    move |db| db.conversation(&source)
                 })
                 .await
                 .unwrap()
@@ -1018,10 +1018,10 @@ async fn revoked_portrait_waiting_for_a_slot_consumes_no_provider_quota() {
     let caller = crate::installation_mcp::authorize(&f.s, &bearer)
         .await
         .unwrap();
-    let source = text(&caller, "id").to_owned();
+    let source = text(&caller, "chatId").to_owned();
     let chat =
         f.s.store
-            .read(move |db| db.conversation_for_run(&source))
+            .read(move |db| db.conversation(&source))
             .await
             .unwrap()
             .unwrap();
@@ -1090,13 +1090,13 @@ async fn automatic_creation_portrait_keeps_its_initiating_ceiling_after_the_requ
         let (_, reply) = f.next().await;
         f.s.store
             .change_run(
-                text(&caller, "id"),
+                text(&caller, "chatId"),
                 crate::runs::RunChanges::status(crate::run_status::RunStatus::Succeeded),
             )
             .await
             .unwrap();
         f.s.mcps
-            .revoke_run(&f.s, text(&caller, "id"))
+            .revoke_run(&f.s, text(&caller, "chatId"))
             .await
             .unwrap();
         if revoked {

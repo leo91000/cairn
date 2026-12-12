@@ -204,10 +204,10 @@ const reserve = computed(() => {
               </p>
               <p>{{ node.exclusiveReservation.reason }}</p>
               <p class="text-muted">
-                {{ node.exclusiveReservation.pausedRunIds.length }} conversations suspended<span v-if="node.exclusiveReservation.expiresAt"> · until {{ new Date(node.exclusiveReservation.expiresAt).toLocaleTimeString() }}</span>
+                {{ node.exclusiveReservation.pausedChatIds.length }} conversations suspended<span v-if="node.exclusiveReservation.expiresAt"> · until {{ new Date(node.exclusiveReservation.expiresAt).toLocaleTimeString() }}</span>
               </p>
               <div class="mt-1.5 flex flex-wrap items-center gap-3">
-                <RouterLink :to="`/runs/${node.exclusiveReservation.ownerRunId}`" class="font-semibold text-accent hover:underline">
+                <RouterLink :to="`/chats/${node.exclusiveReservation.ownerChatId}`" class="font-semibold text-accent hover:underline">
                   View reservation owner
                 </RouterLink>
                 <UiButton size="small" :disabled="busy || node.exclusiveReservation.state === 'releasing'" @click="emit('release')">

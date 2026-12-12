@@ -480,7 +480,7 @@ abstract class ChatSwipeCases {
                                 if (chat == null) emptyList()
                                 else
                                     (if (paginated) 101..103 else 1..30).map {
-                                        RunEvent(
+                                        ChatEvent(
                                             id = it.toLong(),
                                             createdAt = it.toLong(),
                                             type = "item.completed",
@@ -511,7 +511,6 @@ abstract class ChatSwipeCases {
                                                 ChatSideQuestion(
                                                     id = "a1b2c3d4-0000-4000-8000-000000000001",
                                                     chatId = chat.id,
-                                                    runId = "run",
                                                     text = "Pourquoi ?",
                                                     itemId = "answer-1",
                                                     provider = "claude",

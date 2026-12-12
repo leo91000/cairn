@@ -460,32 +460,28 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                 let created = invoke("create_chat", json!({})).await;
                 let chat = result(&created).clone();
                 let chat_id = text(&chat, "id").to_owned();
-                let run = uuid::Uuid::new_v4().to_string();
-                let (c, r) = (chat_id.clone(), run.clone());
+                let c = chat_id.clone();
                 let original = s.store.transaction(move |db| {
                     db.add_run_fixture(&json!({
-                        "id": r, "taskId": r, "createdAt": 0, "status": "cancelled",
+                        "chatId": c, "createdAt": 0, "status": "cancelled",
                         "nativeProvenanceUnknown": true, "nativePrincipals": [], "nativeAuthorityNodes": [],
                         "snapshot": { "agent": { "provider": "codex" } }
                     }))?;
-                    let mut chat = db.conversation_boundary(&c)?.unwrap();
-                    chat["runId"] = r.clone().into();
-                    db.save_conversation_boundary(&chat)?;
-                    db.event(&r, &EventKind::ChatUser, "Plan request", Some(&json!({ "messageId": "request-a" })))?;
-                    db.event(&r, &EventKind::ItemCompleted, "Reviewed plan", Some(&json!({
+                    db.event(&c, &EventKind::ChatUser, "Plan request", Some(&json!({ "messageId": "request-a" })))?;
+                    db.event(&c, &EventKind::ItemCompleted, "Reviewed plan", Some(&json!({
                         "item": {
                             "id": "original", "type": "proposed_plan",
                             "text": "Reviewed plan", "request_id": "request-a",
                         }
                     })))?;
-                    let original: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [&r], |row| row.get(0))?;
-                    db.event(&r, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
+                    let original: i64 = db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [&c], |row| row.get(0))?;
+                    db.event(&c, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
                     let replaying = matches!(phase, EventKind::ItemCompleted);
-                    db.event(&r, &phase, "", Some(&json!({
+                    db.event(&c, &phase, "", Some(&json!({
                         "item": { "id": proposal, "type": "proposed_plan", "text": if replaying { "Reviewed plan" } else { "" }, "request_id": "request-a" }
                     })))?;
                     if replaying {
-                        Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE run_id=?", [&r], |row| row.get::<_, i64>(0))?)
+                        Ok(db.0.query_row("SELECT MAX(id) FROM events WHERE chat_id=?", [&c], |row| row.get::<_, i64>(0))?)
                     } else {
                         Ok(original)
                     }
@@ -495,7 +491,7 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                     "chatId": chat_id,
                     "message": {
                         "id": uuid::Uuid::new_v4(), "text": "Implement the plan you proposed.",
-                        "planApproval": { "sourceId": format!("{run}:{original}"), "revision": current["revision"] }
+                        "planApproval": { "sourceId": format!("{chat_id}:{original}"), "revision": current["revision"] }
                     }
                 })).await;
                 assert_eq!(
@@ -508,17 +504,17 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                         .unwrap()
                         .is_empty()
                 );
-                let r = run.clone();
+                let c = chat_id.clone();
                 let completed = s
                     .store
                     .transaction(move |db| {
-                        db.event(&r, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
-                        db.event(&r, &EventKind::ItemCompleted, "Final plan", Some(&json!({
+                        db.event(&c, &EventKind::ChatUser, "Clarification", Some(&json!({ "messageId": "request-b" })))?;
+                        db.event(&c, &EventKind::ItemCompleted, "Final plan", Some(&json!({
                         "item": { "id": proposal, "type": "proposed_plan", "text": "Final plan", "request_id": "request-b" }
                     })))?;
                         Ok(db.0.query_row(
-                            "SELECT MAX(id) FROM events WHERE run_id=?",
-                            [r],
+                            "SELECT MAX(id) FROM events WHERE chat_id=?",
+                            [c],
                             |row| row.get::<_, i64>(0),
                         )?)
                     })
@@ -529,7 +525,7 @@ async fn both_mcp_endpoints_bind_approval_to_the_latest_root_lifecycle() {
                     "chatId": chat_id,
                     "message": {
                         "id": uuid::Uuid::new_v4(), "text": "Implement the plan you proposed.",
-                        "planApproval": { "sourceId": format!("{run}:{completed}"), "revision": current["revision"] }
+                        "planApproval": { "sourceId": format!("{chat_id}:{completed}"), "revision": current["revision"] }
                     }
                 });
                 let accepted = invoke("send_chat_message", request.clone()).await;
@@ -1051,7 +1047,7 @@ async fn resource_handlers_stop_service_effects_when_the_initiating_authority_is
         let revoke = async {
             started.notified().await;
             if internal {
-                s.mcps.revoke_run(&s, text(&run, "id")).await.unwrap();
+                s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
             } else {
                 s.store
                     .delete(&format!(
@@ -1318,7 +1314,7 @@ async fn resource_handlers_do_not_send_after_grant_revocation_during_oauth_refre
         let revoke = async {
             started.notified().await;
             if operation == "run_credentials_fetch" {
-                s.worker.cancel(&s, text(&run, "id")).await.unwrap();
+                s.worker.cancel(&s, text(&run, "chatId")).await.unwrap();
             } else if operation == "import_project" {
                 let mut current = common::owner_api_route(
                     &s,
@@ -1814,7 +1810,7 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
         let (_, refused) = rpc
             .call(
                 "move_to_node",
-                json!({ "runId": run["id"], "nodeId": cairn_installation::nodes::LOCAL_NODE_ID }),
+                json!({ "chatId": run["chatId"], "nodeId": cairn_installation::nodes::LOCAL_NODE_ID }),
             )
             .await;
         assert_eq!(refused["result"]["isError"], true, "{refused}");
@@ -1829,7 +1825,10 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
             "{refused}"
         );
         let (_, view) = rpc
-            .call("get_conversation_placement", json!({"runId":run["id"]}))
+            .call(
+                "get_conversation_placement",
+                json!({"chatId":run["chatId"]}),
+            )
             .await;
         assert!(
             result(&view)["nodes"]
@@ -1838,7 +1837,12 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
                 .iter()
                 .any(|node| node["id"] == cairn_installation::nodes::LOCAL_NODE_ID)
         );
-        let (_,saved)=rpc.call("configure_conversation_placement",json!({"runId":run["id"],"selection":{"pinnedNodeId":null,"preferredNodeId":cairn_installation::nodes::LOCAL_NODE_ID}})).await;
+        let (_, saved) = rpc
+            .call(
+                "configure_conversation_placement",
+                json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":cairn_installation::nodes::LOCAL_NODE_ID}}),
+            )
+            .await;
         assert_eq!(
             result(&saved)["preferredNodeId"],
             cairn_installation::nodes::LOCAL_NODE_ID
@@ -1854,11 +1858,11 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
     for (name, args) in [
         (
             "configure_conversation_placement",
-            json!({"runId":run["id"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
+            json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
         ),
         (
             "move_to_node",
-            json!({"runId":run["id"],"nodeId":cairn_installation::nodes::LOCAL_NODE_ID}),
+            json!({"chatId":run["chatId"],"nodeId":cairn_installation::nodes::LOCAL_NODE_ID}),
         ),
         (
             "release_node_reservation",
@@ -1879,13 +1883,13 @@ async fn placement_capabilities_share_their_commands_scopes_and_live_installatio
     let (status, denied) = McpEndpoint::installation(&app, agent_token)
         .call(
             "configure_conversation_placement",
-            json!({"runId":run["id"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
+            json!({"chatId":run["chatId"],"selection":{"pinnedNodeId":null,"preferredNodeId":null}}),
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{denied}");
     assert!(denied["error"].is_string());
     assert_eq!(
-        s.store.run(run["id"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
+        s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
         cairn_installation::nodes::LOCAL_NODE_ID
     );
 }
@@ -1898,9 +1902,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let main = enabled_main(&s).await;
         let (caller, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
-        let run = text(&target, "id");
-        let chat_id = text(&target, "taskId");
-        assert_eq!(s.chat_detail(chat_id).await.unwrap()["runId"], run);
+        let chat_id = text(&target, "chatId");
         let id = uuid::Uuid::new_v4().to_string();
         let bytes = (0..220_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
         let digest = {
@@ -1908,7 +1910,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
             hex::encode(sha2::Sha256::digest(&bytes))
         };
         let item = common::deliverable(
-            run,
+            chat_id,
             &id,
             &json!({
                 "size": bytes.len(),
@@ -1917,7 +1919,7 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         );
         let second_id = uuid::Uuid::new_v4().to_string();
         let second = common::deliverable(
-            run,
+            chat_id,
             &second_id,
             &json!({
                 "version": 2,
@@ -1946,9 +1948,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
             }
         };
         let first = invoke(
-            "list_run_artifacts",
+            "list_chat_artifacts",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "limit": 1,
             }),
         )
@@ -1956,9 +1958,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         assert_eq!(result(&first)["artifacts"].as_array().unwrap().len(), 1);
         assert_eq!(result(&first)["hasMore"], true);
         let second = invoke(
-            "list_run_artifacts",
+            "list_chat_artifacts",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "limit": 1,
                 "offset": result(&first)["nextOffset"],
             }),
@@ -1971,21 +1973,21 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         );
         for invalid in [
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "limit": 0,
             }),
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "offset": 9007199254740992_u64,
             }),
         ] {
-            let denied = invoke("list_run_artifacts", invalid).await;
+            let denied = invoke("list_chat_artifacts", invalid).await;
             assert_eq!(denied["result"]["isError"], true);
         }
         let wrong = invoke(
-            "read_run_artifact",
+            "read_chat_artifact",
             json!({
-                "runId": caller["id"],
+                "chatId": caller["chatId"],
                 "artifactId": id,
             }),
         )
@@ -1995,9 +1997,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let mut offset = 0;
         loop {
             let response = invoke(
-                "read_run_artifact",
+                "read_chat_artifact",
                 json!({
-                    "runId": run,
+                    "chatId": chat_id,
                     "artifactId": id,
                     "offset": offset,
                 }),
@@ -2021,9 +2023,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         let denied = public_call(
             &s,
             &["read"],
-            "set_run_artifact_visibility",
+            "set_chat_artifact_visibility",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "artifactId": id,
                 "visibility": "public",
             }),
@@ -2031,9 +2033,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
         .await;
         assert_eq!(denied["result"]["isError"], true);
         let shared = invoke(
-            "set_run_artifact_visibility",
+            "set_chat_artifact_visibility",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "artifactId": id,
                 "visibility": "public",
             }),
@@ -2047,9 +2049,9 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
                 .contains(&token)
         );
         let private = invoke(
-            "set_run_artifact_visibility",
+            "set_chat_artifact_visibility",
             json!({
-                "runId": run,
+                "chatId": chat_id,
                 "artifactId": id,
                 "visibility": "private",
             }),
@@ -2063,19 +2065,21 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(s.chat_detail(chat_id).await.unwrap()["runId"], run);
         // Revoking the execution's grant removes access to another conversation's files.
         if internal {
-            s.mcps.revoke_run(&s, text(&caller, "id")).await.unwrap();
+            s.mcps
+                .revoke_run(&s, text(&caller, "chatId"))
+                .await
+                .unwrap();
             let token = client.token();
             let (status, _) = request(
                 &s,
                 token,
                 "tools/call",
                 common::mcp_arguments(
-                    "list_run_artifacts",
+                    "list_chat_artifacts",
                     &json!({
-                        "runId": run,
+                        "chatId": chat_id,
                     }),
                 ),
             )

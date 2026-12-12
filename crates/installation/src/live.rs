@@ -32,7 +32,6 @@ const LIST_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 struct Scope {
-    chat: bool,
     id: String,
     /// The subscriber's Cairn account, whose read marks the conversation list carries.
     account: String,
@@ -42,9 +41,8 @@ struct Scope {
 }
 
 impl Scope {
-    fn new(kind: &str, id: &str, account: &str) -> Self {
+    fn new(id: &str, account: &str) -> Self {
         Self {
-            chat: kind == "chats",
             id: id.to_owned(),
             account: account.to_owned(),
             with_list: false,
@@ -52,12 +50,12 @@ impl Scope {
     }
 
     fn single_chat(&self) -> bool {
-        self.chat && !self.id.is_empty()
+        !self.id.is_empty()
     }
 
     /// The conversation list stream.
     fn list(&self) -> bool {
-        self.chat && self.id.is_empty()
+        self.id.is_empty()
     }
 
     fn carries_list(&self) -> bool {
@@ -209,11 +207,7 @@ impl ConversationLists {
 #[serde(rename_all = "camelCase")]
 struct State {
     plan_turns_enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    run_conversation_paused: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    workspace_cleanup_blocked_by_input: Option<bool>,
-    run: Value,
+    execution: Value,
     chat: Value,
     artifacts: Vec<Value>,
     /// The revision of saved history, which deletion leaves unchanged.
@@ -408,26 +402,26 @@ struct Request {
     resume: bool,
 }
 
-/// Oldest and newest retained event IDs of a run, 0 when it has none.
-pub(crate) fn event_bounds(db: &Db<'_>, run: &str) -> Result<(i64, i64)> {
+/// Oldest and newest retained event IDs of a conversation, 0 when it has none.
+pub(crate) fn event_bounds(db: &Db<'_>, chat: &str) -> Result<(i64, i64)> {
     Ok(db.0.query_row(
-        "SELECT COALESCE((SELECT id FROM events WHERE run_id=?1 ORDER BY id LIMIT 1),0),
-                COALESCE((SELECT id FROM events WHERE run_id=?1 ORDER BY id DESC LIMIT 1),0)",
-        [run],
+        "SELECT COALESCE((SELECT id FROM events WHERE chat_id=?1 ORDER BY id LIMIT 1),0),
+                COALESCE((SELECT id FROM events WHERE chat_id=?1 ORDER BY id DESC LIMIT 1),0)",
+        [chat],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }
 
-pub(crate) fn history_token(db: &Db<'_>, run: &str, first: i64) -> Result<String> {
+pub(crate) fn history_token(db: &Db<'_>, chat: &str, first: i64) -> Result<String> {
     // Wait-result events are reprojected under current source authorization.
     // A cached cursor must not skip the same event after its projection changes.
-    let version = format!("v2:{run}:{first}");
+    let version = format!("v2:{chat}:{first}");
     let Some(revision) = db.kv_as::<String>("wait-history-authority-revision")? else {
         return Ok(version);
     };
     let protected = db.0.prepare_cached(
-        "SELECT 1 FROM events WHERE run_id=? AND type IN ('chat.wait','chat.wait_ready','chat.wakeup') LIMIT 1"
-    )?.exists([run])?;
+        "SELECT 1 FROM events WHERE chat_id=? AND type IN ('chat.wait','chat.wait_ready','chat.wakeup') LIMIT 1"
+    )?.exists([chat])?;
     if protected {
         Ok(format!("{version}:{revision}"))
     } else {
@@ -435,24 +429,14 @@ pub(crate) fn history_token(db: &Db<'_>, run: &str, first: i64) -> Result<String
     }
 }
 
-fn artifacts(db: &Db<'_>, run: &str) -> Result<Vec<Value>> {
-    if run.is_empty() {
+fn artifacts(db: &Db<'_>, chat: &str) -> Result<Vec<Value>> {
+    if chat.is_empty() {
         return Ok(Vec::new());
     }
-    db.artifacts(Some(run))?
+    db.artifacts(Some(chat))?
         .into_iter()
         .map(|item| Ok(serde_json::to_value(item)?))
         .collect()
-}
-
-fn scoped_run(db: &Db<'_>, scope: &Scope, chat: &Value) -> Result<Value> {
-    if scope.chat {
-        return Ok(chat["run"].clone());
-    }
-    if crate::conversation_lifecycle::require_active_run(db, &scope.id).is_err() {
-        return Ok(Value::Null);
-    }
-    crate::error::required(db.public_run(&scope.id)?, "Run not found")
 }
 
 fn read_page(
@@ -476,23 +460,27 @@ fn read_page(
     } else {
         (None, None)
     };
-    // Only list construction is shared. A slow message, run or event read in
+    // Only list construction is shared. A slow message, execution or event read in
     // this conversation must not hold up another tab's durable event delivery.
     drop(list_permit);
-    let chat = if scope.single_chat() {
+    let mut chat = if scope.single_chat() {
         let mut chat = crate::chats::public_stream_detail(db, &scope.id, window)?;
         crate::reads::detail_reminder(db, &scope.account, &mut chat)?;
         chat
     } else {
         Value::Null
     };
-    let run = scoped_run(db, scope, &chat)?;
-    let run_id = text(&run, "id");
-    let (first, max) = event_bounds(db, run_id)?;
+    let execution = chat["execution"].clone();
+    let chat_id = if scope.single_chat() && execution.is_object() {
+        scope.id.as_str()
+    } else {
+        ""
+    };
+    let (first, max) = event_bounds(db, chat_id)?;
     // Events are append-only and IDs are AUTOINCREMENT. The retained first
-    // ID changes on pruning; a new run has a new UUID. No full-history hash.
+    // ID changes on pruning.
     // v2 histories carry timeline cards: a v1 reader resets to receive them.
-    let history = history_token(db, run_id, first)?;
+    let history = history_token(db, chat_id, first)?;
     let mut reset = after > max
         || (after > 0 && after < first)
         || expected.as_ref().is_some_and(|value| *value != history);
@@ -502,11 +490,11 @@ fn read_page(
     let mut tail = window && (after == 0 || reset);
     // A window's boundary is the oldest row it read, below any subagent steps it skipped.
     let (mut events, mut has_older, mut boundary) = if tail {
-        let window = db.live_window(run_id)?;
+        let window = db.live_window(chat_id)?;
         (window.events, window.more, Some(window.oldest))
     } else {
         (
-            db.ui_event_batch(run_id, start, PAGE_EVENTS, PAGE_BYTES)?,
+            db.ui_event_batch(chat_id, start, PAGE_EVENTS, PAGE_BYTES)?,
             false,
             None,
         )
@@ -517,13 +505,13 @@ fn read_page(
     // catch-up: the reader keeps its history and only receives what it lacks.
     let long_backlog = !tail && events.last().is_some_and(|event| event.id < max);
     if window && resume && long_backlog {
-        let missing = db.live_events_between(run_id, start, i64::MAX)?;
+        let missing = db.live_events_between(chat_id, start, i64::MAX)?;
         if !missing.more {
             events = missing.events;
         } else if recent {
             // A viewer at the latest output skips the rest: it reopens on the recent
             // window, and older messages load from the window's boundary.
-            let window = db.live_window(run_id)?;
+            let window = db.live_window(chat_id)?;
             (events, has_older, boundary) = (window.events, window.more, Some(window.oldest));
             reset = true;
             tail = true;
@@ -538,7 +526,7 @@ fn read_page(
     // A window carries a snapshot of its cards; a continuation carries the cards its
     // events changed. The change cursor is the same event sequence as the stream's.
     let mut range = CardRange {
-        run: run_id.to_owned(),
+        run: chat_id.to_owned(),
         from: if tail && has_older {
             oldest.unwrap_or(0)
         } else if tail {
@@ -559,27 +547,14 @@ fn read_page(
             && crate::validation::encoded_size(&entries)?
                 + crate::validation::encoded_size(&events)?
                 > PAGE_BYTES);
-    // The stream carries the conversation's run in its own field.
-    let mut chat = chat;
+    // The stream carries the conversation's execution in its own field.
     if let Some(chat) = chat.as_object_mut() {
-        chat.remove("run");
+        chat.remove("execution");
     }
-    let pending_work =
-        !scope.chat && !run_id.is_empty() && db.conversation_has_pending_work(run_id)?;
-    let paused_wait = !scope.chat
-        && run["wakeup"].is_object()
-        && db
-            .0
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM conversations WHERE run_id=? AND paused=1)",
-            )?
-            .query_row([run_id], |row| row.get::<_, bool>(0))?;
     let state = State {
         plan_turns_enabled: crate::chat_plan_settings::view(db)?.enabled,
-        run_conversation_paused: paused_wait.then_some(true),
-        workspace_cleanup_blocked_by_input: pending_work.then_some(true),
-        artifacts: artifacts(db, run_id)?,
-        run,
+        artifacts: artifacts(db, chat_id)?,
+        execution,
         chat,
         history_revision: db
             .kv("conversation-history-revision")?
@@ -646,7 +621,7 @@ fn cursor(input: &Input) -> Result<i64> {
         .ok_or_else(|| Error::bad("Invalid event cursor."))
 }
 
-pub async fn http(s: Arc<Service>, kind: &str, id: &str, input: Input) -> Result<Response> {
+pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
     if input.method != "GET" {
         return Err(Error::method_not_allowed("Method not allowed."));
     }
@@ -655,12 +630,10 @@ pub async fn http(s: Arc<Service>, kind: &str, id: &str, input: Input) -> Result
     }
     let after = cursor(&input)?;
     let account = crate::reads::account(&input)?;
-    if kind == "chats" {
-        crate::reads::begin(&s, account).await?;
-    }
+    crate::reads::begin(&s, account).await?;
     let scope = Scope {
         with_list: input.query.get("list").is_some_and(|v| v == "1"),
-        ..Scope::new(kind, id, account)
+        ..Scope::new(id, account)
     };
     // Subscribe before reading: commits during replay remain observable.
     let changes = s.store.subscribe();
@@ -804,10 +777,9 @@ impl Subscription {
             Some(first) => first,
             None => self.read(self.cursor, self.history.clone()).await?,
         };
-        let run_changed = self
-            .previous
-            .as_ref()
-            .is_some_and(|previous| previous.run["id"] != current.state.run["id"]);
+        let run_changed = self.previous.as_ref().is_some_and(|previous| {
+            previous.execution["chatId"] != current.state.execution["chatId"]
+        });
         if run_changed {
             current = self.read(0, None).await?;
         }
@@ -833,8 +805,8 @@ impl Subscription {
                     } else {
                         Value::Null
                     };
-                    let current_run = scoped_run(&db, &scope, &chat)?;
-                    if text(&current_run, "id") != next.run {
+                    let current_run = &chat["execution"];
+                    if text(current_run, "chatId") != next.run {
                         return Ok(None);
                     }
                     let (first, _) = event_bounds(&db, &next.run)?;
@@ -924,12 +896,12 @@ impl Subscription {
 }
 
 /// Activity a reader opens: a folded run of finished calls or a subagent's steps.
-pub async fn activity(s: &Service, kind: &str, id: &str, input: &Input) -> Result<Value> {
+pub async fn activity(s: &Service, id: &str, input: &Input) -> Result<Value> {
     uuid(id)?;
-    let args: cairn_contracts::ReadRunActivityInput =
+    let args: cairn_contracts::ReadChatActivityInput =
         serde_json::from_value(input.body.clone()).map_err(|e| Error::bad(e.to_string()))?;
     args.validate().map_err(Error::bad)?;
-    let scope = Scope::new(kind, id, "");
+    let id = id.to_owned();
     s.store
         .read(move |db| {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -937,17 +909,13 @@ pub async fn activity(s: &Service, kind: &str, id: &str, input: &Input) -> Resul
                 rusqlite::TransactionBehavior::Deferred,
             )?;
             let db = Db(&tx);
-            let run = if scope.chat {
-                crate::chats::history_run(&db, &scope.id)?
-            } else {
-                text(&scoped_run(&db, &scope, &Value::Null)?, "id").to_owned()
-            };
-            if run != args.run_id.to_string() {
+            let chat = crate::chats::history_run(&db, &id)?;
+            if chat != args.chat_id.to_string() {
                 return Err(Error::conflict(
                     "Conversation history changed. Reconnect before reading activity.",
                 ));
             }
-            crate::conversation_lifecycle::require_active_run(&db, &run)?;
+            crate::conversation_lifecycle::require_active_run(&db, &chat)?;
             Ok(serde_json::to_value(activity_page(&db, &args)?)?)
         })
         .await
@@ -956,16 +924,16 @@ pub async fn activity(s: &Service, kind: &str, id: &str, input: &Input) -> Resul
 /// The activity page that the UI, public MCP and agent tool read alike.
 pub(crate) fn activity_page(
     db: &Db<'_>,
-    args: &cairn_contracts::ReadRunActivityInput,
-) -> Result<cairn_contracts::RunActivityPage> {
-    let run = args.run_id.to_string();
+    args: &cairn_contracts::ReadChatActivityInput,
+) -> Result<cairn_contracts::ChatActivityPage> {
+    let chat = args.chat_id.to_string();
     let (events, mut next_after, mut has_more) =
-        db.activity_events(&run, args.after, args.before, &args.parent_ids)?;
+        db.activity_events(&chat, args.after, args.before, &args.parent_ids)?;
     let mut events = ui_events(events, wire::Shape::Opened);
     if let Some(first) = args.finished_from {
         events = wire::finished_calls(events, first);
         // A call whose start an earlier page of the range read keeps that start.
-        let starts = db.call_starts(&run, first, next_after.max(first))?;
+        let starts = db.call_starts(&chat, first, next_after.max(first))?;
         for event in &mut events {
             wire::start_at_earliest(event, &starts);
         }
@@ -994,7 +962,7 @@ pub(crate) fn activity_page(
         bytes += size;
         kept.push(event);
     }
-    Ok(cairn_contracts::RunActivityPage {
+    Ok(cairn_contracts::ChatActivityPage {
         events: kept,
         next_after,
         has_more,
@@ -1007,7 +975,7 @@ pub async fn opening(s: Arc<Service>, id: &str, input: &Input) -> Result<Value> 
     uuid(id)?;
     let account = crate::reads::account(input)?;
     crate::reads::begin(&s, account).await?;
-    let scope = Scope::new("chats", id, account);
+    let scope = Scope::new(id, account);
     let request = Request {
         after: 0,
         expected: None,
@@ -1046,7 +1014,7 @@ pub async fn opening(s: Arc<Service>, id: &str, input: &Input) -> Result<Value> 
 
 /// Backwards pages use full persisted snapshots, never connection-local deltas.
 /// They need only the run and its events, not the metadata a stream carries.
-pub async fn history(s: &Service, kind: &str, id: &str, input: &Input) -> Result<Value> {
+pub async fn history(s: &Service, id: &str, input: &Input) -> Result<Value> {
     uuid(id)?;
     let before = input.number("before", i64::MAX, 1, i64::MAX)?;
     let expected = input.query.get("history").cloned();
@@ -1056,7 +1024,7 @@ pub async fn history(s: &Service, kind: &str, id: &str, input: &Input) -> Result
     {
         return Err(Error::bad("A history revision is required."));
     }
-    let scope = Scope::new(kind, id, "");
+    let id = id.to_owned();
     let page = s
         .store
         .read(move |db| {
@@ -1065,14 +1033,10 @@ pub async fn history(s: &Service, kind: &str, id: &str, input: &Input) -> Result
                 rusqlite::TransactionBehavior::Deferred,
             )?;
             let db = Db(&tx);
-            let run = if scope.chat {
-                crate::chats::history_run(&db, &scope.id)?
-            } else {
-                text(&scoped_run(&db, &scope, &Value::Null)?, "id").to_owned()
-            };
-            let mut page = history_page(&db, &run, before, expected.as_deref().unwrap(), true)?;
+            let chat = crate::chats::history_run(&db, &id)?;
+            let mut page = history_page(&db, &chat, before, expected.as_deref().unwrap(), true)?;
             let from = if page.has_older { page.oldest } else { 0 };
-            let (entries, limited) = crate::timeline::between_bounded(&db, &run, from, before)?;
+            let (entries, limited) = crate::timeline::between_bounded(&db, &chat, from, before)?;
             if limited {
                 page.oldest = entries
                     .first()
@@ -1090,7 +1054,7 @@ pub async fn history(s: &Service, kind: &str, id: &str, input: &Input) -> Result
 }
 
 /// Fetch a referenced oversized card in bounded, checksum-verified chunks.
-pub async fn content(s: &Service, kind: &str, id: &str, input: &Input) -> Result<Value> {
+pub async fn content(s: &Service, id: &str, input: &Input) -> Result<Value> {
     uuid(id)?;
     let input: cairn_contracts::ReadLargeTimelineInput =
         serde_json::from_value(input.body.clone())?;
@@ -1109,7 +1073,7 @@ pub async fn content(s: &Service, kind: &str, id: &str, input: &Input) -> Result
     }) {
         return Err(Error::bad("Invalid content checksum."));
     }
-    let scope = Scope::new(kind, id, "");
+    let id = id.to_owned();
     s.store
         .read(move |db| {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -1117,29 +1081,24 @@ pub async fn content(s: &Service, kind: &str, id: &str, input: &Input) -> Result
                 rusqlite::TransactionBehavior::Deferred,
             )?;
             let db = Db(&tx);
-            let run = if scope.chat {
-                crate::chats::history_run(&db, &scope.id)?
-            } else {
-                text(&scoped_run(&db, &scope, &Value::Null)?, "id").to_owned()
-            };
-            let args: cairn_contracts::ReadRunContentInput =
+            let chat = crate::chats::history_run(&db, &id)?;
+            let args: cairn_contracts::ReadChatContentInput =
                 serde_json::from_value(serde_json::json!({
-                    "runId": run,
+                    "chatId": chat,
                     "entryId": input.snapshot.id,
                     "offset": input.offset,
                     "sha256": input.sha256,
                 }))?;
-            let snapshot = crate::timeline::snapshot_from_source(&db, &run, input.snapshot)?;
-            crate::mcp_server::chunk_run_content(&serde_json::to_string(&snapshot)?, &args)
+            let snapshot = crate::timeline::snapshot_from_source(&db, &chat, input.snapshot)?;
+            crate::mcp_server::chunk_chat_content(&serde_json::to_string(&snapshot)?, &args)
         })
         .await
 }
 
 /// Read a source event through the same bounded content chunks used by public tools.
-/// A chat changing its run invalidates the reference rather than reading another run.
-pub async fn event_content(s: &Service, kind: &str, id: &str, input: &Input) -> Result<Value> {
+pub async fn event_content(s: &Service, id: &str, input: &Input) -> Result<Value> {
     uuid(id)?;
-    let args: cairn_contracts::ReadRunContentInput = serde_json::from_value(input.body.clone())?;
+    let args: cairn_contracts::ReadChatContentInput = serde_json::from_value(input.body.clone())?;
     if args
         .event_id
         .is_none_or(|id| !(1..=9_007_199_254_740_991).contains(&id))
@@ -1155,7 +1114,7 @@ pub async fn event_content(s: &Service, kind: &str, id: &str, input: &Input) -> 
     {
         return Err(Error::bad("Invalid event content reference."));
     }
-    let scope = Scope::new(kind, id, "");
+    let id = id.to_owned();
     s.store
         .read(move |db| {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -1163,18 +1122,14 @@ pub async fn event_content(s: &Service, kind: &str, id: &str, input: &Input) -> 
                 rusqlite::TransactionBehavior::Deferred,
             )?;
             let db = Db(&tx);
-            let run = if scope.chat {
-                crate::chats::history_run(&db, &scope.id)?
-            } else {
-                text(&scoped_run(&db, &scope, &Value::Null)?, "id").to_owned()
-            };
-            if run != args.run_id.to_string() {
+            let chat = crate::chats::history_run(&db, &id)?;
+            if chat != args.chat_id.to_string() {
                 return Err(Error::conflict(
                     "Conversation history changed. Reconnect before reading content.",
                 ));
             }
-            crate::conversation_lifecycle::require_active_run(&db, &run)?;
-            crate::mcp_server::read_run_content(&db, &args)
+            crate::conversation_lifecycle::require_active_run(&db, &chat)?;
+            crate::mcp_server::read_chat_event_content(&db, &args)
         })
         .await
 }

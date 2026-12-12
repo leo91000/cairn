@@ -2,7 +2,7 @@
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import type { ChatWakeup } from '../../../../packages/contracts/chats'
-import type { RunEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
+import type { ChatEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../../packages/contracts/live'
 import type { ActivityEntry } from '../activity'
 import type { SendingMessage } from '../chat-delivery'
@@ -60,7 +60,7 @@ import UiButton from './UiButton.vue'
 import WorkingIndicator from './WorkingIndicator.vue'
 
 const props = defineProps<{
-  events: RunEvent[]
+  events: ChatEvent[]
   /** Timeline cards the server interpreted: messages, the run cycle, errors and retries. */
   timeline: TimelineEntry[]
   active: boolean
@@ -124,7 +124,7 @@ const messageTimes = new MessageTimes()
 onBeforeMount(() => messageTimes.beginRender())
 onBeforeUpdate(() => messageTimes.beginRender())
 const activityGroups = shallowRef(new ActivityGroups())
-watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.runId], () => {
+watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.chatId], () => {
   activityGroups.value = new ActivityGroups()
 }, { flush: 'sync' })
 // Keeps its identity while the wakeup does, so a new conversation snapshot does not rebuild the feed.
@@ -312,6 +312,7 @@ let arrivals: MutationObserver | undefined
 // The position the feed set itself, whose scroll event is not the reader's.
 let assigned: number | undefined
 let lastTop = 0
+let lastHeight = 0
 // Opening shows the conversation first, filling only the view and one screen above it.
 // Once the browser is idle, older pages keep Android's three-screen buffer ahead of the
 // reader; anchoring keeps them out of sight.
@@ -330,6 +331,7 @@ function setScroll(el: HTMLElement, top: number) {
 
   assigned = el.scrollTop
   lastTop = assigned
+  lastHeight = el.scrollHeight
 }
 
 // Runs after layout and before paint, so following never shows an intermediate frame.
@@ -344,10 +346,17 @@ watch([scroller, conversation], ([element, content]) => {
   if (!element)
     return
   follow.value = props.position?.follow ?? true
-  if (follow.value)
+  if (follow.value) {
     stick()
-  else if (props.position)
+  }
+  else if (props.position) {
     setScroll(element, props.position.top)
+  }
+  else {
+    lastTop = element.scrollTop
+    lastHeight = element.scrollHeight
+  }
+
   // A reader who left older messages open keeps reading there.
   reading.value = !follow.value
   resizeObserver = new ResizeObserver(() => {
@@ -609,10 +618,11 @@ function scrolled() {
   if (selection.value)
     selectionChanged()
   const top = el.scrollTop
+  const height = el.scrollHeight
   const own = assigned !== undefined && Math.abs(top - assigned) < 1
   assigned = undefined
   if (!own) {
-    const distance = el.scrollHeight - top - el.clientHeight
+    const distance = height - top - el.clientHeight
     if (distance <= 60) {
       // A smooth jump to an older reply starts near the end and moves away from it.
       if (top >= lastTop) {
@@ -620,7 +630,9 @@ function scrolled() {
         follow.value = true
       }
     }
-    else if (top < lastTop - 1) {
+    else if (top < lastTop - 1 && (height - top) > (lastHeight - lastTop) + 1) {
+      // Shrinking content-visibility estimates clamp scrollTop downward without
+      // moving away from the end of the feed; a real upward scroll moves both.
       if (follow.value) {
         follow.value = false
         pausePending.value = true
@@ -631,6 +643,7 @@ function scrolled() {
   }
 
   lastTop = top
+  lastHeight = height
   measureEnd()
   scrolling.value = true
   clearTimeout(scrollEnd)
@@ -689,6 +702,7 @@ function reveal(reference: { itemId: string, replyEventId: number | null }) {
     if (scroller.value) {
       assigned = scroller.value.scrollTop
       lastTop = assigned
+      lastHeight = scroller.value.scrollHeight
     }
 
     reply.scrollIntoView({ block: 'center', behavior: 'smooth' })
@@ -739,7 +753,7 @@ defineExpose({
       </dialog>
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
-      <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Run conversation">
+      <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Conversation">
         <slot name="announcements" />
         <header v-if="!compactToolbar || fullscreen" :class="chat ? ['py-0! phone:py-0!', { 'phone:hidden!': !fullscreen }] : ''" class="activity-toolbar flex justify-between items-center gap-4.5 bg-transparent shrink-0 phone:gap-2.5 phone:flex-wrap px-6 py-[17px] phone:px-[15px] phone:py-[13px]">
           <div v-if="!chat" class="activity-toolbar-title flex items-center gap-[11px] font-semibold text-sm min-w-0 phone:[flex:1_1_160px]">

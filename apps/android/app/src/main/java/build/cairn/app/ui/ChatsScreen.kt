@@ -110,11 +110,10 @@ internal fun savedIsCurrent(saved: CachedHistory, chats: List<Chat>?): Boolean {
     val chat = saved.state.chat ?: return true
     if (chats.isNullOrEmpty()) return true
     val known = chats.find { it.id == chat.id } ?: return false
-    val run = saved.state.run
-    return known.runId == run?.id &&
-        known.status == (run?.status ?: "idle") &&
+    val execution = saved.state.execution
+    return known.status == (execution?.status ?: "idle") &&
         known.status !in listOf("queued", "running") &&
-        known.finishedAt == run?.finishedAt &&
+        known.finishedAt == execution?.finishedAt &&
         known.updatedAt <= chat.updatedAt
 }
 
@@ -133,7 +132,6 @@ internal fun ChatPage(
     initialProject: String = "",
     composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
-    openRun: (String) -> Unit,
     back: () -> Unit = {},
     create: () -> Unit = back,
     openConnections: () -> Unit = {},
@@ -150,14 +148,13 @@ internal fun ChatPage(
                 current = { savedIsCurrent(it, conversations.state?.chats) },
             )
     val chat = live.state?.chat?.takeIf { it.id == id }
-    val savedResumeRun = chat?.run
-    val savedResumeAgent = savedResumeRun?.snapshot?.agent
-    val savedResumeTurnId = savedResumeRun?.chatExecution?.messageId
+    val savedResumeExecution = chat?.execution
+    val savedResumeAgent = savedResumeExecution?.snapshot?.agent
+    val savedResumeTurnId = savedResumeExecution?.chatExecution?.messageId
     val resumeReasoningContext =
         listOf(
                 id,
                 chat?.id,
-                savedResumeRun?.id,
                 savedResumeTurnId,
                 savedResumeAgent?.id,
                 savedResumeAgent?.provider,
@@ -173,7 +170,7 @@ internal fun ChatPage(
         vm,
         chat
             ?.takeIf { selected && live.synced && !live.catchingUp }
-            ?.let { it.readAt ?: it.run?.finishedAt }
+            ?.let { it.readAt ?: it.execution?.finishedAt }
             ?.let { "chat:${chat.id}" to it },
     )
     var createdId by rememberSaveable(id) { mutableStateOf<String?>(null) }
@@ -301,8 +298,8 @@ internal fun ChatPage(
     // A turn whose message went back to the composer is over: sending it again is the way on.
     val returnedTurn = chat?.turnReturned == true
     val quota =
-        remember(chat?.run, live.entries, returnedTurn) {
-            if (returnedTurn) null else chatQuota(chat?.run, live.entries)
+        remember(chat?.execution, live.entries, returnedTurn) {
+            if (returnedTurn) null else chatQuota(chat?.execution, live.entries)
         }
     // A failed or interrupted turn never resumes its wakeup, even when the record lingers.
     val pendingWakeup = liveWakeup(chat)
@@ -403,8 +400,8 @@ internal fun ChatPage(
         }
     // Neighbors need a real preview, not an unbounded backwards history crawl.
     val loadOlder = rememberHistoryPaging(live, listState, selected && positionReady && !gallery)
-    val active = chat?.run?.active == true
-    val running = chat?.run?.status == "running" && quota == null
+    val active = chat?.execution?.active == true
+    val running = chat?.execution?.status == "running" && quota == null
     val waitingTasks =
         remember(live.entries, running) {
             if (running) backgroundWait(live.entries) else null
@@ -442,7 +439,8 @@ internal fun ChatPage(
     val awaitingSince =
         if (awaiting) delivery.sending.first { !it.held && it.label.isEmpty() }.message.createdAt
         else null
-    val queuedToStart = chat?.run?.status == "queued" && chatWaitNotice(chat.run) == null
+    val queuedToStart =
+        chat?.execution?.status == "queued" && chatWaitNotice(chat.execution) == null
     val working =
         remember(
             live.events,
@@ -454,7 +452,7 @@ internal fun ChatPage(
             currentSubagents,
             chat?.agentName,
             agent,
-            chat?.run?.startedAt,
+            chat?.execution?.startedAt,
         ) {
             if (!running && awaitingSince == null) null
             else
@@ -467,7 +465,7 @@ internal fun ChatPage(
                     ?: workingStep(
                         live.events,
                         chat?.agentName ?: state.agents.find { it.id == agent }?.name.orEmpty(),
-                        chat?.run?.startedAt,
+                        chat?.execution?.startedAt,
                         live.entries,
                         awaitingSince,
                         queuedToStart,
@@ -550,14 +548,15 @@ internal fun ChatPage(
     }
     val errorShown = remember(chat, live.entries) { failureShown(chat, live.entries) }
     var errorDismissed by
-        remember(error, chat?.id, chat?.run?.id, chat?.run?.finishedAt) { mutableStateOf(false) }
+        remember(error, chat?.id, chat?.execution?.finishedAt) { mutableStateOf(false) }
     val selectedAgent = state.agents.find { it.id == (chat?.agentId ?: agent) }
-    val currentProvider = chat?.run?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
+    val currentProvider =
+        chat?.execution?.snapshot?.agent?.provider ?: selectedAgent?.provider ?: "codex"
     val editedMessage = chat?.messages?.firstOrNull { it.id == editing }
     val editedProvider = editedMessage?.provider?.ifBlank { currentProvider }
     val chosenProvider = provider.ifBlank { currentProvider }
-    val switchingProvider = chat?.run != null && chosenProvider != currentProvider
-    val conversationAssistant = chat?.run?.snapshot?.agent
+    val switchingProvider = chat?.execution != null && chosenProvider != currentProvider
+    val conversationAssistant = chat?.execution?.snapshot?.agent
     val inheritConversation = chosenProvider == conversationAssistant?.provider
     val nativeDefaults = selectedAgent?.codingAgentDefaults?.get(chosenProvider)
     val inheritedAssistant =
@@ -596,7 +595,7 @@ internal fun ChatPage(
     val planRequested = planning
     val planBlocked = planRequested && (!planAllowed || !planAvailable)
     // A plan request cannot join a turn that can already change files.
-    val steerBlocked = planRequested && chat?.run?.chatExecution?.plan != true
+    val steerBlocked = planRequested && chat?.execution?.chatExecution?.plan != true
     val skillOptions =
         remember(state.skills, selectedAgent, chat?.projectId, project, chat == null) {
             chatSkills(state.skills, selectedAgent, if (chat != null) chat.projectId else project)
@@ -632,7 +631,7 @@ internal fun ChatPage(
     val pending = delivery.queued
     // The running turn keeps its coding agent, model, reasoning and speed: a message changing
     // them waits for the next turn, as the server requires.
-    val runningAgent = chat?.run?.snapshot?.agent
+    val runningAgent = chat?.execution?.snapshot?.agent
     val changesRunningAgent =
         runningAgent != null &&
             (switchingProvider ||
@@ -642,7 +641,8 @@ internal fun ChatPage(
     // While the agent works, a message joins its turn unless it must wait for the next one.
     // A turn being stopped or compacting reads no steering: a message waits for the next turn.
     val steerable =
-        chat?.run?.cancelRequestedAt == null && chat?.run?.chatExecution?.operation != "compact"
+        chat?.execution?.cancelRequestedAt == null &&
+            chat?.execution?.chatExecution?.operation != "compact"
     val steers =
         active && steerable && chat?.paused != true && !changesRunningAgent && !steerBlocked
     // After a Stop or a failed turn, the next message resumes an empty queue, whoever paused it.
@@ -1127,7 +1127,7 @@ internal fun ChatPage(
                             // Options of this conversation only: new conversations start from the
                             // list.
                             DropdownMenu(menu, { menu = false }) {
-                                if (chat?.run != null) {
+                                if (chat?.execution != null) {
                                     Text(
                                         "Contexte · ${contextSummary(chat.contextUsage).short}",
                                         Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
@@ -1243,16 +1243,6 @@ internal fun ChatPage(
                                                 togglePause(current)
                                             },
                                         )
-                                    current.runId?.let { runId ->
-                                        DropdownMenuItem(
-                                            text = { Text("Voir l’exécution") },
-                                            leadingIcon = { Icon(CairnIcons.Terminal, null) },
-                                            onClick = {
-                                                menu = false
-                                                openRun(runId)
-                                            },
-                                        )
-                                    }
                                 }
                                 Text(
                                     "Avancé",
@@ -1283,7 +1273,10 @@ internal fun ChatPage(
                                     },
                                 )
                                 chat?.let { current ->
-                                    if (current.run?.stoppable == true || current.wakeup != null) {
+                                    if (
+                                        current.execution?.stoppable == true ||
+                                            current.wakeup != null
+                                    ) {
                                         HorizontalDivider()
                                         DropdownMenuItem(
                                             text = {
@@ -1371,7 +1364,7 @@ internal fun ChatPage(
                             ConversationConnection(
                                 agentName,
                                 chat?.projectName ?: state.projects.find { it.id == project }?.name,
-                                chat?.run,
+                                chat?.execution,
                             ),
                     )
                 if (details)
@@ -1388,21 +1381,21 @@ internal fun ChatPage(
                         Text(
                             if (chat?.paused == true) "En pause"
                             else if (chat?.exclusiveSuspended == true) "Suspendue (exclusivité)"
-                            else if (chat?.run?.status == "queued") "En attente"
+                            else if (chat?.execution?.status == "queued") "En attente"
                             else if (waitingTasks != null) {
                                 val now = rememberNow(waitingTasks.since)
                                 "${waitingStep(waitingTasks).title} · ${elapsed(waitingTasks.since, now)}"
                             } else if (active) "L’agent travaille…"
                             else if (scheduledWakeup(chat) != null)
                                 waitStatus(chat!!.wakeup!!, rememberNow(chat.wakeup?.id))
-                            else if (chat?.run?.status in listOf("failed", "interrupted"))
-                                statusLabel(chat?.run?.status.orEmpty())
+                            else if (chat?.execution?.status in listOf("failed", "interrupted"))
+                                statusLabel(chat?.execution?.status.orEmpty())
                             else "Prêt"
                         )
                         Text(
                             "${live.state?.artifacts?.size ?: 0} fichiers · ${questions.size} questions en attente"
                         )
-                        if (chat?.run != null) {
+                        if (chat?.execution != null) {
                             val context = contextSummary(chat.contextUsage)
                             Text("Contexte : ${context.label}", Modifier.testTag("context-usage"))
                             context.details.forEach {
@@ -1439,11 +1432,12 @@ internal fun ChatPage(
                                         )
                                     }
                             }
-                        chat?.run?.let {
-                            if (state.isOwner) NodePlacement(vm, it)
+                        chat?.execution?.let { execution ->
+                            if (state.isOwner) NodePlacement(vm, execution)
                             Text(
-                                "Dernière activité : ${date(it.finishedAt ?: it.startedAt ?: it.createdAt)}"
+                                "Dernière activité : ${date(execution.finishedAt ?: execution.startedAt ?: execution.createdAt)}"
                             )
+                            ConversationTechnicalDetailsSection(execution)
                         }
                     }
                 if (error != null && !errorDismissed && isOpenCodePrivacyError(error))
@@ -1470,7 +1464,7 @@ internal fun ChatPage(
                     }
                 if (quota == null)
                     ChatRunWaitingNotice(
-                        chat?.run,
+                        chat?.execution,
                         openConnections,
                         state.isOwner,
                         state.busy,
@@ -1624,9 +1618,9 @@ internal fun ChatPage(
                                                             liveWakeup(it),
                                                             it.paused,
                                                             pauseWait,
-                                                            settled = it.run?.status == "succeeded",
+                                                            settled =
+                                                                it.execution?.status == "succeeded",
                                                             busy = state.busy,
-                                                            openRun = openRun,
                                                             openChat = openChat,
                                                             resume = it.waitResume,
                                                             resumeWait =
@@ -1639,7 +1633,8 @@ internal fun ChatPage(
                                                     it,
                                                     chat?.agentName ?: "Cairn",
                                                     rendering,
-                                                    hideRunning = chat?.run?.status == "running",
+                                                    hideRunning =
+                                                        chat?.execution?.status == "running",
                                                     active = active,
                                                     livePlan = livePlan,
                                                     implement =
@@ -1663,7 +1658,7 @@ internal fun ChatPage(
                                     chat
                                         ?.takeIf { quota != null || it.codingAgentSwitch != null }
                                         ?.let { currentChat ->
-                                            item(key = "quota:${chat?.run?.id}") {
+                                            item(key = "quota:${currentChat.id}") {
                                                 ChatQuotaRecovery(
                                                     vm,
                                                     currentChat,
@@ -1676,10 +1671,10 @@ internal fun ChatPage(
                                                     resume = {
                                                         chat?.let { current ->
                                                             vm.perform {
-                                                                val run = current.run
+                                                                val execution = current.execution
                                                                 if (
-                                                                    run != null &&
-                                                                        run.status in
+                                                                    execution != null &&
+                                                                        execution.status in
                                                                             setOf(
                                                                                 "failed",
                                                                                 "interrupted",
@@ -1687,16 +1682,18 @@ internal fun ChatPage(
                                                                             )
                                                                 ) {
                                                                     val savedAgent =
-                                                                        run.snapshot?.agent
+                                                                        execution.snapshot?.agent
                                                                     val selection =
                                                                         if (
-                                                                            run.resumeAvailable &&
+                                                                            execution
+                                                                                .resumeAvailable &&
                                                                                 savedAgent !=
                                                                                     null &&
                                                                                 chosenProvider ==
                                                                                     savedAgent
                                                                                         .provider &&
-                                                                                !run.chatExecution
+                                                                                !execution
+                                                                                    .chatExecution
                                                                                     ?.messageId
                                                                                     .isNullOrBlank()
                                                                         ) {
@@ -1788,9 +1785,9 @@ internal fun ChatPage(
                                                                     api.resumeChat(
                                                                         ResumeChatInput(
                                                                             chatId = current.id,
-                                                                            runId = run.id,
                                                                             turnId =
-                                                                                run.chatExecution
+                                                                                execution
+                                                                                    .chatExecution
                                                                                     ?.messageId,
                                                                             selection = selection,
                                                                         )
@@ -1810,7 +1807,7 @@ internal fun ChatPage(
                                             }
                                         }
                                     if (!active && delivery.sending.isEmpty() && !live.catchingUp)
-                                        chat?.run?.outcome?.let { outcome ->
+                                        chat?.execution?.outcome?.let { outcome ->
                                             item(
                                                 key =
                                                     "outcome:${outcome.messageId}:${outcome.reportedAt}"
@@ -1849,7 +1846,7 @@ internal fun ChatPage(
                                     if (chat?.exclusiveSuspended == true)
                                         item(key = "exclusive-suspended") {
                                             Text(
-                                                "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.run?.suspendedByExclusive?.reason.orEmpty()}",
+                                                "Suspendue (exclusivité) · ${chat.suspendedByExclusive?.reason ?: chat.execution?.suspendedByExclusive?.reason.orEmpty()}",
                                                 color = signal.warning,
                                             )
                                         }
@@ -2265,7 +2262,7 @@ internal fun ChatPage(
                                                 send("queue")
                                             }
                                         if (
-                                            (chat?.run?.stoppable == true ||
+                                            (chat?.execution?.stoppable == true ||
                                                 chat?.wakeup != null) && (!hasDraft || readOnly)
                                         )
                                             RoundAction(
@@ -2504,5 +2501,117 @@ private fun Modifier.firstMessageRise(list: LazyListState, progress: () -> Float
         val bottom = info.visibleItemsInfo.lastOrNull()?.let { it.offset + it.size } ?: 0
         translationY = (info.viewportEndOffset - bottom).coerceAtLeast(0) * amount
         alpha = 1f - 0.5f * amount
+    }
+}
+
+@Composable
+internal fun ConversationTechnicalDetailsSection(execution: ConversationExecution) {
+    var expanded by rememberSaveable(execution.chatId) { mutableStateOf(false) }
+    TextButton(
+        onClick = { expanded = !expanded },
+        modifier = Modifier.testTag("conversation-technical-details-toggle"),
+        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
+    ) {
+        Text("Détails techniques")
+        Spacer(Modifier.width(4.dp))
+        Icon(
+            CairnIcons.Down,
+            contentDescription = if (expanded) "Masquer" else "Afficher",
+            modifier =
+                Modifier.size(18.dp).graphicsLayer { rotationZ = if (expanded) 180f else 0f },
+        )
+    }
+    if (!expanded) return
+
+    val accessSummary =
+        execution.snapshot?.agent?.let { snapshotAgent ->
+            buildList {
+                    add(snapshotAgent.access.sandbox)
+                    if (execution.isolated) add("isolé")
+                    if (snapshotAgent.timeoutMinutes > 0)
+                        add("${snapshotAgent.timeoutMinutes} min max")
+                }
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+        } ?: if (execution.isolated) "Espace isolé" else ""
+
+    val revisions =
+        execution.workspaces.mapNotNull { workspace ->
+            val revision = workspace.revision?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val projectName =
+                execution.snapshot?.projects?.find { it.id == workspace.projectId }?.name
+                    ?: workspace.projectId
+            projectName to revision.take(12)
+        }
+
+    val skills = execution.snapshot?.skills.orEmpty().map { it.name }.filter { it.isNotBlank() }
+
+    val usageEntries =
+        execution.usage.orEmpty().mapNotNull { (key, element) ->
+            val primitive = element as? JsonPrimitive ?: return@mapNotNull null
+            if (primitive.isString) return@mapNotNull null
+            val longValue = primitive.longOrNull
+            val doubleValue = primitive.doubleOrNull ?: return@mapNotNull null
+            if (doubleValue <= 0.0) return@mapNotNull null
+            val label = key.replace('_', ' ').replace('-', ' ')
+            val formatted =
+                if (longValue != null && longValue.toDouble() == doubleValue)
+                    java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(longValue)
+                else
+                    java.text.NumberFormat.getNumberInstance(java.util.Locale.US)
+                        .format(doubleValue)
+            label to formatted
+        }
+
+    Panel {
+        Column(
+            Modifier.fillMaxWidth().testTag("conversation-technical-details"),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            execution.accountName
+                ?.takeIf { it.isNotBlank() }
+                ?.let { Text("Compte : $it", style = MaterialTheme.typography.bodySmall) }
+            Text("Durée : ${duration(execution)}", style = MaterialTheme.typography.bodySmall)
+            Text(
+                buildString {
+                    append("Créée : ${date(execution.createdAt)}")
+                    execution.startedAt?.let { append("\nDébut : ${date(it)}") }
+                    execution.finishedAt?.let { append("\nFin : ${date(it)}") }
+                },
+                style = MaterialTheme.typography.bodySmall,
+            )
+            if (accessSummary.isNotBlank())
+                Text("Exécution : $accessSummary", style = MaterialTheme.typography.bodySmall)
+            if (revisions.isNotEmpty()) {
+                Text(
+                    if (revisions.size == 1) "Commit de départ" else "Commits de départ",
+                    style = MaterialTheme.typography.labelMedium,
+                )
+                revisions.forEach { (projectName, revision) ->
+                    Code(if (revisions.size > 1) "$projectName · $revision" else revision)
+                }
+            }
+            if (skills.isNotEmpty())
+                Text(
+                    "Skills figés : ${skills.joinToString()}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            if (usageEntries.isNotEmpty()) {
+                Text("Usage", style = MaterialTheme.typography.labelMedium)
+                usageEntries.forEach { (label, value) ->
+                    Text("$label : $value", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            execution.workspace
+                ?.takeIf { it.isNotBlank() }
+                ?.let { workspace ->
+                    Text("Espace de travail", style = MaterialTheme.typography.labelMedium)
+                    Code(workspace)
+                }
+            Code("Conversation : ${execution.chatId}")
+            execution.sessionId
+                ?.takeIf { it.isNotBlank() }
+                ?.let { sessionId -> Code("Session : $sessionId") }
+        }
     }
 }

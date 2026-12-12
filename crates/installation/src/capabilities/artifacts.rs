@@ -14,7 +14,7 @@ async fn recheck_read(
     s: &Service,
     authority: Authority,
     credential: Option<&str>,
-    run: String,
+    chat: String,
 ) -> Result<()> {
     // External delegation coverage can change without a local revision change.
     authority.recheck(s).await?;
@@ -26,8 +26,8 @@ async fn recheck_read(
     s.store
         .read(move |db| {
             authority.authorize(db)?;
-            crate::conversation_lifecycle::require_active_run(db, &run)?;
-            db.require_run(&run)?;
+            crate::conversation_lifecycle::require_active_run(db, &chat)?;
+            required(db.conversation(&chat)?, "Chat not found")?;
             Ok(())
         })
         .await?;
@@ -36,12 +36,12 @@ async fn recheck_read(
 
 crate::capabilities::operations! {
     ArtifactOperation, ARTIFACT_OPERATIONS, artifact_operation;
-    "list_run_artifacts", "read", ListRunArtifactsInput => ListRunArtifactsOutput,
-        "List published file versions of a run. Paginated; files remain private unless explicitly shared.";
-    "read_run_artifact", "read", ReadRunArtifactInput => ReadRunArtifactOutput,
-        "Read a run artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.";
-    "set_run_artifact_visibility", "manage", SetRunArtifactVisibilityInput => Deliverable,
-        "Enable or revoke a public link for one run artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.";
+    "list_chat_artifacts", "read", ListChatArtifactsInput => ListChatArtifactsOutput,
+        "List published file versions of a conversation. Paginated; files remain private unless explicitly shared.";
+    "read_chat_artifact", "read", ReadChatArtifactInput => ReadChatArtifactOutput,
+        "Read a conversation artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.";
+    "set_chat_artifact_visibility", "manage", SetChatArtifactVisibilityInput => Deliverable,
+        "Enable or revoke a public link for one conversation artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.";
 }
 
 impl ArtifactOperation {
@@ -83,21 +83,21 @@ impl ArtifactOperation {
             crate::relay::authorize_read_mcp(s, credential).await?;
         }
         match self.name {
-            "list_run_artifacts" => {
-                let input: ListRunArtifactsInput = decode(input)?;
+            "list_chat_artifacts" => {
+                let input: ListChatArtifactsInput = decode(input)?;
                 if input.offset > 9007199254740991 || !(1..=100).contains(&input.limit) {
                     return Err(Error::bad("Invalid artifact page."));
                 }
-                let run = input.run_id.to_string();
+                let chat = input.chat_id.to_string();
                 let auth = authority.clone();
-                let selected_run = run.clone();
+                let selected_chat = chat.clone();
                 let items = s
                     .store
                     .read(move |db| {
                         auth.authorize(db)?;
-                        crate::conversation_lifecycle::require_active_run(db, &selected_run)?;
-                        db.require_run(&selected_run)?;
-                        db.artifacts(Some(&selected_run))
+                        crate::conversation_lifecycle::require_active_run(db, &selected_chat)?;
+                        required(db.conversation(&selected_chat)?, "Chat not found")?;
+                        db.artifacts(Some(&selected_chat))
                     })
                     .await?;
                 let offset =
@@ -116,28 +116,28 @@ impl ArtifactOperation {
                     artifacts.push(item.clone());
                 }
                 let next = offset + artifacts.len();
-                recheck_read(s, authority, credential.as_deref(), run).await?;
-                Ok(serde_json::to_value(ListRunArtifactsOutput {
+                recheck_read(s, authority, credential.as_deref(), chat).await?;
+                Ok(serde_json::to_value(ListChatArtifactsOutput {
                     artifacts,
                     next_offset: (next < items.len()).then_some(next as u64),
                     has_more: next < items.len(),
                 })?)
             }
-            "read_run_artifact" => {
-                let input: ReadRunArtifactInput = decode(input)?;
-                let run = input.run_id.to_string();
+            "read_chat_artifact" => {
+                let input: ReadChatArtifactInput = decode(input)?;
+                let chat = input.chat_id.to_string();
                 let id = input.artifact_id.to_string();
                 let auth = authority.clone();
-                let check_run = run.clone();
+                let check_chat = chat.clone();
                 let item = s
                     .store
                     .read(move |db| {
                         auth.authorize(db)?;
-                        crate::conversation_lifecycle::require_active_run(db, &check_run)?;
-                        db.require_run(&check_run)?;
+                        crate::conversation_lifecycle::require_active_run(db, &check_chat)?;
+                        required(db.conversation(&check_chat)?, "Chat not found")?;
                         required(
-                            db.artifact(&check_run, &id)?,
-                            "Artifact not found in this run",
+                            db.artifact(&check_chat, &id)?,
+                            "Artifact not found in this conversation",
                         )
                     })
                     .await?;
@@ -159,9 +159,9 @@ impl ArtifactOperation {
                 file.take(192 * 1024).read_to_end(&mut bytes).await?;
                 // Recheck both local execution access and the originating public
                 // authorization after file I/O, before releasing any bytes.
-                recheck_read(s, authority, credential.as_deref(), run).await?;
+                recheck_read(s, authority, credential.as_deref(), chat).await?;
                 let next = input.offset + bytes.len() as u64;
-                Ok(serde_json::to_value(ReadRunArtifactOutput {
+                Ok(serde_json::to_value(ReadChatArtifactOutput {
                     offset: input.offset,
                     total_bytes: item.size,
                     next_offset: (next < item.size).then_some(next),
@@ -171,10 +171,10 @@ impl ArtifactOperation {
                 })?)
             }
             _ => {
-                let input: SetRunArtifactVisibilityInput = decode(input)?;
+                let input: SetChatArtifactVisibilityInput = decode(input)?;
                 crate::artifacts::sharing::set_live(
                     s,
-                    &input.run_id.to_string(),
+                    &input.chat_id.to_string(),
                     &input.artifact_id.to_string(),
                     input.visibility.as_str(),
                     crate::authorization::Authorization::live(
@@ -215,16 +215,16 @@ mod tests {
         tokio::fs::write(directory.join(&id), bytes).await.unwrap();
 
         let mut exposed = Vec::new();
-        for name in ["list_run_artifacts", "read_run_artifact"] {
+        for name in ["list_chat_artifacts", "read_chat_artifact"] {
             f.moved_parent.store(false, Ordering::SeqCst);
             let operation = artifact_operation(name).unwrap();
-            let input = if name == "list_run_artifacts" {
+            let input = if name == "list_chat_artifacts" {
                 json!({
-                    "runId": f.run,
+                    "chatId": f.run,
                 })
             } else {
                 json!({
-                    "runId": f.run,
+                    "chatId": f.run,
                     "artifactId": id,
                 })
             };
@@ -233,7 +233,7 @@ mod tests {
                 .invoke(&f.s, input.clone(), context())
                 .await
                 .unwrap();
-            if name == "list_run_artifacts" {
+            if name == "list_chat_artifacts" {
                 assert_eq!(valid["artifacts"][0]["id"], id);
             } else {
                 assert_eq!(

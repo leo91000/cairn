@@ -1,18 +1,4 @@
 {
-  "lists": [
-    {
-      "limit": 20,
-      "offset": 0,
-      "status": null,
-      "taskId": null
-    },
-    {
-      "limit": 100,
-      "offset": 9007199254740991,
-      "status": "waiting",
-      "taskId": null
-    }
-  ],
   "retries": [
     {
       "attempt": 1,
@@ -47,11 +33,12 @@
       "accountWaitReason": null,
       "cancelRequestedAt": null,
       "capacityWaitUntil": null,
+      "chatId": "conversation",
       "createdAt": 0,
       "error": null,
       "finishedAt": null,
-      "id": "run",
       "projectId": null,
+      "provider": null,
       "recoveryPending": false,
       "requestedBy": null,
       "resumeAvailable": false,
@@ -61,9 +48,7 @@
       "startedAt": null,
       "status": "queued",
       "summary": "",
-      "taskId": "mission",
-      "workspace": null,
-      "workspaceCleanedAt": null
+      "workspace": null
     },
     {
       "accountId": null,
@@ -72,15 +57,16 @@
       "accountWaitReason": null,
       "cancelRequestedAt": null,
       "capacityWaitUntil": null,
+      "chatId": "conversation",
       "createdAt": 0,
       "error": null,
       "finishedAt": null,
-      "id": "run",
       "projectId": null,
+      "provider": null,
       "recoveryPending": false,
       "requestedBy": {
-        "chatId": "conversation",
-        "runId": "parent"
+        "chatId": "parent-conversation",
+        "requestId": null
       },
       "resumeAvailable": true,
       "resumeCount": 2,
@@ -89,9 +75,7 @@
       "startedAt": null,
       "status": "interrupted",
       "summary": "",
-      "taskId": "mission",
-      "workspace": null,
-      "workspaceCleanedAt": null
+      "workspace": null
     }
   ]
 }

@@ -4,14 +4,14 @@ import type { ExclusiveState } from './ExclusiveState'
 export interface ExclusiveReservation {
   id: string
   nodeId: string
-  ownerRunId: string
+  ownerChatId: string
   reason: string
   state: ExclusiveState
   createdAt: number
   expiresAt: number | null
   renewalPending: boolean
   waitUntil: number
-  pausedRunIds: Array<string>
+  pausedChatIds: Array<string>
   minimumAvailableMemoryMiB: number
   error: string | null
 }

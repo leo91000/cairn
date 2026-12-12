@@ -9,12 +9,12 @@ import org.junit.Test
 /** Folded runs of calls, and conversations read ahead of opening them. */
 class ActivityTest {
     private fun call(id: Long, command: String = "ls") =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = "item.completed",
             text = "",
-            runId = "r",
+            chatId = "c",
             payload =
                 buildJsonObject {
                     put(
@@ -32,12 +32,12 @@ class ActivityTest {
         )
 
     private fun folded(from: Long, to: Long) =
-        RunEvent(
+        ChatEvent(
             id = to,
             createdAt = to * 1000,
             type = FOLDED_ACTIVITY,
             text = "",
-            runId = "r",
+            chatId = "c",
             payload =
                 buildJsonObject {
                     put("from", from)
@@ -49,10 +49,10 @@ class ActivityTest {
         )
 
     private fun user(id: Long) =
-        RunEvent(id = id, createdAt = id * 1000, type = "chat.user", text = "Go", runId = "r")
+        ChatEvent(id = id, createdAt = id * 1000, type = "chat.user", text = "Go", chatId = "c")
 
     private fun usage(id: Long) =
-        RunEvent(id = id, createdAt = id * 1000, type = "context.usage", text = "", runId = "r")
+        ChatEvent(id = id, createdAt = id * 1000, type = "context.usage", text = "", chatId = "c")
 
     @Test
     fun `an expanded folded run is replaced by its calls in event order`() {
@@ -107,13 +107,13 @@ class ActivityTest {
 
     @Test
     fun `opening batches apply to a fresh reader and resume from their cursor`() = runBlocking {
-        val run = Run(id = "r", status = "running", taskId = "")
+        val execution = ConversationExecution(chatId = "c", status = "running")
         val page =
             OpeningPage(
                 listOf(
                     LiveBatch(
                         events = listOf(user(1), folded(2, 4)),
-                        state = LiveState(run = run, chat = Chat(id = "c", runId = "r")),
+                        state = LiveState(execution = execution, chat = Chat(id = "c")),
                         reset = true,
                         more = true,
                         history = "v2:r:1",

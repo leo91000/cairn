@@ -28,13 +28,13 @@ SELECT e.type,
     'attachments',json_extract(e.payload,'$.attachments')
   )
 FROM events e
-WHERE e.run_id=? AND (
+WHERE e.chat_id=? AND (
   e.type='chat.user' OR (
     e.type='item.completed'
     AND json_extract(e.payload,'$.item.type')='agent_message'
     AND NOT EXISTS (
       SELECT 1 FROM events n
-      WHERE n.run_id=e.run_id AND n.id>e.id
+      WHERE n.chat_id=e.chat_id AND n.id>e.id
         AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='agent_message'
         AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
     )
@@ -44,7 +44,7 @@ WHERE e.run_id=? AND (
     AND COALESCE(json_extract(e.payload,'$.item.parent_id'),'')=''
     AND NOT EXISTS (
       SELECT 1 FROM events n
-      WHERE n.run_id=e.run_id AND n.id>e.id
+      WHERE n.chat_id=e.chat_id AND n.id>e.id
         AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='proposed_plan'
         AND COALESCE(json_extract(n.payload,'$.item.parent_id'),'')=''
         AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
@@ -76,7 +76,7 @@ fn last_chars(value: &str, count: usize) -> String {
 fn first_user_request(db: &Db<'_>, run: &str) -> Result<String> {
     let first: Option<String> =
         db.0.query_row(
-            "SELECT text FROM events WHERE run_id=? AND type='chat.user' ORDER BY id LIMIT 1",
+            "SELECT text FROM events WHERE chat_id=? AND type='chat.user' ORDER BY id LIMIT 1",
             [run],
             |row| row.get(0),
         )
@@ -216,7 +216,7 @@ mod tests {
 
     use serde_json::json;
 
-    const EVENTS: &str = "CREATE TABLE events(id INTEGER PRIMARY KEY,run_id TEXT,created_at INTEGER,type TEXT,text TEXT,payload TEXT);";
+    const EVENTS: &str = "CREATE TABLE events(id INTEGER PRIMARY KEY,chat_id TEXT,created_at INTEGER,type TEXT,text TEXT,payload TEXT);";
 
     #[test]
     fn expired_environment_notice_survives_native_session_resumption() {
@@ -279,7 +279,7 @@ mod tests {
         connection.execute_batch(crate::timeline::SCHEMA).unwrap();
         connection.execute_batch(crate::waits::sql::SCHEMA).unwrap();
         connection
-            .execute_batch(include_str!("../schema_v43.sql"))
+            .execute_batch(crate::chats::wait_activity::SCHEMA)
             .unwrap();
         connection
     }

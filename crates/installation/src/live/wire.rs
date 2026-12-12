@@ -387,14 +387,14 @@ pub(crate) fn page(mut events: Vec<Event>, shape: Shape) -> Vec<Event> {
         };
         if !item.parent.is_empty() && shape != Shape::Opened {
             let message = item.kind == "subagent_message";
-            keep[index] = steps.insert((event.run_id.clone(), item.parent.clone(), message));
+            keep[index] = steps.insert((event.chat_id.clone(), item.parent.clone(), message));
             continue;
         }
         if !item.call() {
             continue;
         }
         let key = (
-            event.run_id.clone(),
+            event.chat_id.clone(),
             format!("{}\n{}", item.parent, item.id),
         );
         if let Some(&latest) = calls.get(&key) {
@@ -551,7 +551,7 @@ fn fold_runs(events: Vec<(Event, Option<Item>)>) -> Vec<(Event, Option<Item>)> {
                 "kinds": kinds,
             }))),
             display_id: None,
-            run_id: last.run_id.clone(),
+            chat_id: last.chat_id.clone(),
             timeline: false,
         };
         run.clear();
@@ -591,7 +591,7 @@ mod tests {
             text: String::new(),
             payload: Some(raw(payload)),
             display_id: None,
-            run_id: "run".into(),
+            chat_id: "run".into(),
             timeline: false,
         }
     }

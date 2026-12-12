@@ -342,14 +342,14 @@ async function withWorkspace(
       await service.skills.save('review', '---\nname: review\ndescription: Review the project carefully\n---\nInspect the project and report checks.')
       const startChat = async (text: string) => {
         const chat = service.queueChat({ agentId: agent.id, projectId: project.id }, 'Weekly dependency review', text)
-        await expect.poll(() => service.chats.detail(chat.id).runId, { timeout: 10000 }).not.toBeNull()
-        return service.chats.detail(chat.id).runId!
+        await expect.poll(() => service.chats.detail(chat.id).execution, { timeout: 10000 }).not.toBeNull()
+        return chat.id
       }
 
-      const run = await startChat('Review dependencies and report the checks you ran. fixture:activity')
-      await expect.poll(() => service.store.run(run)?.status, { timeout: 10000 }).toBe('succeeded')
+      const succeeded = await startChat('Review dependencies and report the checks you ran. fixture:activity')
+      await expect.poll(() => service.chats.detail(succeeded).execution?.status, { timeout: 10000 }).toBe('succeeded')
       const cancelled = await startChat('fixture:hang')
-      await api(`/api/runs/${cancelled}/cancel`, 'POST')
+      await api(`/api/chats/${cancelled}/stop`, 'POST')
     }
 
     await use({

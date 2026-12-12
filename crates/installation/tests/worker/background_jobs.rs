@@ -1718,7 +1718,7 @@ async fn verify_managed_job_wait(
     let (observed_run, observed_job) = (run.clone(), job_id.to_owned());
     let receipt_observed_at: Option<i64> = service.store.read(move |db| {
         Ok(db.0.query_row(
-            "SELECT json_extract(outcome,'$.receiptObservedAt') FROM background_jobs WHERE run_id=? AND job_id=?",
+            "SELECT json_extract(outcome,'$.receiptObservedAt') FROM background_jobs WHERE chat_id=? AND job_id=?",
             [observed_run, observed_job],
             |row| row.get(0),
         )?)
@@ -2178,7 +2178,7 @@ async fn check_background_deadline(case: DeadlineCase) {
                 |row| row.get(0),
             )?;
             let deadline_event = db.0.query_row(
-                "SELECT type FROM events WHERE run_id=? AND text=? ORDER BY id DESC LIMIT 1",
+                "SELECT type FROM events WHERE chat_id=? AND text=? ORDER BY id DESC LIMIT 1",
                 [
                     run,
                     control_fault

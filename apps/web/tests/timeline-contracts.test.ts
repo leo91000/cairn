@@ -8,7 +8,7 @@ it('qualifies generated timeline cards, live changes and tool windows', () => {
   const ajv = new Ajv({ strict: false })
   const entry = ajv.compile(contractSchema('TimelineEntry'))
   const change = ajv.compile(contractSchema('TimelineChange'))
-  const window = ajv.compile(contractSchema('RunTimelineOutput'))
+  const window = ajv.compile(contractSchema('ChatTimelineOutput'))
   for (const value of corpus.entries)
     expect(entry(value), JSON.stringify(entry.errors)).toBe(true)
   for (const value of corpus.changes)

@@ -28,12 +28,12 @@ class WaitGroupViewsTest {
     @get:Rule val compose = createComposeRule()
 
     private val now = System.currentTimeMillis()
-    private val failedRun = "7f3a91c2-2222-4333-8444-555555555555"
-    private val nextRun = "c41e08d5-2222-4333-8444-555555555555"
+    private val failedTask = "7f3a91c2-2222-4333-8444-555555555555"
+    private val nextTask = "c41e08d5-2222-4333-8444-555555555555"
 
-    private fun run(id: String) = buildJsonObject {
-        put("type", "run_finished")
-        put("runId", id)
+    private fun task(id: String) = buildJsonObject {
+        put("type", "task_finished")
+        put("chatId", id)
     }
 
     private val checks = buildJsonObject {
@@ -46,8 +46,8 @@ class WaitGroupViewsTest {
 
     private fun finished(id: String, status: String) = buildJsonObject {
         put("state", "completed")
-        put("type", "run_finished")
-        put("runId", id)
+        put("type", "task_finished")
+        put("chatId", id)
         put("status", status)
     }
 
@@ -71,8 +71,8 @@ class WaitGroupViewsTest {
 
     private val pending =
         wakeup(
-            group("all", run(failedRun), checks, run(nextRun)),
-            buildJsonObject { put("observation", finished(failedRun, "failed")) },
+            group("all", task(failedTask), checks, task(nextTask)),
+            buildJsonObject { put("observation", finished(failedTask, "failed")) },
             buildJsonObject {
                 putJsonObject("display") {
                     put("title", "Waiting for required checks on PR #377")
@@ -90,12 +90,12 @@ class WaitGroupViewsTest {
         put("mode", "any")
         putJsonArray("members") {
             addJsonObject {
-                put("condition", run(failedRun))
+                put("condition", task(failedTask))
                 put("result", JsonNull)
             }
             addJsonObject {
-                put("condition", run(nextRun))
-                put("result", finished(nextRun, "succeeded"))
+                put("condition", task(nextTask))
+                put("result", finished(nextTask, "succeeded"))
             }
         }
     }
@@ -107,12 +107,12 @@ class WaitGroupViewsTest {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     CompositionLocalProvider(
                         LocalLiveWait provides
-                            LiveWait(pending, paused = false, openRun = { opened += it })
+                            LiveWait(pending, paused = false, openChat = { opened += it })
                     ) {
                         WaitCard(ActivityWait(pending))
                     }
                     CompositionLocalProvider(LocalLiveWait provides LiveWait(null, false)) {
-                        val any = wakeup(group("any", run(failedRun), run(nextRun)))
+                        val any = wakeup(group("any", task(failedTask), task(nextTask)))
                         WaitCard(
                             ActivityWait(
                                 any,
@@ -136,18 +136,18 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("Attente de 3 résultats").assertIsDisplayed()
         compose.onNodeWithText("Tous").assertIsDisplayed()
         compose.onNodeWithText("1/3").assertIsDisplayed()
-        compose.onNodeWithText("L’exécution a échoué").assertIsDisplayed()
+        compose.onNodeWithText("La tâche a échoué").assertIsDisplayed()
         compose.onNodeWithText("PR #377 checks").assertIsDisplayed()
         compose.onNodeWithText("Attente de sa fin").assertIsDisplayed()
         compose.onAllNodesWithText("Contrôle dans", substring = true).assertCountEquals(1)
         shot("wait-group-light")
 
-        // A run it waits for opens from its row.
+        // A delegated task it waits for opens from its row.
         compose.onAllNodesWithTag("wait-member")[0].performClick()
-        assertEquals(listOf(failedRun), opened)
+        assertEquals(listOf(failedTask), opened)
 
         // The `any` wait resumed: its outcome names the first result and its list is folded.
-        compose.onNodeWithText("Premier résultat · L’exécution est terminée").assertIsDisplayed()
+        compose.onNodeWithText("Premier résultat · La tâche est terminée").assertIsDisplayed()
         compose.onAllNodesWithTag("wait-member").assertCountEquals(3)
         compose.onNodeWithText("1/2").performClick()
         compose.onAllNodesWithTag("wait-member").assertCountEquals(5)
@@ -161,7 +161,7 @@ class WaitGroupViewsTest {
     @Test
     fun `a delegated task row opens its conversation and displays its failure`() {
         val chatId = "a11ce123-2222-4333-8444-555555555555"
-        val task = buildJsonObject {
+        val delegated = buildJsonObject {
             put("type", "task_finished")
             put("chatId", chatId)
         }
@@ -173,7 +173,7 @@ class WaitGroupViewsTest {
         }
         val waiting =
             wakeup(
-                group("all", task, run(nextRun)),
+                group("all", delegated, task(nextTask)),
                 buildJsonObject { put("observation", failed) },
                 JsonObject(emptyMap()),
             )
@@ -189,7 +189,7 @@ class WaitGroupViewsTest {
                 }
             }
         }
-        compose.onNodeWithText("Tâche déléguée").assertIsDisplayed()
+        compose.onAllNodesWithText("Tâche déléguée")[0].assertIsDisplayed()
         compose.onNodeWithText("a11ce123").assertIsDisplayed()
         compose.onNodeWithText("La tâche a échoué · Review failed").assertIsDisplayed()
         compose.onAllNodesWithTag("wait-member")[0].performClick()
@@ -197,8 +197,8 @@ class WaitGroupViewsTest {
     }
 
     @Test
-    fun `large groups page through every condition and open runs beyond the first page`() {
-        val conditions = (0 until 23).map { run("run-$it") }
+    fun `large groups page through every condition and open delegated tasks beyond the first page`() {
+        val conditions = (0 until 23).map { task("chat-$it") }
         val waiting = wakeup(group("any", *conditions.toTypedArray()))
         val result = buildJsonObject {
             put("state", "completed")
@@ -210,7 +210,7 @@ class WaitGroupViewsTest {
                         put("condition", condition)
                         put(
                             "result",
-                            if (index == 22) finished("run-22", "succeeded") else JsonNull,
+                            if (index == 22) finished("chat-22", "succeeded") else JsonNull,
                         )
                     }
                 }
@@ -223,7 +223,7 @@ class WaitGroupViewsTest {
                     Column(Modifier.verticalScroll(rememberScrollState())) {
                         CompositionLocalProvider(
                             LocalLiveWait provides
-                                LiveWait(waiting, false, openRun = { opened += it })
+                                LiveWait(waiting, false, openChat = { opened += it })
                         ) {
                             WaitCard(ActivityWait(waiting, result, observed = true))
                         }
@@ -238,7 +238,7 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("Suivant").performScrollTo().performClick()
         compose.onNodeWithText("11–20 sur 23").assertExists()
         compose.onAllNodesWithTag("wait-member")[0].performScrollTo().performClick()
-        assertEquals(listOf("run-10"), opened)
+        assertEquals(listOf("chat-10"), opened)
         compose.onNodeWithText("Suivant").performScrollTo().performClick()
         compose.onAllNodesWithTag("wait-member").assertCountEquals(3)
         compose.onNodeWithText("21–23 sur 23").assertExists()

@@ -104,7 +104,7 @@ abstract class ChatJourneyCases {
             val artifact =
                 Deliverable(
                     id = "report-v2",
-                    runId = "run",
+                    chatId = chatId,
                     key = "report",
                     version = 2,
                     title = "Compte rendu",
@@ -119,7 +119,7 @@ abstract class ChatJourneyCases {
             val picture =
                 Deliverable(
                     id = "image",
-                    runId = "run",
+                    chatId = chatId,
                     key = "image",
                     version = 1,
                     title = "Aperçu du projet",
@@ -156,7 +156,7 @@ abstract class ChatJourneyCases {
                     }
                     .toByteArray()
             val event =
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1789315200000,
                     type = "item.completed",
@@ -170,13 +170,13 @@ abstract class ChatJourneyCases {
                                         put("type", "agent_message")
                                         put(
                                             "text",
-                                            "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/runs/run/artifacts/report-v2).",
+                                            "J’ai terminé la **revue du projet**. Les changements sont cohérents et les vérifications passent.\n\nLes points essentiels :\n- Une conversation plus lisible\n- Les fichiers regroupés au même endroit\n\n[Ouvrir le compte rendu](/api/installations/fixture/api/chats/$chatId/artifacts/report-v2).",
                                         )
                                     }
                             )
                         ),
                 )
-            fun stream(state: LiveState, events: List<RunEvent> = emptyList()): MockResponse {
+            fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
                 val body =
                     "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events,state,false,false))}\n\n"
                 return MockResponse()
@@ -189,11 +189,12 @@ abstract class ChatJourneyCases {
                     )
             }
             val summarizedCommand =
-                RunEvent(
+                ChatEvent(
                     id = 12,
                     createdAt = 1789315190200,
                     type = "item.completed",
                     text = "",
+                    chatId = chatId,
                     payload =
                         kotlinx.serialization.json.JsonObject(
                             mapOf(
@@ -230,12 +231,10 @@ abstract class ChatJourneyCases {
                                 title = "Revue du projet",
                                 agentName = "Cairn",
                                 status = "running",
-                                runId = "run",
-                                run =
-                                    Run(
-                                        id = "run",
+                                execution =
+                                    ConversationExecution(
+                                        chatId = chatId,
                                         status = "running",
-                                        taskId = "",
                                     ),
                                 questions = if (answered) emptyList() else listOf(question),
                                 messages =
@@ -326,7 +325,7 @@ abstract class ChatJourneyCases {
                                     return stream(
                                         LiveState(
                                             chat = chat,
-                                            run = chat.run,
+                                            execution = chat.execution,
                                             artifacts =
                                                 listOf(
                                                     artifact.copy(id = "report-v1", version = 1),
@@ -335,14 +334,14 @@ abstract class ChatJourneyCases {
                                                 ),
                                         ),
                                         listOf(
-                                            RunEvent(
+                                            ChatEvent(
                                                 id = 9,
                                                 createdAt = 1789315189000,
                                                 type = "chat.user",
                                                 text =
                                                     "Peux-tu examiner le projet et préparer un compte rendu ?",
                                             ),
-                                            RunEvent(
+                                            ChatEvent(
                                                 id = 10,
                                                 createdAt = 1789315190000,
                                                 type = "turn.started",
@@ -380,14 +379,14 @@ abstract class ChatJourneyCases {
                                             )
                                         )
                                     wireJson.encodeToString(
-                                        build.cairn.contracts.RunContentOutput(
+                                        build.cairn.contracts.ChatContentOutput(
+                                            chatId = summarizedCommand.chatId,
                                             data = full,
                                             encoding = "utf-8",
                                             eventId = summarizedCommand.id,
                                             format = "json",
                                             nextOffset = null,
                                             offset = 0,
-                                            runId = summarizedCommand.runId,
                                             sha256 = "a".repeat(64),
                                             totalBytes =
                                                 full.toByteArray(Charsets.UTF_8).size.toLong(),
@@ -408,11 +407,11 @@ abstract class ChatJourneyCases {
                                         ChatMessage(id = "00000000-0000-4000-8000-000000000089")
                                     )
                                 }
-                                "/api/installations/fixture/api/runs/run/artifacts/image" ->
+                                "/api/installations/fixture/api/chats/$chatId/artifacts/image" ->
                                     return MockResponse()
                                         .setHeader("Content-Type", "image/png")
                                         .setBody(okio.Buffer().write(pictureBytes))
-                                "/api/installations/fixture/api/runs/run/artifacts/report-v2" ->
+                                "/api/installations/fixture/api/chats/$chatId/artifacts/report-v2" ->
                                     return MockResponse()
                                         .setHeader("Content-Type", "text/markdown")
                                         .setBody(

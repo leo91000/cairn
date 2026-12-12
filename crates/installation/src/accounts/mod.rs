@@ -690,7 +690,7 @@ impl Accounts {
 
     pub async fn recover_run(&self, s: &Service, run: &Value) -> Result<()> {
         let account = text(run, "accountId");
-        let run_id = text(run, "id");
+        let run_id = text(run, "chatId");
         let _guard = if account.is_empty() {
             None
         } else {
@@ -1300,7 +1300,7 @@ fn view(account: &Account, leases: &[Lease], next: bool) -> CodingAgentAccount {
         remaining_percent: usage.remaining(""),
         stale: !fresh(account, driver),
         status: status(account, driver, runs.len(), next),
-        active_run_ids: runs,
+        active_chat_ids: runs,
         max_concurrent_runs: account.parallel_runs() as u64,
         exhausted: account.exhausted.is_some(),
     }

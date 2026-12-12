@@ -76,6 +76,7 @@ pub mod service;
 pub mod skills;
 pub mod storage;
 pub mod store;
+mod store_v45;
 pub mod supervisor;
 pub(crate) mod task_storage;
 pub mod timeline;

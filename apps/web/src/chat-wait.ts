@@ -68,12 +68,10 @@ export function waited(ms: number) {
 
 /** One condition of a group, as its card lists it. */
 export interface WaitMember {
-  kind: 'condition' | 'run' | 'task'
+  kind: 'condition' | 'task'
   title: string
   details: string[]
-  /** The run it waits for, which its row links to. */
-  runId?: string
-  /** The delegated conversation, available before its first run starts. */
+  /** The delegated conversation, which its row links to. */
   chatId?: string
   /** Its result, once it has one; failures included. */
   outcome: WaitOutcome | null
@@ -110,17 +108,6 @@ export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | 
     const recordedJob = retired && condition?.type === 'job_finished' && progress?.observation?.jobResult
     const result = final && !recordedJob ? final[index]?.result : progress?.observation
     const outcome = result && typeof result === 'object' && result.state ? waitOutcome(result) : null
-    if (condition?.type === 'run_finished') {
-      const runId = String((condition as { runId: string }).runId ?? '')
-      return {
-        kind: 'run',
-        title: 'Cairn run',
-        details: runId ? [runId.slice(0, 8)] : [],
-        runId: runId || undefined,
-        outcome,
-      }
-    }
-
     if (condition?.type === 'task_finished') {
       const chatId = String((condition as { chatId: string }).chatId ?? '')
       return {
@@ -172,14 +159,6 @@ export function waitTarget(wakeup: Pick<ChatWakeup, 'condition' | 'display' | 'w
   const group = waitGroup(condition)
   if (group)
     return groupTarget(group, waitMembers(wakeup))
-  if (condition?.type === 'run_finished') {
-    return {
-      kind: 'run',
-      title: 'Waiting for another run to finish',
-      short: 'Another run',
-      details: [],
-    }
-  }
 
   if (condition?.type === 'task_finished') {
     return {
@@ -244,8 +223,8 @@ export function waitCountdown(wakeup: Pick<ChatWakeup, 'condition' | 'wakeAt'>, 
  * when the record lingers, unless it was stopped to resume that wait. A paused conversation
  * keeps it.
  */
-export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { run?: { status: string } | null, waitResume?: ChatWaitResume | null }) | null | undefined) {
-  const status = chat?.run?.status ?? chat?.status
+export function liveWakeup(chat: (Pick<ChatView, 'wakeup' | 'lifecycle' | 'status'> & { execution?: { status: string } | null, waitResume?: ChatWaitResume | null }) | null | undefined) {
+  const status = chat?.execution?.status ?? chat?.status
   if (!chat?.wakeup || (chat.lifecycle && chat.lifecycle !== 'active'))
     return null
   // A turn stopped to resume its wait keeps that wait.

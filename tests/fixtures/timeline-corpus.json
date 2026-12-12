@@ -4,6 +4,7 @@
       "entries": [
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "attachments": [],
             "kind": "userMessage",
@@ -15,13 +16,13 @@
           "id": "user:1",
           "position": 1,
           "revision": 1,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 1,
           "turn": 0,
           "updatedAt": 1793314623557
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -38,13 +39,13 @@
           "id": "notice:2",
           "position": 2,
           "revision": 2,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 2,
           "turn": 0,
           "updatedAt": 1793314623557
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -58,13 +59,13 @@
           "id": "notice:3",
           "position": 3,
           "revision": 3,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 3,
           "turn": 0,
           "updatedAt": 1793314623557
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -77,13 +78,13 @@
           "id": "notice:4",
           "position": 4,
           "revision": 4,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 4,
           "turn": 0,
           "updatedAt": 1793314623557
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -96,13 +97,13 @@
           "id": "notice:5",
           "position": 5,
           "revision": 5,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 5,
           "turn": 1,
           "updatedAt": 1793314623557
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "itemId": "msg_1",
             "kind": "agentMessage",
@@ -113,13 +114,13 @@
           "id": "message:0:1:msg_1",
           "position": 6,
           "revision": 12,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 12,
           "turn": 1,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -134,13 +135,13 @@
           "id": "notice:9",
           "position": 9,
           "revision": 11,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 9,
           "turn": 1,
           "updatedAt": 1793314623557
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -157,13 +158,13 @@
           "id": "notice:13",
           "position": 13,
           "revision": 13,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 13,
           "turn": 1,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -177,13 +178,13 @@
           "id": "notice:14",
           "position": 14,
           "revision": 14,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 14,
           "turn": 1,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "attachments": [
               {
@@ -206,13 +207,13 @@
           "id": "user:15",
           "position": 15,
           "revision": 15,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 15,
           "turn": 1,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -226,13 +227,13 @@
           "id": "notice:16",
           "position": 16,
           "revision": 16,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 16,
           "turn": 1,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -245,13 +246,13 @@
           "id": "notice:17",
           "position": 17,
           "revision": 17,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 17,
           "turn": 2,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -266,13 +267,13 @@
           "id": "notice:18",
           "position": 18,
           "revision": 19,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 18,
           "turn": 2,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "itemId": "msg_1",
             "kind": "agentMessage",
@@ -284,13 +285,13 @@
           "id": "message:0:2:msg_1",
           "position": 19,
           "revision": 19,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 19,
           "turn": 2,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -303,13 +304,13 @@
           "id": "notice:20",
           "position": 20,
           "revision": 20,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 20,
           "turn": 2,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "attachments": [],
             "kind": "userMessage",
@@ -321,13 +322,13 @@
           "id": "user:21",
           "position": 21,
           "revision": 21,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 21,
           "turn": 2,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -340,13 +341,13 @@
           "id": "notice:22",
           "position": 22,
           "revision": 22,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 22,
           "turn": 3,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -365,13 +366,13 @@
           "id": "notice:23",
           "position": 23,
           "revision": 28,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 23,
           "turn": 3,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -386,13 +387,13 @@
           "id": "notice:24",
           "position": 24,
           "revision": 24,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 24,
           "turn": 3,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -409,13 +410,13 @@
           "id": "notice:25",
           "position": 25,
           "revision": 25,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 25,
           "turn": 3,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 1,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -429,13 +430,13 @@
           "id": "notice:26",
           "position": 26,
           "revision": 26,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 26,
           "turn": 3,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 1,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -448,13 +449,13 @@
           "id": "notice:27",
           "position": 27,
           "revision": 27,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 27,
           "turn": 4,
           "updatedAt": 1793314623558
         },
         {
           "attempt": 1,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -470,13 +471,13 @@
           "id": "notice:28",
           "position": 28,
           "revision": 28,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 28,
           "turn": 4,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 1,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -490,13 +491,13 @@
           "id": "notice:29",
           "position": 29,
           "revision": 29,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 29,
           "turn": 4,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 1,
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "content": {
             "kind": "notice",
             "notice": {
@@ -510,7 +511,6 @@
           "id": "notice:30",
           "position": 30,
           "revision": 30,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "source": 30,
           "turn": 4,
           "updatedAt": 1793314623559
@@ -518,6 +518,7 @@
       ],
       "events": [
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 1,
           "payload": {
@@ -526,52 +527,52 @@
             "messageId": "m1",
             "text": "Fix the build"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Fix the build",
           "timeline": true,
           "type": "chat.user"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 2,
           "payload": {},
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Using Codex account: Studio",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 3,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "running",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 4,
           "payload": {
             "thread_id": "thread-1",
             "type": "thread.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "thread.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 5,
           "payload": {
             "type": "turn.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "turn.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 9,
           "payload": {
@@ -582,12 +583,12 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623557,
           "id": 11,
           "payload": {
@@ -604,11 +605,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 13,
           "payload": {
@@ -618,20 +619,20 @@
               "output_tokens": 340
             }
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "turn.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 14,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "succeeded",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 15,
           "payload": {
@@ -648,12 +649,12 @@
             "messageId": "m2",
             "text": "And the tests?"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "And the tests?",
           "timeline": true,
           "type": "chat.user"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 16,
           "payload": {
@@ -661,23 +662,23 @@
               "providerName": "OpenRouter"
             }
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Routing replies",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 17,
           "payload": {
             "type": "turn.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "turn.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 18,
           "payload": {
@@ -685,23 +686,23 @@
             "type": "error",
             "willRetry": true
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "stream error: 503 reconnecting 2/5",
           "timeline": true,
           "type": "error"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 20,
           "payload": {
             "type": "turn.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "turn.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 21,
           "payload": {
@@ -710,23 +711,23 @@
             "messageId": "m3",
             "text": "Deploy it"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Deploy it",
           "timeline": true,
           "type": "chat.user"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 22,
           "payload": {
             "type": "turn.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "turn.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 23,
           "payload": {
@@ -735,24 +736,24 @@
             },
             "type": "turn.failed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Rate limit exceeded",
           "timeline": true,
           "type": "turn.failed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 24,
           "payload": {
             "message": "Rate limit exceeded",
             "type": "error"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Rate limit exceeded",
           "timeline": true,
           "type": "error"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 25,
           "payload": {
@@ -763,34 +764,34 @@
               "nextAttemptAt": 10
             }
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Temporary agent error. Retrying in 5 seconds (attempt 1/3).",
           "timeline": true,
           "type": "retry.scheduled"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 26,
           "payload": {
             "attempt": true
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Retrying",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623558,
           "id": 27,
           "payload": {
             "type": "turn.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "",
           "timeline": true,
           "type": "turn.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623559,
           "id": 28,
           "payload": {
@@ -799,12 +800,12 @@
             },
             "type": "turn.failed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "Rate limit exceeded",
           "timeline": true,
           "type": "turn.failed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623559,
           "id": 29,
           "payload": {
@@ -812,15 +813,14 @@
               "message": "Rate limit exceeded"
             }
           },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "failed",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a1",
           "createdAt": 1793314623559,
           "id": 30,
-          "runId": "00000000-0000-4000-8000-0000000000a1",
           "text": "{\"type\":\"turn.completed\"} stderr that looks like protocol",
           "timeline": true,
           "type": "diagnostic"
@@ -832,6 +832,7 @@
       "entries": [
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "attachments": [],
             "kind": "userMessage",
@@ -844,13 +845,13 @@
           "id": "user:31",
           "position": 31,
           "revision": 31,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 31,
           "turn": 0,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -864,13 +865,13 @@
           "id": "notice:32",
           "position": 32,
           "revision": 32,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 32,
           "turn": 0,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -883,13 +884,13 @@
           "id": "notice:33",
           "position": 33,
           "revision": 33,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 33,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -910,13 +911,13 @@
           "id": "notice:34",
           "position": 34,
           "revision": 35,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 34,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -938,13 +939,13 @@
           "id": "notice:35",
           "position": 35,
           "revision": 36,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 35,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "itemId": "c-msg-0",
             "kind": "agentMessage",
@@ -955,13 +956,13 @@
           "id": "message:0:1:c-msg-0",
           "position": 36,
           "revision": 40,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 40,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -980,13 +981,13 @@
           "id": "notice:37",
           "position": 37,
           "revision": 41,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 37,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1001,13 +1002,13 @@
           "id": "notice:38",
           "position": 38,
           "revision": 38,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 38,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1026,13 +1027,13 @@
           "id": "notice:39",
           "position": 39,
           "revision": 40,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 39,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1047,13 +1048,13 @@
           "id": "notice:41",
           "position": 41,
           "revision": 41,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 41,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1067,7 +1068,6 @@
           "id": "notice:42",
           "position": 42,
           "revision": 42,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "source": 42,
           "turn": 1,
           "updatedAt": 1793314623559
@@ -1075,6 +1075,7 @@
       ],
       "events": [
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 31,
           "payload": {
@@ -1084,12 +1085,12 @@
             "questionId": "q1",
             "text": "(private answer)"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "Summarize",
           "timeline": true,
           "type": "chat.user"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 32,
           "payload": {
@@ -1097,23 +1098,23 @@
               "applied": "standard"
             }
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "Codex speed",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 33,
           "payload": {
             "type": "turn.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "",
           "timeline": true,
           "type": "turn.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 34,
           "payload": {
@@ -1123,12 +1124,12 @@
             "reason": "overloaded",
             "status": 529
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "",
           "timeline": true,
           "type": "engine.retry"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 35,
           "payload": {
@@ -1138,12 +1139,12 @@
             "reason": "overloaded",
             "status": 529
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "",
           "timeline": true,
           "type": "engine.retry"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 37,
           "payload": {
@@ -1151,24 +1152,24 @@
             "status": "allowed_warning",
             "window": "five_hour"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "",
           "timeline": true,
           "type": "provider.limit"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 38,
           "payload": {
             "level": "warning",
             "message": "Context almost full"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "",
           "timeline": true,
           "type": "engine.notice"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 39,
           "payload": {
@@ -1178,12 +1179,12 @@
               }
             ]
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "",
           "timeline": true,
           "type": "turn.waiting"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 41,
           "payload": {
@@ -1191,15 +1192,14 @@
               "message": "Claude execution stopped."
             }
           },
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "Claude execution stopped.",
           "timeline": true,
           "type": "turn.failed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a2",
           "createdAt": 1793314623559,
           "id": 42,
-          "runId": "00000000-0000-4000-8000-0000000000a2",
           "text": "cancelled",
           "timeline": true,
           "type": "status"
@@ -1211,6 +1211,7 @@
       "entries": [
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1224,13 +1225,13 @@
           "id": "notice:43",
           "position": 43,
           "revision": 43,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "source": 43,
           "turn": 0,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1243,13 +1244,13 @@
           "id": "notice:44",
           "position": 44,
           "revision": 44,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "source": 44,
           "turn": 1,
           "updatedAt": 1793314623559
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "content": {
             "itemId": "o-1",
             "kind": "agentMessage",
@@ -1260,13 +1261,13 @@
           "id": "message:0:1:o-1",
           "position": 45,
           "revision": 47,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "source": 45,
           "turn": 1,
           "updatedAt": 1793314623560
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1281,13 +1282,13 @@
           "id": "notice:47",
           "position": 47,
           "revision": 47,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "source": 47,
           "turn": 1,
           "updatedAt": 1793314623560
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "content": {
             "kind": "notice",
             "notice": {
@@ -1301,7 +1302,6 @@
           "id": "notice:48",
           "position": 48,
           "revision": 48,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "source": 48,
           "turn": 1,
           "updatedAt": 1793314623560
@@ -1309,32 +1309,33 @@
       ],
       "events": [
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "createdAt": 1793314623559,
           "id": 43,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "text": "Queued",
           "timeline": true,
           "type": "status"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "createdAt": 1793314623559,
           "id": 44,
           "payload": {
             "type": "turn.started"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "text": "",
           "timeline": true,
           "type": "turn.started"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "createdAt": 1793314623560,
           "id": 46,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "text": "plain worker output",
           "type": "output"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "createdAt": 1793314623560,
           "id": 47,
           "payload": {
@@ -1343,15 +1344,14 @@
             },
             "type": "runner.failed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "text": "controller lost",
           "timeline": true,
           "type": "runner.failed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a3",
           "createdAt": 1793314623560,
           "id": 48,
-          "runId": "00000000-0000-4000-8000-0000000000a3",
           "text": "interrupted",
           "timeline": true,
           "type": "status"
@@ -1363,6 +1363,7 @@
       "entries": [
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "content": {
             "itemId": "message-1",
             "kind": "agentMessage",
@@ -1373,13 +1374,13 @@
           "id": "message:0:0:message-1",
           "position": 49,
           "revision": 49,
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "source": 49,
           "turn": 0,
           "updatedAt": 0
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "content": {
             "itemId": "message-2",
             "kind": "agentMessage",
@@ -1390,13 +1391,13 @@
           "id": "message:0:0:message-2",
           "position": 58,
           "revision": 58,
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "source": 58,
           "turn": 0,
           "updatedAt": 9
         },
         {
           "attempt": 0,
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "content": {
             "itemId": "message-3",
             "kind": "agentMessage",
@@ -1407,7 +1408,6 @@
           "id": "message:0:0:message-3",
           "position": 63,
           "revision": 63,
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "source": 63,
           "turn": 0,
           "updatedAt": 14
@@ -1415,6 +1415,7 @@
       ],
       "events": [
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 1,
           "id": 50,
           "payload": {
@@ -1438,11 +1439,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 3,
           "id": 52,
           "payload": {
@@ -1459,11 +1460,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 4,
           "id": 53,
           "payload": {
@@ -1474,11 +1475,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 5,
           "id": 54,
           "payload": {
@@ -1495,11 +1496,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 6,
           "id": 55,
           "payload": {
@@ -1516,11 +1517,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 7,
           "id": 56,
           "payload": {
@@ -1537,11 +1538,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 8,
           "id": 57,
           "payload": {
@@ -1558,11 +1559,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 10,
           "id": 59,
           "payload": {
@@ -1586,11 +1587,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 12,
           "id": 61,
           "payload": {
@@ -1607,11 +1608,11 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 13,
           "id": 62,
           "payload": {
@@ -1625,37 +1626,34 @@
             },
             "type": "item.completed"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "",
           "type": "item.completed"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 15,
           "id": 64,
           "payload": {
             "immediate": true,
             "reason": "Review finished",
-            "runId": "dependency",
             "state": "completed",
             "status": "succeeded",
             "type": "run_finished"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "Result available",
           "type": "chat.wait_ready"
         },
         {
+          "chatId": "00000000-0000-4000-8000-0000000000a4",
           "createdAt": 16,
           "id": 65,
           "payload": {
             "immediate": false,
             "reason": "Review finished",
-            "runId": "dependency",
             "state": "completed",
             "status": "succeeded",
             "type": "run_finished"
           },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
           "text": "Wait condition already completed",
           "type": "chat.wait_ready"
         }

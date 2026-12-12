@@ -18,21 +18,21 @@ it('updates conversations in place, follows a new order and drops removed ones',
   expect(ids(applyChatChanges(list, { upserts: [chat('d')], removed: ['a'], order: ['b', 'd', 'c'] }))).toEqual(['b', 'd', 'c'])
 })
 
-it('keeps the list a compact state omits and restores the chat run', () => {
-  const run = { id: 'run', status: 'succeeded' }
+it('keeps the list a compact state omits and restores the chat execution', () => {
+  const execution = { chatId: 'a', status: 'succeeded' }
   const first = nextLiveState(undefined, {
-    run,
+    execution,
     chat: { id: 'a', messages: [] },
     chats: [chat('a'), chat('b')],
     artifacts: [],
   } as unknown as LiveState)!
-  expect(first.chat!.run).toBe(run)
+  expect(first.chat!.execution).toBe(execution)
 
   // The chat changed; the list did not.
   const paused = nextLiveState(first, { ...first, chats: undefined, chat: { id: 'a', messages: [], paused: true } } as unknown as LiveState)!
   expect(ids(paused.chats)).toEqual(['a', 'b'])
   expect(paused.chat!.paused).toBe(true)
-  expect(paused.chat!.run).toBe(run)
+  expect(paused.chat!.execution).toBe(execution)
 
   // Only the list changed.
   const moved = nextLiveState(paused, undefined, { upserts: [chat('b', 'Later')], removed: [], order: ['b', 'a'] })!

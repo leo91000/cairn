@@ -58,11 +58,11 @@ test('typing $ suggests skills, inserts one with the keyboard and invokes it for
   await expect(composer).toBeFocused()
   await composer.fill('Use $review on the workspace, not $HOME')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
-  const run = (await workspace.api(`/api/chats/${chat.id}`)).run
-  expect(run.chatExecution.text).toContain('<invoked_skills>')
-  expect(run.chatExecution.text).toContain('\n- review\n')
-  expect(run.chatExecution.text).not.toContain('- HOME')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
+  const execution = (await workspace.api(`/api/chats/${chat.id}`)).execution
+  expect(execution.chatExecution.text).toContain('<invoked_skills>')
+  expect(execution.chatExecution.text).toContain('\n- review\n')
+  expect(execution.chatExecution.text).not.toContain('- HOME')
   const sent = page.locator('.activity-message').filter({ has: page.getByText('You', { exact: true }), hasText: 'Use $review on the workspace' })
   await expect(sent.getByTitle('Skill review')).toHaveText('$review')
   await sent.screenshot({ path: test.info().outputPath('skill-message-mobile.png'), animations: 'disabled' })
@@ -119,6 +119,6 @@ test('an empty skill catalog explains why $ has no suggestions without trapping 
     await page.getByRole('button', { name: 'Send', exact: true }).click()
   }
 
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.chatExecution.text).toBe('$css')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution.chatExecution.text).toBe('$css')
 })

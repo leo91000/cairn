@@ -38,7 +38,6 @@ pub enum SideQuestionUnavailable {
 pub struct ChatSideQuestion {
     pub id: String,
     pub chat_id: String,
-    pub run_id: String,
     pub text: String,
     /// The passage of a reply the question is about.
     #[serde(default)]

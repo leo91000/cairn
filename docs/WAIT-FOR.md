@@ -7,8 +7,8 @@ travail autorisé avec un résultat précis.
 
 ## Conditions disponibles
 
-Cairn fournit les conditions temporelles `delay` et `at`, `job_finished`, `run_finished`
-et `task_finished` pour les conversations qui peuvent déléguer ;
+Cairn fournit les conditions temporelles `delay` et `at`, `job_finished` et
+`task_finished` ;
 les plugins accordés à l’agent ajoutent les leurs,
 de type `<plugin>_<nom>` (voir les [conditions de plugins](PLUGINS.md#conditions)).
 Le plugin GitHub livré en ajoute deux :
@@ -21,23 +21,16 @@ Le plugin GitHub livré en ajoute deux :
 - `job_finished` reprend la conversation quand une commande lancée avec
   `start_job` et ses descendants sont arrêtés. Utilisez le `jobId` renvoyé
   au démarrage. Un code de sortie non nul reste un résultat à vérifier.
-- `run_finished` : une exécution Cairn autorisée atteint un état terminal. Une
-  conversation dont le tour a réussi mais qui possède encore un réveil ou des
-  messages à traiter reste une dépendance en attente, de même qu'une conversation
-  non mise en pause dont le tour a échoué ou été arrêté et qui a des messages à
-  traiter (ADR-0091). Cette source exige l’accès
-  à l’installation et peut viser les exécutions d’autres agents de cette
-  installation, selon la délégation du propriétaire décrite dans
-  [l’accès agent](AGENT-ACCESS.md).
-- `task_finished` : une tâche que cette conversation a déléguée avec
-  `delegate_task` ne travaille plus : son tour est fini sans réveil ni message à
-  traiter, son premier message a été retiré avant de démarrer, ou elle est en
-  pause, arrêtée ou supprimée. Cette source exige la
-  délégation de tâches et ne vise que les tâches de la conversation qui attend.
-  Le résultat indique aussi sa pause et son erreur éventuelle, y compris un
-  échec de préparation avant son premier tour ; une tâche supprimée masque l’erreur.
-  Le rapport se lit ensuite avec `task_status` (voir les
-  [tâches déléguées](adr/0059-delegated-tasks.md)).
+- `task_finished` : une conversation Cairn autorisée (une tâche déléguée par cette
+  conversation avec `delegate_task`, ou une conversation d'un autre agent autorisé
+  lorsque l'agent dispose de l'accès à l'installation) ne travaille plus : son tour
+  est fini sans réveil ni message à traiter, son premier message a été retiré avant
+  de démarrer, ou elle est en pause, arrêtée ou supprimée. Une conversation non mise
+  en pause dont le tour a échoué ou été arrêté et qui a des messages à traiter reste
+  en attente (ADR-0091). Le résultat indique aussi sa pause et son erreur éventuelle,
+  y compris un échec de préparation avant son premier tour ; une conversation supprimée
+  masque l’erreur. Le rapport d'une tâche déléguée se lit ensuite avec `task_status`
+  (voir les [tâches déléguées](adr/0059-delegated-tasks.md)).
 - `github_workflow` : un workflow GitHub Actions identifié par un projet autorisé,
   un identifiant d’exécution et le SHA complet du commit termine. Le résultat
   inclut sa conclusion et son numéro de tentative. Le compte GitHub accordé à
@@ -105,8 +98,8 @@ Exemple pour une dépendance Cairn :
 ```json
 {
   "conditions": [{
-    "type": "run_finished",
-    "runId": "11111111-1111-4111-8111-111111111111"
+    "type": "task_finished",
+    "chatId": "11111111-1111-4111-8111-111111111111"
   }],
   "timeoutSeconds": 1800,
   "reason": "Reprendre après la vérification déléguée"
@@ -192,7 +185,7 @@ Avec plusieurs conditions différentes, `mode` choisit quand reprendre :
 - `all` : quand chaque condition a un résultat ;
 - `any` : dès qu’un premier résultat est observé.
 
-Les groupes acceptent `run_finished`, `task_finished`, `job_finished` et les
+Les groupes acceptent `task_finished`, `job_finished` et les
 conditions des plugins accordés. Le mode `any` accepte aussi les conditions
 temporelles. Chaque membre conserve ses contrôles d’accès : les tâches
 déléguées restent réservées à leur conversation demandeuse, sans exiger
@@ -207,8 +200,8 @@ attente. Une tâche déléguée en pause garde l’état observé à sa mise en 
 ```json
 {
   "conditions": [
-    { "type": "run_finished", "runId": "11111111-1111-4111-8111-111111111111" },
-    { "type": "run_finished", "runId": "33333333-3333-4333-8333-333333333333" },
+    { "type": "task_finished", "chatId": "11111111-1111-4111-8111-111111111111" },
+    { "type": "task_finished", "chatId": "33333333-3333-4333-8333-333333333333" },
     {
       "type": "github_pr_checks",
       "projectId": "22222222-2222-4222-8222-222222222222",
@@ -239,11 +232,11 @@ Exemple abrégé d’un groupe `any` repris au premier résultat :
   "mode": "any",
   "members": [
     {
-      "condition": { "type": "run_finished", "runId": "11111111-1111-4111-8111-111111111111" },
-      "result": { "state": "completed", "type": "run_finished", "status": "failed" }
+      "condition": { "type": "task_finished", "chatId": "11111111-1111-4111-8111-111111111111" },
+      "result": { "state": "completed", "type": "task_finished", "status": "failed" }
     },
     {
-      "condition": { "type": "run_finished", "runId": "33333333-3333-4333-8333-333333333333" },
+      "condition": { "type": "task_finished", "chatId": "33333333-3333-4333-8333-333333333333" },
       "result": null
     }
   ]

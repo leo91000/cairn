@@ -241,9 +241,9 @@ apps. `plan: true` requests a [plan turn](chats.md#plan-turns); during such a tu
 A message starts work with the target agent's permissions.
 
 To approve a reviewed approach with the same freshness check as the apps, supply
-`message.planApproval: {sourceId: "<runId>:<completed-event-id>", revision: "<chat-revision>"}`.
+`message.planApproval: {sourceId: "<chatId>:<completed-event-id>", revision: "<chat-revision>"}`.
 Use the raw event ID of the latest completed root `proposed_plan` event from
-`get_run` or `read_run_content`. Its `payload.item.request_id` must identify the
+`read_chat_history`, `read_chat_timeline` or `read_chat_content`. Its `payload.item.request_id` must identify the
 latest authored request. If a historical proposal has no request ID, request a
 fresh Plan proposal before approving. The manager checks the identity and
 revision atomically with queue insertion and refuses stale approvals. Retried
@@ -252,7 +252,7 @@ freely composed ordinary messages.
 
 | Scope | Conversation operations |
 | --- | --- |
-| `read` | `list_chats`, `get_chat`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
+| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility` |
 | `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
@@ -260,11 +260,11 @@ freely composed ordinary messages.
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
 until `hasMore` is false. Reading does not mark a conversation read or extend its
 retention. Pages of user messages, questions and files are also bounded by
-serialized bytes. Oversized message or question records return `truncated: true`; use
+serialized bytes. Oversized message, question, event or timeline records return `truncated: true`; use
 `read_chat_content` to recover their complete fields as JSON text chunks, passing
-`nextOffset` and `sha256` as with `read_run_content`. This snapshot includes chat
-metadata, user messages and questions; saved private answers are redacted.
-`get_chat` includes `chat.runId`: use `get_run` and `read_run_content` for assistant
+`nextOffset` and `sha256`. This snapshot includes chat
+metadata, execution state, user messages and questions; saved private answers are redacted.
+Use `read_chat_history`, `read_chat_timeline` and `read_chat_content` for assistant
 replies and execution activity. Snapshot checksums detect concurrent changes;
 ordinary list offsets should be restarted when records change while paging.
 
@@ -287,14 +287,13 @@ background tasks), has no open tool or claimed input and no managed job still ru
 it like Stop, keeps the wait's result, session and workspace, and continues with that
 result without pausing the conversation. If the saved environment is retired
 before the continuation can start, `environment_lost` reports the loss and retains
-the recorded observation. Chat and run reads report that outcome subject to the
-current wait permissions. Chat tools show bounded outcome previews. Read the
-complete authorized observation through `get_run` or `read_run_content` when it
-requires chunking. Those run reads include the authorized managed-job receipt.
+the recorded observation. Chat tools show bounded outcome previews. Read the
+complete authorized observation through `get_chat` or `read_chat_content` when it
+requires chunking. Those conversation reads include the authorized managed-job receipt.
 They retain the wait's deadline outcome alongside any receipt recorded later.
-When a new message replaces a retired wait, the run history records a
+When a new message replaces a retired wait, the conversation history records a
 `Saved receipts for a retired wait` event. Use its event ID with
-`read_run_content` to read the receipts under current permissions.
+`read_chat_content` to read the receipts under current permissions.
 [Scheduled waits](WAIT-FOR.md#tour-qui-ne-se-termine-pas)
 
 Chat summaries report
@@ -407,9 +406,9 @@ consent from the owner.
 
 | Scope | Operations |
 | --- | --- |
-| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `list_runs`, `preview_schedule`, `get_run`, `read_run_content`, `list_skills`, `read_skill`, `list_mcps` |
+| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
 | `manage` | `save_agent`, `update_agent`, `save_project`, `create_chat`, `create_hook_rule`, `replace_hook_rule`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
-| `run` | `send_chat_message`, `run_hook_rule`, `cancel_run` |
+| `run` | `send_chat_message`, `run_hook_rule`, `stop_chat`, `resume_chat` |
 
 `list_models` returns a coding agent's catalog as the app's picker shows it, including `connected` (also returned by `task_models`), which is false when runs need an account to be connected or resumed. Codex can also use an existing legacy host login. The apps direct owners to Connections and retain the conversation's or saved agent's selection. The catalog also includes each Codex model's `serviceTiers` (speed id, Codex's name and usage description, `limited` when some signed-in account able to run the model lacks it or cannot confirm it) and Codex's catalog `defaultServiceTier`, which Cairn does not apply. Agents (`save_agent`, `replace_agent`) and messages (`send_chat_message`, `edit_chat_message`) accept `speed`: a tier id, `standard`, or empty to inherit the agent's or conversation's speed, otherwise Standard. A message naming the coding agent of the conversation's latest turn keeps that turn's speed, as the apps show it, while an omitted model and reasoning come from the agent; an edit that omits `speed` keeps the queued one. Before each Codex turn with a faster speed, the run checks it against the model list of the Codex process running the turn; `get_run` events then include a `status` event when its outcome changes for the message: `payload.speed.applied` is `standard` when the turn runs at Standard, `payload.speed.confirmed` is `true` when both the Codex process and the account's recent catalog list the tier for the model and the turn asks for it (a request: the account's plan decides), and `payload.speed.unconfirmed` is `true` when the speed cannot be confirmed for the account and model (a model list could not be read or does not name the model exactly, or the account's catalog is unknown or older than 30 minutes), as the apps show it. Use a `serviceTiers` id from `list_models` or `standard`; Cairn sends Standard for another id, such as Codex's own `fast` alias, since Codex's list does not name it for the model, and the notice says so. A speed is rejected when the turn runs with Claude Code or OpenCode, named by the message or inherited from the queue or conversation. `replace_agent` replaces every setting: send the agent's `speed` to keep it, since an omitted or empty one runs at Standard, and a speed is rejected for a Claude Code or OpenCode agent.
 
@@ -461,15 +460,15 @@ from `readAt` to `finishedAt` and then `updatedAt` when necessary.
 Execution grants without an account delegation receive a refusal for personal
 writes.
 
-A run or event too large for a page is returned as a preview with `truncated: true`
-and `totalBytes`. The stored content is unchanged. Use `read_run_content` with
-`runId` and `offset: 0` to read the full run record; also pass `eventId` to read one
+A conversation or event too large for a page is returned as a preview with `truncated: true`
+and `totalBytes`. The stored content is unchanged. Use `read_chat_content` with
+`chatId` and `offset: 0` to read the full conversation record; also pass `eventId` to read one
 event. Concatenate the returned `data` strings as JSON text. Continue with
 `nextOffset` and the first response's `sha256` until `nextOffset` is null. Offsets
 count UTF-8 bytes, and chunks never split a Unicode character. A checksum mismatch
 means the record changed; discard the accumulated chunks and restart at zero.
 This also lets clients read an individual event larger than the gateway's 8 MiB
-response ceiling without discarding its payload. Use `cairn.read_run_content` within `execute` for this fallback.
+response ceiling without discarding its payload. Use `cairn.read_chat_content` within `execute` for this fallback.
 
 Calls return text and a structured `{ result }` object for compatibility with both
 older and newer clients; the page budget allows for both copies and JSON escaping.

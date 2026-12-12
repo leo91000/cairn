@@ -19,9 +19,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
 import build.cairn.app.data.*
-import build.cairn.contracts.ReadRunHistoryInput
 import build.cairn.contracts.TimelineContent
-import build.cairn.contracts.readRunHistory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -163,7 +161,6 @@ fun rememberLive(
                                                     saved,
                                                 )
                                             )
-                                            vm.historyCache.removeRunLogs(api.cacheScope, api.csrf)
                                         }
                                     // Only the server's own complete state replaces the copy, as
                                     // on the web; a reconnect keeps saying it is updating.
@@ -232,22 +229,11 @@ fun rememberLive(
                 scope.launch {
                     var pageApplied = false
                     try {
-                        val runId =
-                            Regex("^/runs/([^/]+)/stream$").matchEntire(path)?.groupValues?.get(1)
                         val page =
-                            if (runId != null) {
-                                api.readRunHistory(
-                                    ReadRunHistoryInput(
-                                        runId = runId,
-                                        before = before,
-                                        history = history,
-                                    )
-                                )
-                            } else
-                                api.get<HistoryPage>(
-                                    path.removeSuffix("/stream") +
-                                        "/history?before=$before&history=${segment(history)}"
-                                )
+                            api.get<HistoryPage>(
+                                path.removeSuffix("/stream") +
+                                    "/history?before=$before&history=${segment(history)}"
+                            )
 
                         val large = api.readLargeTimeline(path, page.largeEntries.orEmpty())
                         val events = api.readLargeEvents(path, page.events)

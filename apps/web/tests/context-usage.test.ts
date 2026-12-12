@@ -1,12 +1,12 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { compactionText, contextNeedsAttention, contextSummary } from '../src/context-usage'
 import { fixtureEntries } from './timeline-fixture'
 
-function event(id: number, type: string, payload: Record<string, unknown> = {}): RunEvent {
+function event(id: number, type: string, payload: Record<string, unknown> = {}): ChatEvent {
   return {
     id,
-    runId: 'run',
+    chatId: 'chat',
     createdAt: id * 1000,
     type,
     text: '',
@@ -158,10 +158,10 @@ describe('context compaction', () => {
       started,
       event(2, 'item.completed', { item: { id: 'c', type: 'context_compaction', status: 'completed' } }),
       event(3, 'turn.completed'),
-      { ...event(4, 'turn.failed'), runId: 'other' },
+      { ...event(4, 'turn.failed'), chatId: 'other' },
     ], true)
     expect(completed.find(entry => entry.kind === 'compaction')).toMatchObject({ state: 'done' })
-    const elsewhere = fixtureEntries([started, { ...event(2, 'turn.failed'), runId: 'other' }], true)
+    const elsewhere = fixtureEntries([started, { ...event(2, 'turn.failed'), chatId: 'other' }], true)
     expect(elsewhere.find(entry => entry.kind === 'compaction')).toMatchObject({ state: 'running' })
   })
 })

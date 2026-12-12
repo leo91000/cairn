@@ -15,7 +15,7 @@ class SignalPresentationTest {
             ExclusiveReservation(
                 id = "reservation",
                 nodeId = "node",
-                ownerRunId = "owner",
+                ownerChatId = "owner",
                 reason = "Build",
                 state = "acquired",
             )
@@ -84,7 +84,7 @@ class SignalPresentationTest {
                             ExclusiveReservation(
                                 id = "reservation",
                                 nodeId = "node",
-                                ownerRunId = "owner",
+                                ownerChatId = "owner",
                                 reason = "Build",
                                 state = "acquired",
                             ),
@@ -203,12 +203,11 @@ class SignalPresentationTest {
                     agentName = "Cairn",
                     projectName = "Manager",
                     status = "running",
-                    run =
-                        Run(
-                            id = "r1",
+                    execution =
+                        ConversationExecution(
+                            chatId = "running",
                             status = "running",
                             startedAt = 100,
-                            taskId = "",
                         ),
                     updatedAt = 4,
                 ),
@@ -241,14 +240,13 @@ class SignalPresentationTest {
                     agentName = "Claude",
                     status = "queued",
                     updatedAt = 6,
-                    run =
-                        Run(
-                            id = "r2",
+                    execution =
+                        ConversationExecution(
+                            chatId = "reconnect",
                             status = "queued",
                             accountWaitReason =
                                 "Connect a Claude Code account in Connections before running this agent.",
                             accountRequired = "claude",
-                            taskId = "",
                         ),
                 ),
                 Chat(
@@ -335,11 +333,7 @@ class SignalPresentationTest {
                 Chat(id = "paused", paused = true, unread = true, readAt = 40, snoozedUntil = 40),
                 Chat(
                     id = "delegated",
-                    requestedBy =
-                        build.cairn.contracts.ConversationRequester(
-                            chatId = "parent",
-                            runId = "run",
-                        ),
+                    requestedBy = build.cairn.contracts.ConversationRequester(chatId = "parent"),
                     status = "succeeded",
                     unread = true,
                     finishedAt = 20,
@@ -600,10 +594,8 @@ class SignalPresentationTest {
         assertEquals("fil", dockSelection("new-chat?agent={agent}&project={project}"))
         assertEquals("fil", dockSelection("search"))
         assertEquals("rules", dockSelection("rules?agent={agent}&instance={instance}&rule={rule}"))
-        assertEquals("atelier", dockSelection("run/{id}"))
         assertEquals("atelier", dockSelection("atelier"))
         assertEquals("atelier", dockSelection("connections"))
-        assertEquals("atelier", dockSelection("runs"))
     }
 
     @Test

@@ -133,26 +133,26 @@ async fn an_unmanaged_execution_error_leaves_a_takeover_boundary_after_resume() 
     let service = Service::new(crate::common::config(root.path()))
         .await
         .unwrap();
-    let run_id = "run".to_owned();
+    let run_id = "chat".to_owned();
     service
         .store
         .transaction(|db| {
-            db.add_run_fixture(&json!({
-                "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
-                "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
-            }))?;
             let idle = now() - 11 * 60_000;
             db.save_conversation_boundary(&json!({
-                "id": "chat", "runId": "run",
+                "id": "chat",
                 "wakeup": {
                     "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 60,
                     "createdAt": idle, "wakeAt": idle + 60_000,
                 },
             }))?;
+            db.add_run_fixture(&json!({
+                "chatId": "chat", "status": "running", "cancelRequestedAt": now(),
+                "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
+            }))?;
             crate::chats::continuation::request_takeover(
                 db,
                 &db.conversation("chat")?.unwrap(),
-                &db.run("run")?.unwrap(),
+                &db.run("chat")?.unwrap(),
                 now(),
             )
         })
@@ -185,7 +185,7 @@ async fn an_unmanaged_execution_error_leaves_a_takeover_boundary_after_resume() 
             db.save_wakeup("chat", None)?;
             crate::chats::continuation::clear_takeover(db, "chat")?;
             db.event(
-                "run",
+                "chat",
                 &EventKind::ChatWakeup,
                 "Resuming after scheduled wait",
                 Some(&json!({ "id": "wait" })),
@@ -196,8 +196,8 @@ async fn an_unmanaged_execution_error_leaves_a_takeover_boundary_after_resume() 
 
     let ordered_boundary = service.store.read(move |db| {
         Ok(db.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events stop JOIN events wake ON wake.run_id=stop.run_id
-             WHERE stop.run_id=? AND stop.type='status' AND stop.text='cancelled'
+            "SELECT EXISTS(SELECT 1 FROM events stop JOIN events wake ON wake.chat_id=stop.chat_id
+             WHERE stop.chat_id=? AND stop.type='status' AND stop.text='cancelled'
              AND wake.type='chat.wakeup' AND stop.id<wake.id
              AND json_extract(stop.payload,'$.waitTakeoverWakeupId')=json_extract(wake.payload,'$.id'))",
             [run_id],
@@ -713,7 +713,6 @@ async fn a_live_native_handoff_settles_while_credential_release_is_blocked() {
         Settlement::Detach,
     ] {
         let (root, service, server) = fence_service(axum::Router::new()).await;
-        let id = crate::config::id();
         let account = crate::config::id();
         tokio::fs::create_dir_all(&service.config.home)
             .await
@@ -722,21 +721,18 @@ async fn a_live_native_handoff_settles_while_credential_release_is_blocked() {
             .as_str()
             .unwrap()
             .to_owned();
-        let conversation = chat.clone();
-        let fixture = id.clone();
+        let id = chat.clone();
+        let fixture = chat.clone();
         let saved = service
             .store
             .transaction(move |db| {
                 let attempt = crate::config::id();
                 let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
                 db.add_run_fixture(&json!({
-                    "id": fixture, "taskId": fixture, "status": "succeeded",
+                    "chatId": fixture, "status": "succeeded",
                     "isolated": true, "recoveryPending": true, "finishedAt": 42,
                     "snapshot": { "agent": agent }, "sessionId": "saved-session",
                 }))?;
-                let mut chat = db.conversation(&conversation)?.unwrap();
-                chat.run_id = Some(fixture.clone());
-                db.save_conversation(&chat)?;
                 let until = if settlement == Settlement::Deadline {
                     0
                 } else {

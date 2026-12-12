@@ -1,4 +1,4 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineNotice } from '../../../packages/contracts/generated/typescript/TimelineNotice'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { describe, expect, it } from 'vitest'
@@ -33,7 +33,7 @@ function limit(status: string, blocked = false, resetsAt: number | null = null) 
 function card(position: number, notice: Partial<TimelineNotice>): TimelineEntry {
   return {
     id: `notice:${position}`,
-    runId: 'run',
+    chatId: 'chat',
     position,
     revision: position,
     source: position,
@@ -100,7 +100,7 @@ describe('engine status', () => {
       throw new Error('Expected notice')
     const source = {
       id: 1,
-      runId: 'run',
+      chatId: 'chat',
       createdAt: 1,
       type: 'engine.retry',
       text: '{"retryAt":123}',
@@ -136,11 +136,11 @@ describe('engine status', () => {
     const resetsAt = new Date(2030, 0, 1, 12, 0).getTime()
     const message = 'Your usage allowance is used up for now.'
     const run = {
-      id: 'run',
+      chatId: 'chat',
       status: 'running',
       accountWaitReason: 'Usage exhausted. Waiting for an available Claude Code account to resume.',
       snapshot: { agent: { provider: 'claude' } },
-    } as Run
+    } as ConversationExecution
     const current = card(3, { code: 'failure', state: 'error', quota: { message, resetsAt, current: true } })
     expect(chatQuota(run, [current])).toMatchObject({ message, reset: limitReset(resetsAt) })
     // A limit from a turn the conversation moved past lends nothing to a later wait.

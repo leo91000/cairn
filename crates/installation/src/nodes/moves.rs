@@ -26,11 +26,14 @@ pub fn tool() -> Value {
     let mut input = cairn_contracts::schema_for::<cairn_contracts::MoveToNodeInput>(
         cairn_contracts::Contract::Deserialize,
     );
-    input["properties"].as_object_mut().unwrap().remove("runId");
+    input["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("chatId");
     input["required"]
         .as_array_mut()
         .unwrap()
-        .retain(|field| field != "runId");
+        .retain(|field| field != "chatId");
     json!({
         "name": "move_to_node",
         "description": MOVE_DESCRIPTION,
@@ -164,12 +167,14 @@ impl Authorization {
 
     pub(crate) fn workspace(bearer: &str, run: &Value) -> Self {
         let bearer = bearer.to_owned();
-        let run_id = text(run, "id").to_owned();
+        let run_id = text(run, "chatId").to_owned();
         let turn = crate::waits::execution_id(run).clone();
         Self::new(
             move |db| {
                 let current = crate::project_workspaces::authorize_in(db, &bearer)?;
-                if text(&current, "id") != run_id || *crate::waits::execution_id(&current) != turn {
+                if text(&current, "chatId") != run_id
+                    || *crate::waits::execution_id(&current) != turn
+                {
                     return Err(Error::unauthorized(
                         "Workspace access expired or was revoked.",
                     ));
@@ -340,7 +345,7 @@ async fn requested(
         )?;
     }
 
-    let run_id = text(run, "id").to_owned();
+    let run_id = text(run, "chatId").to_owned();
     let node = text(args, "nodeId").to_owned();
     let checkpoint = super::checkpoint(s, &run_id).await?;
     let current = checkpoint["nodeId"].as_str().or(run["nodeId"].as_str());
@@ -478,7 +483,7 @@ const WAITING_TITLE: &str = "Conversation waiting for its node";
 /// elsewhere: an unavailable node, or a node its agent lost, keeps it waiting.
 pub async fn node_ready(s: &Service, run: &Value) -> Result<bool> {
     let checkpoint =
-        crate::worker::checkpoint::RunCheckpoint::load(&s.store, text(run, "id")).await?;
+        crate::worker::checkpoint::RunCheckpoint::load(&s.store, text(run, "chatId")).await?;
     node_ready_for_attempt(s, run, checkpoint.as_ref()).await
 }
 
@@ -487,7 +492,7 @@ pub(crate) async fn node_ready_for_attempt(
     run: &Value,
     expected_attempt: Option<&crate::worker::checkpoint::RunCheckpoint>,
 ) -> Result<bool> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let current_checkpoint =
         crate::worker::checkpoint::RunCheckpoint::load(&s.store, run_id).await?;
     if !crate::recovery::same_execution(current_checkpoint.as_ref(), expected_attempt) {

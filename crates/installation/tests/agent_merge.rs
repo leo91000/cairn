@@ -67,7 +67,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
     let mut original_snapshot = run["snapshot"].clone();
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Failed),
                 boundary: Some(serde_json::json!({"chatExecution": { "messageId": id() }})),
@@ -84,7 +84,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
             chat["lifecycle"] = "deleted".into();
             db.save_conversation_boundary(&chat)?;
             db.put_message(&json!({ "id": id(), "chatId": chat["id"], "createdAt": 1, "text": "Keep this message" }))?;
-            db.event(run["id"].as_str().unwrap(), &EventKind::Status, "Keep this history", None)?;
+            db.event(run["chatId"].as_str().unwrap(), &EventKind::Status, "Keep this history", None)?;
             db.set(&format!("agent-avatar:{}", source["id"].as_str().unwrap()), &json!({ "fixture": true }), None)
         }
     }).await.unwrap();
@@ -105,7 +105,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
         .unwrap();
     assert_eq!(transferred_chat["agentId"], MAIN_AGENT_ID);
     assert_eq!(transferred_chat["lifecycle"], "deleted");
-    let transferred = s.store.run(run["id"].as_str().unwrap()).await.unwrap();
+    let transferred = s.store.run(run["chatId"].as_str().unwrap()).await.unwrap();
     original_snapshot["agent"]["id"] = MAIN_AGENT_ID.into();
     original_snapshot["task"]["agentId"] = MAIN_AGENT_ID.into();
     assert_eq!(transferred["snapshot"], original_snapshot);
@@ -125,7 +125,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
                 let messages = db.messages(chat["id"].as_str().unwrap())?;
                 assert!(messages.iter().any(|m| m["text"] == "Keep this message"));
                 assert_eq!(
-                    db.events_fixture(run["id"].as_str().unwrap(), 0, 100)?
+                    db.events_fixture(run["chatId"].as_str().unwrap(), 0, 100)?
                         .last()
                         .unwrap()["text"],
                     "Keep this history"
@@ -138,7 +138,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
         })
         .await
         .unwrap();
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     assert_eq!(
         s.worker.resume(&s, run_id).await.unwrap_err().status,
         StatusCode::CONFLICT
@@ -154,7 +154,7 @@ async fn merge_transfers_deleted_chats_and_run_identities() {
     assert_eq!(
         reopened
             .store
-            .run(run["id"].as_str().unwrap())
+            .run(run["chatId"].as_str().unwrap())
             .await
             .unwrap()["snapshot"],
         original_snapshot
@@ -175,7 +175,7 @@ async fn same_engine_merge_keeps_the_conversation_model_on_implicit_follow_up() 
         .chat_run_fixture(source["id"].as_str().unwrap(), None, "Inspect")
         .await
         .unwrap();
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     s.chat_acknowledge(run_id, run["chatExecution"]["messageId"].as_str().unwrap())
         .await
         .unwrap();
@@ -200,7 +200,7 @@ async fn same_engine_merge_keeps_the_conversation_model_on_implicit_follow_up() 
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    let continued = s.store.run(run["id"].as_str().unwrap()).await.unwrap();
+    let continued = s.store.run(run["chatId"].as_str().unwrap()).await.unwrap();
     assert_eq!(continued["status"], "queued");
     assert_eq!(continued["snapshot"]["agent"]["id"], MAIN_AGENT_ID);
     assert_eq!(continued["snapshot"]["agent"]["model"], "opus");
@@ -221,7 +221,7 @@ async fn merge_rejects_busy_recovering_and_unsettled_workers_without_mutation() 
             .unwrap();
         s.store
             .change_run(
-                run["id"].as_str().unwrap(),
+                run["chatId"].as_str().unwrap(),
                 cairn_installation::runs::RunChanges {
                     status: Some(
                         cairn_contracts::RunStatus::parse(
@@ -241,7 +241,7 @@ async fn merge_rejects_busy_recovering_and_unsettled_workers_without_mutation() 
             .unwrap();
         if state == "settling" {
             s.worker.active.lock().await.insert(
-                run["id"].as_str().unwrap().to_owned(),
+                run["chatId"].as_str().unwrap().to_owned(),
                 tokio_util::sync::CancellationToken::new(),
             );
         }
@@ -436,12 +436,12 @@ async fn merge_http_is_owner_only_and_both_mcp_interfaces_have_the_same_effect()
                 let caller = s
                     .store
                     .change_run(
-                        caller["id"].as_str().unwrap(),
+                        caller["chatId"].as_str().unwrap(),
                         cairn_installation::runs::RunChanges::status(RunStatus::Running),
                     )
                     .await
                     .unwrap();
-                let caller = s.store.run(&caller.id).await.unwrap();
+                let caller = s.store.run(&caller.chat_id).await.unwrap();
                 let configuration = s.mcps.run_configuration(&s, &caller).await.unwrap();
                 (
                     "/mcp-installation",

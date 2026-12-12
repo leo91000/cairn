@@ -33,28 +33,27 @@ abstract class SavedConversationCases {
 
     private fun select(fromCache: Boolean = false, wasSelected: Boolean = false) {
         MockWebServer().use { server ->
-            val run =
-                Run(
-                    id = "run",
+            val chatId = "2a8c541e-da31-5626-abc9-62a7fb054a7b"
+            val execution =
+                ConversationExecution(
+                    chatId = chatId,
                     status = "succeeded",
                     finishedAt = 20,
-                    taskId = "",
                 )
             val chat =
                 Chat(
-                    id = "2a8c541e-da31-5626-abc9-62a7fb054a7b",
-                    runId = run.id,
+                    id = chatId,
                     updatedAt = 10,
-                    status = run.status,
+                    status = execution.status,
                 )
-            val oldState = LiveState(chat = chat, run = run)
+            val oldState = LiveState(chat = chat, execution = execution)
             val event =
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1,
                     type = "chat.user",
                     text = "Saved output",
-                    runId = run.id,
+                    chatId = chatId,
                 )
             val history = "v2:run:1"
             val path = "/chats/2a8c541e-da31-5626-abc9-62a7fb054a7b/stream"
@@ -81,7 +80,7 @@ abstract class SavedConversationCases {
                                     if (fresh)
                                         LiveState(
                                             chat = chat.copy(updatedAt = 11),
-                                            run = run.copy(finishedAt = 30),
+                                            execution = execution.copy(finishedAt = 30),
                                         )
                                     else oldState,
                                     false,

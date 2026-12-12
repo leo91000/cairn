@@ -246,7 +246,7 @@ async fn drain(s: &Service, node: &str, diagnostic: &mut Drain) -> Result<()> {
         diagnostic.next(Phase::Preparation);
         let run = s.store.run(&attempt.run_id).await?;
         let native = crate::native::policy::native(&run["snapshot"]["agent"]);
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         let checkpoint = super::checkpoint(s, run_id).await?;
         if checkpoint["nodeId"] != node || checkpoint["runnerId"] != attempt.id {
             diagnostic.counters.stale_attempts += 1;

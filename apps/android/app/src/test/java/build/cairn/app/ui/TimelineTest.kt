@@ -1,6 +1,6 @@
 package build.cairn.app.ui
 
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import build.cairn.app.data.TimelineCard
 import build.cairn.contracts.TimelineChange
 import build.cairn.contracts.TimelineContent
@@ -181,7 +181,7 @@ class TimelineTest {
         itemType: String = "command_execution",
         status: String = "in_progress",
     ) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
@@ -211,7 +211,7 @@ class TimelineTest {
                 id = "message:$turn:answer",
                 position = position,
                 revision = revision,
-                runId = "",
+                chatId = "",
                 source = revision,
                 turn = turn,
                 updatedAt = revision,
@@ -345,7 +345,7 @@ class TimelineTest {
         fun file(id: String, message: String, version: Long, time: Long) =
             build.cairn.app.data.Deliverable(
                 id = id,
-                runId = "run",
+                chatId = "chat",
                 messageId = message,
                 key = "report",
                 version = version,
@@ -378,7 +378,7 @@ class TimelineTest {
         val file =
             build.cairn.app.data.Deliverable(
                 id = "file",
-                runId = "run",
+                chatId = "chat",
                 key = "report",
                 createdAt = 500,
             )
@@ -458,16 +458,17 @@ class TimelineTest {
     }
 
     /** The server's UI events and cards for the corpus web renders too. */
-    private fun timelineCorpus(): List<Pair<List<RunEvent>, List<TimelineCard>>> {
+    private fun timelineCorpus(): List<Pair<List<ChatEvent>, List<TimelineCard>>> {
         val corpus =
             build.cairn.app.data.wireJson
                 .parseToJsonElement(
                     java.io.File(System.getProperty("cairn.timelineCorpus")).readText()
                 )
                 .jsonObject
-        return corpus.getValue("runs").jsonArray.map { run ->
-            val value = run.jsonObject
-            build.cairn.app.data.wireJson.decodeFromJsonElement<List<RunEvent>>(
+        val items = (corpus["chats"] ?: corpus.getValue("runs")).jsonArray
+        return items.map { item ->
+            val value = item.jsonObject
+            build.cairn.app.data.wireJson.decodeFromJsonElement<List<ChatEvent>>(
                 value.getValue("events")
             ) to
                 build.cairn.app.data.wireJson.decodeFromJsonElement<List<TimelineCard>>(

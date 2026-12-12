@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { join } from 'node:path'
-import { renderedOutlineContrast, renderedTextContrast } from '../fixtures/text-contrast'
+import { renderedOutlineContrast } from '../fixtures/text-contrast'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -19,7 +19,7 @@ import {
 import { filList, showWholeFil, sidebar } from './navigation'
 import { startConversation } from './schedule-fixture'
 
-test('fixture reads a run while another process holds the SQLite writer', async ({ workspace }) => {
+test('fixture reads an execution while another process holds the SQLite writer', async ({ workspace }) => {
   const existing = workspace.service.store.runs()[0]
   expect(existing).toBeDefined()
   const script = `import sqlite3, sys
@@ -34,7 +34,7 @@ connection.rollback()
   try {
     const [ready] = await once(holder.stdout, 'data')
     expect(ready.toString()).toContain('ready')
-    expect(workspace.service.store.run(existing.id)).toMatchObject({ id: existing.id })
+    expect(workspace.service.store.run(existing.chatId)).toMatchObject({ chatId: existing.chatId })
   }
   finally {
     holder.stdin.end()
@@ -42,63 +42,15 @@ connection.rollback()
   }
 })
 
-test('wide Run history column headers meet AA contrast in both themes', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.goto(workspacePath('/runs'))
-  await authenticateWorkspace(page)
-  for (const colorScheme of ['light', 'dark'] as const) {
-    await page.emulateMedia({ colorScheme })
-    for (const name of ['Task', 'Outcome', 'Started', 'Duration']) {
-      const header = page.getByRole('columnheader', { name, exact: true })
-      await expect(header).toBeVisible()
-      await expect.poll(() => renderedTextContrast(header), { message: `${name} column in ${colorScheme} mode` }).toBeGreaterThanOrEqual(4.5)
-    }
-  }
-})
-
-test('Run history fits beside the sidebar at narrow desktop widths', async ({ page, workspace }) => {
-  const runs = await workspace.api('/api/runs')
-  const run = runs.find((value: { status: string }) => value.status === 'succeeded')
-  expect(run).toBeDefined()
-
-  for (const viewport of [{ width: 920, height: 900 }, { width: 720, height: 320 }]) {
-    await page.setViewportSize(viewport)
-    await page.goto(workspacePath('/runs'))
-    await authenticateWorkspace(page)
-
-    const details = page.getByRole('link', { name: `View ${run.taskName}`, exact: true })
-      .and(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`))
-    await expect(details).toBeVisible()
-    const row = page.getByRole('row').filter({ has: details })
-    await expect(row.locator('[data-label="Outcome"]')).toBeVisible()
-
-    await expect.poll(() => details.evaluate((link) => {
-      const main = link.closest('main')!
-      const tableWrap = link.closest('.table-wrap')!
-      return {
-        documentFits: document.documentElement.scrollWidth <= innerWidth + 1,
-        mainFits: main.scrollWidth <= main.clientWidth + 1,
-        tableFits: tableWrap.scrollWidth <= tableWrap.clientWidth + 1,
-        detailsFit: link.getBoundingClientRect().right <= innerWidth,
-      }
-    })).toEqual({
-      documentFits: true,
-      mainFits: true,
-      tableFits: true,
-      detailsFit: true,
-    })
-  }
-})
-
 // A failed conversation needs the user while another conversation is working.
 async function seed(workspace: Workspace) {
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Ops' })
-  const { chat: audit, run } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
-  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('failed')
+  const { chat: audit } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
+  await expect.poll(() => workspace.service.store.run(audit.id)?.status, { timeout: 30000 }).toBe('failed')
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep watching the build. fixture:chat-hang' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('running')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('running')
   return { chat, audit }
 }
 
@@ -125,14 +77,13 @@ test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspa
     slug: null,
     title: `Running conversation ${index + 1}`,
     status: 'running',
-    runId: randomUUID(),
   }))
   await page.route('**/api/chats/stream?**', route => route.fulfill({
     contentType: 'text/event-stream',
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
       events: [],
       state: {
-        run: null,
+        execution: null,
         chat: null,
         chats,
         artifacts: [],
@@ -168,8 +119,6 @@ test('workspace keyboard navigation bypasses a long Fil', async ({ page, workspa
   await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Schedule an agent', exact: true })).toBeFocused()
 
-  await navigation.getByRole('link', { name: 'Runs', exact: true }).press('Enter')
-  await expect(page.getByRole('heading', { name: 'Run history', exact: true, level: 1 })).toBeFocused()
   const create = navigation.getByRole('link', { name: 'New conversation', exact: true })
   const composer = page.locator('.chat-composer textarea')
   await create.press('Enter')
@@ -193,8 +142,8 @@ test('the Fil search toggle closes an empty focused search', async ({ page }) =>
 isolatedWorkspaceTest('a focused desktop Fil row hands off to the conversation and back at the phone breakpoint', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 641, height: 844 })
   const title = 'Running conversation opened at the desktop breakpoint'
-  const { run } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
-  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('running')
+  const { chat } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
+  await expect.poll(() => workspace.service.store.run(chat.id)?.status).toBe('running')
   await signIn(page)
   const name = `Open “${title}”`
   const row = sidebar(page).getByRole('button', { name, exact: true })
@@ -228,8 +177,8 @@ isolatedWorkspaceTest('a focused desktop Fil row hands off to the conversation a
 isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation and restores it on return', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const title = 'Running conversation opened from the phone Fil'
-  const { run } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
-  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('running')
+  const { chat } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
+  await expect.poll(() => workspace.service.store.run(chat.id)?.status).toBe('running')
   await signIn(page)
 
   const running = filList(page).getByRole('region', { name: 'Running', exact: true })
@@ -253,8 +202,8 @@ isolatedWorkspaceTest('phone Fil hands keyboard focus to a running conversation 
 isolatedWorkspaceTest('phone Fil returns keyboard focus to the collapsed section a conversation moved into', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 390, height: 844 })
   const title = 'Running conversation that moves to Recent'
-  const { run } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
-  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('running')
+  const { chat } = await startConversation(workspace, title, 'Wait. fixture:chat-hang')
+  await expect.poll(() => workspace.service.store.run(chat.id)?.status).toBe('running')
   await signIn(page, false)
 
   const running = filList(page).getByRole('region', { name: 'Running', exact: true })
@@ -444,7 +393,7 @@ test.describe('hover previews', () => {
       body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats,
           artifacts: [],
@@ -524,51 +473,6 @@ test.describe('hover previews', () => {
     }
   })
 
-  test('ArrowUp in Run history keeps the focused task link clear of a hovered Fil preview', async ({ page, workspace }) => {
-    await seedUnreadPreviews(page, workspace, index => index === 1, { width: 1100, height: 844 })
-    const [run] = await workspace.api('/api/runs')
-    const runs = Array.from({ length: 30 }, (_, index) => ({ ...run, id: randomUUID(), taskName: `History task ${index}` }))
-    await page.route('**/api/runs?**', route => route.fulfill({ json: runs }))
-    await sidebar(page).getByRole('link', { name: 'Runs', exact: true }).click()
-
-    const trigger = filList(page).getByRole('button', { name: 'Open “Preview result 1”', exact: true })
-    const row = trigger.locator('xpath=..')
-    const rowBounds = (await row.boundingBox())!
-    const link = page.getByRole('link', { name: 'History task 14', exact: true })
-    const scrollport = page.getByRole('main').locator('.page')
-    await link.evaluate((element, rowBottom) => {
-      const bounds = element.getBoundingClientRect()
-      const taskLink = element as HTMLAnchorElement
-      element.closest('.page')!.scrollTop += bounds.bottom - rowBottom + 6
-      taskLink.focus({ preventScroll: true })
-    }, rowBounds.y + rowBounds.height)
-    await trigger.hover()
-    const preview = page.getByRole('tooltip')
-    await expect(preview).toContainText('Result 1, line 1')
-    const initialPreview = (await preview.boundingBox())!
-    const initialLink = (await link.boundingBox())!
-    expect(initialLink.y + initialLink.height).toBeLessThan(initialPreview.y)
-    const initialScroll = await scrollport.evaluate(element => element.scrollTop)
-
-    await page.keyboard.press('ArrowUp')
-    await expect.poll(async () => {
-      const bounds = (await link.boundingBox())!
-      return bounds.y >= initialPreview.y && bounds.y + bounds.height <= initialPreview.y + initialPreview.height
-        && bounds.x >= initialPreview.x && bounds.x + bounds.width <= initialPreview.x + initialPreview.width
-    }).toBe(true)
-    expect(await scrollport.evaluate(element => element.scrollTop)).toBeLessThan(initialScroll)
-    await expect(link).toBeFocused()
-    await expect(link).toBeInViewport({ ratio: 1 })
-    await expect.poll(async () => {
-      const tip = await preview.boundingBox()
-      if (!tip)
-        return true
-      const focused = (await link.boundingBox())!
-      return [focused, rowBounds].every(bounds => tip.x + tip.width <= bounds.x || tip.x >= bounds.x + bounds.width
-        || tip.y + tip.height <= bounds.y || tip.y >= bounds.y + bounds.height)
-    }).toBe(true)
-  })
-
   test('ArrowDown repositions a preview while its Fil result remains focused and visible', async ({ page, workspace }) => {
     await seedUnreadPreviews(page, workspace, index => index === 4)
     const list = filList(page)
@@ -618,7 +522,7 @@ test.describe('hover previews', () => {
       body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats,
           artifacts: [],
@@ -675,7 +579,7 @@ test.describe('hover previews', () => {
       body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats,
           artifacts: [],
@@ -756,7 +660,7 @@ test.describe('hover previews', () => {
       body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats,
           artifacts: [],
@@ -817,7 +721,6 @@ test('delegated conversations keep their requester in attention cards and live r
     unread: false,
     updatedAt: now,
     finishedAt: task.status === 'running' ? null : now,
-    runId: randomUUID(),
     provider: 'claude',
     requester: { chatId: parent.id, title: 'Review the send queue' },
     ...task,
@@ -827,7 +730,7 @@ test('delegated conversations keep their requester in attention cards and live r
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
       events: [],
       state: {
-        run: null,
+        execution: null,
         chat: null,
         chats: [{
           ...chats.find(chat => chat.title === 'Working child')!,
@@ -866,8 +769,8 @@ isolatedWorkspaceTest('Fil actions keep keyboard focus when a filter closes or a
   await page.setViewportSize({ width: 641, height: 844 })
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Fil focus agent' })
-  const { run } = await startConversation(workspace, 'Finished focus report', 'Summarize the result.', agent.id)
-  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 20000 }).toBe('succeeded')
+  const { chat: finished } = await startConversation(workspace, 'Finished focus report', 'Summarize the result.', agent.id)
+  await expect.poll(() => workspace.service.store.run(finished.id)?.status, { timeout: 20000 }).toBe('succeeded')
   const { chat } = await startConversation(workspace, 'Running focus report', 'Wait. fixture:chat-hang', agent.id)
   await signIn(page, false)
   const filter = page.getByRole('button', { name: 'Filter the Fil', exact: true })
@@ -932,7 +835,6 @@ test('At work reveals and focuses the Running section in a short landscape windo
     id: randomUUID(),
     title: `Failed conversation ${index + 1}`,
     status: 'failed',
-    runId: randomUUID(),
     updatedAt: now,
     finishedAt: now,
   }))
@@ -940,7 +842,6 @@ test('At work reveals and focuses the Running section in a short landscape windo
     ...chat,
     title: 'Working conversation',
     status: 'running',
-    runId: randomUUID(),
     updatedAt: now,
   }
   await page.route('**/api/chats/stream?**', route => route.fulfill({
@@ -948,7 +849,7 @@ test('At work reveals and focuses the Running section in a short landscape windo
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
       events: [],
       state: {
-        run: null,
+        execution: null,
         chat: null,
         chats: [...failed, running],
         artifacts: [],
@@ -990,7 +891,6 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
     id: randomUUID(),
     title: `Live failure ${index + 1}`,
     status: 'failed',
-    runId: randomUUID(),
   }))
   const deliverUpdate = Promise.withResolvers<void>()
   await page.route('**/api/chats/stream?**', async (route) => {
@@ -1004,7 +904,7 @@ isolatedWorkspaceTest('a live Needs you update keeps the focused collapsed Recen
       body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats: sendUpdate ? [...failed, recent] : [recent],
           artifacts: [],
@@ -1172,7 +1072,7 @@ isolatedWorkspaceTest('regrouping a scrolled-away Fil menu row preserves the whe
     updatedAt: now - index * 1000,
     finishedAt: now - index * 1000,
   }))
-  const regrouped = { ...recent[0], status: 'failed', runId: randomUUID() }
+  const regrouped = { ...recent[0], status: 'failed' }
   const deliverUpdate = Promise.withResolvers<void>()
   await page.route('**/api/chats/stream?**', async (route) => {
     const after = new URL(route.request().url()).searchParams.get('after')
@@ -1185,7 +1085,7 @@ isolatedWorkspaceTest('regrouping a scrolled-away Fil menu row preserves the whe
       body: `id: ${updated ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats: updated ? [regrouped, ...recent.slice(1)] : recent,
           artifacts: [],
@@ -1250,7 +1150,6 @@ isolatedWorkspaceTest('a live Fil insertion keeps an open menu anchored to a pre
   const failedRows = (name: string, count: number, at: number) => Array.from({ length: count }, (_, index) => ({
     ...recent,
     id: randomUUID(),
-    runId: randomUUID(),
     title: `${name} ${index + 1}`,
     status: 'failed',
     updatedAt: at - index,
@@ -1275,7 +1174,7 @@ isolatedWorkspaceTest('a live Fil insertion keeps an open menu anchored to a pre
       body: `id: ${id}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats,
           artifacts: [],
@@ -1333,7 +1232,6 @@ isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away
     title: `Live attention ${index + 1}`,
     status: 'failed',
     unread: true,
-    runId: randomUUID(),
     updatedAt: now + (index + 1) * 1000,
     finishedAt: now + (index + 1) * 1000,
   }))
@@ -1349,7 +1247,7 @@ isolatedWorkspaceTest('a later live update still reveals a settled scrolled-away
       body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats: sendUpdate ? [...liveAttention, ...recentChats] : recentChats,
           artifacts: [],
@@ -1424,7 +1322,6 @@ isolatedWorkspaceTest('a live Needs you update moves the open Unread actions men
     id: randomUUID(),
     title: 'Live failure above the menu',
     status: 'failed',
-    runId: randomUUID(),
   }
   const deliverUpdate = Promise.withResolvers<void>()
   await page.route('**/api/chats/stream?**', async (route) => {
@@ -1438,7 +1335,7 @@ isolatedWorkspaceTest('a live Needs you update moves the open Unread actions men
       body: `id: ${sendUpdate ? 2 : 1}\nevent: batch\ndata: ${JSON.stringify({
         events: [],
         state: {
-          run: null,
+          execution: null,
           chat: null,
           chats: sendUpdate ? [failed, unread] : [unread],
           artifacts: [],
@@ -1513,8 +1410,6 @@ isolatedWorkspaceTest('keyboard palette navigation moves focus to the chosen des
   await expect(page.getByRole('navigation', { name: 'Integrations' }).getByRole('link', { name: 'Plugins', exact: true })).toBeFocused()
   await choose('rules', 'Go to Rules')
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeFocused()
-  await choose('run journal', 'Open the run journal')
-  await expect(page.getByRole('heading', { name: 'Run history', exact: true, level: 1 })).toBeFocused()
   await choose('new conversation', 'New conversation')
   await expect(page.locator('.chat-composer textarea')).toBeFocused()
   await choose(title, title)
@@ -1734,7 +1629,7 @@ isolatedWorkspaceTest('the Fil open button describes the provider account needed
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
       events: [],
       state: {
-        run: null,
+        execution: null,
         chat: null,
         chats: [{
           ...chat,
@@ -1772,7 +1667,7 @@ test('automatic quota waits appear with scheduled resumptions without a deadline
     body: `id: 0\nevent: batch\ndata: ${JSON.stringify({
       events: [],
       state: {
-        run: null,
+        execution: null,
         chat: null,
         chats: [quota],
         artifacts: [],
@@ -1793,20 +1688,18 @@ test('exclusive suspension stays live and suppresses working indicators until re
   test.setTimeout(90000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep watching the build. fixture:chat-hang' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('running')
-  const detail = await workspace.api(`/api/chats/${chat.id}`)
-  const runId = detail.run.id
-  workspace.service.store.updateRun(runId, {
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('running')
+  workspace.service.store.updateRun(chat.id, {
     suspendedByExclusive: {
       id: randomUUID(),
       nodeId: randomUUID(),
-      ownerRunId: randomUUID(),
+      ownerChatId: randomUUID(),
       reason: 'Compile the emulator image',
       state: 'acquired',
       createdAt: Date.now(),
       expiresAt: Date.now() + 60000,
       waitUntil: Date.now() + 60000,
-      pausedRunIds: [runId],
+      pausedChatIds: [chat.id],
       minimumAvailableMemoryMiB: 0,
     },
   })
@@ -1822,8 +1715,8 @@ test('exclusive suspension stays live and suppresses working indicators until re
     // The header names the suspension and stops the avatar's ring.
     await expect(headerStatus(page, 'Suspended for exclusive work')).toBeVisible()
     await expect(page.locator('.chat-header .avatar-orbit').filter({ visible: true })).toHaveCount(0)
-    workspace.service.store.updateRun(runId, { suspendedByExclusive: null })
-    expect(workspace.service.store.run(runId)?.suspendedByExclusive ?? null).toBeNull()
+    workspace.service.store.updateRun(chat.id, { suspendedByExclusive: null })
+    expect(workspace.service.store.run(chat.id)?.suspendedByExclusive ?? null).toBeNull()
     // This fixture writes from a separate process. The stream's fallback refresh is 15 seconds.
     await expect(live.getByText('Working', { exact: true })).toBeVisible({ timeout: 20000 })
     await expect(page.locator('.agent-working')).toHaveCount(1)
@@ -1960,7 +1853,7 @@ test('phones use the floating dock and read conversations full screen', async ({
   await expect(page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })).toBeVisible()
   await dock.getByRole('link', { name: 'Settings' }).click()
   await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeVisible()
-  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Runs' })).toBeVisible()
+  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents' })).toBeVisible()
   await capture(page, testInfo, 'signal-settings-mobile')
   await dock.getByRole('link', { name: 'Fil' }).click()
 
@@ -1991,8 +1884,8 @@ test('phones use the floating dock and read conversations full screen', async ({
 isolatedWorkspaceTest('snoozing a blocked conversation clears attention until it is restored', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   workspace.service.store.put('chats', { id: chat.id, title: 'Review is blocked' })
-  const run = workspace.service.chatRun(chat.id, 'Review is blocked')
-  workspace.service.store.updateRun(run.id, {
+  workspace.service.chatRun(chat.id, 'Review is blocked')
+  workspace.service.store.updateRun(chat.id, {
     outcome: {
       status: 'blocked',
       waitingOn: 'external',

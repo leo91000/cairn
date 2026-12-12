@@ -1,5 +1,5 @@
 import type { InjectionKey } from 'vue'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { ActivityArtifact, ActivityDetail, FoldedActivity } from './activity'
 import {
   computed,
@@ -22,10 +22,10 @@ export const expandFoldedKey: InjectionKey<(folded: FoldedActivity) => Promise<v
 export const LIVE_DETAIL_DELAY = 500
 const MAX_DETAILS = 100
 
-// Events read whole, by run and event: an event never changes once stored.
-const details = new Map<string, RunEvent>()
+// Events read whole, by conversation and event: an event never changes once stored.
+const details = new Map<string, ChatEvent>()
 
-function remember(key: string, event: RunEvent) {
+function remember(key: string, event: ChatEvent) {
   details.delete(key)
   details.set(key, event)
   for (const old of details.keys()) {
@@ -36,14 +36,14 @@ function remember(key: string, event: RunEvent) {
 }
 
 /** A call's latest event read whole, from memory when it was read before. */
-export async function readDetails(path: string, detail: ActivityDetail, signal?: AbortSignal): Promise<RunEvent> {
-  const key = `${detail.runId}:${detail.eventId}`
+export async function readDetails(path: string, detail: ActivityDetail, signal?: AbortSignal): Promise<ChatEvent> {
+  const key = `${detail.chatId}:${detail.eventId}`
   const known = details.get(key)
   if (known)
     return known
   const event = await readEventContent(path, {
     id: detail.eventId,
-    runId: detail.runId,
+    chatId: detail.chatId,
     type: detail.type,
     createdAt: detail.createdAt,
   }, signal)
@@ -52,7 +52,7 @@ export async function readDetails(path: string, detail: ActivityDetail, signal?:
 }
 
 export function cachedDetails(detail: ActivityDetail) {
-  return details.get(`${detail.runId}:${detail.eventId}`)
+  return details.get(`${detail.chatId}:${detail.eventId}`)
 }
 
 export function clearDetails() {
@@ -68,7 +68,7 @@ export function useArtifactDetail(artifact: () => ActivityArtifact, open: () => 
   const path = inject(activityPathKey, null)
   // The event the details come from: an open running call keeps showing the previous one
   // while the next is read.
-  const loaded = shallowRef<{ item: string, event: RunEvent }>()
+  const loaded = shallowRef<{ item: string, event: ChatEvent }>()
   const loading = ref(false)
   const error = ref('')
   let controller: AbortController | undefined
@@ -186,7 +186,7 @@ export function useArtifactDetail(artifact: () => ActivityArtifact, open: () => 
     }
   }
 
-  watch(() => [open(), artifact().id, artifact().detail?.runId, artifact().detail?.eventId, path?.()], refresh, { immediate: true })
+  watch(() => [open(), artifact().id, artifact().detail?.chatId, artifact().detail?.eventId, path?.()], refresh, { immediate: true })
   onScopeDispose(stop)
 
   return {

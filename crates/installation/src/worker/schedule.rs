@@ -15,7 +15,7 @@ use crate::{
     validation::text,
 };
 use cairn_contracts::EventKind;
-use cairn_contracts::RunState;
+use cairn_contracts::ExecutionState;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -52,7 +52,7 @@ impl Worker {
         // Parked turns must release any pre-crash execution independently
         // of their wakeup and of admission capacity for new processes.
         for state in s.store.read(|db| db.active_run_states()).await? {
-            let run_id = state.id.as_str();
+            let run_id = state.chat_id.as_str();
             if state.status == RunStatus::Waiting
                 && state.recovery_pending
                 && !active.contains(run_id)
@@ -120,10 +120,10 @@ impl Worker {
         self: &Arc<Self>,
         s: &Arc<Service>,
         run: Value,
-        state: RunState,
+        state: ExecutionState,
         projects: &mut HashSet<String>,
     ) -> Result<()> {
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         if state.status != RunStatus::Queued
             || locked_projects(s, &run).any(|project| projects.contains(&project))
         {
@@ -328,7 +328,7 @@ impl Worker {
         prepared: &Value,
         cancel: CancellationToken,
     ) -> Result<bool> {
-        let run_id = text(prepared, "id");
+        let run_id = text(prepared, "chatId");
         let mut active = self.active.lock().await;
         if s.shutdown.is_cancelled() || active.contains_key(run_id) {
             return Ok(false);
@@ -389,7 +389,7 @@ async fn run_to_completion(
     admission: Admission,
     cancel: CancellationToken,
 ) {
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let Err(error) = super::execution::execute(s, run, admission, cancel).await else {
         return;
     };
@@ -440,11 +440,11 @@ fn locked_projects(s: &Service, run: &Value) -> impl Iterator<Item = String> {
 
 async fn report_account_wait(
     s: &Service,
-    run: &RunState,
+    run: &ExecutionState,
     provider: Provider,
     error: &Error,
 ) -> Result<()> {
-    let run_id = run.id.clone();
+    let run_id = run.chat_id.clone();
     if run.account_wait_reason.as_deref() == Some(error.message.as_str()) {
         return s
             .store
@@ -492,13 +492,17 @@ pub(super) fn controller_wait_detail(
 
 /// Shows why `run` waits for a node. Updated figures replace the reason
 /// without adding another status event.
-pub(super) async fn report_capacity_wait(s: &Service, run: &RunState, detail: &str) -> Result<()> {
+pub(super) async fn report_capacity_wait(
+    s: &Service,
+    run: &ExecutionState,
+    detail: &str,
+) -> Result<()> {
     let reason = format!("{CAPACITY_WAIT_REASON} {detail}");
     let previous = run.account_wait_reason.as_deref().unwrap_or_default();
     if previous == reason {
         return Ok(());
     }
-    let run_id = &run.id;
+    let run_id = &run.chat_id;
     let patch = crate::runs::RunChanges {
         account_wait_reason: Some(Some((reason).to_owned())),
         account_required: Some(None),
@@ -535,13 +539,13 @@ async fn recover_or_wait(s: &Service, run: &Value) -> Result<bool> {
             account_wait_reason: Some(Some((RECOVERY_WAIT_REASON).to_owned())),
             ..Default::default()
         };
-        s.store.change_run(text(run, "id"), patch).await?;
+        s.store.change_run(text(run, "chatId"), patch).await?;
     }
     Ok(false)
 }
 
 async fn recover_codex_close(s: &Service, run: &Value) -> Result<bool> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let id = run_id.to_owned();
     s.store
         .transaction(move |db| {
@@ -680,7 +684,7 @@ pub(super) async fn observe_native_cleanup(s: &Arc<Service>) -> Result<()> {
                     continue;
                 };
                 if pending.awaiting_retirement() && state.status != RunStatus::Queued {
-                    let Some(chat) = db.conversation_for_run(&run_id)? else {
+                    let Some(chat) = db.conversation(&run_id)? else {
                         continue;
                     };
                     if !db.has_pending_messages(&chat.id)? {
@@ -815,11 +819,10 @@ pub(super) async fn recover_completed_environments(s: &Arc<Service>) -> Result<(
 
 // Neither account rotation nor a paid provider retry consumes controller
 // recoveries. Both require evidence bound to this exact execution.
-fn provider_recovery_authorized(saved: &RunCheckpoint, state: &RunState) -> bool {
+fn provider_recovery_authorized(saved: &RunCheckpoint, state: &ExecutionState) -> bool {
     if state.session_id.is_some() && saved.confirmed_codex_quota() {
         return true;
     }
-
     state.retry.as_ref().is_some_and(|retry| {
         retry.next_attempt_at.is_some()
             && (saved.turn_pending != Some(true) || (!saved.managed() && retry.cause.startup))
@@ -830,7 +833,7 @@ fn provider_recovery_authorized(saved: &RunCheckpoint, state: &RunState) -> bool
 
 fn controller_budget_exhausted(
     saved: &RunCheckpoint,
-    state: &RunState,
+    state: &ExecutionState,
     native_mode_interruption: bool,
     boundary: &Value,
 ) -> bool {
@@ -900,7 +903,7 @@ fn expire_native_preparation(db: &crate::store::Db<'_>, id: &str) -> Result<()> 
 fn recovery_cannot_replay(
     checkpoint: Option<&RunCheckpoint>,
     recovery_deadline: Option<i64>,
-    state: &RunState,
+    state: &ExecutionState,
     run: &Value,
 ) -> bool {
     checkpoint.is_some_and(|saved| {
@@ -991,7 +994,7 @@ async fn refresh_recovery_pause(
 /// Fences the previous execution, then either settles the run from its
 /// checkpoint or clears it for relaunch (`true`).
 async fn recover(s: &Service, run: &Value) -> Result<bool> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let mut checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     let initial_state = s.store.run_state(run_id).await?;
     if initial_state.cancel_requested_at.is_none()
@@ -1948,7 +1951,7 @@ fn finish_recovery_in(
 fn cancel_recovery(
     db: &Db<'_>,
     id: &str,
-    run: &RunState,
+    run: &ExecutionState,
     finished_at: Option<i64>,
     requires_fresh_input: bool,
     pending_status: bool,

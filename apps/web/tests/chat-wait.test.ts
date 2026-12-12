@@ -1,5 +1,5 @@
 import type { ChatView, ChatWakeup, WaitCondition } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import sample from '../../../tests/fixtures/activity-events.json'
 import {
@@ -49,7 +49,7 @@ function wakeup(values: Partial<ChatWakeup> = {}): ChatWakeup {
 function chat(id: string, values: Partial<ChatView> = {}): ChatView {
   return {
     questions: [],
-    run: null,
+    execution: null,
     messages: [],
     slug: '',
     revision: '',
@@ -62,7 +62,6 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     title: id,
     agentId: 'main',
     projectId: null,
-    runId: null,
     paused: false,
     createdAt: 1,
     updatedAt: 1,
@@ -79,10 +78,10 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
 
 let id = 0
 
-function event(type: string, payload: Record<string, unknown>, text = ''): RunEvent {
+function event(type: string, payload: Record<string, unknown>, text = ''): ChatEvent {
   return {
     id: ++id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: id * 60_000,
     type,
     text,
@@ -115,7 +114,7 @@ describe('scheduled waits', () => {
       short: 'Condition',
       details: [],
     })
-    expect(waitTarget(wakeup({ condition: { type: 'run_finished', runId: 'run' } })).kind).toBe('run')
+    expect(waitTarget(wakeup({ condition: { type: 'task_finished', chatId: 'chat' } })).kind).toBe('task')
     expect(waitTarget(wakeup()).short).toMatch(/^Resumes at /)
     // Seen only in a run's history, a wait reads as what was scheduled.
     expect(recordedTitle(wakeup())).toMatch(/^Scheduled to resume at /)
@@ -231,7 +230,7 @@ describe('scheduled waits', () => {
       event('turn.started', {}),
       event('item.completed', { item: { id: 'final-reply', type: 'agent_message', text: 'I will resume after the result.' } }),
     ]
-    const shape = (events: RunEvent[]) => fixtureEntries(events, true, undefined, scheduled).map(entry => entry.kind)
+    const shape = (events: ChatEvent[]) => fixtureEntries(events, true, undefined, scheduled).map(entry => entry.kind)
     // Streaming and reloaded completed turns use the same order.
     expect(shape(turn)).toEqual(['message', 'wait'])
     const completed = [...turn, event('turn.completed', {})]
@@ -325,7 +324,7 @@ describe('scheduled waits', () => {
   })
 
   it('keeps an immediate result apart from the wait it replaced', () => {
-    const replaced = wakeup({ condition: { type: 'run_finished', runId: 'first' } })
+    const replaced = wakeup({ condition: { type: 'task_finished', chatId: 'first' } })
     const immediate = {
       state: 'completed',
       type: 'run_finished',
@@ -465,9 +464,9 @@ describe('scheduled waits', () => {
     expect(waitStatus(wakeup({ condition: checks }), 600_000)).toBe('Awaiting result · up to 20 min')
     expect(waitStatus(wakeup(), 2_000_000)).toBe('Resuming soon')
     expect(waitStatus(wakeup({ condition: checks, observation: { state: 'completed' } }), 600_000)).toBe('Resuming soon')
-    const waiting = { ...chat('chat', { wakeup: wakeup() }), run: { status: 'succeeded' } }
+    const waiting = { ...chat('chat', { wakeup: wakeup() }), execution: { status: 'succeeded' } }
     expect(liveWakeup(waiting)).toEqual(wakeup())
-    expect(liveWakeup({ ...waiting, run: { status: 'failed' } })).toBeNull()
+    expect(liveWakeup({ ...waiting, execution: { status: 'failed' } })).toBeNull()
     // A turn stopped to resume its wait keeps it until the continuation starts.
     const stopping = {
       wakeupId: 'wake',
@@ -475,8 +474,8 @@ describe('scheduled waits', () => {
       idleSince: 0,
       requestedAt: 1,
     }
-    expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: stopping })).toEqual(wakeup())
-    expect(liveWakeup({ ...waiting, run: { status: 'cancelled' }, waitResume: { ...stopping, wakeupId: 'other' } })).toBeNull()
+    expect(liveWakeup({ ...waiting, execution: { status: 'cancelled' }, waitResume: stopping })).toEqual(wakeup())
+    expect(liveWakeup({ ...waiting, execution: { status: 'cancelled' }, waitResume: { ...stopping, wakeupId: 'other' } })).toBeNull()
     expect(liveWakeup({ ...waiting, lifecycle: 'deleted' })).toBeNull()
     expect(waitOutcome({
       state: 'completed',
@@ -513,18 +512,18 @@ describe('shared wait_ready corpus', () => {
   const immediate = [true, false]
   for (const [index, raw] of sample.slice(15).entries()) {
     it(`normalizes case ${index + 1} and preserves the pending wait`, () => {
-      const ready: RunEvent = {
+      const ready: ChatEvent = {
         id: 2,
-        runId: 'chat',
+        chatId: 'chat',
         createdAt: 2,
         type: raw.type,
         text: 'text' in raw ? raw.text! : '',
         payload: 'payload' in raw ? raw.payload : undefined,
       }
       const pending = wakeup({ condition: checks })
-      const scheduled: RunEvent = {
+      const scheduled: ChatEvent = {
         id: 1,
-        runId: 'chat',
+        chatId: 'chat',
         createdAt: 1,
         type: 'chat.wait',
         text: '',
@@ -564,16 +563,16 @@ it('keeps mission wait events in one live card and resumes without a conversatio
 })
 
 describe('grouped waits', () => {
-  const runId = '11111111-2222-4333-8444-555555555555'
+  const chatId = '11111111-2222-4333-8444-555555555555'
   const group = {
     type: 'group' as const,
     mode: 'all' as const,
-    conditions: [{ type: 'run_finished' as const, runId }, checks],
+    conditions: [{ type: 'task_finished' as const, chatId }, checks],
   }
   const failed = {
     state: 'completed',
-    type: 'run_finished',
-    runId,
+    type: 'task_finished',
+    chatId,
     status: 'failed',
   }
   const passed = {
@@ -601,11 +600,11 @@ describe('grouped waits', () => {
     const members = waitMembers(wakeup({ condition: group, members: [{ observation: failed }, { display, nextCheckAt: 30_000, lastError: 'Temporarily unavailable' }] }))
     expect(members).toEqual([
       {
-        kind: 'run',
-        title: 'Cairn run',
+        kind: 'task',
+        title: 'Delegated task',
         details: ['11111111'],
-        runId,
-        outcome: { tone: 'error', title: 'The run failed', detail: '' },
+        chatId,
+        outcome: { tone: 'error', title: 'The task failed', detail: '' },
       },
       {
         kind: 'condition',
@@ -628,8 +627,8 @@ describe('grouped waits', () => {
       members: [{ condition: group.conditions[0], result: failed }, { condition: checks, result: passed }],
     }
     const members = waitMembers(wakeup({ condition: group, members: [{}, { display }] }), observation)
-    expect(members.map(member => member.outcome?.title)).toEqual(['The run failed', 'Required checks passed'])
-    expect(waitMembers(null, observation).map(member => member.title)).toEqual(['Cairn run', 'Github pr checks'])
+    expect(members.map(member => member.outcome?.title)).toEqual(['The task failed', 'Required checks passed'])
+    expect(waitMembers(null, observation).map(member => member.title)).toEqual(['Delegated task', 'Github pr checks'])
     expect(observedTarget(observation)).toBe('2 results')
     expect(observedTarget({ ...observation, mode: 'any' })).toBe('First of 2 results')
   })

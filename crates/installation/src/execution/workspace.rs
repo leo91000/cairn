@@ -104,7 +104,7 @@ async fn add_worktree(
     let suffix = generation.map(|g| format!("-{g}")).unwrap_or_default();
     let branch = format!(
         "feat/run-{}-{}{suffix}",
-        &text(run, "id")[..8],
+        &text(run, "chatId")[..8],
         &text(project, "id")[..8],
     );
     let arguments = args(&[

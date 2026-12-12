@@ -9,7 +9,7 @@ use crate::*;
 #[serde(rename_all = "camelCase")]
 pub struct TimelineEntry {
     pub id: String,
-    pub run_id: String,
+    pub chat_id: String,
     /// Event sequence where the card first appeared. Pages are ordered by position.
     #[ts(type = "number")]
     #[serde(deserialize_with = "crate::wire_integer")]
@@ -21,7 +21,7 @@ pub struct TimelineEntry {
     #[serde(deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
     pub revision: i64,
-    /// The event holding the card's current content; read it whole with read_run_content.
+    /// The event holding the card's current content; read it whole with read_chat_content.
     #[ts(type = "number")]
     #[serde(deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
@@ -349,8 +349,8 @@ pub enum TimelineChange {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadRunTimelineInput {
-    pub run_id: RunId,
+pub struct ReadChatTimelineInput {
+    pub chat_id: ConversationId,
     /// Cards that first appeared before this position; the newest page by default.
     #[serde(default = "timeline_end", deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
@@ -382,7 +382,7 @@ fn timeline_end() -> i64 {
     9_007_199_254_740_991
 }
 
-impl ReadRunTimelineInput {
+impl ReadChatTimelineInput {
     pub fn validate(&self) -> Result<(), String> {
         if self.before < 1
             || (self.changes.is_some() && self.snapshot.is_some())
@@ -415,7 +415,7 @@ impl ReadRunTimelineInput {
 /// Tool windows use the same cards with explicit previews for oversized content.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunTimelineOutput {
+pub struct ChatTimelineOutput {
     pub entries: Vec<TimelineEntryPage>,
     /// Pass as `before` for the previous page while hasOlder is true.
     #[ts(type = "number")]
@@ -436,7 +436,7 @@ pub enum TimelineEntryPage {
     Complete {
         entry: Box<TimelineEntry>,
     },
-    /// Read the card using its entryId and snapshot with read_run_content.
+    /// Read the card using its entryId and snapshot with read_chat_content.
     Truncated {
         preview: TimelinePreview,
         #[ts(type = "number")]
@@ -479,12 +479,12 @@ mod tests {
             let change: TimelineChange = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(change).unwrap(), *value);
         }
-        let window: RunTimelineOutput = serde_json::from_value(corpus["window"].clone()).unwrap();
+        let window: ChatTimelineOutput = serde_json::from_value(corpus["window"].clone()).unwrap();
         assert_eq!(serde_json::to_value(window).unwrap(), corpus["window"]);
-        let input: ReadRunTimelineInput = serde_json::from_value(corpus["input"].clone()).unwrap();
+        let input: ReadChatTimelineInput = serde_json::from_value(corpus["input"].clone()).unwrap();
         input.validate().unwrap();
-        let defaulted: ReadRunTimelineInput =
-            serde_json::from_value(serde_json::json!({"runId": input.run_id})).unwrap();
+        let defaulted: ReadChatTimelineInput =
+            serde_json::from_value(serde_json::json!({"chatId": input.chat_id})).unwrap();
         assert_eq!(defaulted.before, timeline_end());
         for value in corpus["invalidEntries"].as_array().unwrap() {
             assert!(

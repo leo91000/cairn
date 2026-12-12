@@ -18,10 +18,10 @@ import { startConversation } from './schedule-fixture'
 async function seed(workspace: Workspace) {
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Writer' })
-  const { chat: notes, run: done } = await startConversation(workspace, 'Weekly release notes', 'Summarize what shipped this week.', agent.id)
-  const { chat: failedChat, run: failed } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
-  await expect.poll(() => workspace.service.store.run(done.id)?.status, { timeout: 30000 }).toBe('succeeded')
-  await expect.poll(() => workspace.service.store.run(failed.id)?.status, { timeout: 30000 }).toBe('failed')
+  const { chat: notes, execution: done } = await startConversation(workspace, 'Weekly release notes', 'Summarize what shipped this week.', agent.id)
+  const { chat: failedChat } = await startConversation(workspace, 'Nightly security audit', 'Audit dependencies. fixture:fail', agent.id)
+  await expect.poll(() => workspace.service.chats.detail(notes.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(failedChat.id).execution?.status, { timeout: 30000 }).toBe('failed')
 
   const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Draft the changelog for 0.53.' })
@@ -97,8 +97,8 @@ isolatedWorkspaceTest('E on the Rules link never acknowledges a previously focus
 
 isolatedWorkspaceTest('E on workspace Search or blank sidebar space leaves an opening conversation unread', async ({ page, workspace }) => {
   await workspace.api('/api/chats')
-  const { chat, run } = await startConversation(workspace, 'Unread while opening', 'Draft the release notes.')
-  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
+  const { chat } = await startConversation(workspace, 'Unread while opening', 'Draft the release notes.')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await page.setViewportSize({ width: 1440, height: 800 })
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/'))
@@ -157,8 +157,8 @@ isolatedWorkspaceTest('a live update keeps the focused Unread row visible in a s
   test.setTimeout(90000)
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Fil focus fixture' })
-  const { chat, run } = await startConversation(workspace, 'Keep this result in view', 'Draft the release notes.', agent.id)
-  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
+  const { chat } = await startConversation(workspace, 'Keep this result in view', 'Draft the release notes.', agent.id)
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await page.setViewportSize({ width: 720, height: 320 })
   await page.emulateMedia({ reducedMotion: 'reduce' })
   await page.goto(workspacePath('/'))
@@ -174,10 +174,10 @@ isolatedWorkspaceTest('a live update keeps the focused Unread row visible in a s
   const attention: string[] = []
   for (let index = 1; index <= 8; index++) {
     const result = await startConversation(workspace, `Attention ${index}`, 'Check the release. fixture:fail', agent.id)
-    attention.push(result.run.id)
+    attention.push(result.chat.id)
   }
 
-  await expect.poll(() => attention.every(id => workspace.service.store.run(id)?.status === 'failed'), { timeout: 30000 }).toBe(true)
+  await expect.poll(() => attention.every(id => workspace.service.chats.detail(id).execution?.status === 'failed'), { timeout: 30000 }).toBe(true)
   await expect(filList(page).getByRole('region', { name: 'Needs you', exact: true }).locator('[data-fil-key]')).toHaveCount(8)
   await expect(open).toBeFocused()
   await expect.poll(() => open.evaluate((button) => {
@@ -288,7 +288,7 @@ test.describe('native touch search selection', () => {
     await workspace.api('/api/chats')
     const finished = await workspace.api('/api/chats', 'POST', {})
     await workspace.api(`/api/chats/${finished.id}/messages`, 'POST', { id: randomUUID(), text: 'Native touch finished result' })
-    await expect.poll(() => workspace.service.chats.detail(finished.id).run?.status).toBe('succeeded')
+    await expect.poll(() => workspace.service.chats.detail(finished.id).execution?.status).toBe('succeeded')
     await page.goto(workspacePath('/chats'))
     await authenticateWorkspace(page)
     const composer = page.getByRole('textbox', { name: 'Message', exact: true })
@@ -375,10 +375,10 @@ isolatedWorkspaceTest('filtered Mark read acknowledges only visible matching unr
 isolatedWorkspaceTest('Fil section and header actions keep focus at the 640 px breakpoint', async ({ page, workspace }) => {
   await workspace.api('/api/chats')
   const agent = workspace.service.agent({ name: 'Fil action fixture' })
-  const { run } = await startConversation(workspace, 'Unread focus fixture', 'Summarize the release.', agent.id)
-  await expect.poll(() => workspace.service.store.run(run.id)?.status, { timeout: 30000 }).toBe('succeeded')
-  const { run: working } = await startConversation(workspace, 'Working focus fixture', 'Follow the build. fixture:chat-hang', agent.id)
-  await expect.poll(() => workspace.service.store.run(working.id)?.status, { timeout: 30000 }).toBe('running')
+  const { chat: unreadChat } = await startConversation(workspace, 'Unread focus fixture', 'Summarize the release.', agent.id)
+  await expect.poll(() => workspace.service.chats.detail(unreadChat.id).execution?.status, { timeout: 30000 }).toBe('succeeded')
+  const { chat: working } = await startConversation(workspace, 'Working focus fixture', 'Follow the build. fixture:chat-hang', agent.id)
+  await expect.poll(() => workspace.service.chats.detail(working.id).execution?.status, { timeout: 30000 }).toBe('running')
   await page.setViewportSize({ width: 641, height: 844 })
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)

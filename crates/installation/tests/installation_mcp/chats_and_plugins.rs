@@ -235,11 +235,11 @@ async fn both_mcp_endpoints_list_current_chat_account_waits() {
     let s = service(&root).await;
     let main = enabled_main(&s).await;
     let (target, client) = active_run(&s, &main).await;
-    let chat_id = text(&target, "taskId");
+    let chat_id = text(&target, "chatId");
     for required in [None, Some(cairn_contracts::AgentProvider::Codex)] {
         s.store
             .change_run(
-                text(&target, "id"),
+                chat_id,
                 cairn_installation::runs::RunChanges {
                     account_wait_reason: Some(Some(
                         "Waiting for a Codex account with available usage.".into(),
@@ -260,18 +260,21 @@ async fn both_mcp_endpoints_list_current_chat_account_waits() {
             let listed = &result(&response)["chats"][0];
             assert_eq!(
                 listed["accountWaitReason"],
-                detail["run"]["accountWaitReason"]
+                detail["execution"]["accountWaitReason"]
             );
-            assert_eq!(listed["accountRequired"], detail["run"]["accountRequired"]);
+            assert_eq!(
+                listed["accountRequired"],
+                detail["execution"]["accountRequired"]
+            );
             assert_eq!(listed["accountWaitReason"], detail["accountWaitReason"]);
             assert_eq!(listed["accountRequired"], detail["accountRequired"]);
-            assert!(listed["run"].is_null());
+            assert!(listed["execution"].is_null());
             assert_eq!(listed["messages"], json!([]));
         }
     }
     s.store
         .change_run(
-            text(&target, "id"),
+            chat_id,
             cairn_installation::runs::RunChanges {
                 account_wait_reason: Some(None),
                 account_required: Some(None),
@@ -488,7 +491,7 @@ async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
         assert_eq!(result(&listed)["chats"][0]["id"], chat_id);
         let detail = invoke("get_chat", json!({ "chatId": chat_id })).await;
         assert_eq!(result(&detail)["messages"][0]["message"]["text"], "Edited");
-        assert!(result(&detail)["chat"]["run"].is_null());
+        assert!(result(&detail)["chat"]["execution"].is_null());
         let resumed = invoke(
             "set_chat_paused",
             json!({ "chatId": chat_id, "paused": false }),
@@ -567,7 +570,7 @@ async fn chat_tools_preserve_scopes_caller_defaults_and_revocation() {
     assert_eq!(result(&read)["chat"]["id"], chat_id);
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges::cancel_requested_at(Some(1)),
         )
         .await
@@ -602,7 +605,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     let main = enabled_main(&s).await;
     let (_, client) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
-    let chat_id = text(&target, "taskId");
+    let chat_id = text(&target, "chatId");
     let artifact_id = uuid::Uuid::new_v4().to_string();
     let data = (0..220_000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
     let digest = {
@@ -610,11 +613,11 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
         hex::encode(sha2::Sha256::digest(&data))
     };
     let record = json!({
-        "id": artifact_id, "runId": target["id"], "key": "report", "version": 1,
+        "id": artifact_id, "chatId": target["chatId"], "key": "report", "version": 1,
         "title": "Private report", "name": "report.bin", "size": data.len(),
         "digest": digest, "visibility": "private", "createdAt": 1,
     });
-    let artifact_record = common::deliverable(text(&target, "id"), &artifact_id, &record);
+    let artifact_record = common::deliverable(chat_id, &artifact_id, &record);
     s.store
         .transaction(move |db| db.insert_artifact(&artifact_record))
         .await
@@ -631,7 +634,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     // Retention keeps originals and their authorization contracts on both MCP interfaces.
     s.store
         .change_run(
-            text(&target, "id"),
+            chat_id,
             cairn_installation::runs::RunChanges {
                 status: Some(RunStatus::Succeeded),
                 finished_at: Some(Some(1)),
@@ -660,10 +663,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     assert_eq!(result(&detail)["chat"]["environmentExpired"], true);
     for cause in ["inactivity", "node-change", "node-revocation"] {
         s.store
-            .update_run_boundary_fixture(
-                text(&target, "id"),
-                json!({ "environmentExpirationCause": cause }),
-            )
+            .update_run_boundary_fixture(chat_id, json!({ "environmentExpirationCause": cause }))
             .await
             .unwrap();
         assert_eq!(
@@ -796,7 +796,7 @@ async fn chat_file_tools_read_private_artifacts_and_attachments_in_bounded_chunk
     let stopped = client.call("stop_chat", json!({ "chatId": chat_id })).await;
     assert_eq!(result(&stopped)["paused"], true);
     assert_eq!(
-        s.store.run(target["id"].as_str().unwrap()).await.unwrap()["status"],
+        s.store.run(chat_id).await.unwrap()["status"],
         RunStatus::Succeeded
     );
 }
@@ -808,10 +808,10 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
     let main = enabled_main(&s).await;
     let (_, client) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
-    let chat_id = text(&target, "taskId").to_owned();
+    let chat_id = text(&target, "chatId").to_owned();
     let question_id = "a".repeat(64);
     s.question_receive(
-        target["id"].as_str().unwrap(),
+        &chat_id,
         json!({
             "id": question_id, "blocking": true,
             "fields": [{ "id": "secret", "title": "Private value", "secret": true }],
@@ -840,7 +840,7 @@ async fn chat_questions_redact_private_answers_and_content_chunks_detect_changes
         );
     }
     let obsolete = "b".repeat(64);
-    s.question_receive(target["id"].as_str().unwrap(), json!({
+    s.question_receive(&chat_id, json!({
         "id": obsolete, "blocking": false, "fields": [{ "id": "note", "title": "Still useful?" }],
     })).await.unwrap();
     let withdrawn = client
@@ -921,10 +921,10 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
     let main = enabled_main(&s).await;
     let (_, client) = active_run(&s, &main).await;
     let (target, _) = active_run(&s, &main).await;
-    let run_id = target["id"].as_str().unwrap();
+    let chat_id = text(&target, "chatId").to_owned();
     s.store
         .event(
-            run_id,
+            &chat_id,
             &EventKind::EngineRetry,
             "retry",
             Some(json!({"type":"engine.retry", "attempt":1, "reason":"overloaded"})),
@@ -933,32 +933,31 @@ async fn deleted_conversations_reject_timeline_content_on_both_mcp_surfaces() {
         .unwrap();
     s.store
         .change_run(
-            run_id,
+            &chat_id,
             cairn_installation::runs::RunChanges::status(RunStatus::Failed),
         )
         .await
         .unwrap();
-    let chat_id = text(&target, "taskId").to_owned();
 
     let timeline = client
-        .call("read_run_timeline", json!({"runId": run_id}))
+        .call("read_chat_timeline", json!({"chatId": chat_id}))
         .await;
     let entry = result(&timeline)["entries"][0]["entry"].clone();
     let entry_id = entry["id"].as_str().unwrap().to_owned();
     let inputs = [
-        json!({"runId":run_id, "entryId":entry_id}),
-        json!({"runId":run_id, "entryId":entry_id, "timelineSnapshot":entry}),
+        json!({"chatId":chat_id, "entryId":entry_id}),
+        json!({"chatId":chat_id, "entryId":entry_id, "timelineSnapshot":entry}),
     ];
     for input in &inputs {
-        result(&client.call("read_run_content", input.clone()).await);
-        result(&public_call(&s, &["read"], "read_run_content", input.clone()).await);
+        result(&client.call("read_chat_content", input.clone()).await);
+        result(&public_call(&s, &["read"], "read_chat_content", input.clone()).await);
     }
 
     let deleted = client.call("delete_chat", json!({"chatId":chat_id})).await;
     assert_eq!(result(&deleted)["lifecycle"], "deleted");
     for input in inputs {
-        let installation = client.call("read_run_content", input.clone()).await;
-        let public = public_call(&s, &["read"], "read_run_content", input).await;
+        let installation = client.call("read_chat_content", input.clone()).await;
+        let public = public_call(&s, &["read"], "read_chat_content", input).await;
         assert_eq!(installation["result"]["isError"], true);
         assert_eq!(public["result"]["isError"], true);
     }
@@ -970,12 +969,12 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
     let s = service(&root).await;
     let main = enabled_main(&s).await;
     let (run, client) = active_run(&s, &main).await;
-    let run_id = run["id"].as_str().unwrap();
+    let chat_id = run["chatId"].as_str().unwrap();
     let record =
         |text: String| json!({"item": {"id":"bounded-reply", "type":"agent_message", "text":text}});
     s.store
         .event(
-            run_id,
+            chat_id,
             &EventKind::ItemUpdated,
             "x",
             Some(record("x".into())),
@@ -983,7 +982,7 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
         .await
         .unwrap();
     let first = client
-        .call("read_run_timeline", json!({"runId":run_id}))
+        .call("read_chat_timeline", json!({"chatId": chat_id}))
         .await;
     let entry = result(&first)["entries"]
         .as_array()
@@ -996,7 +995,7 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
     let text = "x".repeat(256 * 1024 - 2 - entry_bytes + 1 - 10);
     s.store
         .event(
-            run_id,
+            chat_id,
             &EventKind::ItemUpdated,
             &text,
             Some(record(text.clone())),
@@ -1004,11 +1003,11 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
         .await
         .unwrap();
     for public in [false, true] {
-        let args = json!({"runId":run_id});
+        let args = json!({"chatId":chat_id});
         let response = if public {
-            public_call(&s, &["read"], "read_run_timeline", args).await
+            public_call(&s, &["read"], "read_chat_timeline", args).await
         } else {
-            client.call("read_run_timeline", args).await
+            client.call("read_chat_timeline", args).await
         };
         let entries = result(&response)["entries"].as_array().unwrap();
         assert!(serde_json::to_vec(entries).unwrap().len() <= 256 * 1024);

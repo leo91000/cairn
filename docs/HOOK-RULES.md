@@ -512,8 +512,8 @@ always counts as an agent entry, including in the calling conversation: these
 operations can return retained text or answers without a writer attestation, even
 on an idempotent retry. Removing those questions does not restore eligibility. Codex compaction prompt files
 (`experimental_compact_prompt_file`) cannot be configured, like instruction files.
-Reading another conversation, run or task through `cairn_installation` (`list_chats`,
-`get_chat`, `read_chat_content`, `list_runs`, `get_run`, `read_run_content`, `get_task`)
+Reading another conversation through `cairn_installation` (`list_chats`,
+`get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`)
 and delegating a task, whose report the conversation reads, count as agent entries.
 The dispatcher defaults every operation not on its closed list of operations that
 cannot return conversation, run or task content to an agent entry. The list includes

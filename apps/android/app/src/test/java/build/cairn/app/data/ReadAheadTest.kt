@@ -28,7 +28,7 @@ class ReadAheadTest {
             cursor,
             "v2:r:1",
             LiveState(chat = Chat(id = "c")),
-            listOf(RunEvent(id = cursor, createdAt = 1, type = "chat.user", text = "Go")),
+            listOf(ChatEvent(id = cursor, createdAt = 1, type = "chat.user", text = "Go")),
         )
 
     @Test

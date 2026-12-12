@@ -1,6 +1,6 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
-import type { ReadRunActivityInput } from '../../../packages/contracts/generated/typescript/ReadRunActivityInput'
-import type { RunActivityPage } from '../../../packages/contracts/generated/typescript/RunActivityPage'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
+import type { ChatActivityPage } from '../../../packages/contracts/generated/typescript/ChatActivityPage'
+import type { ReadChatActivityInput } from '../../../packages/contracts/generated/typescript/ReadChatActivityInput'
 import type {
   HistoryPage,
   LiveBatch,
@@ -17,7 +17,6 @@ import {
   shallowRef,
   watch,
 } from 'vue'
-import { readRunHistory } from '../../../packages/contracts/generated/readRunHistory'
 import { clearDetails } from './activity-details'
 import { api, ApiError, state } from './api'
 import {
@@ -162,17 +161,17 @@ export function cancelReadAhead() {
 const HISTORY_END = 9_007_199_254_740_991
 
 /** The calls a folded run stands for, read in pages. */
-export async function readFolded(path: string, folded: FoldedActivity, signal?: AbortSignal): Promise<RunEvent[]> {
-  const events: RunEvent[] = []
+export async function readFolded(path: string, folded: FoldedActivity, signal?: AbortSignal): Promise<ChatEvent[]> {
+  const events: ChatEvent[] = []
   let after = folded.from - 1
   for (;;) {
-    const input: ReadRunActivityInput = {
-      runId: folded.runId,
+    const input: ReadChatActivityInput = {
+      chatId: folded.chatId,
       after,
       before: Math.min(folded.to + 1, HISTORY_END),
       finishedFrom: folded.first,
     }
-    const page = await api<RunActivityPage>(`${path.replace(/\/stream$/, '')}/activity`, {
+    const page = await api<ChatActivityPage>(`${path.replace(/\/stream$/, '')}/activity`, {
       method: 'POST',
       body: JSON.stringify(input),
       signal,
@@ -204,7 +203,7 @@ export interface LiveRunOptions {
 // a saved conversation shows immediately and anything else waits for its first snapshot.
 export function useLiveRun(path: () => string | undefined, options: LiveRunOptions = {}) {
   const snapshot = ref<LiveState>()
-  const events = ref<RunEvent[]>([])
+  const events = ref<ChatEvent[]>([])
   /** Timeline cards, in the order they first appeared. */
   const timeline = ref<TimelineEntry[]>([])
   const status = ref<LiveStatus>('connecting')
@@ -341,10 +340,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       loadingOlder.value = true
       olderError.value = ''
       try {
-        const runId = /^\/runs\/([^/]+)\/stream$/.exec(value)?.[1]
-        const page = runId
-          ? await readRunHistory(api, { runId, before, history: expected })
-          : await api<HistoryPage>(`${value.replace(/\/stream$/, '')}/history?before=${before}&history=${encodeURIComponent(expected)}`)
+        const page = await api<HistoryPage>(`${value.replace(/\/stream$/, '')}/history?before=${before}&history=${encodeURIComponent(expected)}`)
         const large = await readLargeTimeline(value, page.largeEntries ?? [])
         const events = await readLargeEvents(value, page.events)
         if (disposed || current !== generation || history !== expected || page.history !== expected || replacements !== baseline)
@@ -418,7 +414,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         }
 
         const reset = batch.reset || (history && batch.history !== history)
-          || (batch.state && detail?.run?.id !== batch.state.run?.id)
+          || (batch.state && detail?.execution?.chatId !== batch.state.execution?.chatId)
         if (reset) {
           replacements++
           accumulator = new LiveTimeline()

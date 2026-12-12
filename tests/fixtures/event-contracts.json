@@ -5,7 +5,7 @@
       "createdAt": 1700000000000,
       "type": "turn.started",
       "text": "",
-      "runId": "00000000-0000-4000-8000-000000000001"
+      "chatId": "00000000-0000-4000-8000-000000000001"
     },
     {
       "id": 2,
@@ -19,7 +19,7 @@
           "text": "Réponse 🦊 [redacted]"
         }
       },
-      "runId": "00000000-0000-4000-8000-000000000001"
+      "chatId": "00000000-0000-4000-8000-000000000001"
     },
     {
       "id": 3,
@@ -35,7 +35,7 @@
           ]
         }
       },
-      "runId": "00000000-0000-4000-8000-000000000001"
+      "chatId": "00000000-0000-4000-8000-000000000001"
     },
     {
       "id": 9007199254740991,
@@ -43,21 +43,21 @@
       "type": "item.completed",
       "text": "Cached answer",
       "displayId": 2,
-      "runId": "00000000-0000-4000-8000-000000000001"
+      "chatId": "00000000-0000-4000-8000-000000000001"
     }
   ],
   "history": {
     "events": [],
     "entries": [],
     "largeEntries": [
-      { "snapshot": { "id": "message:1:é", "runId": "00000000-0000-4000-8000-000000000001", "position": 1, "revision": 2, "source": 2, "turn": 1, "attempt": 0, "createdAt": 1, "updatedAt": 2, "content": { "kind": "agentMessage", "itemId": "é", "text": "", "state": "done" } } }
+      { "snapshot": { "id": "message:1:é", "chatId": "00000000-0000-4000-8000-000000000001", "position": 1, "revision": 2, "source": 2, "turn": 1, "attempt": 0, "createdAt": 1, "updatedAt": 2, "content": { "kind": "agentMessage", "itemId": "é", "text": "", "state": "done" } } }
     ],
     "history": "v2:00000000-0000-4000-8000-000000000001:1",
     "oldest": 1,
     "hasOlder": false
   },
   "window": {
-    "runId": "00000000-0000-4000-8000-000000000001",
+    "chatId": "00000000-0000-4000-8000-000000000001",
     "before": 100,
     "history": "v2:00000000-0000-4000-8000-000000000001:1"
   },
@@ -90,14 +90,14 @@
           "createdAt": 1700000000000,
           "type": "turn.started",
           "text": "",
-          "runId": "00000000-0000-4000-8000-000000000001"
+          "chatId": "00000000-0000-4000-8000-000000000001"
         }
       },
       {
         "kind": "truncated",
         "preview": {
           "id": 2,
-          "runId": "00000000-0000-4000-8000-000000000001",
+          "chatId": "00000000-0000-4000-8000-000000000001",
           "createdAt": 1700000000001
         },
         "totalBytes": 1200000

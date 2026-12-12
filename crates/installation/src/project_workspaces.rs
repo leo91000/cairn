@@ -80,11 +80,11 @@ impl Projects {
         uuid(project_id)?;
         let run = authorize(s, bearer).await?;
         let lock = self
-            .lock(format!("{}:{project_id}", text(&run, "id")))
+            .lock(format!("{}:{project_id}", text(&run, "chatId")))
             .await;
         let _guard = lock.lock().await;
         let run = authorize(s, bearer).await?;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         let project = catalog(&run)
             .into_iter()
             .find(|p| p["id"] == project_id)
@@ -183,9 +183,9 @@ async fn import(
     authorization: &crate::plugins::run_credentials::Authorization,
 ) -> Result<Value> {
     let credential = crate::execution::secret(&s.config.data_dir, "runner-secret").await?;
-    let node = crate::nodes::transport::url(s, text(run, "id")).await?;
+    let node = crate::nodes::transport::url(s, text(run, "chatId")).await?;
     let body = json!({
-        "runId": run["id"],
+        "runId": run["chatId"],
         "source": entry["path"],
         "target": entry["path"]
     });

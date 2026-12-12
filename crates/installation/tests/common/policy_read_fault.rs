@@ -33,7 +33,7 @@ pub async fn fail_next_grant_read(store: &Store) {
                     )?;
                     db.0.execute_batch(
                         "PRAGMA query_only=OFF;
-                         CREATE TEMP VIEW mcp_run_grants AS SELECT * FROM main.mcp_run_grants WHERE plan_policy_read();
+                         CREATE TEMP VIEW mcp_chat_grants AS SELECT * FROM main.mcp_chat_grants WHERE plan_policy_read();
                          PRAGMA query_only=ON;",
                     )?;
                     barrier.wait();

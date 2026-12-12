@@ -2,27 +2,17 @@ use super::{ResumeSelectionContext, Worker, checkpoint::RunCheckpoint};
 use crate::{
     config::now,
     error::{Error, Result, required},
-    process::{Environment, Output, bounded_output, command},
     run_status::RunStatus,
-    service::{Service, run_projects},
+    service::Service,
     store::Db,
     validation::text,
 };
 use cairn_contracts::{
-    ChatExecution, EventKind, MessageStatus, ResumeExecutionSelection, RunState,
+    ChatExecution, ConversationSnapshot, EventKind, ExecutionState, MessageStatus,
+    ResumeExecutionSelection,
 };
 use serde_json::{Value, json};
-use std::{
-    ffi::OsStr,
-    os::unix::ffi::OsStrExt,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
-};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-
-const CLEANUP_RESERVATION_PREFIX: &str = "workspace-cleanup-reservation:";
+use std::sync::Arc;
 
 impl Worker {
     pub async fn cancel(&self, s: &Service, id: &str) -> Result<()> {
@@ -87,8 +77,9 @@ impl Worker {
                 stop_chat_in(db, &id, &executing)
             })
             .await?;
-        s.accepted_jobs.revoke_chat(text(&chat, "id"));
-        if let Some(cancel) = chat["runId"].as_str().and_then(|id| active.get(id)) {
+        let chat_id = text(&chat, "id");
+        s.accepted_jobs.revoke_chat(chat_id);
+        if let Some(cancel) = active.get(chat_id) {
             cancel.cancel();
         }
         self.notify();
@@ -231,224 +222,6 @@ impl Worker {
         self.notify();
         Ok(result)
     }
-
-    pub async fn cleanup(&self, s: &Service, id: &str) -> Result<Value> {
-        self.cleanup_authorized(s, id, |_| Ok(())).await
-    }
-
-    pub(crate) async fn cleanup_authorized<F>(
-        &self,
-        s: &Service,
-        id: &str,
-        authorize: F,
-    ) -> Result<Value>
-    where
-        F: Fn(&Db<'_>) -> Result<()> + Clone + Send + Sync + 'static,
-    {
-        self.cleanup_live(s, id, crate::authorization::Authorization::local(authorize))
-            .await
-    }
-
-    pub(crate) async fn cleanup_live(
-        &self,
-        s: &Service,
-        id: &str,
-        authorize: crate::authorization::Authorization,
-    ) -> Result<Value> {
-        authorize.recheck().await?;
-        let active = self.active.lock().await;
-        authorize.recheck().await?;
-        let proof = authorize.clone();
-        let run_id = id.to_owned();
-        let run = s
-            .store
-            .read(move |db| {
-                proof.authorize(db)?;
-                let run = required(db.run_record(&run_id)?, "Run not found")?;
-                require_cleanup_ready(db, &run)?;
-                Ok(run)
-            })
-            .await?;
-        if active.contains_key(id) {
-            return Err(Error::conflict(
-                "Wait for this run to finish before cleaning up.",
-            ));
-        }
-        let run = run.wire()?;
-        if run["isolated"] == true {
-            return Err(Error::conflict(
-                "This workspace is retained on a private VM disk. Resume the run to review and preserve its work.",
-            ));
-        }
-        let managed = managed_workspaces(&run);
-        if !run["workspace"].is_string() || managed.is_empty() {
-            return Err(Error::conflict(
-                "This run has no managed worktree to clean up.",
-            ));
-        }
-        if managed.iter().any(|workspace| workspace["kind"] == "clone") {
-            return Err(Error::conflict(
-                "This run has a Git clone with its own history. Preserve it before discarding the working environment.",
-            ));
-        }
-        if managed
-            .iter()
-            .any(|workspace| workspace["kind"] != "worktree")
-        {
-            return Err(Error::conflict(
-                "This run contains workspace copies whose changes cannot be checked before cleanup.",
-            ));
-        }
-        let generation = RunCheckpoint::load(&s.store, id)
-            .await?
-            .and_then(|checkpoint| checkpoint.generation);
-        let root = s
-            .config
-            .data_dir
-            .join("runs")
-            .join(id)
-            .join(generation.map_or_else(|| "workspace".into(), |g| format!("workspace-{g}")));
-        let mut env: Environment = std::env::vars().collect();
-        env.insert("LC_ALL".into(), "C".into());
-        for workspace in &managed {
-            ensure_clean(workspace, &root, &env).await?;
-            ensure_removable_worktree(&run, workspace, &env).await?;
-        }
-        authorize.recheck().await?;
-        let proof = authorize.clone();
-        let run_id = id.to_owned();
-        let (cleaned_at, resume_available) = s
-            .store
-            .transaction(move |db| {
-                proof.authorize(db)?;
-                let current = required(db.run_record(&run_id)?, "Run not found")?;
-                require_cleanup_ready(db, &current)?;
-                reserve_workspace_cleanup(db, &current.state)?;
-                Ok((
-                    current.state.workspace_cleaned_at,
-                    current.state.resume_available,
-                ))
-            })
-            .await?;
-        let mut removed = false;
-        for workspace in &managed {
-            let removal = remove_workspace(s, &run, workspace, &root, &env, &authorize).await;
-            match removal {
-                Ok(deleted) => removed |= deleted,
-                Err(WorktreeRemovalError::Refused(error)) if !removed => {
-                    // No files were removed. Restore the state that the claim replaced.
-                    let run_id = id.to_owned();
-                    s.store
-                        .transaction(move |db| {
-                            db.delete(&format!("{CLEANUP_RESERVATION_PREFIX}{run_id}"))?;
-                            db.change_run(
-                                &run_id,
-                                crate::runs::RunChanges {
-                                    workspace_cleaned_at: Some(cleaned_at),
-                                    resume_available: Some(resume_available),
-                                    ..Default::default()
-                                },
-                            )?;
-                            Ok(())
-                        })
-                        .await?;
-                    return Err(error);
-                }
-                Err(
-                    WorktreeRemovalError::Refused(error) | WorktreeRemovalError::Uncertain(error),
-                ) => {
-                    return Err(error);
-                }
-            }
-        }
-        let patch = crate::runs::RunChanges {
-            workspace: Some(None),
-            ..Default::default()
-        };
-        let id = id.to_owned();
-        authorize.recheck().await?;
-        s.store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                db.delete(&format!("{CLEANUP_RESERVATION_PREFIX}{id}"))?;
-                db.change_run(&id, patch)?;
-                db.audit("run.workspace.cleaned", &json!({ "id": id }))
-            })
-            .await?;
-        Ok(json!({ "cleaned": true }))
-    }
-
-    pub(crate) async fn recover_workspace_cleanup_reservations(&self, s: &Service) -> Result<()> {
-        s.store
-            .transaction(|db| {
-                let prefix = format!("{CLEANUP_RESERVATION_PREFIX}*");
-                let reservations =
-                    db.json_rows("SELECT data FROM kv WHERE key GLOB ?", [prefix])?;
-                for reservation in reservations {
-                    let run = text(&reservation, "runId");
-                    if let Some(state) = db.run_state(run)?
-                        && state.workspace_cleaned_at == reservation["reservedAt"].as_i64()
-                    {
-                        db.change_run(
-                            run,
-                            crate::runs::RunChanges {
-                                workspace_cleaned_at: Some(None),
-                                resume_available: reservation["resumeAvailable"].as_bool(),
-                                ..Default::default()
-                            },
-                        )?;
-                    }
-                    db.delete(&format!("{CLEANUP_RESERVATION_PREFIX}{run}"))?;
-                }
-                Ok(())
-            })
-            .await
-    }
-}
-
-fn reserve_workspace_cleanup(db: &Db<'_>, state: &cairn_contracts::RunState) -> Result<()> {
-    // The claim excludes new input without clearing the path. Startup can safely
-    // undo a first claim until a destructive command has been admitted.
-    let reserved_at = state.workspace_cleaned_at.unwrap_or_else(now);
-    if state.workspace_cleaned_at.is_none() {
-        db.set(
-            &format!("{CLEANUP_RESERVATION_PREFIX}{}", state.id),
-            &json!({
-                "runId": state.id,
-                "reservedAt": reserved_at,
-                "resumeAvailable": state.resume_available,
-            }),
-            None,
-        )?;
-    }
-    db.change_run(
-        &state.id,
-        crate::runs::RunChanges {
-            workspace_cleaned_at: Some(Some(reserved_at)),
-            resume_available: Some(false),
-            ..Default::default()
-        },
-    )?;
-    Ok(())
-}
-
-fn require_cleanup_ready(db: &Db<'_>, run: &crate::runs::RunRecord) -> Result<()> {
-    if run.state.status.is_active() || run.state.recovery_pending {
-        return Err(Error::conflict(
-            "Wait for this run to finish before cleaning up.",
-        ));
-    }
-    if run.wakeup.is_some() {
-        return Err(Error::conflict(
-            "Finish or cancel the scheduled continuation before cleaning up.",
-        ));
-    }
-    if db.conversation_has_pending_work(&run.state.id)? {
-        return Err(Error::conflict(
-            "Resolve pending questions and messages and finish any coding agent change before cleaning up.",
-        ));
-    }
-    Ok(())
 }
 
 /// Pauses queued follow-ups and requests the chat's current turn to stop, in the
@@ -459,13 +232,13 @@ pub(crate) fn stop_chat_in(
     executing: &std::collections::HashSet<String>,
 ) -> Result<Value> {
     let chat = crate::chats::pause_in(db, id, true)?;
-    if let Some(run_id) = chat["runId"].as_str() {
-        crate::chats::coding_agent::cancel_in(db, run_id)?;
-        crate::environment_expiration::cancel_continuation_in(db, run_id)?;
-        crate::chats::continuation::cancel_for_run(db, run_id)?;
-        let run = required(db.run_state(run_id)?, "Run not found")?;
-        if can_cancel(db, &run, executing.contains(run_id))? {
-            request_cancel(db, run_id, executing.contains(run_id))?;
+    let chat_id = text(&chat, "id");
+    if let Some(run) = db.run_state(chat_id)? {
+        crate::chats::coding_agent::cancel_in(db, chat_id)?;
+        crate::environment_expiration::cancel_continuation_in(db, chat_id)?;
+        crate::chats::continuation::cancel_for_run(db, chat_id)?;
+        if can_cancel(db, &run, executing.contains(chat_id))? {
+            request_cancel(db, chat_id, executing.contains(chat_id))?;
         }
     }
     required(db.conversation_boundary(id)?, "Chat not found")
@@ -494,7 +267,7 @@ pub(crate) fn resume_chat_wait_in(
             "This scheduled wait changed or already resumed. Refresh the conversation.",
         ));
     }
-    let run_id = required(chat.run_id.clone(), "Run not found")?;
+    let run_id = chat.id.clone();
     let run = required(db.run(&run_id)?, "Run not found")?;
     let time = now();
     let state = crate::chats::continuation::resume_state(db, &chat, Some(&run), time)?;
@@ -559,31 +332,29 @@ pub(crate) fn resume_chat_wait_in(
     Ok((view()?, Some(run_id)))
 }
 
-fn can_cancel(db: &Db<'_>, run: &cairn_contracts::RunState, executing: bool) -> Result<bool> {
+fn can_cancel(db: &Db<'_>, run: &ExecutionState, executing: bool) -> Result<bool> {
     if run.status.is_active() || native_cleanup_pending_in(db, run)? {
         return Ok(true);
     }
     if !executing {
         return Ok(false);
     }
-    Ok(RunCheckpoint::load_in(db, &run.id)?.is_some_and(|saved| saved.held_environment.is_some()))
+    Ok(RunCheckpoint::load_in(db, &run.chat_id)?
+        .is_some_and(|saved| saved.held_environment.is_some()))
 }
 
 /// The retiring attempt can still accept Stop while placement shows a new destination.
-pub(crate) fn native_cleanup_pending_in(
-    db: &Db<'_>,
-    run: &cairn_contracts::RunState,
-) -> Result<bool> {
+pub(crate) fn native_cleanup_pending_in(db: &Db<'_>, run: &ExecutionState) -> Result<bool> {
     if run.status != RunStatus::Succeeded || !run.recovery_pending {
         return Ok(false);
     }
-    RunCheckpoint::finishing_native_turn_in(db, &run.id, true)
+    RunCheckpoint::finishing_native_turn_in(db, &run.chat_id, true)
 }
 
 /// Cancelling a conversation's run or its wakeup pauses it as Stop does, in the same
 /// transaction: no rule or later writer slips in before a person continues it (ADR-0091).
 fn pause_conversation(db: &Db<'_>, run: &str) -> Result<()> {
-    if let Some(chat) = db.conversation_for_run(run)?
+    if let Some(chat) = db.conversation(run)?
         && !chat.paused
         && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
     {
@@ -713,7 +484,11 @@ struct ResumePaths {
     failed_probe_started_at: Option<i64>,
 }
 
-fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint>) -> ResumePaths {
+fn resume_paths(
+    run: &Value,
+    state: &ExecutionState,
+    checkpoint: Option<&RunCheckpoint>,
+) -> ResumePaths {
     let status = state.status;
     // The wrapper can start and record a launch before Antigravity's first CLI
     // probe fails. Require evidence from that same attempt before retrying it.
@@ -762,8 +537,12 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
 }
 
 /// A stopped run still offers a retry or session resume from its own work.
-pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) -> Result<bool> {
-    let checkpoint = RunCheckpoint::load_in(db, &state.id)?;
+pub(crate) fn has_saved_work_resume(
+    db: &Db<'_>,
+    run: &Value,
+    state: &ExecutionState,
+) -> Result<bool> {
+    let checkpoint = RunCheckpoint::load_in(db, &state.chat_id)?;
     if checkpoint.as_ref().is_some_and(|saved| {
         saved.antigravity_replay_refused_for(run)
             || saved.native_replay_refused()
@@ -772,10 +551,8 @@ pub(crate) fn has_saved_work_resume(db: &Db<'_>, run: &Value, state: &RunState) 
         return Ok(false);
     }
     let paths = resume_paths(run, state, checkpoint.as_ref());
-    Ok(
-        (paths.before_launch || paths.saved_session)
-            && !crate::chats::turn_returned(db, &state.id)?,
-    )
+    Ok((paths.before_launch || paths.saved_session)
+        && !crate::chats::turn_returned(db, &state.chat_id)?)
 }
 
 /// Queues a stopped run to continue its saved conversation.
@@ -803,11 +580,9 @@ pub(crate) fn requeue(
         ));
     }
     crate::conversation_lifecycle::require_active_run(db, id)?;
-    crate::chats::require_workspace_not_cleaned(&run)?;
-    let replay_refused = db.conversations_boundary()?.iter().any(|chat| {
-        chat["runId"] == id
-            && (chat["cancelledByDeletion"] == true || chat["environmentExpired"] == true)
-    });
+    let replay_refused = db
+        .conversation(id)?
+        .is_some_and(|chat| chat.cancelled_by_deletion || chat.environment_expired);
     if replay_refused {
         return Err(Error::conflict(
             "Send a new message to continue; cancelled work will not replay.",
@@ -868,8 +643,7 @@ pub(crate) fn requeue(
             ));
         }
         crate::resume_selection::validate_preserved_model(&run, selection)?;
-        let mut snapshot: cairn_contracts::RunSnapshot =
-            serde_json::from_value(run["snapshot"].clone())?;
+        let mut snapshot: ConversationSnapshot = serde_json::from_value(run["snapshot"].clone())?;
         if !selection.preserve_model {
             snapshot.agent.settings.model.clone_from(&selection.model);
         }
@@ -1045,9 +819,7 @@ fn unchanged_retry_input(
         return Err(changed());
     }
     let execution: ChatExecution = serde_json::from_value(run["chatExecution"].clone())?;
-    let chat = db
-        .conversation_for_run(text(run, "id"))?
-        .ok_or_else(changed)?;
+    let chat = db.conversation(text(run, "chatId"))?.ok_or_else(changed)?;
     let message = db
         .conversation_message(&chat.id, &execution.message_id)?
         .ok_or_else(changed)?;
@@ -1065,494 +837,6 @@ fn unchanged_retry_input(
     Ok((message, execution))
 }
 
-/// Workspaces the run created; direct workspaces belong to the user.
-fn managed_workspaces(run: &Value) -> Vec<Value> {
-    let workspaces = run["workspaces"].as_array().cloned().unwrap_or_default();
-    workspaces
-        .into_iter()
-        .filter(|workspace| workspace["kind"] != "direct")
-        .collect()
-}
-
-async fn ensure_clean(workspace: &Value, root: &PathBuf, env: &Environment) -> Result<()> {
-    let target = Path::new(text(workspace, "path"));
-    if !target.starts_with(root)
-        || target.components().any(|part| {
-            matches!(
-                part,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Err(Error::conflict(
-            "Workspace is outside this run’s managed directory.",
-        ));
-    }
-    // A revocation can interrupt a cleanup between workspaces. A retry may
-    // acknowledge an already absent directory, but may never follow an alias.
-    let boundary = root
-        .parent()
-        .ok_or_else(|| Error::conflict("Managed directory is missing."))?;
-    let mut ancestor = target;
-    loop {
-        match tokio::fs::symlink_metadata(ancestor).await {
-            Ok(_) => break,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && ancestor != boundary => {
-                ancestor = ancestor
-                    .parent()
-                    .ok_or_else(|| Error::conflict("Managed directory is missing."))?;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    if crate::skills::workspace(ancestor, &[boundary.to_path_buf()]).await? != ancestor {
-        return Err(Error::conflict(
-            "Workspace is outside this run’s managed directory.",
-        ));
-    }
-    if ancestor != target {
-        return Ok(());
-    }
-    let target = target.to_string_lossy().into_owned();
-    verify_worktree_index(&target, env).await?;
-    let output = git(
-        &[
-            "-C",
-            &target,
-            "status",
-            "--porcelain",
-            "--ignored",
-            "--ignore-submodules=none",
-            "--untracked-files=all",
-        ],
-        env,
-    )
-    .await?;
-    if !output.success || !output.stdout.trim().is_empty() {
-        return Err(Error::conflict(
-            "This worktree contains changes or untracked files. Commit or move them before cleanup.",
-        ));
-    }
-    Ok(())
-}
-
-async fn verify_worktree_index(target: &str, env: &Environment) -> Result<()> {
-    let args = ["-C", target, "ls-files", "-v", "-z"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-    let mut child = command("git", &args, env, None)
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut entries = BufReader::new(child.stdout.take().unwrap());
-    let scan = async {
-        let mut entry = Vec::new();
-        while entries.read_until(0, &mut entry).await? != 0 {
-            let tag = entry[0];
-            if tag.is_ascii_lowercase() {
-                return Ok(false);
-            }
-            if tag == b'S' && entry.len() > 3 {
-                let name = OsStr::from_bytes(&entry[2..entry.len() - 1]);
-                match tokio::fs::symlink_metadata(Path::new(target).join(name)).await {
-                    Ok(_) => return Ok(false),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            entry.clear();
-        }
-        Ok(child.wait().await?.success())
-    };
-    let verified = tokio::time::timeout(Duration::from_secs(10), scan)
-        .await
-        .map_err(|_| Error::conflict("Git could not check the worktree index in time."))??;
-    if !verified {
-        return Err(Error::conflict(
-            "Git cannot verify all files in this worktree. Preserve them before cleaning up.",
-        ));
-    }
-    Ok(())
-}
-
-enum WorktreeRemovalError {
-    Refused(Error),
-    Uncertain(Error),
-}
-
-async fn remove_workspace(
-    s: &Service,
-    run: &Value,
-    workspace: &Value,
-    root: &PathBuf,
-    env: &Environment,
-    authorize: &crate::authorization::Authorization,
-) -> std::result::Result<bool, WorktreeRemovalError> {
-    ensure_clean(workspace, root, env)
-        .await
-        .map_err(WorktreeRemovalError::Refused)?;
-    ensure_removable_worktree(run, workspace, env)
-        .await
-        .map_err(WorktreeRemovalError::Refused)?;
-    let path = text(workspace, "path");
-    match tokio::fs::symlink_metadata(path).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(WorktreeRemovalError::Refused(error.into())),
-        Ok(_) => {}
-    }
-    let project = cleanup_project_path(run, workspace).map_err(WorktreeRemovalError::Refused)?;
-    authorize
-        .recheck()
-        .await
-        .map_err(WorktreeRemovalError::Refused)?;
-    let proof = authorize.clone();
-    let key = format!("{CLEANUP_RESERVATION_PREFIX}{}", text(run, "id"));
-    s.store
-        .transaction(move |db| {
-            proof.authorize(db)?;
-            // Once Git can modify the directory, startup preserves the exclusion.
-            db.delete(&key)
-        })
-        .await
-        .map_err(WorktreeRemovalError::Refused)?;
-    let output = git(
-        &[
-            "-C",
-            &project,
-            "-c",
-            "status.showUntrackedFiles=all",
-            "worktree",
-            "remove",
-            path,
-        ],
-        env,
-    )
-    .await
-    .map_err(WorktreeRemovalError::Uncertain)?;
-    if output.success {
-        return Ok(true);
-    }
-    let error = Error::conflict("Git could not remove this worktree.");
-    let first_error = output.stderr.lines().next().unwrap_or("");
-    // These C-locale diagnostics come from Git's validation before deletion.
-    let refused = first_error.starts_with("fatal: cannot remove a locked working tree")
-        || first_error == "fatal: working trees containing submodules cannot be moved or removed"
-        || first_error.starts_with("fatal: validation failed, cannot remove working tree:")
-        || first_error.starts_with(&format!(
-            "fatal: '{path}' contains modified or untracked files,"
-        ));
-    if output.exit_code == Some(128) && refused {
-        return Err(WorktreeRemovalError::Refused(error));
-    }
-    Err(WorktreeRemovalError::Uncertain(error))
-}
-
-fn cleanup_project_path(run: &Value, workspace: &Value) -> Result<String> {
-    run_projects(run)
-        .into_iter()
-        .find(|project| project["id"] == workspace["projectId"])
-        .map(|project| text(&project, "path").to_owned())
-        .filter(|path| !path.is_empty())
-        .ok_or_else(|| Error::bad("Project not found"))
-}
-
-async fn ensure_removable_worktree(
-    run: &Value,
-    workspace: &Value,
-    env: &Environment,
-) -> Result<()> {
-    let target = text(workspace, "path");
-    if !tokio::fs::try_exists(target).await? {
-        return Ok(());
-    }
-    let project = cleanup_project_path(run, workspace)?;
-    let common = git(&["-C", &project, "rev-parse", "--git-common-dir"], env).await?;
-    let directory = git(&["-C", target, "rev-parse", "--absolute-git-dir"], env).await?;
-    if !common.success || !directory.success {
-        return Err(Error::conflict(
-            "Git could not verify this linked worktree.",
-        ));
-    }
-    let common =
-        tokio::fs::canonicalize(Path::new(&project).join(common.stdout.trim_end())).await?;
-    let directory = tokio::fs::canonicalize(directory.stdout.trim_end()).await?;
-    if directory.parent() != Some(common.join("worktrees").as_path()) {
-        return Err(Error::conflict(
-            "Git could not verify this linked worktree.",
-        ));
-    }
-    if tokio::fs::try_exists(directory.join("locked")).await? {
-        return Err(Error::conflict("Unlock this worktree before cleaning up."));
-    }
-    // Git also refuses removal after deinit if the worktree retains submodule metadata.
-    match tokio::fs::metadata(directory.join("modules")).await {
-        Ok(metadata) if metadata.is_dir() => {
-            return Err(Error::conflict(
-                "This worktree retains submodule data. Preserve its files before cleaning up.",
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    let submodules = git(&["-C", target, "submodule", "status"], env).await?;
-    if !submodules.success {
-        return Err(Error::conflict(
-            "Git could not verify the worktree's submodules.",
-        ));
-    }
-    if submodules
-        .stdout
-        .lines()
-        .any(|line| !line.is_empty() && !line.starts_with('-'))
-    {
-        return Err(Error::conflict(
-            "This worktree has initialized submodules. Preserve their files before cleaning up.",
-        ));
-    }
-    verify_worktree_history(target, &directory, env).await
-}
-
-async fn verify_worktree_history(target: &str, directory: &Path, env: &Environment) -> Result<()> {
-    // These refs disappear with the linked checkout. Shared branches and tags remain.
-    let local = git(
-        &[
-            "-C",
-            target,
-            "for-each-ref",
-            "--count=1",
-            "refs/bisect/",
-            "refs/worktree/",
-            "refs/rewritten/",
-        ],
-        env,
-    )
-    .await?;
-    if !local.success || !local.stdout.is_empty() {
-        return Err(Error::conflict(
-            "Save this worktree's private Git references before cleaning it up.",
-        ));
-    }
-    let mut entries = tokio::fs::read_dir(directory).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        let name = entry.file_name();
-        let name = name.as_encoded_bytes();
-        let private_ref = !matches!(
-            name,
-            b"HEAD" | b"ORIG_HEAD" | b"COMMIT_EDITMSG" | b"TAG_EDITMSG"
-        ) && name
-            .iter()
-            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_');
-        if private_ref || matches!(name, b"rebase-apply" | b"rebase-merge" | b"sequencer") {
-            return Err(Error::conflict(
-                "Save or finish the worktree's Git operation before cleaning it up.",
-            ));
-        }
-    }
-    let mut logs = match tokio::fs::read_dir(directory.join("logs")).await {
-        Ok(logs) => Some(logs),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
-    if let Some(logs) = &mut logs {
-        while let Some(entry) = logs.next_entry().await? {
-            if entry.file_name() != "HEAD" {
-                return Err(Error::conflict(
-                    "Save this worktree's private Git logs before cleaning it up.",
-                ));
-            }
-        }
-    }
-    let format = git(
-        &[
-            "-C",
-            target,
-            "config",
-            "--local",
-            "--get",
-            "extensions.refStorage",
-        ],
-        env,
-    )
-    .await?;
-    if format.exit_code != Some(1) && !(format.success && format.stdout.trim() == "files") {
-        return Err(Error::conflict(
-            "Git could not verify this worktree's reference storage format. Preserve the workspace before cleanup.",
-        ));
-    }
-    let log = git(&["-C", target, "rev-parse", "--git-path", "logs/HEAD"], env).await?;
-    if !log.success || log.stdout.trim_end().is_empty() {
-        return Err(Error::conflict(
-            "Git could not locate this worktree's HEAD log.",
-        ));
-    }
-    let log = Path::new(target).join(log.stdout.trim_end());
-    let mut revisions = vec![
-        "-C",
-        target,
-        "--no-replace-objects",
-        "rev-list",
-        "--max-count=1",
-        "HEAD",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect::<Vec<_>>();
-    if tokio::fs::try_exists(directory.join("ORIG_HEAD")).await? {
-        let original = git(
-            &["-C", target, "rev-parse", "--verify", "ORIG_HEAD^{commit}"],
-            env,
-        )
-        .await?;
-        if !original.success {
-            return Err(Error::conflict(
-                "Git could not verify the worktree's original HEAD.",
-            ));
-        }
-        revisions.push(original.stdout.trim().to_owned());
-    }
-    revisions.extend(["--not", "--glob=refs/*", "--stdin"].map(str::to_owned));
-    let mut check = command("git", &revisions, env, None)
-        .stdin(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let stdin = check.stdin.take().unwrap();
-    let mut stdout = check.stdout.take().unwrap();
-    let ((), unique_commits, status) = tokio::time::timeout(Duration::from_secs(10), async {
-        tokio::try_join! {
-            write_worktree_reflog(&log, stdin),
-            async { Ok::<_, Error>(stdout.read(&mut [0]).await? != 0) },
-            async { Ok::<_, Error>(check.wait().await?) },
-        }
-    })
-    .await
-    .map_err(|_| Error::conflict("Git could not verify this worktree's history in time."))??;
-    if !status.success() || unique_commits {
-        return Err(Error::conflict(
-            "Save this worktree's commits on a shared branch before cleaning it up.",
-        ));
-    }
-    Ok(())
-}
-
-async fn write_worktree_reflog(log: &Path, mut stdin: tokio::process::ChildStdin) -> Result<()> {
-    let log = match tokio::fs::File::open(log).await {
-        Ok(log) => log,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    let mut history = BufReader::new(log);
-    let mut entry = Vec::new();
-    while (&mut history)
-        .take(256 * 1024)
-        .read_until(b'\n', &mut entry)
-        .await?
-        != 0
-    {
-        if entry.last() != Some(&b'\n') {
-            return Err(Error::conflict(
-                "Git could not verify an entry in this worktree's HEAD log.",
-            ));
-        }
-        let mut fields = entry.splitn(3, |byte| *byte == b' ');
-        // Git's formatted reflog lists the new commit only. The old commit can
-        // remain the sole reference after a reflog expiration without rewriting.
-        for endpoint in [fields.next(), fields.next()] {
-            let Some(oid) = endpoint.filter(|oid| {
-                matches!(oid.len(), 40 | 64) && oid.iter().all(u8::is_ascii_hexdigit)
-            }) else {
-                return Err(Error::conflict(
-                    "Git could not verify an entry in this worktree's HEAD log.",
-                ));
-            };
-            if oid.iter().any(|byte| *byte != b'0') {
-                stdin.write_all(oid).await?;
-                stdin.write_all(b"\n").await?;
-            }
-        }
-        entry.clear();
-    }
-    stdin.shutdown().await?;
-    Ok(())
-}
-
-async fn git(args: &[&str], env: &Environment) -> Result<Output> {
-    let args = args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-    bounded_output(
-        command("git", &args, env, None),
-        Duration::from_secs(10),
-        100_000,
-    )
-    .await
-}
-
-pub async fn routes(s: &Arc<Service>, input: &crate::http::Input) -> Option<Result<Value>> {
-    if input.method != "POST" {
-        return None;
-    }
-    let segments = input
-        .path
-        .trim_start_matches("/api/")
-        .split('/')
-        .collect::<Vec<_>>();
-    let result = match segments.as_slice() {
-        ["runs", id, action @ ("cancel" | "cleanup")] => {
-            async {
-                let name = match *action {
-                    "cancel" => "cancel_run",
-                    _ => "cleanup_run",
-                };
-                crate::capabilities::run_operation(name)
-                    .expect("run operation")
-                    .invoke(
-                        s,
-                        json!({ "runId": id }),
-                        crate::capabilities::ResumeContext::http(input)?,
-                        crate::capabilities::member_account(input.identity.as_ref()),
-                    )
-                    .await
-            }
-            .await
-        }
-        ["runs", id, "resume"] => {
-            async {
-                let mut body = if input.body.is_null() {
-                    json!({})
-                } else {
-                    input.body.clone()
-                };
-                let Some(fields) = body.as_object_mut() else {
-                    return Err(Error::bad("Resume input must be an object."));
-                };
-                if fields
-                    .get("runId")
-                    .is_some_and(|requested| requested.as_str() != Some(id))
-                {
-                    return Err(Error::conflict(
-                        "Resume runId must match the run in the request path.",
-                    ));
-                }
-                fields.insert("runId".into(), (*id).into());
-                let command = crate::capabilities::RESUME_RUN.decode(body)?;
-                let context = crate::capabilities::ResumeContext::http(input)?;
-                let output = crate::capabilities::RESUME_RUN
-                    .invoke(
-                        s,
-                        command,
-                        context,
-                        crate::capabilities::member_account(input.identity.as_ref()),
-                    )
-                    .await?;
-                Ok(serde_json::to_value(output)?)
-            }
-            .await
-        }
-        _ => return None,
-    };
-    Some(result)
-}
-
 #[cfg(test)]
 use crate::run_fixture::DbRunFixture;
 
@@ -1568,23 +852,23 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         let accepted = store
             .transaction(|db| {
-                let run = db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "running",
-                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
-                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
-                }))?;
-                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
                 let idle = now() - 11 * 60_000;
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run", "agentId": MAIN_AGENT_ID,
+                    "id": "chat", "agentId": MAIN_AGENT_ID,
                     "wakeup": {
                         "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
                         "createdAt": idle, "wakeAt": idle + 60_000,
                     },
                 }))?;
+                let run = db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                    "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
+                }))?;
+                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
                 let (accepted, stopping) =
                     resume_chat_wait_in(db, "chat", "wake", &std::collections::HashSet::new())?;
-                assert_eq!(stopping.as_deref(), Some("run"));
+                assert_eq!(stopping.as_deref(), Some("chat"));
                 Ok(accepted)
             })
             .await
@@ -1592,7 +876,7 @@ mod tests {
         let continued = store
             .transaction(|db| {
                 db.save_wakeup("chat", None)?;
-                db.change_run("run", crate::runs::RunChanges {
+                db.change_run("chat", crate::runs::RunChanges {
                     status: Some(RunStatus::Queued),
                     cancel_requested_at: Some(None),
                     boundary: Some(json!({
@@ -1624,18 +908,18 @@ mod tests {
         s.store
             .transaction(|db| {
                 let agent = db.agent_snapshot(MAIN_AGENT_ID)?.unwrap();
-                db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "running",
-                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
-                    "snapshot": { "agent": agent },
-                }))?;
                 let idle = now() - 11 * 60_000;
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run", "agentId": MAIN_AGENT_ID,
+                    "id": "chat", "agentId": MAIN_AGENT_ID,
                     "wakeup": {
                         "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 60,
                         "createdAt": idle, "wakeAt": idle + 60_000,
                     },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "running",
+                    "chatExecution": { "messageId": "turn", "text": "Check the job", "attachments": [] },
+                    "snapshot": { "agent": agent },
                 }))?;
                 Ok(())
             })
@@ -1646,7 +930,7 @@ mod tests {
             .active
             .lock()
             .await
-            .insert("run".into(), token.clone());
+            .insert("chat".into(), token.clone());
 
         let (entered, in_transaction) = tokio::sync::oneshot::channel();
         let (release, allow_commit) = std::sync::mpsc::channel();
@@ -1655,7 +939,9 @@ mod tests {
             async move {
                 let authorize = crate::authorization::Authorization::once(move |_| {
                     entered.send(()).unwrap();
-                    allow_commit.recv_timeout(Duration::from_secs(5)).unwrap();
+                    allow_commit
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
                     Ok(())
                 });
                 s.worker
@@ -1663,7 +949,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), in_transaction)
+        tokio::time::timeout(std::time::Duration::from_secs(5), in_transaction)
             .await
             .unwrap()
             .unwrap();
@@ -1671,10 +957,10 @@ mod tests {
         assert!(request.await.unwrap_err().is_cancelled());
         release.send(()).unwrap();
 
-        tokio::time::timeout(Duration::from_secs(5), token.cancelled())
+        tokio::time::timeout(std::time::Duration::from_secs(5), token.cancelled())
             .await
             .expect("A committed stop must signal the worker without its caller");
-        let stopped = s.store.run("run").await.unwrap();
+        let stopped = s.store.run("chat").await.unwrap();
         assert!(stopped["cancelRequestedAt"].is_number());
     }
 
@@ -1801,10 +1087,10 @@ mod tests {
             let store = crate::store::Store::open(root.path()).unwrap();
             store
                 .transaction(move |db| {
+                    db.save_conversation_boundary(&json!({ "id": "chat" }))?;
                     db.add_run_fixture(
                         &json!({
-                            "id": "run",
-                            "taskId": "chat",
+                            "chatId": "chat",
                             "status": "failed",
                             "error": final_error,
                             "createdAt": 0,
@@ -1825,7 +1111,6 @@ mod tests {
                             },
                         }),
                     )?;
-                    db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
                     if let Some((status, text, changed_after_launch, mode)) = pending {
                         db.put_message(&json!({
                             "id": "queued-message",
@@ -1838,7 +1123,7 @@ mod tests {
                         let message = db.conversation_message("chat", "queued-message")?.unwrap();
                         let digest = crate::conversation_writers::entry_digest(&message)?;
                         db.update_run_boundary(
-                            "run",
+                            "chat",
                             &json!({ "chatMessageDigest": digest, "chatMessageChanged": changed_after_launch }),
                         )?;
                         if text != original {
@@ -1867,9 +1152,9 @@ mod tests {
                         progress: Some(progress),
                         ..Default::default()
                     };
-                    checkpoint.store_in(db, "run")?;
+                    checkpoint.store_in(db, "chat")?;
 
-                    let result = requeue(db, "run", Some("queued-message"), None, None, None);
+                    let result = requeue(db, "chat", Some("queued-message"), None, None, None);
                     if should_retry {
                         let run = result?;
                         assert_eq!(run["status"], "queued");
@@ -1886,7 +1171,7 @@ mod tests {
                                 .unwrap_err()
                                 .is_conflict()
                         );
-                        let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                        let mut saved = RunCheckpoint::load_in(db, "chat")?.unwrap();
                         assert!(saved.launched());
                         assert!(saved.retries_antigravity_without_session(Some("queued-message")));
                         assert_eq!(saved.workspace_initialized, Some(true));
@@ -1908,11 +1193,11 @@ mod tests {
                         );
                         progress.observe(&json!({ "type": "turn.failed" }), 4);
                         saved.progress = Some(progress);
-                        saved.store_in(db, "run")?;
+                        saved.store_in(db, "chat")?;
                         message.status = MessageStatus::Queued;
                         db.save_message(&message)?;
                         db.change_run(
-                            "run",
+                            "chat",
                             crate::runs::RunChanges {
                                 status: Some(RunStatus::Failed),
                                 error: Some(Some(unavailable.into())),
@@ -1920,7 +1205,7 @@ mod tests {
                                 ..Default::default()
                             },
                         )?;
-                        let retry = requeue(db, "run", Some("queued-message"), None, None, None)?;
+                        let retry = requeue(db, "chat", Some("queued-message"), None, None, None)?;
                         assert_eq!(retry["status"], "queued");
                         assert_eq!(retry["chatExecution"]["messageId"], "queued-message");
                         assert_eq!(
@@ -1935,7 +1220,7 @@ mod tests {
                         message.status = MessageStatus::Queued;
                         db.save_message(&message)?;
                         db.change_run(
-                            "run",
+                            "chat",
                             crate::runs::RunChanges {
                                 status: Some(RunStatus::Failed),
                                 error: Some(Some("Native cleanup is incomplete.".into())),
@@ -1945,14 +1230,14 @@ mod tests {
                         )?;
                         crate::chats::edit(db, "chat", "queued-message", None)?;
                         assert!(
-                            requeue(db, "run", Some("queued-message"), None, None, None)
+                            requeue(db, "chat", Some("queued-message"), None, None, None)
                                 .unwrap_err()
                                 .is_conflict()
                         );
-                        assert_eq!(db.run("run")?.unwrap()["status"], "failed");
+                        assert_eq!(db.run("chat")?.unwrap()["status"], "failed");
                     } else {
                         assert!(result.unwrap_err().is_conflict());
-                        assert_eq!(db.run("run")?.unwrap()["status"], "failed");
+                        assert_eq!(db.run("chat")?.unwrap()["status"], "failed");
                     }
                     Ok(())
                 })
@@ -1967,9 +1252,13 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                    "nativeProvenanceUnknown": true,
+                }))?;
                 let run = json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "failed",
                     "createdAt": 0,
                     "chatExecution": { "messageId": "message" },
@@ -1981,12 +1270,6 @@ mod tests {
                     },
                 });
                 db.add_run_fixture(&run)?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "agentId": crate::config::MAIN_AGENT_ID,
-                    "nativeProvenanceUnknown": true,
-                }))?;
                 db.put_message(&json!({
                     "id": "message",
                     "chatId": "chat",
@@ -1997,13 +1280,13 @@ mod tests {
                 let mut message = db.conversation_message("chat", "message")?.unwrap();
                 let digest = crate::conversation_writers::entry_digest(&message)?;
                 db.change_run(
-                    "run",
+                    "chat",
                     crate::runs::RunChanges {
                         boundary: Some(json!({ "chatMessageDigest": digest })),
                         ..Default::default()
                     },
                 )?;
-                let run = db.run("run")?.unwrap();
+                let run = db.run("chat")?.unwrap();
                 unchanged_retry_input(db, &run, Some(0))?;
                 message.mode = cairn_contracts::MessageMode::Steer;
                 db.save_message(&message)?;
@@ -2017,7 +1300,7 @@ mod tests {
                 db.save_message(&message)?;
                 let values = serde_json::to_value(&message)?;
                 crate::chats::edit(db, "chat", "message", Some(values))?;
-                let edited_run = db.run("run")?.unwrap();
+                let edited_run = db.run("chat")?.unwrap();
                 assert!(
                     unchanged_retry_input(db, &edited_run, Some(0))
                         .unwrap_err()
@@ -2025,11 +1308,11 @@ mod tests {
                 );
 
                 // Exercise withdrawal independently of the preceding same-content edit.
-                db.update_run_boundary("run", &json!({ "chatMessageChanged": null }))?;
+                db.update_run_boundary("chat", &json!({ "chatMessageChanged": null }))?;
                 crate::chats::edit(db, "chat", "message", None)?;
                 assert!(db.conversation_message("chat", "message")?.is_none());
                 db.save_message(&message)?;
-                let run = db.run("run")?.unwrap();
+                let run = db.run("chat")?.unwrap();
                 assert!(
                     unchanged_retry_input(db, &run, Some(0))
                         .unwrap_err()
@@ -2046,9 +1329,16 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
+                let chat = serde_json::from_value::<crate::chats::Conversation>(json!({
+                    "id": "chat",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                    "createdAt": 0,
+                    "updatedAt": 0,
+                }))
+                .unwrap();
+                db.save_conversation(&chat)?;
                 db.add_run_fixture(&json!({
-                    "id": "chat-run",
-                    "taskId": "chat-task",
+                    "chatId": "chat",
                     "status": "failed",
                     "createdAt": 0,
                     "resumeAvailable": true,
@@ -2065,26 +1355,16 @@ mod tests {
                     },
                 }))?;
                 db.save_checkpoint_boundary(
-                    "chat-run",
+                    "chat",
                     &json!({
                         "launched": true,
                         "prepared": { "cwd": "/workspace" },
                         "generation": "saved-generation",
                     }),
                 )?;
-                let chat = serde_json::from_value::<crate::chats::Conversation>(json!({
-                    "id": "chat",
-                    "agentId": crate::config::MAIN_AGENT_ID,
-                    "runId": "chat-run",
-                    "createdAt": 0,
-                    "updatedAt": 0,
-                }))
-                .unwrap();
-                db.save_conversation(&chat)?;
                 db.save_engine_switch(&crate::chats::engine_switch::EngineSwitch {
                     chat_id: "chat".into(),
                     request_id: "switch-request".into(),
-                    run_id: "chat-run".into(),
                     turn_id: "chat-turn".into(),
                     provider: "claude".into(),
                     model: "claude-sonnet".into(),
@@ -2111,15 +1391,15 @@ mod tests {
             reasoning: "high".into(),
             speed: "standard".into(),
         };
-        let preflight_run = store.read(|db| db.run("chat-run")).await.unwrap().unwrap();
+        let preflight_run = store.read(|db| db.run("chat")).await.unwrap().unwrap();
         crate::resume_selection::validate_preserved_model(&preflight_run, &selection).unwrap();
 
         store
             .transaction(|db| {
-                let mut snapshot = db.run("chat-run")?.unwrap()["snapshot"].clone();
+                let mut snapshot = db.run("chat")?.unwrap()["snapshot"].clone();
                 snapshot["agent"]["model"] = "gpt-6-luna".into();
                 db.change_run(
-                    "chat-run",
+                    "chat",
                     crate::runs::RunChanges::snapshot(serde_json::from_value(snapshot)?),
                 )?;
                 Ok(())
@@ -2127,9 +1407,9 @@ mod tests {
             .await
             .unwrap();
 
-        let before_run = store.read(|db| db.run("chat-run")).await.unwrap().unwrap();
+        let before_run = store.read(|db| db.run("chat")).await.unwrap().unwrap();
         let before_checkpoint = store
-            .read(|db| db.checkpoint_boundary("chat-run"))
+            .read(|db| db.checkpoint_boundary("chat"))
             .await
             .unwrap()
             .unwrap();
@@ -2145,7 +1425,7 @@ mod tests {
             .transaction(move |db| {
                 requeue(
                     db,
-                    "chat-run",
+                    "chat",
                     Some("chat-turn"),
                     Some(&selection),
                     Some(crate::provider::Provider::Codex),
@@ -2157,9 +1437,9 @@ mod tests {
         assert_eq!(rejected.status, 400);
         assert!(rejected.message.contains("Preserving the saved model"));
 
-        let after_run = store.read(|db| db.run("chat-run")).await.unwrap().unwrap();
+        let after_run = store.read(|db| db.run("chat")).await.unwrap().unwrap();
         let after_checkpoint = store
-            .read(|db| db.checkpoint_boundary("chat-run"))
+            .read(|db| db.checkpoint_boundary("chat"))
             .await
             .unwrap()
             .unwrap();
@@ -2186,7 +1466,7 @@ mod tests {
             speed: "standard".into(),
         };
         let blank_before = blank_store
-            .read(|db| db.run("chat-run"))
+            .read(|db| db.run("chat"))
             .await
             .unwrap()
             .unwrap();
@@ -2195,7 +1475,7 @@ mod tests {
             .transaction(move |db| {
                 requeue(
                     db,
-                    "chat-run",
+                    "chat",
                     Some("chat-turn"),
                     Some(&preserve),
                     Some(crate::provider::Provider::Codex),
@@ -2226,7 +1506,7 @@ mod tests {
             .transaction(move |db| {
                 requeue(
                     db,
-                    "chat-run",
+                    "chat",
                     Some("chat-turn"),
                     Some(&explicit),
                     Some(crate::provider::Provider::Codex),
@@ -2239,618 +1519,6 @@ mod tests {
         assert_eq!(explicit_after["snapshot"]["agent"]["model"], "gpt-6-luna");
         assert_eq!(explicit_after["snapshot"]["agent"]["reasoning"], "xhigh");
         assert_eq!(explicit_after["snapshot"]["agent"]["speed"], "standard");
-    }
-
-    #[tokio::test]
-    async fn worktree_refusals_are_identified_before_cleanup_claims_the_run() {
-        let root = tempfile::tempdir().unwrap();
-        let source = root.path().join("source");
-        let module = root.path().join("module");
-        let target = root.path().join("worktree");
-        let source = source.to_str().unwrap();
-        let module = module.to_str().unwrap();
-        let target = target.to_str().unwrap();
-        let env = std::env::vars().collect();
-        for command in [
-            vec!["init", "-q", source],
-            vec!["init", "-q", module],
-            vec![
-                "-C",
-                module,
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.test",
-                "commit",
-                "--allow-empty",
-                "-qm",
-                "Module",
-            ],
-            vec![
-                "-C",
-                source,
-                "-c",
-                "protocol.file.allow=always",
-                "submodule",
-                "add",
-                "-q",
-                module,
-                "nested",
-            ],
-            vec![
-                "-C",
-                source,
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.test",
-                "commit",
-                "-qm",
-                "Project",
-            ],
-            vec!["-C", source, "worktree", "add", "-q", "--detach", target],
-        ] {
-            assert!(git(&command, &env).await.unwrap().success, "{command:?}");
-        }
-        let run = json!({ "snapshot": { "projects": [{ "id": "project", "path": source }] } });
-        let workspace = json!({ "kind": "worktree", "projectId": "project", "path": target });
-        assert!(
-            git(
-                &["-C", source, "config", "status.showUntrackedFiles", "no"],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        let untracked = Path::new(target).join("untracked.txt");
-        tokio::fs::write(&untracked, "Keep this file")
-            .await
-            .unwrap();
-        let dirty = ensure_clean(&workspace, &root.path().to_path_buf(), &env)
-            .await
-            .unwrap_err();
-        assert!(dirty.message.contains("untracked files"));
-        assert!(untracked.is_file());
-        tokio::fs::remove_file(untracked).await.unwrap();
-        let tracked = Path::new(target).join(".gitmodules");
-        let original = tokio::fs::read(&tracked).await.unwrap();
-        for (hide, restore) in [
-            ("--assume-unchanged", "--no-assume-unchanged"),
-            ("--skip-worktree", "--no-skip-worktree"),
-        ] {
-            assert!(
-                git(&["-C", target, "update-index", hide, ".gitmodules"], &env)
-                    .await
-                    .unwrap()
-                    .success
-            );
-            tokio::fs::write(&tracked, "# Keep this local change\n")
-                .await
-                .unwrap();
-            let hidden_change = ensure_clean(&workspace, &root.path().to_path_buf(), &env)
-                .await
-                .unwrap_err();
-            assert!(hidden_change.message.contains("cannot verify all files"));
-            assert_eq!(
-                tokio::fs::read(&tracked).await.unwrap(),
-                b"# Keep this local change\n"
-            );
-            tokio::fs::write(&tracked, &original).await.unwrap();
-            assert!(
-                git(
-                    &["-C", target, "update-index", restore, ".gitmodules"],
-                    &env
-                )
-                .await
-                .unwrap()
-                .success
-            );
-        }
-        ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap();
-        assert!(
-            git(
-                &[
-                    "-C",
-                    target,
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.test",
-                    "commit",
-                    "--allow-empty",
-                    "-qm",
-                    "Detached work"
-                ],
-                &env,
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        let detached = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(detached.message.contains("shared branch"));
-        let detached_tip = git(&["-C", target, "rev-parse", "HEAD"], &env)
-            .await
-            .unwrap();
-        assert!(detached_tip.success);
-        assert!(
-            git(
-                &["-C", target, "update-ref", "refs/worktree/private", "HEAD"],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        let private = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(private.message.contains("private Git references"));
-        assert!(
-            git(
-                &["-C", target, "update-ref", "-d", "refs/worktree/private"],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        assert!(
-            git(&["-C", target, "switch", "--detach", "HEAD~1"], &env)
-                .await
-                .unwrap()
-                .success
-        );
-        let reflog_only = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(reflog_only.message.contains("shared branch"));
-        let current = git(&["-C", target, "rev-parse", "HEAD"], &env)
-            .await
-            .unwrap();
-        let current = current.stdout.trim();
-        let detached_oid = detached_tip.stdout.trim();
-        let log = git(
-            &["-C", target, "rev-parse", "--git-path", "logs/HEAD"],
-            &env,
-        )
-        .await
-        .unwrap();
-        let log = Path::new(target).join(log.stdout.trim());
-        let entries = format!(
-            "{current} {detached_oid} Fixture <fixture@example.test> 1700000000 +0000\tcommit\n\
-             {detached_oid} {current} Fixture <fixture@example.test> 1750000000 +0000\treset\n"
-        );
-        tokio::fs::write(&log, entries).await.unwrap();
-        assert!(
-            git(
-                &[
-                    "-C",
-                    target,
-                    "reflog",
-                    "expire",
-                    "--expire=2024-01-01",
-                    "--expire-unreachable=never",
-                    "HEAD",
-                ],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        let remaining = git(
-            &["-C", target, "reflog", "show", "--format=%H", "HEAD"],
-            &env,
-        )
-        .await
-        .unwrap();
-        assert_eq!(remaining.stdout.trim(), current);
-        let old_endpoint = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(old_endpoint.message.contains("shared branch"));
-        assert!(
-            git(
-                &["-C", target, "reflog", "expire", "--expire=all", "HEAD"],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        assert!(
-            git(
-                &["-C", target, "update-ref", "ORIG_HEAD", detached_oid],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        let original_head = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(original_head.message.contains("shared branch"));
-        assert!(
-            git(
-                &[
-                    "-C",
-                    target,
-                    "branch",
-                    "saved-work",
-                    detached_tip.stdout.trim()
-                ],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap();
-        let head = git(&["-C", target, "rev-parse", "HEAD"], &env)
-            .await
-            .unwrap();
-        let head = head.stdout.trim();
-        let log = git(
-            &["-C", target, "rev-parse", "--git-path", "logs/HEAD"],
-            &env,
-        )
-        .await
-        .unwrap();
-        let log = Path::new(target).join(log.stdout.trim());
-        let mut entries = tokio::fs::read(&log).await.unwrap();
-        // Each Git log record is valid and refers to the same retained commit.
-        let entry =
-            format!("{head} {head} Fixture <fixture@example.test> 1700000000 +0000\tFixture\n");
-        entries.extend_from_slice(entry.repeat(2502).as_bytes());
-        tokio::fs::write(log, entries).await.unwrap();
-        ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap();
-
-        assert!(
-            git(&["-C", source, "worktree", "lock", target], &env)
-                .await
-                .unwrap()
-                .success
-        );
-        let locked = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(locked.message.contains("Unlock this worktree"));
-        assert!(
-            git(&["-C", source, "worktree", "unlock", target], &env)
-                .await
-                .unwrap()
-                .success
-        );
-        assert!(
-            git(
-                &[
-                    "-C",
-                    target,
-                    "-c",
-                    "protocol.file.allow=always",
-                    "submodule",
-                    "update",
-                    "--init"
-                ],
-                &env,
-            )
-            .await
-            .unwrap()
-            .success
-        );
-        let initialized = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(initialized.message.contains("submodule"));
-        assert!(Path::new(target).join("nested/.git").is_file());
-        assert!(
-            git(&["-C", target, "submodule", "deinit", "--all"], &env)
-                .await
-                .unwrap()
-                .success
-        );
-        assert!(!Path::new(target).join("nested/.git").exists());
-        let retained = ensure_removable_worktree(&run, &workspace, &env)
-            .await
-            .unwrap_err();
-        assert!(retained.message.contains("retains submodule data"));
-    }
-
-    #[tokio::test]
-    async fn cleanup_preserves_the_workspace_needed_to_answer_a_question() {
-        let f = crate::plugin_grant_fixture::Fixture::new().await;
-        let running = f.s.store.run(&f.run).await.unwrap();
-        f.s.chat_acknowledge(&f.run, text(&running["chatExecution"], "messageId"))
-            .await
-            .unwrap();
-        let run = f.run.clone();
-        f.s.store
-            .transaction(move |db| {
-                let chat = db.conversation_for_run(&run)?.unwrap();
-                db.change_run(
-                    &run,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Succeeded),
-                        workspace: Some(Some("/saved/workspace".into())),
-                        ..Default::default()
-                    },
-                )?;
-                db.save_question(&cairn_contracts::ChatQuestion {
-                    id: crate::config::id(),
-                    chat_id: chat.id,
-                    run_id: run,
-                    blocking: true,
-                    source: String::new(),
-                    status: crate::chats::QuestionStatus::Pending,
-                    fields: vec![serde_json::from_value(json!({
-                        "id": "review",
-                        "title": "What should I review next?",
-                    }))?],
-                    created_at: Some(now()),
-                    message_id: None,
-                })
-            })
-            .await
-            .unwrap();
-        let refused = f.s.worker.cleanup(&f.s, &f.run).await.unwrap_err();
-        assert_eq!(refused.status, 409);
-        assert!(refused.message.contains("pending questions and messages"));
-        let run = f.s.store.run(&f.run).await.unwrap();
-        assert_eq!(run["workspace"], "/saved/workspace");
-        assert!(run["workspaceCleanedAt"].is_null());
-        f.s.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn cleanup_can_retry_after_revocation_between_managed_directories() {
-        use crate::common::ProjectFixture;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let f = crate::plugin_grant_fixture::Fixture::new().await;
-        let running = f.s.store.run(&f.run).await.unwrap();
-        f.s.chat_acknowledge(&f.run, text(&running["chatExecution"], "messageId"))
-            .await
-            .unwrap();
-        let root =
-            f.s.config
-                .data_dir
-                .join("runs")
-                .join(&f.run)
-                .join("workspace");
-        let first = root.join("first");
-        let second = root.join("second");
-        let source = f._root.path().join("cleanup-source");
-        let source_path = source.to_str().unwrap();
-        let env = std::env::vars().collect();
-        tokio::fs::create_dir_all(&root).await.unwrap();
-        for args in [
-            vec!["init", "-q", source_path],
-            vec![
-                "-C",
-                source_path,
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.test",
-                "commit",
-                "--allow-empty",
-                "-qm",
-                "Project",
-            ],
-        ] {
-            assert!(git(&args, &env).await.unwrap().success);
-        }
-        let project =
-            f.s.project_fixture(json!({ "name": "Cleanup source", "path": source }), None)
-                .await
-                .unwrap();
-        for path in [&first, &second] {
-            assert!(
-                git(
-                    &[
-                        "-C",
-                        source_path,
-                        "worktree",
-                        "add",
-                        "--detach",
-                        path.to_str().unwrap()
-                    ],
-                    &env
-                )
-                .await
-                .unwrap()
-                .success
-            );
-        }
-        let mut snapshot = f.s.store.run(&f.run).await.unwrap()["snapshot"].clone();
-        snapshot["projects"] = json!([project]);
-        f.s.store
-            .change_run(
-                &f.run,
-                crate::runs::RunChanges {
-                    status: Some(RunStatus::Cancelled),
-                    snapshot: Some(serde_json::from_value(snapshot).unwrap()),
-                    workspace: Some(Some(root.to_string_lossy().into_owned())),
-                    resume_available: Some(true),
-                    boundary: Some(json!({
-                        "isolated": false,
-                        "workspaces": [
-                            { "path": first, "kind": "worktree", "projectId": project["id"] },
-                            { "path": second, "kind": "worktree", "projectId": project["id"] },
-                        ],
-                    })),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        let reserved_run = f.run.clone();
-        f.s.store
-            .transaction(move |db| {
-                let run = db.run_state(&reserved_run)?.unwrap();
-                reserve_workspace_cleanup(db, &run)
-            })
-            .await
-            .unwrap();
-        let reserved = f.s.store.run(&f.run).await.unwrap();
-        assert!(crate::chats::require_workspace_not_cleaned(&reserved).is_err());
-
-        // A restart before authorizing the first Git removal leaves both paths intact.
-        let restarted = Service::new(f.s.config.clone()).await.unwrap();
-        let recovered = restarted.store.run(&f.run).await.unwrap();
-        assert!(first.exists() && second.exists());
-        assert!(recovered["workspaceCleanedAt"].is_null());
-        assert_eq!(recovered["resumeAvailable"], true);
-        crate::chats::require_workspace_not_cleaned(&recovered).unwrap();
-        restarted.shutdown.cancel();
-
-        let claimed_run = f.run.clone();
-        let revoke_before_removal = crate::authorization::Authorization::new(&f.s, move |db| {
-            let state = db.run_state(&claimed_run)?.unwrap();
-            if state.workspace_cleaned_at.is_some() {
-                return Err(Error::forbidden("Revoked before removal."));
-            }
-            Ok(())
-        });
-        let error =
-            f.s.worker
-                .cleanup_live(&f.s, &f.run, revoke_before_removal)
-                .await
-                .unwrap_err();
-        assert_eq!(error.status, 403);
-        assert!(first.exists() && second.exists());
-        let untouched = f.s.store.run(&f.run).await.unwrap();
-        assert!(untouched["workspaceCleanedAt"].is_null());
-        assert_eq!(untouched["resumeAvailable"], true);
-
-        let claimed_run = f.run.clone();
-        let lock_source = source.clone();
-        let locked_target = first.clone();
-        let locked = AtomicBool::new(false);
-        let lock_after_claim = crate::authorization::Authorization::new(&f.s, move |db| {
-            let state = db.run_state(&claimed_run)?.unwrap();
-            if state.workspace_cleaned_at.is_some() && !locked.swap(true, Ordering::SeqCst) {
-                assert!(
-                    std::process::Command::new("git")
-                        .arg("-C")
-                        .arg(&lock_source)
-                        .args(["worktree", "lock"])
-                        .arg(&locked_target)
-                        .status()
-                        .unwrap()
-                        .success()
-                );
-            }
-            Ok(())
-        });
-        let error =
-            f.s.worker
-                .cleanup_live(&f.s, &f.run, lock_after_claim)
-                .await
-                .unwrap_err();
-        assert_eq!(error.status, 409);
-        assert!(first.exists() && second.exists());
-        let untouched = f.s.store.run(&f.run).await.unwrap();
-        assert!(untouched["workspaceCleanedAt"].is_null());
-        assert_eq!(untouched["resumeAvailable"], true);
-        assert!(
-            git(
-                &[
-                    "-C",
-                    source_path,
-                    "worktree",
-                    "unlock",
-                    first.to_str().unwrap()
-                ],
-                &env
-            )
-            .await
-            .unwrap()
-            .success
-        );
-
-        let watched = first.clone();
-        let authorize = crate::authorization::Authorization::new(&f.s, move |_| {
-            if !watched.exists() {
-                return Err(Error::forbidden("Revoked during cleanup."));
-            }
-            Ok(())
-        });
-        let error =
-            f.s.worker
-                .cleanup_live(&f.s, &f.run, authorize)
-                .await
-                .unwrap_err();
-        assert_eq!(error.status, 403);
-        assert!(!first.exists());
-        assert!(second.exists());
-        let retry = f.s.worker.cleanup(&f.s, &f.run).await.unwrap();
-        assert_eq!(retry["cleaned"], true);
-        assert!(!second.exists());
-        assert!(f.s.store.run(&f.run).await.unwrap()["workspace"].is_null());
-        f.s.shutdown.cancel();
-    }
-
-    #[tokio::test]
-    async fn absent_cleanup_paths_must_still_resolve_under_the_managed_root() {
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let link = root.path().join("alias");
-        std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-        let env = std::env::vars().collect();
-        let removed_root = root.path().join("removed-workspace-root");
-        ensure_clean(&json!({ "path": removed_root }), &removed_root, &env)
-            .await
-            .unwrap();
-        let missing = root.path().join("already-removed");
-        ensure_clean(
-            &json!({ "path": missing }),
-            &root.path().to_path_buf(),
-            &env,
-        )
-        .await
-        .unwrap();
-        assert!(
-            ensure_clean(
-                &json!({ "path": link.join("missing") }),
-                &root.path().to_path_buf(),
-                &env
-            )
-            .await
-            .is_err()
-        );
-    }
-
-    #[tokio::test]
-    async fn cleanup_claim_prevents_resuming_a_run_that_has_not_launched() {
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::store::Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "cancelled",
-                    "workspace": "/saved/workspace", "workspaceCleanedAt": 10,
-                    "chatExecution": { "messageId": "held-turn" },
-                }))?;
-                let error = requeue(db, "run", Some("held-turn"), None, None, None).unwrap_err();
-                assert_eq!(error.status, 409);
-                assert!(error.message.contains("cleanup is in progress"));
-                assert_eq!(db.run("run")?.unwrap()["status"], "cancelled");
-                Ok(())
-            })
-            .await
-            .unwrap();
     }
 
     #[tokio::test]
@@ -2927,15 +1595,13 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(|db| {
+                db.save_conversation_boundary(&json!({ "id": "chat" }))?;
                 db.add_run_fixture(&json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "running",
                     "createdAt": 0,
                 }))?;
-                db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
-                // As from the run view or cancel_run: no rule can write before it pauses.
-                request_cancel(db, "run", true)?;
+                request_cancel(db, "chat", true)?;
                 assert_eq!(db.conversation_boundary("chat")?.unwrap()["paused"], true);
                 Ok(())
             })
@@ -2944,21 +1610,19 @@ mod tests {
         // Cancelling only a scheduled wakeup pauses the conversation too.
         store
             .transaction(|db| {
-                db.add_run_fixture(&json!({
-                    "id": "waiting",
-                    "taskId": "waiting-chat",
-                    "status": "succeeded",
-                    "createdAt": 0,
-                }))?;
                 db.save_conversation_boundary(&json!({
                     "id": "waiting-chat",
-                    "runId": "waiting",
                     "wakeup": {
                         "id": "wake", "messageId": null, "reason": "Wait for CI",
                         "seconds": 3600, "createdAt": 0, "wakeAt": 3600000,
                     },
                 }))?;
-                request_cancel(db, "waiting", false)?;
+                db.add_run_fixture(&json!({
+                    "chatId": "waiting-chat",
+                    "status": "succeeded",
+                    "createdAt": 0,
+                }))?;
+                request_cancel(db, "waiting-chat", false)?;
                 let chat = db.conversation_boundary("waiting-chat")?.unwrap();
                 assert_eq!(chat["paused"], true);
                 assert!(chat["wakeup"].is_null());

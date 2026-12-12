@@ -46,7 +46,6 @@ abstract class SideQuestionCases {
         ChatSideQuestion(
             id = "a1b2c3d4-0000-4000-8000-000000000001",
             chatId = CHAT_ID,
-            runId = "run",
             text = "Pourquoi cet ordre ?",
             itemId = "reply-1",
             provider = "claude",
@@ -59,7 +58,6 @@ abstract class SideQuestionCases {
         ChatSideQuestion(
             id = "a1b2c3d4-0000-4000-8000-000000000002",
             chatId = CHAT_ID,
-            runId = "run",
             text = "Et les tests ?",
             itemId = "reply-2",
             provider = "claude",
@@ -584,7 +582,7 @@ abstract class SideQuestionCases {
         val card =
             TimelineCard(
                 id = "reply:first",
-                runId = "run",
+                chatId = CHAT_ID,
                 position = 100,
                 source = 110,
                 revision = 110,
@@ -627,7 +625,7 @@ abstract class SideQuestionCases {
         val card =
             TimelineCard(
                 id = "reply:first",
-                runId = "run",
+                chatId = CHAT_ID,
                 position = 11,
                 revision = 15,
                 source = 15,

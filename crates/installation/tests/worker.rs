@@ -436,7 +436,7 @@ impl Fixture {
             WORKER_FIXTURE_TIMEOUT,
             Duration::from_millis(30),
             async || {
-                self.service.chat_detail(chat_id).await.unwrap()["runId"]
+                self.service.chat_detail(chat_id).await.unwrap()["execution"]["chatId"]
                     .as_str()
                     .map(str::to_owned)
             },

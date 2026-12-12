@@ -1,5 +1,5 @@
 import type { ChatWakeup, WaitObservation } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { AgentPlan, PlanChange, PlanProgress } from './agent-plan'
 import type { CompactionEntry } from './context-usage'
@@ -30,8 +30,8 @@ export interface ActivityCode {
  */
 export interface ActivitySubagent {
   taskId?: string
-  /** Its run, its item ID and the IDs it replaced, under which its steps are read. */
-  runId?: string
+  /** Its conversation, its item ID and the IDs it replaced, under which its steps are read. */
+  chatId?: string
   itemIds?: string[]
   type: string
   prompt: string
@@ -55,7 +55,7 @@ export interface ActivitySubagent {
 }
 /** A run of finished calls the server folded into one event, read again when opened. */
 export interface FoldedActivity {
-  runId: string
+  chatId: string
   /** The folded event's ID, which is also the last call's. */
   eventId: number
   /** Where its calls started, and its first finished call: opening it reads only its own. */
@@ -67,7 +67,7 @@ export interface FoldedActivity {
 }
 /** The event whose summary a call shows; opening the call reads it whole. */
 export interface ActivityDetail {
-  runId: string
+  chatId: string
   eventId: number
   type: string
   createdAt: number
@@ -207,7 +207,7 @@ function pretty(value: unknown) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? ''
 }
 
-function activityPayload(event: RunEvent) {
+function activityPayload(event: ChatEvent) {
   return event.payload ?? {}
 }
 
@@ -248,7 +248,7 @@ const collaborationTitles: Record<string, string> = {
  * What one event of an item shows: its kind, title, status and detail blocks. A summary
  * builds what a collapsed row needs; the event read whole when the row opens builds its blocks.
  */
-function describeItem(event: RunEvent, previous?: ActivitySubagent): ActivityArtifact {
+function describeItem(event: ChatEvent, previous?: ActivitySubagent): ActivityArtifact {
   const data = activityPayload(event)
   const item = record(data.item)
   const type = text(item.type)
@@ -257,7 +257,7 @@ function describeItem(event: RunEvent, previous?: ActivitySubagent): ActivityArt
   const running = !failed && (status === 'in_progress' || event.type.endsWith('.started')) && event.type.startsWith('item.')
   const artifact: ActivityArtifact = {
     id: `event:${event.id}`,
-    sourceIds: [`${event.runId}:${event.id}`],
+    sourceIds: [`${event.chatId}:${event.id}`],
     time: event.createdAt,
     kind: 'notice',
     title: 'Worker update',
@@ -271,7 +271,7 @@ function describeItem(event: RunEvent, previous?: ActivitySubagent): ActivityArt
     ...(item.detail_omitted === true
       ? {
           detail: {
-            runId: event.runId,
+            chatId: event.chatId,
             eventId: event.id,
             type: event.type,
             createdAt: event.createdAt,
@@ -410,7 +410,7 @@ function describeItem(event: RunEvent, previous?: ActivitySubagent): ActivityArt
 }
 
 /** A call with the details its summary left out, from its latest event read whole. */
-export function withDetails(artifact: ActivityArtifact, event: RunEvent): ActivityArtifact {
+export function withDetails(artifact: ActivityArtifact, event: ChatEvent): ActivityArtifact {
   const full = describeItem(event, artifact.subagent)
   const subagent = artifact.subagent && full.subagent
     ? {
@@ -432,7 +432,7 @@ export function withDetails(artifact: ActivityArtifact, event: RunEvent): Activi
  * A subagent's steps, as the activity endpoint returns them, built like the conversation's
  * own activity. Its messages are not steps: the conversation shows its latest one.
  */
-export function stepArtifacts(events: RunEvent[]): ActivityArtifact[] {
+export function stepArtifacts(events: ChatEvent[]): ActivityArtifact[] {
   const steps = events.filter(event => record(activityPayload(event).item).type !== 'subagent_message')
   return activityEntries(steps, false, new ActivityGroups(), undefined, [], true).flatMap(entry => entry.kind === 'group'
     ? entry.artifacts
@@ -463,9 +463,9 @@ export function foldedKinds(kinds: Record<string, number>) {
 }
 
 /** Approval identity is distinct from the row anchored for reading. */
-export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] = []): string | undefined {
-  let latest: RunEvent | undefined
-  let lastRequest: RunEvent | undefined
+export function proposedPlanApproval(events: ChatEvent[], cards: TimelineEntry[] = []): string | undefined {
+  let latest: ChatEvent | undefined
+  let lastRequest: ChatEvent | undefined
   for (const event of events) {
     if (event.type === 'chat.user' && (!lastRequest || event.id > lastRequest.id)) {
       lastRequest = event
@@ -498,7 +498,7 @@ export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] 
   if (!authoredRequest || (requestSource >= 0 && authoredRequest !== requestId))
     return undefined
 
-  return `${latest.runId}:${latest.id}`
+  return `${latest.chatId}:${latest.id}`
 }
 
 /**
@@ -506,7 +506,7 @@ export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] 
  * cards (messages, the run cycle, errors and retries) arrive interpreted by the server; they
  * take their place among the activity, and the events they present only mark boundaries.
  */
-export function activityEntries(events: RunEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = [], steps = false): ActivityEntry[] {
+export function activityEntries(events: ChatEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = [], steps = false): ActivityEntry[] {
   const entries: ActivityEntry[] = []
   const artifacts = new Map<string, ActivityArtifact>()
   const proposals = new Map<string, Extract<ActivityEntry, { kind: 'proposal' }>>()
@@ -518,10 +518,10 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
   for (const event of events) {
     const item = record(activityPayload(event).item)
     if (item.type === 'subagent' && text(item.replaces_id))
-      aliases.set(`${event.runId}:${text(item.replaces_id)}`, text(item.id))
+      aliases.set(`${event.chatId}:${text(item.replaces_id)}`, text(item.id))
   }
 
-  const agentKey = (event: RunEvent, id: string) => `${event.runId}:${aliases.get(`${event.runId}:${id}`) ?? id}`
+  const agentKey = (event: ChatEvent, id: string) => `${event.chatId}:${aliases.get(`${event.chatId}:${id}`) ?? id}`
   let turn = 0
   // The plan its updates change, until the agent finishes it or writes another one.
   let plan: Extract<ActivityEntry, { kind: 'plan' }> | undefined
@@ -598,7 +598,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const end = compactionEnd(event)
     if (end) {
       for (const [key, compaction] of compactions) {
-        if (compaction.state === 'running' && key.startsWith(`${event.runId}:`))
+        if (compaction.state === 'running' && key.startsWith(`${event.chatId}:`))
           compaction.state = end
       }
     }
@@ -613,8 +613,8 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       const startedAt = typeof data.startedAt === 'number' ? data.startedAt : event.createdAt
       const kinds = Object.fromEntries(Object.entries(record(data.kinds)).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
       const artifact: ActivityArtifact = {
-        id: `folded:${event.runId}:${event.id}`,
-        sourceIds: [`${event.runId}:${event.id}`],
+        id: `folded:${event.chatId}:${event.id}`,
+        sourceIds: [`${event.chatId}:${event.id}`],
         time: startedAt,
         kind: 'folded',
         title: count === 1 ? '1 action' : `${count.toLocaleString()} actions`,
@@ -626,7 +626,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
         raw: pretty(data),
         durationMs: Math.max(0, event.createdAt - startedAt),
         folded: {
-          runId: event.runId,
+          chatId: event.chatId,
           eventId: event.id,
           from: typeof data.from === 'number' ? data.from : event.id,
           first: typeof data.first === 'number' ? data.first : typeof data.from === 'number' ? data.from : event.id,
@@ -653,7 +653,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       const agentName = text(data.agentName)
       const artifact: ActivityArtifact = {
         id,
-        sourceIds: [`${event.runId}:${event.id}`],
+        sourceIds: [`${event.chatId}:${event.id}`],
         time: event.createdAt,
         kind: 'subagent',
         title: text(data.title) || event.text || 'Delegated task',
@@ -805,7 +805,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const item = record(data.item)
     const type = text(item.type)
     if (type === 'context_compaction' && event.type.startsWith('item.')) {
-      const key = `${event.runId}:${text(item.id) || event.id}`
+      const key = `${event.chatId}:${text(item.id) || event.id}`
       const status = text(item.status)
       const count = (value: unknown) => typeof value === 'number' && value > 0 ? value : null
       const trigger = text(item.trigger)
@@ -841,7 +841,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const ended = ['turn.completed', 'turn.failed'].includes(event.type) || (event.type === 'status' && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(event.text))
     if (ended) {
       for (const [key, agent] of subagents) {
-        if (key.startsWith(`${event.runId}:`) && agent.subagent?.state === 'running') {
+        if (key.startsWith(`${event.chatId}:`) && agent.subagent?.state === 'running') {
           agent.subagent.state = 'stopped'
           agent.status = 'done'
           agent.statusLabel = 'Stopped'
@@ -903,7 +903,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       if (!plan || !continuesPlan(plan.plan.steps, steps)) {
         plan = {
           kind: 'plan',
-          id: `plan:${event.runId}:${event.id}`,
+          id: `plan:${event.chatId}:${event.id}`,
           plan: {
             steps,
             explanation,
@@ -925,7 +925,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       if (change) {
         entries.push({
           kind: 'plan-update',
-          id: `plan-update:${event.runId}:${event.id}`,
+          id: `plan-update:${event.chatId}:${event.id}`,
           planId: plan.id,
           time: event.createdAt,
           change,
@@ -938,10 +938,10 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
 
     if (type === 'proposed_plan' && !text(item.parent_id)) {
       const content = text(item.text)
-      const sourceId = event.type === 'item.completed' ? `${event.runId}:${event.id}` : undefined
+      const sourceId = event.type === 'item.completed' ? `${event.chatId}:${event.id}` : undefined
       const requestId = text(item.request_id)
-      const turnItemKey = JSON.stringify([event.runId, turn, itemId])
-      const requestKey = requestId ? JSON.stringify([event.runId, 'request', itemId, requestId]) : undefined
+      const turnItemKey = JSON.stringify([event.chatId, turn, itemId])
+      const requestKey = requestId ? JSON.stringify([event.chatId, 'request', itemId, requestId]) : undefined
       let existing = requestKey ? proposals.get(requestKey) : undefined
       const sameTurn = proposalsByTurnItem.get(turnItemKey)
       const sameTurnRequestId = sameTurn ? proposalRequests.get(sameTurn) : undefined
@@ -988,9 +988,9 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     if (startedAt !== undefined && !running && artifact.kind !== 'subagent')
       artifact.durationMs = Math.max(0, event.createdAt - startedAt)
     if (artifact.subagent) {
-      const resolved = aliases.get(`${event.runId}:${itemId}`) ?? itemId
-      const replaced = [...aliases].filter(([key, value]) => value === resolved && key.startsWith(`${event.runId}:`)).map(([key]) => key.slice(event.runId.length + 1))
-      artifact.subagent.runId = event.runId
+      const resolved = aliases.get(`${event.chatId}:${itemId}`) ?? itemId
+      const replaced = [...aliases].filter(([key, value]) => value === resolved && key.startsWith(`${event.chatId}:`)).map(([key]) => key.slice(event.chatId.length + 1))
+      artifact.subagent.chatId = event.chatId
       artifact.subagent.itemIds = [resolved, ...replaced].slice(0, 16)
       // A later update keeps the event that holds its prompt and report while they read the
       // same: an open panel reads them once, not at every update of a working subagent.

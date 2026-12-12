@@ -62,10 +62,18 @@ fun date(value: Long?): String =
                 .format(Instant.ofEpochMilli(it))
         } ?: "—"
 
-fun duration(run: Run): String =
-    run.startedAt?.let {
-        val seconds = ((run.finishedAt ?: System.currentTimeMillis()) - it).coerceAtLeast(0) / 1000
-        "${seconds / 60} min ${seconds % 60} s"
+fun duration(execution: ConversationExecution): String =
+    execution.startedAt?.let {
+        val totalSeconds =
+            ((execution.finishedAt ?: System.currentTimeMillis()) - it).coerceAtLeast(0) / 1000
+        val hours = totalSeconds / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+        when {
+            hours > 0 -> "${hours}h ${minutes}m ${seconds}s"
+            minutes > 0 -> "${minutes}m ${seconds}s"
+            else -> "${seconds}s"
+        }
     } ?: "—"
 
 @Composable
@@ -212,9 +220,10 @@ internal fun statusLabel(value: String): String =
         else -> value
     }
 
-internal fun runPresentationStatus(run: Run): String =
-    if (run.status == "running" && run.suspendedByExclusive != null) "suspended-exclusive"
-    else run.status
+internal fun runPresentationStatus(execution: ConversationExecution): String =
+    if (execution.status == "running" && execution.suspendedByExclusive != null)
+        "suspended-exclusive"
+    else execution.status
 
 @Composable
 fun Status(value: String) {

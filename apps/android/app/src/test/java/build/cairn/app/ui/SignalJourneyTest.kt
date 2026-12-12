@@ -72,22 +72,6 @@ class SignalJourneyTest {
         )
     private val manager = Project("bac8fd52-058a-52cd-8904-a2d40746b051", "Cairn")
     private val site = Project("e11e98cf-45bf-5364-83b7-7606435a2154", "Site vitrine")
-    private val daily =
-        build.cairn.contracts.RunTaskSnapshot(
-            id = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-            name = "Revue quotidienne",
-            prompt = "Relire les changements du jour.",
-            agentId = MAIN_AGENT_ID,
-        )
-    private val failed =
-        Run(
-            id = "failed-run",
-            taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-            status = "failed",
-            startedAt = now - 7_200_000,
-            finishedAt = now - 7_000_000,
-            snapshot = Snapshot(task = daily, agent = main),
-        )
     private val chats =
         listOf(
             Chat(
@@ -104,13 +88,11 @@ class SignalJourneyTest {
                 agentName = "Agent principal",
                 projectName = "Cairn",
                 status = "running",
-                runId = "live-run",
-                run =
-                    Run(
-                        id = "live-run",
+                execution =
+                    ConversationExecution(
+                        chatId = "451f26a2-b83b-5559-b07e-9a031e6de7cb",
                         status = "running",
                         startedAt = now - 14 * 60_000,
-                        taskId = "",
                     ),
                 updatedAt = now - 120_000,
             ),
@@ -137,7 +119,7 @@ class SignalJourneyTest {
     @org.junit.After
     fun finish() = androidx.work.testing.WorkManagerTestInitHelper.closeWorkDatabase()
 
-    private fun stream(state: LiveState, events: List<RunEvent> = emptyList()): MockResponse {
+    private fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
         val frame =
             "event: batch\nid: 1\ndata: ${wireJson.encodeToString(timelineBatch(events, state, true, false))}\n\n"
         return MockResponse()
@@ -151,7 +133,7 @@ class SignalJourneyTest {
 
     private fun journey(
         claudeConnected: Boolean = true,
-        liveEvents: List<RunEvent> = emptyList(),
+        liveEvents: List<ChatEvent> = emptyList(),
         feedChats: List<Chat> = chats,
         body: (CairnViewModel) -> Unit,
     ) {
@@ -177,15 +159,6 @@ class SignalJourneyTest {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListProjectsOutput(
                                             listOf(manager, site)
-                                        )
-                                    )
-                                )
-                            path == "/api/installations/fixture/api/runs" ->
-                                json(
-                                    wireJson.encodeToString(
-                                        listOf(
-                                            failed,
-                                            failed.copy(id = "older", status = "succeeded"),
                                         )
                                     )
                                 )
@@ -237,28 +210,6 @@ class SignalJourneyTest {
                                 json(
                                     wireJson.encodeToString(
                                         ChatMessage(id = "00000000-0000-4000-8000-000000000089")
-                                    )
-                                )
-                            path.startsWith("/api/installations/fixture/api/runs/") &&
-                                path.endsWith("/stream") ->
-                                stream(
-                                    LiveState(
-                                        run =
-                                            Run(
-                                                id =
-                                                    path
-                                                        .removePrefix(
-                                                            "/api/installations/fixture/api/runs/"
-                                                        )
-                                                        .removeSuffix("/stream"),
-                                                taskId = "a05f5991-ec1e-57a2-a8e5-ec314581a110",
-                                                status = "running",
-                                                snapshot =
-                                                    Snapshot(
-                                                        task = daily,
-                                                        agent = main,
-                                                    ),
-                                            )
                                     )
                                 )
                             path == "/api/installations/fixture/api/accounts" ->
@@ -491,7 +442,7 @@ class SignalJourneyTest {
         journey(
             liveEvents =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = now - 20 * 60_000,
                         type = "chat.user",
@@ -501,7 +452,7 @@ class SignalJourneyTest {
                                 mapOf("text" to JsonPrimitive("Surveille la CI de la PR 77"))
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 2,
                         createdAt = now - 13 * 60_000,
                         type = "turn.waiting",
@@ -635,8 +586,6 @@ class SignalJourneyTest {
             compose.onNodeWithText("Accès et assistants").performScrollTo().performClick()
             waitText("Autoriser un assistant")
             compose.onNodeWithContentDescription("Retour").performClick()
-            compose.onNodeWithText("Journal des exécutions").performScrollTo().performClick()
-            waitText("Journal")
-            waitCall("GET", "/api/installations/fixture/api/runs?limit=30")
+            compose.onNodeWithText("Journal des exécutions").assertDoesNotExist()
         }
 }

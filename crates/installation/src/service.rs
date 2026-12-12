@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, MAIN_AGENT_ID, id, now},
+    config::{Config, MAIN_AGENT_ID, now},
     error::{Error, Result, required},
     run_status::RunStatus,
     skills::Skills,
@@ -102,10 +102,6 @@ impl Service {
             vault,
             shutdown: CancellationToken::new(),
         });
-        service
-            .worker
-            .recover_workspace_cleanup_reservations(&service)
-            .await?;
         service.bootstrap_main_agent().await?;
         service.avatars.recover(&service).await?;
         service.reconcile_attachments().await?;
@@ -511,7 +507,7 @@ impl Service {
             // Freezing keeps queued and restarted runs on the files they were created with.
             let (bundle, content) = self.skills.freeze(Path::new(text(skill, "path"))).await?;
             let frozen_metadata = crate::skills::parse(&content)?;
-            skills.push(cairn_contracts::RunSkill {
+            skills.push(cairn_contracts::ConversationSkill {
                 name: text(skill, "name").to_owned(),
                 description: text(&frozen_metadata, "description").to_owned(),
                 path: text(skill, "path").to_owned(),
@@ -521,7 +517,7 @@ impl Service {
         }
         let chat_id = chat["id"].clone();
         let project_id = project.as_ref().map(|p| p.id);
-        let snapshot = cairn_contracts::RunSnapshot {
+        let snapshot = cairn_contracts::ConversationSnapshot {
             native_configuration: None,
             task: serde_json::from_value(chat)?,
             agent: serde_json::from_value(agent)?,
@@ -532,8 +528,7 @@ impl Service {
             delegation: None,
         };
         let run = json!({
-            "id": id(),
-            "taskId": chat_id,
+            "chatId": chat_id,
             "projectId": project_id,
             "status": RunStatus::Queued,
             "createdAt": now(),

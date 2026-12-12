@@ -99,7 +99,7 @@ async fn plan_turns_only_read_the_installation() {
     let run = s
         .store
         .change_run_fixture(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             json!({ "chatExecution": planning }),
         )
         .await
@@ -176,7 +176,7 @@ async fn plan_turns_only_read_the_installation() {
 
     let chats = s.chat_list().await.unwrap();
     assert_eq!(chats.len(), 1);
-    assert_eq!(chats[0]["runId"], run["id"]);
+    assert_eq!(chats[0]["id"], run["chatId"]);
 }
 
 #[tokio::test]
@@ -465,7 +465,7 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
     let owner_token = common::relay_fixture::grant(&s, &["read", "manage"]).await;
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let chat = cairn_installation::config::id();
-    let run = cairn_installation::config::id();
+    let run = chat.clone();
     let node = cairn_installation::config::id();
     s.store
         .put_node_fixture(json!({
@@ -490,21 +490,20 @@ async fn backend_migration_tools_match_and_recheck_management_grants() {
     let profile = s.agent_fixture(json!({ "name": "Native destination", "access": { "backend": "native", "nodes": [node] } }), None).await.unwrap();
     let mut previous = profile.clone();
     previous["access"]["backend"] = "firecracker".into();
+    s.store
+        .save_conversation_boundary(json!({ "id": chat, "agentId": profile["id"] }))
+        .await
+        .unwrap();
     common::add_run(
         &s.store,
         &json!({
-            "id": run,
-            "taskId": "fixture",
+            "chatId": run,
             "status": "succeeded",
             "createdAt": 0,
             "snapshot": { "agent": previous },
         }),
     )
     .await;
-    s.store
-        .save_conversation_boundary(json!({ "id": chat, "runId": run, "agentId": profile["id"] }))
-        .await
-        .unwrap();
     common::set_checkpoint(
         &s.store,
         &run,
@@ -581,8 +580,8 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     for rpc in McpEndpoint::both(&app, &owner_token, agent_token) {
         let (run, _) = active_run(&s, &main).await;
-        let run_id = text(&run, "id");
-        let chat_id = text(&run, "taskId");
+        let run_id = text(&run, "chatId");
+        let chat_id = run_id;
         let message = cairn_installation::config::id();
         s.store
             .update_run_boundary(
@@ -626,7 +625,7 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
         let args = json!({ "chatId": chat_id });
         let (status, fetched) = rpc.call("get_chat", args.clone()).await;
         assert_eq!(status, StatusCode::OK, "{fetched}");
-        assert_eq!(result(&fetched)["chat"]["runId"], run_id);
+        assert_eq!(result(&fetched)["chat"]["id"], chat_id);
         assert_eq!(result(&fetched)["chat"]["status"], "succeeded");
         assert_eq!(
             result(&fetched)["chat"]["wakeup"],
@@ -639,8 +638,13 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
                 "wakeAt": wakeup["wakeAt"],
             })
         );
-        let (_, history) = rpc.call("get_run", json!({ "runId": run_id })).await;
-        assert_eq!(&result(&history)["run"]["run"]["wakeup"], wakeup);
+        assert_eq!(&result(&fetched)["chat"]["execution"]["wakeup"], wakeup);
+        let (_, history) = rpc
+            .call(
+                "read_chat_history",
+                json!({ "chatId": chat_id, "history": result(&fetched)["history"] }),
+            )
+            .await;
         assert!(
             result(&history)["events"]
                 .as_array()
@@ -660,13 +664,13 @@ async fn scheduled_conversation_wakeups_are_visible_and_cancellable_through_both
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|item| item["id"] == chat_id && item["runId"] == run_id)
+                .any(|item| item["id"] == chat_id)
         );
         let (_, stopped) = rpc.call("stop_chat", args).await;
         assert_eq!(result(&stopped)["paused"], true);
         assert!(result(&stopped)["wakeup"].is_null());
         let final_chat = s.chat_detail(chat_id).await.unwrap();
-        assert_eq!(final_chat["run"]["status"], RunStatus::Succeeded);
+        assert_eq!(final_chat["execution"]["status"], RunStatus::Succeeded);
         assert!(final_chat["wakeup"].is_null());
     }
 }
@@ -730,7 +734,7 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
         let main = enabled_main(&s).await;
         let (_, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
-        let run_id = target["id"].as_str().unwrap();
+        let run_id = target["chatId"].as_str().unwrap();
         s.store
             .change_run(
                 run_id,
@@ -756,17 +760,15 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
             .save_checkpoint_boundary(run_id, json!({ "launched": true, "completed": true }))
             .await
             .unwrap();
-        let chat_id = text(&target, "taskId").to_owned();
+        let chat_id = run_id.to_owned();
         let invoke = client.caller(internal, &["read", "run"]);
-
-        let metadata = invoke("get_run", json!({ "runId": run_id })).await;
-        assert_eq!(
-            result(&metadata)["run"]["run"]["contextUsage"]["contextTokens"],
-            150_000
-        );
 
         let read = invoke("get_chat", json!({ "chatId": chat_id })).await;
         let summary = &result(&read)["chat"];
+        assert_eq!(
+            summary["execution"]["contextUsage"]["contextTokens"],
+            150_000
+        );
         assert_eq!(summary["contextUsage"]["contextTokens"], 150_000);
         assert_eq!(summary["compaction"]["available"], true);
         assert_eq!(summary["compaction"]["supported"], true);
@@ -837,8 +839,8 @@ async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
         let main = enabled_main(&s).await;
         let (_, client) = active_run(&s, &main).await;
         let (target, _) = active_run(&s, &main).await;
-        let run_id = text(&target, "id").to_owned();
-        let chat_id = text(&target, "taskId").to_owned();
+        let run_id = text(&target, "chatId").to_owned();
+        let chat_id = run_id.clone();
         // A wait that was due long ago, while its turn still runs without any progress.
         let mut chat = s.conversation_boundary(&chat_id).await.unwrap();
         chat["wakeup"] = json!(crate::common::run_fixture::complete_wakeup_fixture(
@@ -881,7 +883,7 @@ async fn blocked_wait_resume_matches_public_mcp_and_installation_tools() {
 }
 
 #[tokio::test]
-async fn resume_run_is_one_capability_on_http_public_and_installation() {
+async fn resume_chat_is_one_capability_on_http_public_and_installation() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
@@ -896,9 +898,9 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
     let agent_token = client.token();
     for surface in ["owner", "member", "public", "installation"] {
         let before = saved_run(&s, &main).await;
-        let id = text(&before, "id");
+        let id = text(&before, "chatId");
         let (_, denied) = McpEndpoint::public(&app, &read)
-            .call("resume_run", json!({ "runId": id }))
+            .call("resume_chat", json!({ "chatId": id }))
             .await;
         assert_eq!(denied["result"]["isError"], true);
         assert!(denied["result"]["_meta"]["mcp/www_authenticate"].is_string());
@@ -906,7 +908,7 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
         let output = if matches!(surface, "owner" | "member") {
             let context = if surface == "owner" { &owner } else { &member };
             let request = context
-                .authorize(common::request("POST", &format!("/api/runs/{id}/resume")))
+                .authorize(common::request("POST", &format!("/api/chats/{id}/resume")))
                 .header("content-type", "application/json")
                 .body(Body::from("{}"))
                 .unwrap();
@@ -919,12 +921,12 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
             } else {
                 McpEndpoint::installation(&app, agent_token)
             };
-            let (_, response) = rpc.call("resume_run", json!({ "runId": id })).await;
+            let (_, response) = rpc.call("resume_chat", json!({ "chatId": id })).await;
             result(&response).clone()
         };
-        assert_eq!(output, json!({ "runId": id }));
+        assert_eq!(output["chatId"], id);
         let after = s.store.run(id).await.unwrap();
-        for field in ["id", "taskId", "workspace", "sessionId", "snapshot"] {
+        for field in ["chatId", "workspace", "sessionId", "snapshot"] {
             assert_eq!(after[field], before[field], "{surface}: {field}");
         }
         assert_eq!(after["status"], "queued");
@@ -936,7 +938,7 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
         );
         assert_eq!(checkpoint["generation"], "retained-generation");
         assert_ne!(checkpoint["remainingMs"], 0);
-        let repeated = client.call("resume_run", json!({ "runId": id })).await;
+        let repeated = client.call("resume_chat", json!({ "chatId": id })).await;
         assert_eq!(repeated["result"]["isError"], true);
         s.worker.cancel(&s, id).await.unwrap();
         assert!(s.store.run(id).await.unwrap()["cancelRequestedAt"].is_number());
@@ -945,39 +947,40 @@ async fn resume_run_is_one_capability_on_http_public_and_installation() {
     let request = owner
         .authorize(common::request(
             "POST",
-            &format!("/api/runs/{missing}/resume"),
+            &format!("/api/chats/{missing}/resume"),
         ))
         .header("content-type", "application/json")
         .body(Body::from("{}"))
         .unwrap();
     let response = common::send(&app, request).await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let error: cairn_contracts::ResumeRunError =
-        serde_json::from_value(common::read_json(response).await).unwrap();
-    assert_eq!(error.error, "Run not found");
-    for run_id in ["not-a-uuid".to_owned(), cairn_installation::config::id()] {
-        let response = client.call("resume_run", json!({ "runId": run_id })).await;
+    let error = common::read_json(response).await;
+    assert_eq!(error["error"], "Chat not found");
+    for chat_id in ["not-a-uuid".to_owned(), cairn_installation::config::id()] {
+        let response = client
+            .call("resume_chat", json!({ "chatId": chat_id }))
+            .await;
         assert_eq!(response["result"]["isError"], true);
     }
     let page = client
         .call(
             "search",
-            json!({ "query": "resume_run", "detail": "schema" }),
+            json!({ "query": "resume_chat", "detail": "schema" }),
         )
         .await;
     let operation = result(&page)["operations"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "resume_run")
+        .find(|tool| tool["name"] == "resume_chat")
         .unwrap();
     assert_eq!(
-        operation["inputSchema"]["properties"]["runId"]["format"],
+        operation["inputSchema"]["properties"]["chatId"]["format"],
         "uuid"
     );
     assert_eq!(
-        operation["outputSchema"]["properties"]["runId"]["format"],
-        "uuid"
+        operation["outputSchema"]["properties"]["chatId"]["type"],
+        "string"
     );
 }
 
@@ -1033,8 +1036,7 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    let conversation = s.chat_detail(&chat_id).await.unwrap();
-    let target_id = text(&conversation, "runId").to_owned();
+    let target_id = chat_id.clone();
     let queued = s.store.run(&target_id).await.unwrap();
     assert_eq!(queued["chatExecution"]["messageId"], turn_id);
     assert_eq!(
@@ -1081,9 +1083,9 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
 
     let (status, denied) = McpEndpoint::installation(&app, caller_token)
         .call(
-            "resume_run",
+            "resume_chat",
             json!({
-                "runId": target_id,
+                "chatId": target_id,
                 "turnId": turn_id,
                 "selection": {
                     "model": "fixture-fast",
@@ -1104,17 +1106,17 @@ async fn installation_resume_selection_authorizes_target_before_catalog_discover
 }
 
 #[tokio::test]
-async fn concurrent_resume_run_publishes_once_and_a_revoked_grant_cannot_resume() {
+async fn concurrent_resume_chat_publishes_once_and_a_revoked_grant_cannot_resume() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
     let (_, client) = active_run(&s, &main).await;
     let target = saved_run(&s, &main).await;
-    let id = text(&target, "id");
-    let args = json!({ "runId": id });
+    let id = text(&target, "chatId");
+    let args = json!({ "chatId": id });
     let (one, two) = tokio::join!(
-        client.call("resume_run", args.clone()),
-        client.call("resume_run", args),
+        client.call("resume_chat", args.clone()),
+        client.call("resume_chat", args),
     );
     let successes = [&one, &two]
         .iter()
@@ -1146,7 +1148,7 @@ async fn concurrent_resume_run_publishes_once_and_a_revoked_grant_cannot_resume(
         &s,
         token,
         "tools/call",
-        common::mcp_arguments("resume_run", &json!({ "runId": id })),
+        common::mcp_arguments("resume_chat", &json!({ "chatId": id })),
     )
     .await;
     assert!(matches!(

@@ -58,7 +58,7 @@ pub async fn secret(directory: &Path, name: &str) -> Result<String> {
 }
 
 fn run_directory(run: &Value, config: &Config) -> PathBuf {
-    config.data_dir.join("runs").join(text(run, "id"))
+    config.data_dir.join("runs").join(text(run, "chatId"))
 }
 
 pub(crate) fn is_workspace_generation(name: &str) -> bool {
@@ -171,7 +171,7 @@ impl UnpublishedSeed {
         let worktrees = self.worktrees.into_inner().unwrap();
         crate::conversation_deletion::detach_retired_worktrees(
             service,
-            text(run, "id"),
+            text(run, "chatId"),
             &worktrees,
             &run_projects(run),
         )

@@ -13,7 +13,7 @@ export const progressProjection = `json_object(
   'phaseAt',json_extract(p.state,'$.phaseAt'),
   'complete',json_extract(p.state,'$.complete'))`
 
-export const runProgressSql = `SELECT r.id,r.status,r.finished_at AS finishedAt,r.recovery_pending AS recoveryPending,
+export const runProgressSql = `SELECT r.chat_id AS id,r.status,r.finished_at AS finishedAt,r.recovery_pending AS recoveryPending,
   json_extract(r.boundary,'$.chatExecution.messageId') AS activeMessageId,
   json_extract(k.state,'$.runnerId') AS attemptId,
   json_extract(k.state,'$.process') AS process,
@@ -25,13 +25,13 @@ export const runProgressSql = `SELECT r.id,r.status,r.finished_at AS finishedAt,
   json_extract(k.state,'$.finalizationFailureAttempt') AS finalizationFailureAttempt,
   json_extract(k.state,'$.settled.status') AS settledStatus,
   ${progressProjection} AS progressJson
-  FROM runs r LEFT JOIN run_checkpoints k ON k.run_id=r.id
-  LEFT JOIN run_progress p ON p.run_id=r.id WHERE r.id=?`
+  FROM conversation_executions r LEFT JOIN conversation_checkpoints k ON k.chat_id=r.chat_id
+  LEFT JOIN conversation_progress p ON p.chat_id=r.chat_id WHERE r.chat_id=?`
 
-export const canonicalWaitSql = `SELECT EXISTS(SELECT 1 FROM runs r
-  WHERE r.id=? AND r.cancel_requested_at IS NULL AND r.recovery_pending=0 AND r.workspace_cleaned_at IS NULL
+export const canonicalWaitSql = `SELECT EXISTS(SELECT 1 FROM conversation_executions r
+  WHERE r.chat_id=? AND r.cancel_requested_at IS NULL AND r.recovery_pending=0
     AND r.status='succeeded' AND EXISTS(SELECT 1 FROM conversations c JOIN durable_wakeups w ON w.chat_id=c.id
-      WHERE c.run_id=r.id AND c.lifecycle='active' AND c.paused=0
+      WHERE c.id=r.chat_id AND c.lifecycle='active' AND c.paused=0
         AND w.message_id IS json_extract(r.boundary,'$.chatExecution.messageId') AND w.wake_at>?)) AS valid`
 
 function identity(value) {

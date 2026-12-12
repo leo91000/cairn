@@ -1,6 +1,6 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
-import type { ReadRunActivityInput } from '../../../packages/contracts/generated/typescript/ReadRunActivityInput'
-import type { RunActivityPage } from '../../../packages/contracts/generated/typescript/RunActivityPage'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
+import type { ChatActivityPage } from '../../../packages/contracts/generated/typescript/ChatActivityPage'
+import type { ReadChatActivityInput } from '../../../packages/contracts/generated/typescript/ReadChatActivityInput'
 import type { ActivityArtifact } from './activity'
 import {
   inject,
@@ -30,7 +30,7 @@ export interface SubagentSteps {
 interface Reader {
   state: SubagentSteps
   /** Each step's latest event, by item, in the order the steps started. */
-  events: Map<string, RunEvent>
+  events: Map<string, ChatEvent>
   after: number
   /** The subagent as the conversation shows it now. */
   agent: ActivityArtifact
@@ -45,7 +45,7 @@ const readers = shallowReactive(new Map<string, Reader>())
 
 function key(agent: ActivityArtifact) {
   const subagent = agent.subagent
-  return subagent?.runId && subagent.itemIds?.length && !subagent.delegation ? `${subagent.runId}:${subagent.itemIds[0]}` : undefined
+  return subagent?.chatId && subagent.itemIds?.length && !subagent.delegation ? `${subagent.chatId}:${subagent.itemIds[0]}` : undefined
 }
 
 /** The steps read for a subagent, once it was opened. */
@@ -68,7 +68,7 @@ function record(value: unknown): Record<string, unknown> {
 }
 
 /** A later event of a step replaces its earlier state; it keeps the time the step started. */
-function merge(reader: Reader, events: RunEvent[]) {
+function merge(reader: Reader, events: ChatEvent[]) {
   for (const event of events) {
     const item = record(record(event.payload).item)
     const id = typeof item.id === 'string' && item.id ? `${String(item.parent_id ?? '')}\n${item.id}` : `event:${event.id}`
@@ -92,13 +92,13 @@ async function read(reader: Reader, path: string) {
   reader.state.loading = true
   try {
     for (;;) {
-      const input: ReadRunActivityInput = {
-        runId: subagent.runId!,
+      const input: ReadChatActivityInput = {
+        chatId: subagent.chatId!,
         parentIds: subagent.itemIds!,
         after: reader.after,
         before: HISTORY_END,
       }
-      const page = await api<RunActivityPage>(`${path.replace(/\/stream$/, '')}/activity`, {
+      const page = await api<ChatActivityPage>(`${path.replace(/\/stream$/, '')}/activity`, {
         method: 'POST',
         body: JSON.stringify(input),
         signal: controller.signal,

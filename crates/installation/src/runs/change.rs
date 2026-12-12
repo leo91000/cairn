@@ -1,4 +1,6 @@
-use cairn_contracts::{AgentProvider, Retry, RunRequester, RunState, RunStatus};
+use cairn_contracts::{
+    AgentProvider, ConversationRequester, ConversationSnapshot, ExecutionState, Retry, RunStatus,
+};
 use serde_json::Value;
 
 // A field listed here is always applied to the matching state field.
@@ -9,22 +11,25 @@ macro_rules! run_changes {
         #[derive(Default)]
         pub struct RunChanges {
             pub placement: Option<Box<crate::nodes::run_placement::PlacementChanges>>,
-            pub snapshot: Option<cairn_contracts::RunSnapshot>,
+            pub snapshot: Option<ConversationSnapshot>,
             $(pub $field: Option<$ty>,)+
-            /// Temporary payload adapter for unconverted domains only (A6-A13/A18).
+            /// Temporary payload adapter for unconverted domains only.
             pub boundary: Option<Value>,
         }
 
         impl RunChanges {
             pub fn apply(
                 self,
-                state: &mut RunState,
-            ) -> (Option<cairn_contracts::RunSnapshot>, Option<Value>) {
+                state: &mut ExecutionState,
+            ) -> (Option<ConversationSnapshot>, Option<Value>) {
                 $(
                     if let Some(value) = self.$field {
                         state.$field = value;
                     }
                 )+
+                if let Some(snapshot) = &self.snapshot {
+                    state.provider = Some(snapshot.agent.settings.provider);
+                }
                 (self.snapshot, self.boundary)
             }
         }
@@ -32,7 +37,6 @@ macro_rules! run_changes {
 }
 
 run_changes! {
-    chat_id: String,
     project_id: Option<String>,
     status: RunStatus,
     created_at: i64,
@@ -42,7 +46,6 @@ run_changes! {
     error: Option<String>,
     session_id: Option<String>,
     workspace: Option<String>,
-    workspace_cleaned_at: Option<i64>,
     recovery_pending: bool,
     resume_available: bool,
     resume_count: u32,
@@ -51,8 +54,9 @@ run_changes! {
     account_name: Option<String>,
     account_wait_reason: Option<String>,
     account_required: Option<AgentProvider>,
+    provider: Option<AgentProvider>,
     capacity_wait_until: Option<i64>,
-    requested_by: Option<RunRequester>,
+    requested_by: Option<ConversationRequester>,
     retry: Option<Retry>,
 }
 
@@ -78,7 +82,7 @@ impl RunChanges {
         }
     }
 
-    pub fn snapshot(snapshot: cairn_contracts::RunSnapshot) -> Self {
+    pub fn snapshot(snapshot: ConversationSnapshot) -> Self {
         Self {
             snapshot: Some(snapshot),
             ..Self::default()

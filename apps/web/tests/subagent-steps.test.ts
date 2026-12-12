@@ -1,5 +1,5 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
-import type { RunActivityPage } from '../../../packages/contracts/generated/typescript/RunActivityPage'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
+import type { ChatActivityPage } from '../../../packages/contracts/generated/typescript/ChatActivityPage'
 import type { ActivityArtifact } from '../src/activity'
 import {
   afterEach,
@@ -27,10 +27,10 @@ import { subagentSummary, subagentTeams } from '../src/subagents'
 
 vi.mock('../src/api', () => ({ api: vi.fn() }))
 
-function event(id: number, item: Record<string, unknown>, type = 'item.completed'): RunEvent {
+function event(id: number, item: Record<string, unknown>, type = 'item.completed'): ChatEvent {
   return {
     id,
-    runId: 'run',
+    chatId: 'run',
     createdAt: id * 1000,
     type,
     text: '',
@@ -68,7 +68,7 @@ function agent(status: 'in_progress' | 'completed'): ActivityArtifact {
   return entries[0]!.kind === 'team' ? entries[0]!.agents[0]! : undefined!
 }
 
-function pages(...answers: RunActivityPage[]) {
+function pages(...answers: ChatActivityPage[]) {
   for (const answer of answers)
     vi.mocked(api).mockResolvedValueOnce(answer)
 }
@@ -109,13 +109,13 @@ it('reads a subagent’s steps when it opens, following every page', async () =>
   expect(steps.of(worker)!.steps.map(item => item.command)).toEqual(['ls', 'cargo test'])
   expect(requests()).toEqual([
     ['/chats/c/activity', {
-      runId: 'run',
+      chatId: 'run',
       parentIds: ['agent', 'early'],
       after: 0,
       before: 9_007_199_254_740_991,
     }],
     ['/chats/c/activity', {
-      runId: 'run',
+      chatId: 'run',
       parentIds: ['agent', 'early'],
       after: 3,
       before: 9_007_199_254_740_991,

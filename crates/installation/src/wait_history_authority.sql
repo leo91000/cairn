@@ -1,5 +1,5 @@
 -- Retained wait results are projected against current source authorization.
-CREATE INDEX IF NOT EXISTS events_wait_history ON events(run_id)
+CREATE INDEX IF NOT EXISTS events_wait_history ON events(chat_id)
     WHERE type IN ('chat.wait','chat.wait_ready','chat.wakeup');
 
 CREATE TRIGGER IF NOT EXISTS wait_history_plugin_instances_update AFTER UPDATE OF enabled, revision, plugin_id ON plugin_instances
@@ -70,15 +70,15 @@ BEGIN
         ON CONFLICT(key) DO UPDATE SET data=excluded.data;
 END;
 
-CREATE TRIGGER IF NOT EXISTS wait_history_runs_delete AFTER DELETE ON runs
+CREATE TRIGGER IF NOT EXISTS wait_history_conversations_delete AFTER DELETE ON conversations
 BEGIN
     INSERT INTO kv(key,data,expires)
         VALUES('wait-history-authority-revision',json_quote(lower(hex(randomblob(16)))),NULL)
         ON CONFLICT(key) DO UPDATE SET data=excluded.data;
 END;
 
-CREATE TRIGGER IF NOT EXISTS wait_history_conversation_lineage_update AFTER UPDATE OF requester_chat_id, requester_run_id ON conversation_lineage
-WHEN OLD.requester_chat_id IS NOT NEW.requester_chat_id OR OLD.requester_run_id IS NOT NEW.requester_run_id
+CREATE TRIGGER IF NOT EXISTS wait_history_conversation_lineage_update AFTER UPDATE OF requester_chat_id ON conversation_lineage
+WHEN OLD.requester_chat_id IS NOT NEW.requester_chat_id
 BEGIN
     INSERT INTO kv(key,data,expires)
         VALUES('wait-history-authority-revision',json_quote(lower(hex(randomblob(16)))),NULL)

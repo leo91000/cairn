@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { ActivityEntry } from '../src/activity'
 import { describe, expect, it } from 'vitest'
 import { stepArtifacts } from '../src/activity'
@@ -14,11 +14,11 @@ import { fixtureEntries } from './timeline-fixture'
 
 let id = 0
 
-function event(type: string, payload?: Record<string, unknown>, text = ''): RunEvent {
+function event(type: string, payload?: Record<string, unknown>, text = ''): ChatEvent {
   id++
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: id * 1000,
     type,
     text,

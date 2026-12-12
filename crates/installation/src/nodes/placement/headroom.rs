@@ -351,9 +351,12 @@ mod tests {
                 (&busy, &busy_attempt, 2, "waiting"),
             ] {
                 let activity = at - age * crate::conversation_lifecycle::DAY;
+                db.save_conversation_boundary(&json!({
+                    "id": run, "lastActivityAt": activity,
+                }))?;
                 db.add_run_fixture(
                     &json!({
-                        "id": run, "taskId": id(), "status": status,
+                        "chatId": run, "status": status,
                         "createdAt": activity, "finishedAt": activity, "nodeId": node_id,
                     }),
                 )?;
@@ -361,9 +364,6 @@ mod tests {
                     node_id: Some(Some(node_id.clone())),
                     ..Default::default()
                 })?;
-                db.save_conversation_boundary(&json!({
-                    "id": id(), "runId": run, "lastActivityAt": activity,
-                }))?;
                 db.put_attempt_fixture(&json!({
                     "id": attempt_id, "runId": run, "nodeId": node_id, "released": true,
                     "diskMaterialized": true, "createdAt": activity, "releasedAt": activity,

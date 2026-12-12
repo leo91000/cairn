@@ -28,17 +28,17 @@ private data class BackendMigrationState(
 )
 
 @Composable
-fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit = {}) {
-    var state by remember(runId) { mutableStateOf<BackendMigrationState?>(null) }
-    var destination by remember(runId) { mutableStateOf("") }
-    var confirm by remember(runId) { mutableStateOf(false) }
-    var busy by remember(runId) { mutableStateOf(false) }
-    var completed by remember(runId) { mutableStateOf(false) }
-    var error by remember(runId) { mutableStateOf<String?>(null) }
+fun BackendMigration(vm: CairnViewModel, chatId: String, onCompleted: () -> Unit = {}) {
+    var state by remember(chatId) { mutableStateOf<BackendMigrationState?>(null) }
+    var destination by remember(chatId) { mutableStateOf("") }
+    var confirm by remember(chatId) { mutableStateOf(false) }
+    var busy by remember(chatId) { mutableStateOf(false) }
+    var completed by remember(chatId) { mutableStateOf(false) }
+    var error by remember(chatId) { mutableStateOf<String?>(null) }
     suspend fun load() {
         try {
             val value: BackendMigrationState =
-                vm.api.get("/nodes/placement/$runId/backend-migration")
+                vm.api.get("/nodes/placement/$chatId/backend-migration")
             if (
                 state?.pending == true &&
                     !value.pending &&
@@ -59,8 +59,8 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
             if (state != null) error = e.message
         }
     }
-    LaunchedEffect(runId) { load() }
-    LaunchedEffect(runId, state?.pending) {
+    LaunchedEffect(chatId) { load() }
+    LaunchedEffect(chatId, state?.pending) {
         while (state?.pending == true) {
             delay(1500)
             load()
@@ -135,7 +135,7 @@ fun BackendMigration(vm: CairnViewModel, runId: String, onCompleted: () -> Unit 
                 try {
                     api.request(
                         "POST",
-                        "/nodes/placement/$runId/backend-migration",
+                        "/nodes/placement/$chatId/backend-migration",
                         buildJsonObject {
                             put("nodeId", destination)
                             put("backend", value.toBackend)

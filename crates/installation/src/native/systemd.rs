@@ -815,6 +815,46 @@ pub fn tools(runtime: &str) -> Result<PathBuf> {
     Ok(current)
 }
 
+const FREEZER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
+const FREEZER_CONFIRM_INTERVAL: Duration = Duration::from_millis(50);
+
+async fn confirm_freezer_state<F, Fut>(
+    paused: bool,
+    timeout: Duration,
+    interval: Duration,
+    mut read_state: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<String>>,
+{
+    let expected = if paused { "frozen" } else { "running" };
+    let transitional = if paused { "freezing" } else { "thawing" };
+    let previous = if paused { "running" } else { "frozen" };
+    let deadline = tokio::time::Instant::now() + timeout;
+
+    loop {
+        let state = read_state().await?;
+        let state = state.trim();
+        if state == expected {
+            return Ok(());
+        }
+        if state != transitional && state != previous {
+            return Err(Error::unavailable(
+                "Native storage CPU transition was not confirmed.",
+            ));
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(Error::unavailable(
+                "Native storage CPU transition was not confirmed.",
+            ));
+        }
+        tokio::time::sleep(interval.min(deadline - now)).await;
+    }
+}
+
 /// Freeze the entire workload, including descendants. An acknowledged command
 /// alone is insufficient: report paused only once systemd confirms the state.
 pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
@@ -826,18 +866,26 @@ pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
             "Native storage CPU transition was refused.",
         ));
     }
-    let state = output(
-        "/usr/bin/systemctl",
-        &["show", &unit, "--property=FreezerState", "--value"],
+
+    confirm_freezer_state(
+        paused,
+        FREEZER_CONFIRM_TIMEOUT,
+        FREEZER_CONFIRM_INTERVAL,
+        || async {
+            let state = output(
+                "/usr/bin/systemctl",
+                &["show", &unit, "--property=FreezerState", "--value"],
+            )
+            .await?;
+            if !state.status.success() {
+                return Err(Error::unavailable(
+                    "Native storage CPU transition was not confirmed.",
+                ));
+            }
+            Ok(String::from_utf8_lossy(&state.stdout).into_owned())
+        },
     )
-    .await?;
-    let expected = if paused { "frozen" } else { "running" };
-    if !state.status.success() || String::from_utf8_lossy(&state.stdout).trim() != expected {
-        return Err(Error::unavailable(
-            "Native storage CPU transition was not confirmed.",
-        ));
-    }
-    Ok(())
+    .await
 }
 
 #[cfg(test)]
@@ -899,5 +947,52 @@ mod tests {
         .await
         .unwrap();
         require_controllers(root.path()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn freezer_confirmation_waits_for_transitional_states_and_fails_closed() {
+        let mut freeze_states = ["freezing\n", "freezing\n", "frozen\n"].into_iter();
+        confirm_freezer_state(
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(5),
+            || {
+                let next = freeze_states.next().unwrap_or("frozen\n").to_owned();
+                async move { Ok(next) }
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut thaw_states = ["frozen\n", "thawing\n", "running\n"].into_iter();
+        confirm_freezer_state(
+            false,
+            Duration::from_millis(500),
+            Duration::from_millis(5),
+            || {
+                let next = thaw_states.next().unwrap_or("running\n").to_owned();
+                async move { Ok(next) }
+            },
+        )
+        .await
+        .unwrap();
+
+        let stuck = confirm_freezer_state(
+            true,
+            Duration::from_millis(20),
+            Duration::from_millis(5),
+            || async { Ok("freezing\n".to_owned()) },
+        )
+        .await;
+        assert_eq!(stuck.unwrap_err().status, 503);
+
+        let unexpected = confirm_freezer_state(
+            true,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            || async { Ok("unknown\n".to_owned()) },
+        )
+        .await;
+        assert_eq!(unexpected.unwrap_err().status, 503);
     }
 }

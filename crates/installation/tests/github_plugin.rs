@@ -54,7 +54,7 @@ async fn run(s: &Service, agent: &str) -> Value {
 }
 
 fn run_directory(s: &Service, run: &Value) -> std::path::PathBuf {
-    s.config.data_dir.join("runs").join(text(run, "id"))
+    s.config.data_dir.join("runs").join(text(run, "chatId"))
 }
 
 #[tokio::test]
@@ -396,12 +396,12 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
     let run =
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
-    let run = f.s.store.run(&run.id).await.unwrap();
+    let run = f.s.store.run(&run.chat_id).await.unwrap();
     let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
     let bearer = text(&config["env"], "CAIRN_MCP_RUN_TOKEN").to_owned();
     let types = |listing: &Value| {
@@ -425,7 +425,6 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
         [
             json!("delay"),
             json!("at"),
-            json!("run_finished"),
             json!("job_finished"),
             json!("github_workflow"),
             json!("github_pr_checks")
@@ -439,12 +438,7 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
         .unwrap();
     assert_eq!(
         types(&listing),
-        [
-            json!("delay"),
-            json!("at"),
-            json!("run_finished"),
-            json!("job_finished")
-        ]
+        [json!("delay"), json!("at"), json!("job_finished")]
     );
 }
 

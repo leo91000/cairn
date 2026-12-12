@@ -121,7 +121,7 @@ impl<'a> Request<'a> {
     }
 
     fn run_id(&self) -> &'a str {
-        text(self.run, "id")
+        text(self.run, "chatId")
     }
 
     fn needs_remeasured_preparation(&self) -> bool {
@@ -304,7 +304,7 @@ impl Fleet<'_> {
                     .saturating_mul(MIB),
             };
         }
-        let run_id = &request.run["id"];
+        let run_id = &request.run["chatId"];
         let used = self
             .volumes
             .iter()
@@ -580,7 +580,7 @@ async fn reserve_with_preparation(
                 )?;
                 if matches!(proof, PreparationProof::Measured(_)) {
                     db.update_run_boundary(
-                        text(&current, "id"),
+                        text(&current, "chatId"),
                         &json!({ (PRESSURE_PREPARATION): {
                             "revision": current["environmentAdmissionRevision"],
                         } }),
@@ -646,7 +646,7 @@ fn retryable_native_preparation<'a>(
     // attempt from the same environment, even without a provider session.
     let environment_since = run["environmentExpiredAt"].as_i64().unwrap_or(0);
     if attempts.iter().any(|attempt| {
-        attempt.run_id == run["id"]
+        attempt.run_id == run["chatId"]
             && attempt.id != runner
             && (is_active_attempt(attempt)
                 || attempt.disk_materialized && attempt.created_at >= environment_since)
@@ -655,7 +655,7 @@ fn retryable_native_preparation<'a>(
     }
     attempts.iter().find(|attempt| {
         attempt.id == runner
-            && attempt.run_id == run["id"]
+            && attempt.run_id == run["chatId"]
             && attempt.node_id == node
             && (!attempt.released || !attempt.disk_materialized)
     })
@@ -703,7 +703,7 @@ pub(crate) async fn rejected_native_preparation_state(
             let Some(run) = db.run(&run)? else {
                 return Ok(None);
             };
-            let id = text(&run, "id");
+            let id = text(&run, "chatId");
             let checkpoint = super::db_checkpoint(db, id)?;
             let attempts = db.run_attempts(id)?;
             Ok(
@@ -747,7 +747,7 @@ impl Snapshot {
         let mut checkpoint = if run["environmentExpired"] == true {
             json!({})
         } else {
-            super::db_checkpoint(db, text(run, "id"))?
+            super::db_checkpoint(db, text(run, "chatId"))?
         };
         allow_retry_placement(&mut checkpoint, run, &attempts);
         Ok(Self {
@@ -760,7 +760,7 @@ impl Snapshot {
             nodes,
             attempts,
             volumes: db.list("node-volumes")?,
-            retiring: crate::environment_expiration::retiring_nodes(db, text(run, "id"))?,
+            retiring: crate::environment_expiration::retiring_nodes(db, text(run, "chatId"))?,
         })
     }
 
@@ -1160,7 +1160,7 @@ fn without_stale_target(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
         return Ok(None);
     }
     db.update_run_placement(
-        text(run, "id"),
+        text(run, "chatId"),
         crate::nodes::run_placement::PlacementChanges {
             target_node_id: Some(None),
             ..Default::default()
@@ -1189,14 +1189,14 @@ fn reserve_in(
     configured: bool,
     proof: PreparationProof,
 ) -> Result<Value> {
-    if crate::environment_expiration::admission_blocked(db, text(run, "id"))? {
+    if crate::environment_expiration::admission_blocked(db, text(run, "chatId"))? {
         return Err(Error::unavailable(
             "Waiting for the previous environment to stop and release its local files.",
         ));
     }
     // A fresh environment may have received another explicit destination/backend
     // while preparation was waiting. Admission uses that latest writer decision.
-    let persisted = db.run(text(run, "id"))?;
+    let persisted = db.run(text(run, "chatId"))?;
     if let Some(current) = &persisted {
         crate::environment_expiration::require_admission_revision(
             current,
@@ -1831,7 +1831,7 @@ fn check_in(
     excluded: &HashSet<String>,
     proof: PreparationProof,
 ) -> Result<(Result<()>, Option<Pressure>)> {
-    let current = db.run(text(run, "id"))?;
+    let current = db.run(text(run, "chatId"))?;
     if let Some(current) = &current {
         crate::environment_expiration::require_admission_revision(
             current,
@@ -1859,29 +1859,30 @@ fn check_in(
         Err(error) if !is_no_capacity(&error) => return Err(error),
         result => result,
     };
-    let pressure = if persisted.is_some_and(|current| {
-        matches!(
-            RunStatus::of(current),
-            Some(RunStatus::Queued | RunStatus::Running)
-        ) && current["cancelRequestedAt"].is_null()
-            && !snapshot
-                .attempts
-                .iter()
-                .any(|attempt| attempt.run_id == text(current, "id") && is_active_attempt(attempt))
-            && crate::conversation_lifecycle::require_active_run(db, text(current, "id")).is_ok()
-    }) && !crate::environment_expiration::admission_blocked(db, text(run, "id"))?
-    {
-        snapshot
-            .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
-            .or_else(|| {
-                (matches!(request.preparation, PreparationProof::InspectSource)
-                    && (request.needs_remeasured_preparation()
-                        || selection.as_ref().is_ok_and(|node| node.staging_required)))
-                .then_some(Pressure::InspectPreparation)
-            })
-    } else {
-        None
-    };
+    let pressure =
+        if persisted.is_some_and(|current| {
+            matches!(
+                RunStatus::of(current),
+                Some(RunStatus::Queued | RunStatus::Running)
+            ) && current["cancelRequestedAt"].is_null()
+                && !snapshot.attempts.iter().any(|attempt| {
+                    attempt.run_id == text(current, "chatId") && is_active_attempt(attempt)
+                })
+                && crate::conversation_lifecycle::require_active_run(db, text(current, "chatId"))
+                    .is_ok()
+        }) && !crate::environment_expiration::admission_blocked(db, text(run, "chatId"))?
+        {
+            snapshot
+                .pressure(db, &request, configured, selection.as_ref().ok(), excluded)?
+                .or_else(|| {
+                    (matches!(request.preparation, PreparationProof::InspectSource)
+                        && (request.needs_remeasured_preparation()
+                            || selection.as_ref().is_ok_and(|node| node.staging_required)))
+                    .then_some(Pressure::InspectPreparation)
+                })
+        } else {
+            None
+        };
     Ok((selection.map(|_| ()), pressure))
 }
 
@@ -1925,7 +1926,7 @@ fn admit(
     let id = text(&best.node, "id");
     let still_owned = attempts
         .iter()
-        .any(|a| a.run_id == run["id"] && is_active_attempt(a));
+        .any(|a| a.run_id == run["chatId"] && is_active_attempt(a));
     if still_owned {
         return Err(Error::conflict(
             "Previous execution still owns this conversation.",
@@ -1938,7 +1939,7 @@ fn admit(
         None => json!({
             "id": volume_id,
             "nodeId": id,
-            "runId": run["id"],
+            "runId": run["chatId"],
             "materialized": false,
         }),
     };
@@ -2904,7 +2905,7 @@ mod tests {
             "nodeId": "preferred", "runnerId": "attempt", "startRejected": true,
             "nativePreparationRefusedAt": captured,
         });
-        let run = json!({"id":"run","resources":{"diskMiB":32768},
+        let run = json!({"chatId":"run","resources":{"diskMiB":32768},
             "environmentExpiredAt": captured - 1000,
             "snapshot":{"agent":{"access":{"backend":"native"}}}});
         let access = json!({"backend":"native","nodes":["preferred","fallback"]});
@@ -3094,14 +3095,14 @@ mod tests {
             }
             for (run, attempt, days) in [(&oldest, &old_attempt, 3), (&active, &active_attempt, 2)] {
                 let activity = at - days * crate::conversation_lifecycle::DAY;
-                db.add_run_fixture(&json!({"id":run,"taskId":id(),"status":"succeeded",
+                db.save_conversation_boundary(&json!({"id":run,"lastActivityAt":activity}))?;
+                db.add_run_fixture(&json!({"chatId":run,"status":"succeeded",
                     "createdAt":activity,"finishedAt":activity,"nodeId":primary,"isolated":true,
                 }))?;
                 db.update_run_placement(run, super::super::run_placement::PlacementChanges {
                     node_id: Some(Some(primary.clone())),
                     ..Default::default()
                 })?;
-                db.save_conversation_boundary(&json!({"id":id(),"runId":run,"lastActivityAt":activity}))?;
                 db.put_attempt_fixture(&json!({"id":attempt,"runId":run,"nodeId":primary,
                     "released":true,"diskMaterialized":true,"createdAt":activity}))?;
             }
@@ -3365,9 +3366,12 @@ mod tests {
                     (&busy, &busy_attempt, 5, true),
                 ] {
                     let activity = stamp - age * crate::conversation_lifecycle::DAY;
+                    db.save_conversation_boundary(&json!({
+                        "id": victim, "lastActivityAt": activity,
+                    }))?;
                     db.add_run_fixture(
                         &json!({
-                            "id": victim, "taskId": id(),                             "status": if queued { "queued" } else { "succeeded" },
+                            "chatId": victim, "status": if queued { "queued" } else { "succeeded" },
                             "createdAt": activity, "nodeId": primary,
                             "executionBackend": "native", "isolated": true,
                         }),
@@ -3379,9 +3383,6 @@ mod tests {
                             ..Default::default()
                         },
                     )?;
-                    db.save_conversation_boundary(&json!({
-                        "id": id(), "runId": victim, "lastActivityAt": activity,
-                    }))?;
                     db.put_attempt_fixture(&json!({
                         "id": attempt, "runId": victim, "nodeId": primary,
                         "released": true, "diskMaterialized": true, "createdAt": activity,
@@ -3493,8 +3494,11 @@ mod tests {
                 // Alternating fresh proofs still extend the scan past both small footprints.
                 let extra = id();
                 let activity = stamp - crate::conversation_lifecycle::DAY;
+                db.save_conversation_boundary(&json!({
+                    "id": extra, "lastActivityAt": activity,
+                }))?;
                 db.add_run_fixture(&json!({
-                    "id": extra, "taskId": id(), "status": "succeeded",
+                    "chatId": extra, "status": "succeeded",
                     "createdAt": activity, "finishedAt": activity, "nodeId": primary,
                 }))?;
                 db.update_run_placement(
@@ -3504,9 +3508,6 @@ mod tests {
                         ..Default::default()
                     },
                 )?;
-                db.save_conversation_boundary(&json!({
-                    "id": id(), "runId": extra, "lastActivityAt": activity,
-                }))?;
                 db.put_attempt_fixture(&json!({
                     "id": id(), "runId": extra, "nodeId": primary,
                     "released": true, "diskMaterialized": true, "createdAt": activity,
@@ -3865,7 +3866,7 @@ mod tests {
                 // controller startup. They can resume with a full allowance,
                 // but unverified work geometry cannot authorize an expiry.
                 let mut legacy_run = run.clone();
-                legacy_run["id"] = oldest.clone().into();
+                legacy_run["chatId"] = oldest.clone().into();
                 legacy_run["resources"]["diskMiB"] = (8 * 1024).into();
                 let legacy_checkpoint = json!({ "nodeId": primary });
                 let mut legacy = Request::new(&legacy_run, &snapshot.access, &legacy_checkpoint);
@@ -4272,7 +4273,7 @@ mod tests {
                         .is_none()
                 );
                 let mut resume = run.clone();
-                resume["id"] = oldest.clone().into();
+                resume["chatId"] = oldest.clone().into();
                 resume["resources"] = json!({"diskMiB": 16 * 1024});
                 let checkpoint = json!({"nodeId": primary});
                 let resume = Request::new(&resume, &snapshot.access, &checkpoint);
@@ -4487,12 +4488,12 @@ mod tests {
                     std::slice::from_ref(&primary)
                 );
                 assert!(
-                    db.conversation_for_run(&oldest)?
+                    db.conversation(&oldest)?
                         .unwrap()
                         .environment_expired
                 );
                 assert!(
-                    !db.conversation_for_run(&busy)?
+                    !db.conversation(&busy)?
                         .unwrap()
                         .environment_expired
                 );
@@ -4551,7 +4552,7 @@ mod tests {
                     Some(Pressure::Waiting(primary.clone()))
                 );
                 let mut unrelated = run.clone();
-                unrelated["id"] = id().into();
+                unrelated["chatId"] = id().into();
                 let unrelated = Request::new(&unrelated, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &unrelated, true)?.node["id"], fallback);
                 assert_eq!(
@@ -4579,12 +4580,12 @@ mod tests {
                     Some(Pressure::Waiting(primary.clone()))
                 );
                 let mut small = run.clone();
-                small["id"] = id().into();
+                small["chatId"] = id().into();
                 small["resources"] = json!({ "diskMiB": 8192 });
                 let small = Request::new(&small, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &small, true)?.node["id"], primary);
                 let mut resuming = run.clone();
-                resuming["id"] = newer.clone().into();
+                resuming["chatId"] = newer.clone().into();
                 resuming["resources"] = json!({ "diskMiB": 24576 });
                 let resuming = Request::new(&resuming, &snapshot.access, &snapshot.checkpoint);
                 assert_eq!(snapshot.select(db, &resuming, true)?.node["id"], primary);

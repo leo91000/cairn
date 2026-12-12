@@ -624,8 +624,8 @@ internal fun SubagentSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 // The summary shortens a long prompt and report: read them whole as it opens.
-                val prompt = wholeField(agent.runId, agent.promptEvent, "prompt") ?: agent.prompt
-                val result = wholeField(agent.runId, agent.resultEvent, "result") ?: agent.result
+                val prompt = wholeField(agent.chatId, agent.promptEvent, "prompt") ?: agent.prompt
+                val result = wholeField(agent.chatId, agent.resultEvent, "result") ?: agent.result
                 if (prompt.isNotBlank())
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -781,10 +781,10 @@ private fun stepRuns(steps: List<SubagentStep>): List<StepRun> {
 
 /** A field of a subagent's event read whole, once read; null until then or without a reader. */
 @Composable
-private fun wholeField(runId: String, eventId: Long, field: String): String? {
+private fun wholeField(chatId: String, eventId: Long, field: String): String? {
     val reader = LocalActivityReader.current ?: return null
-    if (eventId <= 0 || runId.isBlank()) return null
-    LaunchedEffect(runId, eventId) { reader.loadDetails(runId, eventId) }
-    val read = (reader.details(runId, eventId) as? Opened.Read)?.value ?: return null
+    if (eventId <= 0 || chatId.isBlank()) return null
+    LaunchedEffect(chatId, eventId) { reader.loadDetails(chatId, eventId) }
+    val read = (reader.details(chatId, eventId) as? Opened.Read)?.value ?: return null
     return read.activityData()?.get("item").asObject().string(field).takeIf { it.isNotBlank() }
 }

@@ -155,7 +155,7 @@ pub(crate) fn requester(db: &Db<'_>, bearer: &str) -> Result<(Value, Conversatio
         ));
     }
     let chat = db
-        .conversation_for_run(text(&run, "id"))?
+        .conversation(text(&run, "chatId"))?
         .ok_or_else(|| Error::conflict("The conversation no longer exists."))?;
     if chat.lifecycle != ConversationLifecycle::Active {
         return Err(Error::conflict("This conversation is no longer active."));
@@ -194,19 +194,13 @@ pub(crate) fn working(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     if chat.lifecycle != ConversationLifecycle::Active || chat.paused {
         return Ok(false);
     }
-    let run = chat
-        .run_id
-        .as_deref()
-        .map(|id| db.run_state(id))
-        .transpose()?
-        .flatten();
+    let run = db.run_state(&chat.id)?;
     if run.as_ref().is_some_and(|run| run.recovery_pending) {
         return Ok(true);
     }
     if chat.wakeup.is_some()
         && chat.environment_expired
-        && let Some(id) = chat.run_id.as_deref()
-        && let Some(run) = db.run(id)?
+        && let Some(run) = db.run(&chat.id)?
         && chats::continuation::retirement_blocks_wait(db, chat, &run)?
     {
         return Ok(RunStatus::of(&run).is_some_and(RunStatus::is_active));
@@ -342,8 +336,8 @@ fn create(
         source.recheck(db, &run, &agent)?;
     }
 
-    // The requester's run is the origin: delegated work keeps its callers' native bounds.
-    let origin = Origin::DelegatedTask(text(&run, "id").to_owned());
+    // The requester's conversation is the origin: delegated work keeps its callers' native bounds.
+    let origin = Origin::DelegatedTask(text(&run, "chatId").to_owned());
     let created = chats::create_as(
         db,
         json!({ "agentId": agent["id"], "projectId": project }),
@@ -358,7 +352,6 @@ fn create(
     )?;
     let mut chat = required(db.conversation(&chat_id)?, "Chat not found")?;
     chat.requested_by = Some(ConversationRequester {
-        run_id: text(&run, "id").into(),
         chat_id: requesting.id.clone(),
         request_id: request_id.map(str::to_owned),
     });
@@ -377,7 +370,7 @@ fn create(
     // The requester's history shows the task where it was delegated; clients follow its
     // conversation for the current state.
     db.event(
-        text(&run, "id"),
+        text(&run, "chatId"),
         &EventKind::ChatDelegated,
         &delegated.title,
         Some(&json!({
@@ -395,7 +388,6 @@ fn create(
         &json!({
             "chatId": chat_id,
             "requesterChatId": requesting.id,
-            "requesterRunId": run["id"],
             "agentId": agent["id"],
         }),
     )?;
@@ -516,7 +508,7 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
         }
         let lock = s
             .projects
-            .lock(format!("{}:{}", text(&caller, "id"), source.project))
+            .lock(format!("{}:{}", text(&caller, "chatId"), source.project))
             .await;
         let guard = lock.lock_owned().await;
         let (token, source_check, target, proof) = (
@@ -588,11 +580,7 @@ fn summary(db: &Db<'_>, chat: &Conversation, report: bool) -> Result<DelegatedTa
     let active = chat.lifecycle == ConversationLifecycle::Active;
     let (run, first) = if active {
         (
-            chat.run_id
-                .as_deref()
-                .map(|id| db.run(id))
-                .transpose()?
-                .flatten(),
+            db.run(&chat.id)?,
             db.conversation_messages(&chat.id)?.into_iter().next(),
         )
     } else {
@@ -631,7 +619,6 @@ fn summary(db: &Db<'_>, chat: &Conversation, report: bool) -> Result<DelegatedTa
             .and_then(|run| run.get("outcome"))
             .filter(|o| !o.is_null())
             .cloned(),
-        run_id: chat.run_id.clone(),
         finished_at: view.finished_at,
         report: report.then(|| truncated(reply)),
         preview: (!report).then(|| crate::reads::preview(reply)),
@@ -695,7 +682,7 @@ pub(crate) fn wait_access(db: &Db<'_>, run: &Value, chat_id: &str) -> Result<()>
         ));
     }
     let requesting = db
-        .conversation_for_run(text(run, "id"))?
+        .conversation(text(run, "chatId"))?
         .ok_or_else(|| Error::conflict("The conversation no longer exists."))?;
     delegated(db, &requesting, chat_id).map(|_| ())
 }
@@ -708,12 +695,7 @@ pub(crate) fn wait_result(db: &Db<'_>, chat_id: &str) -> Result<Option<WaitObser
     if working(db, &chat)? {
         return Ok(None);
     }
-    let run = chat
-        .run_id
-        .as_deref()
-        .map(|id| db.run(id))
-        .transpose()?
-        .flatten();
+    let run = db.run(&chat.id)?;
     ready_task_result(db, &chat, run.as_ref()).map(Some)
 }
 
@@ -733,7 +715,6 @@ pub(crate) fn ready_task_result(
         state: "completed".into(),
         kind: Some("task_finished".into()),
         chat_id: Some(chat.id.clone()),
-        run_id: chat.run_id.clone(),
         status: Some(status.into()),
         paused: Some(chat.paused),
         error: task_error(db, chat, run)?,
@@ -751,7 +732,7 @@ pub(crate) fn ready_task_result(
 /// Every delegated action keeps the requester's live ceiling, including plugin
 /// contributions and resource restrictions. A deleted requester confers no authority.
 pub(crate) fn authorize_run(db: &Db<'_>, run: &Value) -> Result<()> {
-    let Some(chat) = db.conversation_for_run(text(run, "id"))? else {
+    let Some(chat) = db.conversation(text(run, "chatId"))? else {
         return Ok(());
     };
     let Some(requester) = chat.requested_by else {
@@ -809,7 +790,7 @@ pub(crate) fn authorize_async_with<'a>(
             .store
             .read(move |db| {
                 authorize_run(db, &run)?;
-                let Some(chat) = db.conversation_for_run(text(&run, "id"))? else {
+                let Some(chat) = db.conversation(text(&run, "chatId"))? else {
                     return Ok(None);
                 };
                 let Some(lineage) = chat.requested_by else {

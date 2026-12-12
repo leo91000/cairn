@@ -18,13 +18,13 @@ use tokio::time::{Duration, Instant, timeout_at};
 
 pub(crate) const SCHEMA: &str = "CREATE TABLE background_jobs(
  request_id TEXT PRIMARY KEY NOT NULL,
- run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  attempt_id TEXT NOT NULL,
  job_id TEXT UNIQUE,
  payload_hash TEXT NOT NULL,
  outcome TEXT CHECK(outcome IS NULL OR json_valid(outcome))
 ) WITHOUT ROWID;
-CREATE INDEX background_jobs_run ON background_jobs(run_id,attempt_id);";
+CREATE INDEX background_jobs_chat ON background_jobs(chat_id,attempt_id);";
 
 pub(crate) async fn track(
     s: &Service,
@@ -35,13 +35,13 @@ pub(crate) async fn track(
 ) -> Result<()> {
     let attempt = attempt.to_owned();
     let (run, request_id, job_id) = (
-        text(run, "id").to_owned(),
+        text(run, "chatId").to_owned(),
         request_id.to_owned(),
         job_id.to_owned(),
     );
     s.store.transaction(move |db| {
-        db.0.execute("UPDATE background_jobs SET job_id=? WHERE request_id=? AND run_id=? AND attempt_id=? AND (job_id IS NULL OR job_id=?)", rusqlite::params![job_id,request_id,run,attempt,job_id])?;
-        let actual: String = db.0.query_row("SELECT job_id FROM background_jobs WHERE request_id=? AND run_id=? AND attempt_id=?", rusqlite::params![request_id,run,attempt], |row| row.get(0))?;
+        db.0.execute("UPDATE background_jobs SET job_id=? WHERE request_id=? AND chat_id=? AND attempt_id=? AND (job_id IS NULL OR job_id=?)", rusqlite::params![job_id,request_id,run,attempt,job_id])?;
+        let actual: String = db.0.query_row("SELECT job_id FROM background_jobs WHERE request_id=? AND chat_id=? AND attempt_id=?", rusqlite::params![request_id,run,attempt], |row| row.get(0))?;
         if actual != job_id { return Err(Error::conflict("Conflicting job acknowledgement.")); }
         Ok(())
     }).await
@@ -49,12 +49,12 @@ pub(crate) async fn track(
 
 pub(crate) async fn refused(s: &Service, run: &Value, attempt: &str, request: &str) -> Result<()> {
     let (id, attempt, request) = (
-        text(run, "id").to_owned(),
+        text(run, "chatId").to_owned(),
         attempt.to_owned(),
         request.to_owned(),
     );
     s.store.write(move |db| {
-        db.0.execute("UPDATE background_jobs SET outcome=? WHERE run_id=? AND attempt_id=? AND request_id=? AND job_id IS NULL AND outcome IS NULL",
+        db.0.execute("UPDATE background_jobs SET outcome=? WHERE chat_id=? AND attempt_id=? AND request_id=? AND job_id IS NULL AND outcome IS NULL",
             rusqlite::params![serde_json::to_string(&Outcome::Unknown { message: "Job admission was refused.".into() })?,id,attempt,request])?;
         Ok(())
     }).await
@@ -63,12 +63,14 @@ pub(crate) async fn refused(s: &Service, run: &Value, attempt: &str, request: &s
 pub(crate) fn access(db: &Db<'_>, run: &Value, job: &str) -> Result<()> {
     crate::validation::uuid(job)?;
     let owns: bool = db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM background_jobs WHERE run_id=? AND job_id=?)",
-        rusqlite::params![text(run, "id"), job],
+        "SELECT EXISTS(SELECT 1 FROM background_jobs WHERE chat_id=? AND job_id=?)",
+        rusqlite::params![text(run, "chatId"), job],
         |row| row.get(0),
     )?;
     if !owns {
-        return Err(Error::forbidden("Job does not belong to this run."));
+        return Err(Error::forbidden(
+            "Job does not belong to this conversation.",
+        ));
     }
     Ok(())
 }
@@ -84,7 +86,7 @@ pub(crate) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> 
     Ok(db.0.query_row(
         &format!(
             "SELECT EXISTS(SELECT 1 FROM background_jobs
-         WHERE run_id=?1 AND (?2 IS NULL OR (attempt_id=?2 AND job_id IS NOT NULL))
+         WHERE chat_id=?1 AND (?2 IS NULL OR (attempt_id=?2 AND job_id IS NOT NULL))
          AND {UNSETTLED})"
         ),
         rusqlite::params![run, attempt],
@@ -94,7 +96,7 @@ pub(crate) fn has_pending_job(db: &Db<'_>, run: &str, attempt: Option<&str>) -> 
 
 pub(super) fn has_recovering_job(db: &Db<'_>, run: &str) -> Result<bool> {
     Ok(db.0.query_row(
-        &format!("SELECT EXISTS(SELECT 1 FROM background_jobs WHERE run_id=? AND {RECOVERING})"),
+        &format!("SELECT EXISTS(SELECT 1 FROM background_jobs WHERE chat_id=? AND {RECOVERING})"),
         [run],
         |row| row.get(0),
     )?)
@@ -119,11 +121,11 @@ pub(crate) fn result_before(
     access(db, run, job)?;
     let value: Option<String> =
         db.0.query_row(
-            "SELECT outcome FROM background_jobs WHERE run_id=?1 AND job_id=?2
+            "SELECT outcome FROM background_jobs WHERE chat_id=?1 AND job_id=?2
              AND (?3 IS NULL OR coalesce(
                 coalesce(json_extract(outcome,'$.receiptObservedAt'), json_extract(outcome,'$.observedAt')) <= ?3, 1
              ))",
-            rusqlite::params![text(run, "id"), job, deadline],
+            rusqlite::params![text(run, "chatId"), job, deadline],
             |row| row.get(0),
         )
         .optional()?
@@ -186,32 +188,32 @@ pub(super) async fn refresh_redacted(
     history: &[String],
     retry: Option<&ObservationRetry<'_>>,
 ) -> Result<()> {
-    let id = text(run, "id").to_owned();
+    let id = text(run, "chatId").to_owned();
     let rows = s.store.read(move |db| {
-        Ok(db.0.prepare(&format!("SELECT job_id,attempt_id FROM background_jobs WHERE run_id=? AND job_id IS NOT NULL AND {UNSETTLED}"))?
+        Ok(db.0.prepare(&format!("SELECT job_id,attempt_id FROM background_jobs WHERE chat_id=? AND job_id IS NOT NULL AND {UNSETTLED}"))?
             .query_map([id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
     if rows.is_empty() {
         return reconcile_job_admissions(s, run, retry).await;
     }
-    let current = RunCheckpoint::load(&s.store, text(run, "id")).await?;
+    let current = RunCheckpoint::load(&s.store, text(run, "chatId")).await?;
     let mut secrets = history.to_vec();
     let known = s
         .worker
         .job_redactions
         .lock()
         .await
-        .get(text(run, "id"))
+        .get(text(run, "chatId"))
         .cloned();
-    if let Some(account) = s.accounts.lease(s, text(run, "id")).await? {
+    if let Some(account) = s.accounts.lease(s, text(run, "chatId")).await? {
         secrets.extend(s.accounts.redactions(s, &account).await?);
     }
     if s.worker
         .job_redactions
         .lock()
         .await
-        .contains_key(text(run, "id"))
+        .contains_key(text(run, "chatId"))
     {
         let projects = crate::service::run_projects(run);
         let credentials = match current
@@ -234,7 +236,7 @@ pub(super) async fn refresh_redacted(
         // A restarted manager no longer has the full rotating credential
         // history. The native controller can still provide typed terminal
         // evidence without publishing its retained output.
-        let run_id = text(run, "id").to_owned();
+        let run_id = text(run, "chatId").to_owned();
         if let Some(attempt) = current
             .as_ref()
             .and_then(RunCheckpoint::runner_id)
@@ -283,7 +285,7 @@ pub(super) async fn refresh_redacted(
                 }
             };
         let (_settlement, observed_at) = if !matches!(outcome, Outcome::Running) {
-            let (guard, observed_at) = s.worker.lock_job_receipts(text(run, "id")).await;
+            let (guard, observed_at) = s.worker.lock_job_receipts(text(run, "chatId")).await;
             (Some(guard), Some(observed_at))
         } else {
             (None, None)
@@ -292,7 +294,7 @@ pub(super) async fn refresh_redacted(
             .clone()
             .ok_or_else(|| Error::conflict("Job credential history was lost."))?;
         let secrets = secrets.clone();
-        let run_id = text(run, "id").to_owned();
+        let run_id = text(run, "chatId").to_owned();
         s.store
             .transaction(move |db| {
                 let value = safe_outcome(outcome, &secrets, &history)?;
@@ -326,7 +328,7 @@ fn persist_observed_outcome(
                     WHEN ?6 IS NOT NULL AND json_extract(?1,'$.state')='unknown'
                         THEN json_set(?1,'$.observedAt', ?6)
                     ELSE ?1 END
-                 WHERE job_id=?2 AND attempt_id=?3 AND run_id=?4 AND {UNSETTLED}
+                 WHERE job_id=?2 AND attempt_id=?3 AND chat_id=?4 AND {UNSETTLED}
                  RETURNING outcome"
             ),
             rusqlite::params![value, job, attempt, run, keep_observed_receipt, observed_at],
@@ -342,10 +344,10 @@ fn persist_observed_outcome(
 pub(super) async fn harvest_held_jobs_after_restart(s: &Service) -> Result<()> {
     let held = s.store.read(|db| {
         Ok(db.0.prepare(&format!(
-            "SELECT DISTINCT background_jobs.run_id,attempt_id
-             FROM background_jobs JOIN run_checkpoints ON run_checkpoints.run_id=background_jobs.run_id
+            "SELECT DISTINCT background_jobs.chat_id,attempt_id
+             FROM background_jobs JOIN conversation_checkpoints ON conversation_checkpoints.chat_id=background_jobs.chat_id
              WHERE job_id IS NOT NULL AND {UNSETTLED}
-              AND json_extract(run_checkpoints.state,'$.heldEnvironment.attempt')=attempt_id"
+              AND json_extract(conversation_checkpoints.state,'$.heldEnvironment.attempt')=attempt_id"
         ))?.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
@@ -380,7 +382,7 @@ async fn harvest_cached_native_jobs(
 ) {
     use crate::background_jobs::protocol::Request;
 
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let matching_jobs = async {
         let saved = RunCheckpoint::load(&s.store, id).await?;
         if !saved
@@ -396,7 +398,7 @@ async fn harvest_cached_native_jobs(
                     .0
                     .prepare(&format!(
                         "SELECT job_id FROM background_jobs
-                 WHERE run_id=? AND attempt_id=? AND job_id IS NOT NULL AND {UNSETTLED}"
+                 WHERE chat_id=? AND attempt_id=? AND job_id IS NOT NULL AND {UNSETTLED}"
                     ))?
                     .query_map(rusqlite::params![run_id, attempt_id], |row| {
                         row.get::<_, String>(0)
@@ -457,16 +459,16 @@ async fn reconcile_job_admissions(
     // Reconcile a lost start acknowledgement without launching a replacement.
     // A negative lookup can race the original request, so leave its reservation
     // pending until an authoritative acknowledgement or environment retirement.
-    let pending_id = text(run, "id").to_owned();
+    let pending_id = text(run, "chatId").to_owned();
     let pending = s.store.read(move |db| {
-        Ok(db.0.prepare("SELECT request_id,attempt_id FROM background_jobs WHERE run_id=? AND job_id IS NULL AND outcome IS NULL")?
+        Ok(db.0.prepare("SELECT request_id,attempt_id FROM background_jobs WHERE chat_id=? AND job_id IS NULL AND outcome IS NULL")?
             .query_map([pending_id], |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
     }).await?;
     for (call_id, attempt) in pending {
-        let current = RunCheckpoint::load(&s.store, text(run, "id")).await?;
+        let current = RunCheckpoint::load(&s.store, text(run, "chatId")).await?;
         if current.as_ref().and_then(RunCheckpoint::runner_id) != Some(attempt.as_str()) {
-            let id = text(run, "id").to_owned();
+            let id = text(run, "chatId").to_owned();
             s.store
                 .transaction(move |db| {
                     unknown(db, &id, &attempt, "The job's environment was replaced.")
@@ -562,7 +564,7 @@ pub(crate) fn unknown(db: &Db<'_>, run: &str, attempt: &str, reason: &str) -> Re
         db.0.prepare(&format!(
             "UPDATE background_jobs SET outcome=CASE
             WHEN {RECOVERING} THEN json_set(outcome,'$.diskRecovery.state','observation_timed_out')
-            ELSE ? END WHERE run_id=? AND attempt_id=? AND {UNSETTLED} RETURNING job_id,outcome"
+            ELSE ? END WHERE chat_id=? AND attempt_id=? AND {UNSETTLED} RETURNING job_id,outcome"
         ))?
         .query_map(rusqlite::params![outcome, run, attempt], |row| {
             Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
@@ -584,7 +586,7 @@ pub(crate) async fn refresh_all(s: &Service) -> Result<()> {
             Ok(db
                 .0
                 .prepare(&format!(
-                    "SELECT DISTINCT run_id FROM background_jobs WHERE {UNSETTLED}"
+                    "SELECT DISTINCT chat_id FROM background_jobs WHERE {UNSETTLED}"
                 ))?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -627,21 +629,21 @@ pub(super) async fn reserve_many(
     jobs: Vec<(String, String)>,
 ) -> Result<()> {
     let (run_id, attempt, bearer) = (
-        text(run, "id").to_owned(),
+        text(run, "chatId").to_owned(),
         attempt.to_owned(),
         bearer.to_owned(),
     );
     s.store.transaction(move |db| {
         let current = crate::project_workspaces::authorize_in(db, &bearer)?;
         let current_attempt = RunCheckpoint::load_in(db, &run_id)?;
-        if text(&current, "id") != run_id
+        if text(&current, "chatId") != run_id
             || current_attempt.as_ref().and_then(RunCheckpoint::runner_id) != Some(attempt.as_str())
         {
             return Err(Error::conflict("Environment changed before job admission."));
         }
         for (request_id, payload) in jobs {
             let count: i64 = db.0.query_row(
-                "SELECT count(*) FROM background_jobs WHERE run_id=? AND attempt_id=? AND request_id!=?",
+                "SELECT count(*) FROM background_jobs WHERE chat_id=? AND attempt_id=? AND request_id!=?",
                 rusqlite::params![run_id, attempt, request_id],
                 |row| row.get(0),
             )?;
@@ -649,11 +651,11 @@ pub(super) async fn reserve_many(
                 return Err(Error::too_many_requests("Environment job limit reached."));
             }
             db.0.execute(
-                "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
+                "INSERT INTO background_jobs(request_id,chat_id,attempt_id,payload_hash) VALUES(?,?,?,?) ON CONFLICT(request_id) DO NOTHING",
                 rusqlite::params![request_id, run_id, attempt, payload],
             )?;
             let matches: bool = db.0.query_row(
-                "SELECT payload_hash=? AND attempt_id=? AND run_id=? FROM background_jobs WHERE request_id=?",
+                "SELECT payload_hash=? AND attempt_id=? AND chat_id=? FROM background_jobs WHERE request_id=?",
                 rusqlite::params![payload, attempt, run_id, request_id],
                 |row| row.get(0),
             )?;
@@ -684,14 +686,9 @@ mod tests {
                     let profile = crate::agent_fixture::profile(json!({ "id": agent_id }))?;
                     db.save_agent(&profile)?;
                     let agent = db.agent_snapshot(agent_id)?.unwrap();
-                    db.add_run_fixture(&json!({
-                        "id": "run", "taskId": "chat", "status": "running",
-                        "chatExecution": { "messageId": "turn" },
-                        "snapshot": { "agent": agent },
-                    }))?;
                     let time = crate::config::now();
                     db.save_conversation_boundary(&json!({
-                        "id": "chat", "runId": "run", "agentId": agent_id, "paused": paused,
+                        "id": "chat", "agentId": agent_id, "paused": paused,
                         "wakeup": {
                             "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 60,
                             "createdAt": time, "wakeAt": time + 60_000,
@@ -702,9 +699,14 @@ mod tests {
                             "members": [{}, {}],
                         },
                     }))?;
+                    db.add_run_fixture(&json!({
+                        "chatId": "chat", "status": "running",
+                        "chatExecution": { "messageId": "turn" },
+                        "snapshot": { "agent": agent },
+                    }))?;
                     for (request, job) in [("first", FIRST), ("second", SECOND)] {
                         db.0.execute(
-                            "INSERT INTO background_jobs VALUES(?,'run','attempt',?,'hash',NULL)",
+                            "INSERT INTO background_jobs VALUES(?,'chat','attempt',?,'hash',NULL)",
                             [request, job],
                         )?;
                     }
@@ -724,7 +726,7 @@ mod tests {
                         });
                         persist_observed_outcome(
                             db,
-                            "run",
+                            "chat",
                             job,
                             "attempt",
                             &value.to_string(),
@@ -738,7 +740,7 @@ mod tests {
 
             store
                 .read(|db| {
-                    let wakeup = db.wakeup(true, "chat")?.unwrap();
+                    let wakeup = db.wakeup("chat")?.unwrap();
                     let snapshot = wakeup
                         .progress
                         .observation
@@ -749,10 +751,10 @@ mod tests {
                         Some(FIRST)
                     );
                     assert!(members[1].result.is_none());
-                    let second = result(db, &json!({ "id": "run" }), SECOND, false)?.unwrap();
+                    let second = result(db, &json!({ "chatId": "chat" }), SECOND, false)?.unwrap();
                     assert_eq!(second.job_id.as_deref(), Some(SECOND));
                     let events: i64 = db.0.query_row(
-                        "SELECT count(*) FROM events WHERE run_id='run' AND type='chat.wait_ready'",
+                        "SELECT count(*) FROM events WHERE chat_id='chat' AND type='chat.wait_ready'",
                         [],
                         |row| row.get(0),
                     )?;
@@ -816,7 +818,7 @@ mod tests {
         let job = "77d595dc-97b7-4c13-923d-e163baf49ea8";
         store
             .transaction(move |db| {
-                db.add_run_fixture(&json!({"id":"run","taskId":"task","status":"running"}))?;
+                db.add_run_fixture(&json!({"chatId":"run","status":"running"}))?;
                 db.0.execute(
                     "INSERT INTO background_jobs VALUES('request','run','attempt',?,'hash',NULL)",
                     [job],
@@ -834,7 +836,7 @@ mod tests {
             deciding.send(()).unwrap();
             let (_receipt, _) = decision_worker.lock_job_receipts("run").await;
             decision_store
-                .read(move |db| result_before(db, &json!({"id":"run"}), job, true, Some(100)))
+                .read(move |db| result_before(db, &json!({"chatId":"run"}), job, true, Some(100)))
                 .await
                 .unwrap()
         });
@@ -890,7 +892,7 @@ mod tests {
         store
             .transaction(|db| {
                 let run = db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "task", "status": "running",
+                    "chatId": "run", "status": "running",
                 }))?;
                 let fenced = crate::config::id();
                 let polled = crate::config::id();
@@ -928,16 +930,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id":"run", "taskId":"task", "status":"running" }))?;
+            db.add_run_fixture(&json!({ "chatId":"run", "status":"running" }))?;
             db.0.execute("INSERT INTO background_jobs VALUES('request','run','attempt','77d595dc-97b7-4c13-923d-e163baf49ea8','hash',?)",[serde_json::to_string(&Outcome::Finished { disk_error: None, disk_recovery: None, receipt: crate::background_jobs::Receipt { exit_code:Some(0),signal:None,elapsed_ms:1,stopped:false,timed_out:false,log_tail:"done".into(),log_truncated:false } })?])?;
-            let run = json!({"id":"run"});
-            assert!(access(db,&json!({"id":"another"}),"77d595dc-97b7-4c13-923d-e163baf49ea8").is_err());
+            let run = json!({"chatId":"run"});
+            assert!(access(db,&json!({"chatId":"another"}),"77d595dc-97b7-4c13-923d-e163baf49ea8").is_err());
             unknown(db,"run","attempt","lost")?;
             let observed = result(db, &run, "77d595dc-97b7-4c13-923d-e163baf49ea8", false)?.unwrap();
             assert_eq!(observed.state,"completed");
             assert_eq!(observed.kind.as_deref(),Some("job_finished"));
 
-            db.0.execute("UPDATE background_jobs SET outcome=json_set(outcome,'$.diskRecovery',json('{\"state\":\"pending\"}')) WHERE run_id='run'", [])?;
+            db.0.execute("UPDATE background_jobs SET outcome=json_set(outcome,'$.diskRecovery',json('{\"state\":\"pending\"}')) WHERE chat_id='run'", [])?;
             unknown(db, "run", "attempt", "The environment was retired during recovery.")?;
             let observed = result(db, &run, "77d595dc-97b7-4c13-923d-e163baf49ea8", false)?.unwrap();
             assert!(observed.display.unwrap().detail.contains("did not verify recovery in time"));
@@ -946,7 +948,7 @@ mod tests {
                 cairn_contracts::TimelineContent::Notice { notice }
                     if notice.prominent && notice.detail.as_deref().is_some_and(|detail| detail.contains("did not verify recovery in time")))));
             db.0.execute(
-                r#"UPDATE background_jobs SET outcome=json_set(outcome,'$.diskRecovery',json('{"state":"pending"}'),'$.receiptObservedAt',100) WHERE run_id='run'"#,
+                r#"UPDATE background_jobs SET outcome=json_set(outcome,'$.diskRecovery',json('{"state":"pending"}'),'$.receiptObservedAt',100) WHERE chat_id='run'"#,
                 [],
             )?;
             let cached_result = Outcome::Finished {
@@ -965,7 +967,7 @@ mod tests {
             assert!(detail.contains("done"));
             assert!(result_before(db, &run, job, true, Some(99))?.is_none());
             assert!(result_before(db, &run, job, true, Some(100))?.is_some());
-            db.0.execute("UPDATE background_jobs SET outcome=NULL WHERE run_id='run'", [])?;
+            db.0.execute("UPDATE background_jobs SET outcome=NULL WHERE chat_id='run'", [])?;
             let mut plain_receipt = serde_json::to_value(&cached_result)?;
             plain_receipt.as_object_mut().unwrap().remove("diskRecovery");
             persist_observed_outcome(db, "run", job, "attempt", &plain_receipt.to_string(), false, Some(150))?;

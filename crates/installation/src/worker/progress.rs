@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 const MAX_ITEMS: usize = 128;
 
-pub(crate) const SCHEMA: &str = "CREATE TABLE run_progress(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));";
+pub(crate) const SCHEMA: &str = "CREATE TABLE conversation_progress(chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -52,8 +52,8 @@ impl Progress {
         Ok(db
             .0
             .prepare_cached(
-                "SELECT 1 FROM runs r JOIN run_checkpoints k ON k.run_id=r.id
-            WHERE r.id=? AND coalesce(json_extract(k.state,'$.turnPending'),0)!=1
+                "SELECT 1 FROM conversation_executions r JOIN conversation_checkpoints k ON k.chat_id=r.chat_id
+            WHERE r.chat_id=? AND coalesce(json_extract(k.state,'$.turnPending'),0)!=1
             AND json_extract(r.boundary,'$.chatExecution.messageId') IS ?
             AND ((? IS NOT NULL AND json_extract(k.state,'$.runnerId') IS ?)
               OR (? IS NULL AND json_extract(k.state,'$.runnerId') IS NULL
@@ -81,7 +81,7 @@ impl Progress {
     }
 
     pub fn store_in(&self, db: &Db<'_>, run_id: &str) -> Result<()> {
-        db.0.prepare_cached("INSERT INTO run_progress(run_id,state) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state")?
+        db.0.prepare_cached("INSERT INTO conversation_progress(chat_id,state) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state")?
             .execute(params![run_id, serde_json::to_string(self)?])?;
         Ok(())
     }
@@ -878,10 +878,11 @@ mod collector_tests {
         drop(crate::store::Store::open(root.path()).unwrap());
         let database = root.path().join("manager.db");
         let connection = rusqlite::Connection::open(&database).unwrap();
-        connection.execute("INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('collector-run','progress-task','running',1,0,1,0,?)", [json!({"chatExecution":{"messageId":"turn"}}).to_string()]).unwrap();
+        connection.execute("INSERT INTO conversations(id,slug,title,agent_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at) VALUES('collector-run','collector-run','Collector','agent',0,'active',1,1,'r1',0,0,1)", []).unwrap();
+        connection.execute("INSERT INTO conversation_executions(chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary) VALUES('collector-run','running',1,0,1,0,?)", [json!({"chatExecution":{"messageId":"turn"}}).to_string()]).unwrap();
         connection
             .execute(
-                "INSERT INTO run_checkpoints(run_id,state) VALUES('collector-run',?)",
+                "INSERT INTO conversation_checkpoints(chat_id,state) VALUES('collector-run',?)",
                 [json!({"runnerId":"attempt","completed":false}).to_string()],
             )
             .unwrap();

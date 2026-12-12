@@ -46,7 +46,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -105,7 +105,7 @@ internal fun waitingStep(wait: BackgroundWait): WorkingStep {
  * lasts.
  */
 internal fun workingStep(
-    events: List<RunEvent>,
+    events: List<ChatEvent>,
     agent: String,
     fallbackStart: Long?,
     cards: List<build.cairn.app.data.TimelineCard> = emptyList(),

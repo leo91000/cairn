@@ -316,7 +316,7 @@ impl ChatRunFixture for Service {
         .await?;
         self.chat_tick(&std::collections::HashSet::new()).await?;
         let detail = self.chat_detail(&chat_id).await?;
-        let run = self.store.run(detail["runId"].as_str().unwrap()).await?;
+        let run = self.store.run(&chat_id).await?;
         Ok((detail, run))
     }
 }
@@ -911,10 +911,10 @@ pub async fn save_native_configuration(
 }
 
 /// Complete persisted metadata, with overrides for a behavior exercised by a test.
-pub fn deliverable(run: &str, id: &str, overrides: &Value) -> cairn_contracts::Deliverable {
+pub fn deliverable(chat: &str, id: &str, overrides: &Value) -> cairn_contracts::Deliverable {
     let mut value = serde_json::json!({
         "id": id,
-        "runId": run,
+        "chatId": chat,
         "messageId": null,
         "key": "report",
         "version": 1,

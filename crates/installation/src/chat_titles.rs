@@ -90,20 +90,17 @@ struct Input<'a> {
     messages: &'a [Entry],
 }
 
-pub async fn enqueue(s: &Service, run_id: &str) -> Result<()> {
-    let run_id = run_id.to_owned();
+pub async fn enqueue(s: &Service, chat_id: &str) -> Result<()> {
+    let chat_id = chat_id.to_owned();
     s.store
         .transaction(move |db| {
-            let Some(run) = db.run(&run_id)? else {
+            if !db.has_run(&chat_id)? {
                 return Ok(());
-            };
-            let chat_id = text(&run, "taskId");
-            let current = db
-                .conversation_boundary(chat_id)?
-                .is_some_and(|chat| chat["runId"] == run_id);
-            if current && !is_manual(db, chat_id)? {
+            }
+            let current = db.conversation(&chat_id)?.is_some();
+            if current && !is_manual(db, &chat_id)? {
                 let pending = Pending {
-                    run_id: &run_id,
+                    run_id: &chat_id,
                     revision: id(),
                 };
                 db.set(
@@ -120,24 +117,24 @@ pub async fn enqueue(s: &Service, run_id: &str) -> Result<()> {
 // Read only completed visible messages; never tool output, reasoning or secret answers.
 // Keep the entire chronological history. Model input is bounded later by summarizing
 // every segment, never by dropping older messages or truncating their bodies.
-fn context(db: &Db<'_>, run: &str) -> Result<Vec<Message>> {
+fn context(db: &Db<'_>, chat_id: &str) -> Result<Vec<Message>> {
     let mut statement = db.0.prepare_cached(
         "SELECT type, body FROM (
           SELECT e.id,e.type,COALESCE(json_extract(e.payload,'$.text'),e.text) AS body
-            FROM events e WHERE e.run_id=?1 AND e.type='chat.user'
+            FROM events e WHERE e.chat_id=?1 AND e.type='chat.user'
               AND e.text!='Answered a private question.'
           UNION ALL
           SELECT e.id,e.type,json_extract(e.payload,'$.item.text') AS body
-            FROM events e WHERE e.run_id=?1 AND e.type='item.completed'
+            FROM events e WHERE e.chat_id=?1 AND e.type='item.completed'
               AND json_extract(e.payload,'$.item.type')='agent_message'
               AND COALESCE(json_extract(e.payload,'$.item.phase'),'')!='commentary'
-              AND NOT EXISTS (SELECT 1 FROM events n WHERE n.run_id=e.run_id AND n.id>e.id
+              AND NOT EXISTS (SELECT 1 FROM events n WHERE n.chat_id=e.chat_id AND n.id>e.id
                 AND n.type='item.completed' AND json_extract(n.payload,'$.item.type')='agent_message'
                 AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id'))
         ) ORDER BY id ASC",
     )?;
     let entries = statement
-        .query_map([run], |row| {
+        .query_map([chat_id], |row| {
             let kind: String = row.get(0)?;
             let body: Option<String> = row.get(1)?;
             let role = if kind == "chat.user" {
@@ -380,14 +377,14 @@ fn apply(db: &Db<'_>, chat: &Value, pending: &Value, title: &str) -> Result<bool
         db.delete(&key)?;
         return Ok(false);
     };
-    let run = db.run(text(chat, "runId"))?;
+    let chat_id = text(chat, "id");
+    let run = db.run(chat_id)?;
     // A newer user message or turn must never be relabelled by an older result, nor a title a
     // person chose.
-    let fresh = !is_manual(db, text(chat, "id"))?
+    let fresh = !is_manual(db, chat_id)?
         && crate::conversation_lifecycle::state(&current) == "active"
         && current["updatedAt"] == chat["updatedAt"]
         && current["title"] == chat["title"]
-        && current["runId"] == chat["runId"]
         && run.is_some_and(|r| r["status"] == RunStatus::Succeeded);
     db.delete(&key)?;
     if !fresh || current["title"] == title {
@@ -395,7 +392,7 @@ fn apply(db: &Db<'_>, chat: &Value, pending: &Value, title: &str) -> Result<bool
     }
     current["title"] = title.into();
     // Renaming alone must not move the conversation in the recent list.
-    db.rename_conversation_title(text(chat, "id"), title)?;
+    db.rename_conversation_title(chat_id, title)?;
     Ok(true)
 }
 
@@ -407,7 +404,7 @@ async fn still_pending(
     pending: &Value,
 ) -> Result<bool> {
     let current = chat.is_some_and(|chat| {
-        crate::conversation_lifecycle::state(chat) == "active" && chat["runId"] == pending["runId"]
+        crate::conversation_lifecycle::state(chat) == "active" && chat["id"] == pending["runId"]
     });
     if !current {
         s.store.delete(key).await?;
@@ -415,9 +412,9 @@ async fn still_pending(
     Ok(current)
 }
 
-/// Whether the chat's run is settled and its title was not checked recently.
-async fn due(s: &Service, chat_id: &str, chat: &Value) -> Result<bool> {
-    let run = s.store.run(text(chat, "runId")).await?;
+/// Whether the chat's execution is settled and its title was not checked recently.
+async fn due(s: &Service, chat_id: &str, _chat: &Value) -> Result<bool> {
+    let run = s.store.run(chat_id).await?;
     if run["status"] != RunStatus::Succeeded || run["recoveryPending"] == true {
         return Ok(false);
     }
@@ -451,8 +448,8 @@ pub async fn tick(s: &Service) -> Result<()> {
         if !due(s, chat_id, &chat).await? {
             continue;
         }
-        let run_id = text(&chat, "runId").to_owned();
-        let messages = s.store.read(move |db| context(db, &run_id)).await?;
+        let chat_id_owned = chat_id.to_owned();
+        let messages = s.store.read(move |db| context(db, &chat_id_owned)).await?;
         match title(s, chat["title"].clone(), messages).await {
             Ok(title) => {
                 s.store
@@ -543,20 +540,18 @@ mod tests {
             .transaction(|db| {
                 let chat = json!({
                     "id": "chat",
-                    "runId": "run",
                     "title": "Configurer GitHub",
                     "updatedAt": 1,
                 });
                 let run = json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "succeeded",
                     "createdAt": 1,
                 });
-                db.add_run_fixture(&run)?;
                 db.save_conversation_boundary(&chat)?;
+                db.add_run_fixture(&run)?;
                 db.event(
-                    "run",
+                    "chat",
                     &EventKind::ChatUser,
                     "Configurer les mises à jour Android",
                     None,
@@ -568,12 +563,12 @@ mod tests {
                         "text": "Les mises à jour Android fonctionnent.",
                     },
                 });
-                db.event("run", &EventKind::ItemCompleted, "", Some(&reply))?;
+                db.event("chat", &EventKind::ItemCompleted, "", Some(&reply))?;
                 Ok(())
             })
             .await
             .unwrap();
-        enqueue(&s, "run").await.unwrap();
+        enqueue(&s, "chat").await.unwrap();
         s
     }
 
@@ -584,7 +579,7 @@ mod tests {
         s.store
             .transaction(|db| {
                 for _ in 0..12 {
-                    db.event("run", &EventKind::ChatUser, "Merci, continue", None)?;
+                    db.event("chat", &EventKind::ChatUser, "Merci, continue", None)?;
                 }
                 Ok(())
             })
@@ -636,7 +631,7 @@ mod tests {
                     .is_empty()
             );
         }
-        enqueue(&s, "run").await.unwrap();
+        enqueue(&s, "chat").await.unwrap();
         let pending = s.store.kv("chat-title-pending:chat").await.unwrap();
         tick(&s).await.unwrap();
         assert_eq!(
@@ -826,7 +821,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        enqueue(&s, "run").await.unwrap();
+        enqueue(&s, "chat").await.unwrap();
         assert!(
             s.store
                 .kv("chat-title-pending:chat")
@@ -857,7 +852,7 @@ mod tests {
         let s = service(&root, "ready").await;
         s.store
             .change_run(
-                "run",
+                "chat",
                 crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
@@ -872,7 +867,7 @@ mod tests {
         );
         s.store
             .change_run(
-                "run",
+                "chat",
                 crate::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
             )
             .await
@@ -916,11 +911,11 @@ mod tests {
             .transaction(|db| {
                 for index in 0..15 {
                     let body = format!("Recent {index} {}", "é".repeat(3000));
-                    db.event("run", &EventKind::ChatUser, &body, None)?;
+                    db.event("chat", &EventKind::ChatUser, &body, None)?;
                 }
                 let private = json!({ "text": "secret answer" });
                 db.event(
-                    "run",
+                    "chat",
                     &EventKind::ChatUser,
                     "Answered a private question.",
                     Some(&private),
@@ -928,7 +923,7 @@ mod tests {
                 let partial = json!({
                     "item": { "id": "latest", "type": "agent_message", "text": "partial" },
                 });
-                db.event("run", &EventKind::ItemUpdated, "partial", Some(&partial))?;
+                db.event("chat", &EventKind::ItemUpdated, "partial", Some(&partial))?;
                 let tool = json!({
                     "item": {
                         "id": "tool",
@@ -936,21 +931,26 @@ mod tests {
                         "aggregated_output": "tool secret",
                     },
                 });
-                db.event("run", &EventKind::ItemCompleted, "tool secret", Some(&tool))?;
+                db.event(
+                    "chat",
+                    &EventKind::ItemCompleted,
+                    "tool secret",
+                    Some(&tool),
+                )?;
                 let latest = json!({
                     "item": { "id": "latest", "type": "agent_message", "text": "Latest reply" },
                 });
                 for _ in 0..2 {
-                    db.event("run", &EventKind::ItemCompleted, "", Some(&latest))?;
+                    db.event("chat", &EventKind::ItemCompleted, "", Some(&latest))?;
                 }
                 let full_body = format!("{}Preserve the end", "é".repeat(20_000));
                 db.event(
-                    "run",
+                    "chat",
                     &EventKind::ChatUser,
                     &full_body,
                     Some(&json!({ "text": full_body })),
                 )?;
-                let messages = context(db, "run")?;
+                let messages = context(db, "chat")?;
                 assert_eq!(messages.len(), 19);
                 assert_eq!(messages[18].text, full_body);
                 assert_eq!(messages[0].text, "Configurer les mises à jour Android");
@@ -1006,7 +1006,7 @@ mod tests {
                     };
                     let body = format!("{}{marker}", "x".repeat(40_000));
                     db.event(
-                        "run",
+                        "chat",
                         &EventKind::ChatUser,
                         &body,
                         Some(&json!({ "text": body })),
@@ -1040,7 +1040,7 @@ mod tests {
                 .transaction(|db| {
                     let body = "x".repeat(80_000);
                     db.event(
-                        "run",
+                        "chat",
                         &EventKind::ChatUser,
                         &body,
                         Some(&json!({ "text": body })),

@@ -46,26 +46,23 @@ typealias Project = build.cairn.contracts.Project
 
 typealias Skill = build.cairn.contracts.Skill
 
-typealias SnapshotSkill = build.cairn.contracts.RunSkill
+typealias SnapshotSkill = build.cairn.contracts.ConversationSkill
 
-typealias Snapshot = build.cairn.contracts.RunSnapshot
+typealias Snapshot = build.cairn.contracts.ConversationSnapshot
 
 typealias RunRetryCause = build.cairn.contracts.Cause
 
 typealias RunRetry = build.cairn.contracts.Retry
 
-typealias Run = build.cairn.contracts.Run
+typealias ConversationExecution = build.cairn.contracts.ConversationExecution
 
-val Run.active
+val ConversationExecution.active
     get() = status in listOf("running", "queued", "waiting")
 
-val Run.stoppable
+val ConversationExecution.stoppable
     get() = active || (status == "succeeded" && recoveryPending && nativeCleanupPending == true)
 
-val Run.title
-    get() = taskName.ifBlank { snapshot?.task?.name.orEmpty() }.ifBlank { "Exécution" }
-
-typealias RunEvent = build.cairn.contracts.RunEvent
+typealias ChatEvent = build.cairn.contracts.ChatEvent
 
 @Serializable
 data class Grant(

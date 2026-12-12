@@ -136,7 +136,7 @@ async fn start_run(s: &Arc<Service>, _name: &str, prompt: &str) -> Value {
         .unwrap();
     s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
@@ -162,7 +162,7 @@ impl Fixture {
         .unwrap();
         common::relay_fixture::claimed(&s).await.unwrap();
         let run = start_run(&s, "Artifacts", "Create a report").await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         common::set_checkpoint(&s.store, &run_id, json!({ "runnerId": id() })).await;
         let token = run_token(&s, &run).await;
         Self {
@@ -430,7 +430,7 @@ async fn publication_checks_grants_and_downloads_require_authentication_and_corr
     let item = f.publish(&args).await.unwrap();
     let app = router(s.clone()).await.unwrap();
     for path in [
-        format!("/api/runs/{}/artifacts", f.run),
+        format!("/api/chats/{}/artifacts", f.run),
         text(&item, "url").to_owned(),
     ] {
         assert_eq!(
@@ -445,7 +445,7 @@ async fn publication_checks_grants_and_downloads_require_authentication_and_corr
     assert_eq!(
         artifacts::http(
             s,
-            text(&other, "id"),
+            text(&other, "chatId"),
             Some(text(&item, "id")),
             Request::new(Body::empty())
         )
@@ -715,7 +715,7 @@ async fn assert_public_link_is_scoped(app: &Router, run: &str, item: &Value, pub
         (url.to_owned(), StatusCode::UNAUTHORIZED),
         (format!("{url}/../"), StatusCode::UNAUTHORIZED),
         (
-            format!("/api/runs/{run}/artifacts"),
+            format!("/api/chats/{run}/artifacts"),
             StatusCode::UNAUTHORIZED,
         ),
         (

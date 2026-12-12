@@ -41,7 +41,7 @@ crate::capabilities::operations! {
     "list_chats", "read", ListChatsInput => ListChatsOutput,
         "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
     "get_chat", "read", GetChatInput => GetChatOutput,
-        "Read conversation metadata and a bounded page of user/queued messages in chronological order. Use chat.runId with get_run for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
+        "Read conversation metadata and a bounded page of user/queued messages in chronological order, plus the retained history token when execution history exists. Use read_chat_timeline or read_chat_history for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
     "create_chat", "manage", CreateChatInput => Chat,
         "Create an empty conversation for an agent and optional project. Send a message separately to start execution.";
     "send_chat_message", "run", SendChatMessageInput => ChatMessage,
@@ -60,12 +60,18 @@ crate::capabilities::operations! {
         "Compact the coding agent's native context for an idle conversation whose last turn succeeded. Runs as its own execution, not a user message, and never rewrites the visible history. Codex and Claude Code only; get_chat reports chat.compaction availability and chat.contextUsage.";
     "delete_chat", "manage", ConfirmChatInput => Chat,
         "Delete a conversation immediately and irreversibly: it disappears from lists, its public links are revoked and cleanup permanently removes its history, files and workspace. Busy chats require confirm: true to stop execution and cancel pending messages/questions.";
-    "resume_chat", "run", ResumeChatInput => Run,
-        "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; runId and turnId are required and guard against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. A turn whose message was returned to its author (turnReturned) cannot be resumed; that message continues the conversation instead. When Antigravity asks for a new message, send one to continue the preserved conversation. Use set_chat_paused(false) to resume queued follow-ups.";
+    "resume_chat", "run", ResumeChatInput => ConversationExecution,
+        "Resume a failed or stopped chat turn using its saved session, subject to existing recovery rules. An optional selection changes only this turn's model, reasoning and speed for the same coding agent; turnId is required and guards against stale selections. An empty model resolves to the current catalog default unless preserveModel is true, which requires a blank saved model and keeps it blank. For Codex, an empty selection speed inherits the saved request and standard explicitly selects Standard. A turn whose message was returned to its author (turnReturned) cannot be resumed; that message continues the conversation instead. When Antigravity asks for a new message, send one to continue the preserved conversation. Use set_chat_paused(false) to resume queued follow-ups.";
     "resume_chat_wait", "run", ResumeChatWaitInput => Chat,
         "Resume a scheduled wait whose result or deadline arrived while the turn that scheduled it never ended. Only when get_chat reports waitResume.state blocked for this wakeupId: no progress from that turn for 10 minutes (60 after its engine announced background tasks; heartbeats do not count) and no managed job of the run still running. Cairn stops that turn with the ordinary Stop fencing, keeps the wait's result, the session and workspace, and continues the conversation with the wait's result once the stop is confirmed, telling the agent to verify the stopped turn's last actions. Queued follow-ups stay queued behind the continuation and the conversation is not paused. Refused while the turn shows progress, runs a tool, a managed job still runs or the turn holds input it claimed (waiting_for_turn; use stop_chat there), and for a changed wakeup. If the turn has just succeeded and the wait is ready, the regular scheduler continues it. Repeated calls are safe.";
+    "read_chat_history", "read", ReadChatHistoryInput => ChatHistoryWindowOutput,
+        "Read a bounded older window of raw conversation events backwards from before, bound to the retained history token returned by get_chat or read_chat_timeline. Continue with before: oldest while hasOlder is true. Use read_chat_content with eventId for truncated events.";
+    "read_chat_activity", "read", ReadChatActivityInput => ChatActivityPage,
+        "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_chat_content.";
+    "read_chat_timeline", "read", ReadChatTimelineInput => ChatTimelineOutput,
+        "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
     "read_chat_content", "read", ReadChatContentInput => ChatContentOutput,
-        "Read complete sanitized chat metadata, user messages and question fields as bounded JSON text chunks, including records marked truncated by get_chat or list_chat_questions. Assistant replies are available through get_run. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
+        "Read complete sanitized chat metadata/messages/questions, or a single raw event (eventId) or timeline card (entryId or timelineSnapshot), as bounded UTF-8 JSON text chunks. Start at offset 0; concatenate data and pass nextOffset plus sha256 until nextOffset is null. Restart if content changes. Saved private answers are redacted.";
 }
 
 impl ChatOperation {
@@ -103,7 +109,7 @@ impl ChatOperation {
                 (
                     Some(bearer),
                     crate::native::policy::Origin::Run(
-                        crate::validation::text(&run, "id").to_owned(),
+                        crate::validation::text(&run, "chatId").to_owned(),
                     ),
                 )
             }
@@ -265,9 +271,31 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
+            "read_chat_history" => {
+                let input: ReadChatHistoryInput = decode(input)?;
+                input.validate().map_err(Error::bad)?;
+                serde_json::to_value(input)?
+            }
+            "read_chat_activity" => {
+                let input: ReadChatActivityInput = decode(input)?;
+                input.validate().map_err(Error::bad)?;
+                serde_json::to_value(input)?
+            }
+            "read_chat_timeline" => {
+                let input: ReadChatTimelineInput = decode(input)?;
+                input.validate().map_err(Error::bad)?;
+                serde_json::to_value(input)?
+            }
             "read_chat_content" => {
                 let input: ReadChatContentInput = decode(input)?;
                 if input.offset < 0
+                    || input.event_id.is_some_and(|id| id < 1)
+                    || input
+                        .entry_id
+                        .as_ref()
+                        .is_some_and(|id| id.is_empty() || id.chars().count() > 1024)
+                    || (input.event_id.is_some()
+                        && (input.entry_id.is_some() || input.timeline_snapshot.is_some()))
                     || input.sha256.as_ref().is_some_and(|v| {
                         v.len() != 64
                             || !v
@@ -275,7 +303,7 @@ impl ChatOperation {
                                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
                     })
                 {
-                    return Err(Error::bad("Invalid content cursor."));
+                    return Err(Error::bad("Invalid content reference or cursor."));
                 }
                 serde_json::to_value(input)?
             }

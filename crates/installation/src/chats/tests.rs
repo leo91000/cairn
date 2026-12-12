@@ -124,16 +124,16 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
             enabled: true,
             ..Default::default()
         })?;
+        db.save_conversation_boundary(&json!({
+            "id": "chat", "agentId": crate::config::MAIN_AGENT_ID,
+            "nativeProvenanceUnknown": false,
+        }))?;
         db.add_run_fixture(&json!({
-            "id": "run", "taskId": "chat", "status": "succeeded",
+            "chatId": "chat", "status": "succeeded",
             "chatExecution": { "messageId": "previous", "text": "Done", "attachments": [], "recovery": false },
             "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
         }))?;
-        db.save_conversation_boundary(&json!({
-            "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
-            "nativeProvenanceUnknown": false,
-        }))?;
-        let stale = db.run("run")?.unwrap();
+        let stale = db.run("chat")?.unwrap();
         db.save_agent(&serde_json::from_value(stale["snapshot"]["agent"].clone())?)?;
         let mut chat = conversation(db, "chat")?;
         chat.wakeup = Some(serde_json::from_value(json!({
@@ -149,29 +149,29 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
             generation: "generation".into(),
             expires_at: now() - 1,
         });
-        saved.store_in(db, "run")?;
+        saved.store_in(db, "chat")?;
         let message = send(db, "chat", parse_message(json!({
             "id": crate::config::id(), "text": "Follow-up",
         }))?, None, &crate::native::policy::Origin::default())?;
         assert!(conversation(db, "chat")?.wakeup.is_some());
-        let before_admission = db.run("run")?.unwrap();
+        let before_admission = db.run("chat")?.unwrap();
         assert!(steering_run(db, &before_admission)?.is_none());
         launch_turn(db, "chat", Some(before_admission.clone()), message.clone(), stale.clone())?;
-        assert_eq!(db.run("run")?.unwrap(), before_admission);
+        assert_eq!(db.run("chat")?.unwrap(), before_admission);
         assert_eq!(db.messages("chat")?[0]["status"], "queued");
-        assert!(RunCheckpoint::load_in(db, "run")?.unwrap().held_environment.is_some());
+        assert!(RunCheckpoint::load_in(db, "chat")?.unwrap().held_environment.is_some());
 
         saved.retired_environment_deadline = saved.held_environment.take().map(|held| held.expires_at);
         saved.settled = Some(Some(crate::worker::checkpoint::Settled::from_state(
-            &db.run_state("run")?.unwrap(),
+            &db.run_state("chat")?.unwrap(),
         )));
-        saved.store_in(db, "run")?;
-        db.change_run("run", crate::runs::RunChanges {
+        saved.store_in(db, "chat")?;
+        db.change_run("chat", crate::runs::RunChanges {
             status: Some(RunStatus::Queued),
             recovery_pending: Some(true),
             ..Default::default()
         })?;
-        let mut retiring = db.run("run")?.unwrap();
+        let mut retiring = db.run("chat")?.unwrap();
         assert!(steering_run(db, &before_admission)?.is_none());
         let arrived = message["createdAt"].as_i64().unwrap();
         let plan = send(db, "chat", parse_message(json!({
@@ -182,9 +182,9 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         // The run view now reflects the wait the follow-up cleared on its conversation.
         retiring["wakeup"] = Value::Null;
         launch_turn(db, "chat", Some(stale.clone()), message, stale)?;
-        assert_eq!(db.run("run")?.unwrap(), retiring);
+        assert_eq!(db.run("chat")?.unwrap(), retiring);
         assert_eq!(db.messages("chat")?[0]["status"], "queued");
-        let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+        let mut saved = RunCheckpoint::load_in(db, "chat")?.unwrap();
         assert_eq!(saved.settled().unwrap().status, RunStatus::Succeeded);
 
         let mut outcome = crate::worker::checkpoint::Settled::failure(
@@ -194,7 +194,7 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         outcome.finished_at = Some(arrived + 1);
         saved.settled = Some(Some(outcome.clone()));
         saved.retired_environment_deadline = Some(arrived);
-        saved.store_in(db, "run")?;
+        saved.store_in(db, "chat")?;
         let plan = send(db, "chat", parse_message(json!({
             "id": crate::config::id(), "text": "Plan after the interruption", "mode": "steer", "plan": true,
         }))?, None, &crate::native::policy::Origin::default())?;
@@ -207,20 +207,20 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
         }))?;
         let queued = send(db, "chat", late.clone(), None, &crate::native::policy::Origin::default())?;
         assert_eq!(send(db, "chat", late, None, &crate::native::policy::Origin::default())?, queued);
-        db.change_run("run", outcome.run_changes())?;
-        settle_turn(db, "chat", &db.run("run")?.unwrap())?;
+        db.change_run("chat", outcome.run_changes())?;
+        settle_turn(db, "chat", &db.run("chat")?.unwrap())?;
         assert!(db.messages("chat")?.iter().all(|message| message["status"] == "queued"));
         assert!(!conversation(db, "chat")?.paused);
         let first = next_queued(db, "chat")?.unwrap();
-        let mut next = db.run("run")?.unwrap();
+        let mut next = db.run("chat")?.unwrap();
         next["status"] = "running".into();
         next["chatExecution"]["messageId"] = first["id"].clone();
         next["snapshot"]["agent"]["model"] = "first-model".into();
-        let mut stopping = db.run("run")?.unwrap();
+        let mut stopping = db.run("chat")?.unwrap();
         stopping["cancelRequestedAt"] = (arrived + 2).into();
         assert!(turn_end(db, &stopping)? < arrived);
         saved.retired_environment_deadline = None;
-        saved.store_in(db, "run")?;
+        saved.store_in(db, "chat")?;
         assert!(steering_candidates(db, "chat", false, &next)?.is_empty());
         assert!(!continuation::has_unhandled_input(db, &conversation(db, "chat")?, &next)?);
         let mut chosen = db.conversation_message("chat", text(&selected, "id"))?.unwrap();
@@ -235,16 +235,19 @@ async fn stale_chat_preparation_preserves_pending_environment_retirement() {
             let mut chat = conversation(db, "chat")?;
             chat.wakeup = preserved_wait.clone();
             db.save_conversation(&chat)?;
-            db.change_run("run", crate::runs::RunChanges { status: Some(RunStatus::Succeeded), recovery_pending: Some(false), error: Some(None), ..Default::default() })?;
+            db.change_run("chat", crate::runs::RunChanges {
+                status: Some(RunStatus::Succeeded), recovery_pending: Some(false), error: Some(None),
+                ..Default::default()
+            })?;
             saved.retired_environment_deadline = Some(arrived);
-            saved.settled = Some(Some(crate::worker::checkpoint::Settled::from_state(&db.run_state("run")?.unwrap())));
+            saved.settled = Some(Some(crate::worker::checkpoint::Settled::from_state(&db.run_state("chat")?.unwrap())));
             if closing {
                 saved.closing_held_generation = Some("generation".into());
                 saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {
                     attempt: "attempt".into(), generation: "generation".into(), expires_at: arrived,
                 });
             }
-            saved.store_in(db, "run")?;
+            saved.store_in(db, "chat")?;
             let input = send(db, "chat", parse_message(json!({
                 "id": crate::config::id(), "text": "Continue sooner", "mode": "steer",
             }))?, None, &crate::native::policy::Origin::default())?;
@@ -372,21 +375,16 @@ async fn chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn() {
                 ("switched", json!({ "provider": "claude" })),
                 ("codex", json!({ "provider": "codex" })),
             ] {
+                db.save_conversation_boundary(&json!({ "id": id, "agentId": "agent" }))?;
                 let run = json!({
-                    "id": id,
-                    "taskId": id,
+                    "chatId": id,
                     "createdAt": 0,
                     "status": "succeeded",
                     "snapshot": { "agent": agent },
                 });
                 db.add_run_fixture(&run)?;
-                db.save_conversation_boundary(
-                    &json!({ "id": id, "runId": id, "agentId": "agent" }),
-                )?;
             }
-            db.save_conversation_boundary(
-                &json!({ "id": "new", "runId": null, "agentId": "agent" }),
-            )?;
+            db.save_conversation_boundary(&json!({ "id": "new", "agentId": "agent" }))?;
 
             let chats = list(db)?;
             let provider =
@@ -394,12 +392,6 @@ async fn chats_and_run_summaries_show_the_coding_agent_of_the_latest_turn() {
             assert_eq!(provider("switched"), "claude");
             assert_eq!(provider("codex"), "codex");
             assert!(provider("new").is_null());
-
-            let runs = db.runs(None, None, 10, 0, false)?;
-            let provider =
-                |id: &str| runs.iter().find(|run| run["id"] == id).unwrap()["provider"].clone();
-            assert_eq!(provider("switched"), "claude");
-            assert_eq!(provider("codex"), "codex");
             Ok(())
         })
         .await
@@ -415,10 +407,14 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
     store
         .transaction(|db| {
             // Stopped before its execution saved a checkpoint.
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "createdAt": 0,
                     "status": "cancelled",
                     "cancelRequestedAt": 500,
@@ -429,12 +425,6 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
             )?;
             let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
             db.save_agent(&profile)?;
-            db.save_conversation_boundary(&json!({
-                "id": "chat",
-                "runId": "run",
-                "agentId": crate::config::MAIN_AGENT_ID,
-                "nativeProvenanceUnknown": false,
-            }))?;
             let message = |id: &str, status: &str, created_at: i64| {
                 json!({
                     "id": id,
@@ -494,8 +484,8 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
             assert!(returned_to("from-rule")?.is_null());
             assert!(returned_to("after")?.is_null());
             // The turn whose message went back cannot be replayed.
-            assert!(turn_returned(db, "run")?);
-            let refused = crate::worker::control::requeue(db, "run", None, None, None, None)
+            assert!(turn_returned(db, "chat")?);
+            let refused = crate::worker::control::requeue(db, "chat", None, None, None, None)
                 .unwrap_err();
             assert!(refused.message.contains("went back"), "{}", refused.message);
 
@@ -523,7 +513,7 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
             // The next message starts a turn although the stopped one never launched, with
             // a new retry budget.
             db.change_run(
-                "run",
+                "chat",
                 crate::runs::RunChanges {
                     retry: Some(Some(serde_json::from_value(json!({
                         "attempt": 5, "limit": 5, "nextAttemptAt": null,
@@ -535,13 +525,13 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
             )?;
             pause_in(db, "chat", false)?;
             let after = db.messages("chat")?.into_iter().find(|message| message["id"] == "after").unwrap();
-            launch_turn(db, "chat", Some(run.clone()), after, db.run("run")?.unwrap())?;
-            let launched = db.run("run")?.unwrap();
+            launch_turn(db, "chat", Some(run.clone()), after, db.run("chat")?.unwrap())?;
+            let launched = db.run("chat")?.unwrap();
             assert_eq!(launched["status"], "queued");
             assert_eq!(launched["chatExecution"]["messageId"], "after");
             assert!(launched["retry"].is_null());
             assert_eq!(status("after")?, MessageStatus::Sending);
-            assert!(!turn_returned(db, "run")?);
+            assert!(!turn_returned(db, "chat")?);
             Ok(())
         })
         .await
@@ -1112,14 +1102,14 @@ async fn a_paused_takeover_still_fences_steering_when_its_wakeup_is_replaced() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = db.add_run_fixture(&json!({
-                "id": "run", "taskId": "chat", "status": "running", "cancelRequestedAt": now(),
-                "chatExecution": { "messageId": "turn", "text": "Wake", "attachments": [] },
-            }))?;
             db.save_conversation_boundary(&json!({
-                "id": "chat", "runId": "run", "paused": true,
+                "id": "chat", "paused": true,
                 "wakeup": { "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
                     "createdAt": now() - 1_000, "wakeAt": now() },
+            }))?;
+            let run = db.add_run_fixture(&json!({
+                "chatId": "chat", "status": "running", "cancelRequestedAt": now(),
+                "chatExecution": { "messageId": "turn", "text": "Wake", "attachments": [] },
             }))?;
             // Ordinary paused turns still use the existing questionnaire delivery path.
             assert!(steering_run(db, &run)?.is_some());
@@ -1440,18 +1430,18 @@ async fn successful_native_wake_keeps_ambiguous_steering_out_of_the_next_turn() 
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = db.add_run_fixture(&json!({
-                "id": "run", "taskId": "chat", "status": "succeeded",
-                "sessionId": "saved-session",
-                "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
-                "snapshot": {"agent": {"provider": "claude"}},
-            }))?;
             db.save_conversation_boundary(&json!({
-                "id": "chat", "runId": "run",
+                "id": "chat",
                 "wakeup": {
                     "id": "timer", "messageId": "wake", "reason": "Wait", "seconds": 1,
                     "createdAt": 3, "wakeAt": 4,
                 },
+            }))?;
+            let run = db.add_run_fixture(&json!({
+                "chatId": "chat", "status": "succeeded",
+                "sessionId": "saved-session",
+                "chatExecution": {"messageId": "wake", "text": "Wake", "attachments": []},
+                "snapshot": {"agent": {"provider": "claude"}},
             }))?;
             db.put_message(&json!({
                 "id": "steering", "chatId": "chat", "text": "Report status",
@@ -1468,7 +1458,7 @@ async fn successful_native_wake_keeps_ambiguous_steering_out_of_the_next_turn() 
                 "nativeResumeQuotaRequired": true,
                 "nativeResume": {"state": "dispatched", "deadline": now() + 60_000},
             }))?
-            .store_in(db, "run")?;
+            .store_in(db, "chat")?;
             assert!(
                 next_queued(db, "chat")?.is_none(),
                 "The timer retains priority over a follow-up"
@@ -1510,15 +1500,15 @@ async fn queuing_a_retained_native_session_records_its_cutoff_before_worker_adop
                 (false, Some("other-wakeup"), true, false),
             ] {
                 let id = crate::config::id();
+                let chat = json!({"id": id, "agentId": "agent"});
+                db.save_conversation_boundary(&chat)?;
                 let run = db.add_run_fixture(
                     &json!({
-                        "id": id, "taskId": id, "status": "succeeded",
+                        "chatId": id, "status": "succeeded",
                         "sessionId": "saved-session",
                         "snapshot": {"agent": {"provider": "codex"}},
                     }),
                 )?;
-                let chat = json!({"id": id, "runId": id, "agentId": "agent"});
-                db.save_conversation_boundary(&chat)?;
                 let deadline = now() + 60_000;
                 let mut saved = RunCheckpoint::fresh(None);
                 saved.runner_id = Some(Some("attempt".into()));
@@ -1689,10 +1679,13 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "agentId": crate::config::MAIN_AGENT_ID,
+            }))?;
             let run = db.add_run_fixture(
                 &json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "createdAt": 0,
                     "startedAt": 1,
                     "status": "failed",
@@ -1704,11 +1697,6 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
             )?;
             let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
             db.save_agent(&profile)?;
-            db.save_conversation_boundary(&json!({
-                "id": "chat",
-                "runId": "run",
-                "agentId": crate::config::MAIN_AGENT_ID,
-            }))?;
             let mut saved = RunCheckpoint::fresh(None);
             saved.launched = Some(true);
             saved.prepared = Some(Some(json!({ "workspace": "preserved" })));
@@ -1719,7 +1707,7 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
                 generation: "generation".into(),
                 expires_at: 1,
             });
-            saved.store_in(db, "run")?;
+            saved.store_in(db, "chat")?;
             let message = db.put_message(&json!({
                 "id": "next",
                 "chatId": "chat",
@@ -1730,10 +1718,10 @@ async fn a_turn_after_a_failure_gives_up_the_retained_environment() {
             launch_turn(db, "chat", Some(run.clone()), message, run)?;
             // Like a manual resume: the expired hold goes, recovery fences it, and the new
             // turn has a full budget instead of the old deadline.
-            let checkpoint = RunCheckpoint::load_in(db, "run")?.unwrap();
+            let checkpoint = RunCheckpoint::load_in(db, "chat")?.unwrap();
             assert!(checkpoint.held_environment.is_none());
             assert_ne!(checkpoint.remaining_ms, Some(Some(0)));
-            assert_eq!(db.run("run")?.unwrap()["recoveryPending"], true);
+            assert_eq!(db.run("chat")?.unwrap()["recoveryPending"], true);
             Ok(())
         })
         .await
@@ -1748,9 +1736,14 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
         .transaction(|db| {
             let origin = crate::native::policy::Origin::default();
             let outcome = json!({ "status": "completed", "reason": "Done", "messageId": "first" });
+            db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "agentId": "agent",
+                    "nativeProvenanceUnknown": false,
+                }),
+            )?;
             let run = json!({
-                "id": "run",
-                "taskId": "chat",
+                "chatId": "chat",
                 "createdAt": 0,
                 "status": "succeeded",
                 "sessionId": "native-session",
@@ -1762,33 +1755,26 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
                 "snapshot": { "agent": { "provider": "codex" } },
             });
             db.add_run_fixture(&run)?;
-            db.save_checkpoint_boundary("run", &json!({ "completed": true, "launched": true }))?;
-            db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "agentId": "agent",
-                    "nativeProvenanceUnknown": false,
-                }),
-            )?;
+            db.save_checkpoint_boundary("chat", &json!({ "completed": true, "launched": true }))?;
 
             let idle = view(db, chat(db, "chat")?)?;
             assert_eq!(idle["contextUsage"]["contextTokens"], 150_000);
             assert_eq!(idle["compaction"], json!({ "supported": true, "running": false, "available": true, "reason": null }));
 
-            let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+            let mut saved = RunCheckpoint::load_in(db, "chat")?.unwrap();
             saved.held_environment = Some(crate::worker::checkpoint::HeldEnvironment {
                 attempt: "attempt".into(),
                 generation: "generation".into(),
                 expires_at: now() - 1,
             });
-            saved.store_in(db, "run")?;
+            saved.store_in(db, "chat")?;
             let expiring = view(db, chat(db, "chat")?)?;
             assert_eq!(expiring["compaction"]["available"], false);
             let error = compact(db, "chat", &origin).unwrap_err();
             assert_eq!(expiring["compaction"]["reason"], error.message);
-            assert_eq!(db.run("run")?.unwrap()["summary"], "Last reply");
+            assert_eq!(db.run("chat")?.unwrap()["summary"], "Last reply");
             saved.held_environment = None;
-            saved.store_in(db, "run")?;
+            saved.store_in(db, "chat")?;
 
             // A queued follow-up is delivered first: compaction never reorders the queue.
             let queued = json!({ "id": "queued", "chatId": "chat", "text": "Next", "status": "queued", "createdAt": 1 });
@@ -1799,13 +1785,13 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
 
             let started = compact(db, "chat", &origin)?;
             let marker: String = db.0.query_row(
-                "SELECT payload FROM events WHERE run_id='run' AND type='status' AND text='Compacting the conversation context' ORDER BY id DESC LIMIT 1",
+                "SELECT payload FROM events WHERE chat_id='chat' AND type='status' AND text='Compacting the conversation context' ORDER BY id DESC LIMIT 1",
                 [], |row| row.get(0),
             )?;
             assert_eq!(serde_json::from_str::<Value>(&marker)?, json!({ "chatOperation": COMPACT }));
             assert_eq!(started["compaction"]["running"], true);
             assert_eq!(started["compaction"]["available"], false);
-            let compacting = db.run("run")?.unwrap();
+            let compacting = db.run("chat")?.unwrap();
             assert_eq!(compacting["status"], "queued");
             assert_eq!(compacting["recoveryPending"], true);
             assert_eq!(compacting["chatExecution"]["operation"], COMPACT);
@@ -1820,7 +1806,7 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
 
             // A retried request keeps the compaction already started.
             let retried = compact(db, "chat", &origin)?;
-            assert_eq!(db.run("run")?.unwrap()["chatExecution"], compacting["chatExecution"]);
+            assert_eq!(db.run("chat")?.unwrap()["chatExecution"], compacting["chatExecution"]);
             assert_eq!(retried["compaction"]["running"], true);
             Ok(())
         })
@@ -1857,23 +1843,18 @@ async fn compaction_explains_why_it_is_unavailable() {
             ];
             for (index, (provider, status, session, reason)) in cases.into_iter().enumerate() {
                 let id = format!("case-{index}");
-                db.add_run_fixture(
-                    &json!({
-                        "id": id,
-                        "taskId": id,
-                        "createdAt": 0,
-                        "status": status,
-                        "sessionId": session,
-                        "snapshot": { "agent": { "provider": provider } },
-                    }),
-                )?;
                 db.save_conversation_boundary(&json!({
-                        "id": id,
-                        "runId": id,
-                        "agentId": "agent",
-                        "nativeProvenanceUnknown": false,
-                    }),
-                )?;
+                    "id": id,
+                    "agentId": "agent",
+                    "nativeProvenanceUnknown": false,
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": id,
+                    "createdAt": 0,
+                    "status": status,
+                    "sessionId": session,
+                    "snapshot": { "agent": { "provider": provider } },
+                }))?;
                 let state = view(db, chat(db, &id)?)?["compaction"].clone();
                 assert_eq!(state["available"], false, "{provider} {status}");
                 assert_eq!(state["supported"], provider != "opencode");
@@ -1884,22 +1865,19 @@ async fn compaction_explains_why_it_is_unavailable() {
                 assert!(error.message.contains(reason), "{}", error.message);
             }
 
-            db.save_conversation_boundary(&json!({ "id": "empty", "runId": null, "agentId": "agent" }),
-            )?;
+            db.save_conversation_boundary(&json!({ "id": "empty", "agentId": "agent" }))?;
             let state = view(db, chat(db, "empty")?)?["compaction"].clone();
             assert_eq!(state["supported"], false);
             assert!(text(&state, "reason").contains("first message"));
 
             // A run that names no coding agent still shows its conversation.
-            db.add_run_fixture(
-                &json!({ "id": "unnamed", "taskId": "unnamed", "createdAt": 0, "status": "succeeded" }),
-            )?;
             db.save_conversation_boundary(&json!({
-                    "id": "unnamed",
-                    "runId": "unnamed",
-                    "agentId": "agent",
-                    "nativeProvenanceUnknown": false,
-                }),
+                "id": "unnamed",
+                "agentId": "agent",
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.add_run_fixture(
+                &json!({ "chatId": "unnamed", "createdAt": 0, "status": "succeeded" }),
             )?;
             let state = view(db, chat(db, "unnamed")?)?["compaction"].clone();
             assert_eq!(state["supported"], false);
@@ -1959,10 +1937,9 @@ fn provider_changes_must_wait_for_the_next_turn_and_model_aliases_are_valid() {
     });
     let db = Db(&connection);
     let mut run = run;
-    run["id"] = "run".into();
-    run["taskId"] = "chat".into();
+    run["chatId"] = "chat".into();
     db.add_run_fixture(&run).unwrap();
-    let chat = json!({ "runId": "run" });
+    let chat = json!({ "id": "chat" });
     let mut message = parse_message(json!({
         "id": id(),
         "text": "Continue",
@@ -2033,16 +2010,16 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
                 ),
                 ("opencode", "opencode", "succeeded", Value::Null),
             ] {
+                db.save_conversation_boundary(&json!({ "id": id, "agentId": claude }))?;
                 db.add_run_fixture(&json!({
-                    "id": id,
-                    "taskId": id,
+                    "chatId": id,
                     "createdAt": 0,
                     "status": status,
                     "snapshot": { "agent": { "provider": provider } },
                     "chatExecution": chat_execution,
                 }))?;
             }
-            let chat = |id: &str| json!({ "id": id, "runId": id, "agentId": claude });
+            let chat = |id: &str| json!({ "id": id, "agentId": claude });
             let (working, planning_chat, opencode) =
                 (chat("working"), chat("planning"), chat("opencode"));
             let mut message = parse_message(
@@ -2076,7 +2053,6 @@ async fn plan_requests_cannot_steer_a_working_turn_or_run_on_opencode() {
             assert!(require_plan_support(db, &working, &message).is_err());
 
             // A queued message switching to OpenCode decides for the plan request after it.
-            db.save_conversation_boundary(&working)?;
             db.put_message(&json!({
                 "id": "ahead",
                 "chatId": "working",
@@ -2235,18 +2211,17 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
                 }))?;
                 db.save_agent(&crate::agents::new_agent(settings, Some(agent_id)))?;
             }
+            let new_codex = json!({ "id": "new-codex", "agentId": codex });
+            let new_claude = json!({ "id": "new-claude", "agentId": claude });
+            let switched = json!({ "id": "switched", "agentId": codex });
+            db.save_conversation_boundary(&switched)?;
             let run = json!({
-                "id": "claude-run",
-                "taskId": "switched",
+                "chatId": "switched",
                 "createdAt": 0,
                 "status": "succeeded",
                 "snapshot": { "agent": { "provider": "claude" } },
             });
             db.add_run_fixture(&run)?;
-            let new_codex = json!({ "id": "new-codex", "runId": null, "agentId": codex });
-            let new_claude = json!({ "id": "new-claude", "runId": null, "agentId": claude });
-            let switched = json!({ "id": "switched", "runId": "claude-run", "agentId": codex });
-            db.save_conversation_boundary(&switched)?;
             let fast =
                 |provider: &str| json!({ "id": id(), "provider": provider, "speed": "priority" });
             let refused = |chat: &Value, message: &Value| {
@@ -2281,16 +2256,15 @@ async fn a_speed_is_refused_for_turns_another_coding_agent_runs() {
             assert!(refused(&switched, &fast("")));
 
             // A steering message joins the running turn, whatever the queue switches to next.
+            let steering = json!({ "id": "steering", "agentId": codex });
+            db.save_conversation_boundary(&steering)?;
             let running = json!({
-                "id": "codex-run",
-                "taskId": "steering",
+                "chatId": "steering",
                 "createdAt": 0,
                 "status": "running",
                 "snapshot": { "agent": { "provider": "codex", "speed": "priority" } },
             });
             db.add_run_fixture(&running)?;
-            let steering = json!({ "id": "steering", "runId": "codex-run", "agentId": codex });
-            db.save_conversation_boundary(&steering)?;
             let switching = json!({
                 "id": "switching",
                 "chatId": "steering",
@@ -2316,16 +2290,8 @@ async fn queue_admission_honors_a_wait_restored_during_retirement() {
     let store = crate::store::Store::open(root.path()).unwrap();
     store
         .transaction(|db| {
-            let run = db.add_run_fixture(&json!({
-                "id": "run", "taskId": "chat", "status": "cancelled",
-                "environmentExpired": true,
-                "retiredWait": { "messageId": "wake" },
-                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt" },
-                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
-            }))?;
-            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
             db.save_conversation_boundary(&json!({
-                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "id": "chat", "agentId": crate::config::MAIN_AGENT_ID,
                 "environmentExpired": true,
                 "nativeProvenanceUnknown": false,
                 "wakeup": {
@@ -2333,12 +2299,20 @@ async fn queue_admission_honors_a_wait_restored_during_retirement() {
                     "createdAt": 1, "wakeAt": 1001,
                 },
             }))?;
+            let run = db.add_run_fixture(&json!({
+                "chatId": "chat", "status": "cancelled",
+                "environmentExpired": true,
+                "retiredWait": { "messageId": "wake" },
+                "chatExecution": { "messageId": "wake", "text": "Continue from the receipt" },
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
             let old_followup = db.put_message(&json!({
                 "id": "queued", "chatId": "chat", "text": "Existing follow-up",
                 "status": "queued", "createdAt": 2,
             }))?;
-            RunCheckpoint::fresh(None).store_in(db, "run")?;
-            let retired = db.run("run")?.unwrap();
+            RunCheckpoint::fresh(None).store_in(db, "chat")?;
+            let retired = db.run("chat")?.unwrap();
             assert!(continuation::retirement_blocks_wait(
                 db, &conversation(db, "chat")?, &retired
             )?);
@@ -2348,7 +2322,7 @@ async fn queue_admission_honors_a_wait_restored_during_retirement() {
             launch_turn(db, "chat", Some(retired.clone()), old_followup, retired.clone())?;
             let current = conversation(db, "chat")?;
             assert_eq!(
-                (selected.is_none(), current.wakeup.is_some(), db.run("run")?.unwrap() == retired),
+                (selected.is_none(), current.wakeup.is_some(), db.run("chat")?.unwrap() == retired),
                 (true, true, true),
             );
             assert_eq!(db.messages("chat")?[0]["status"], "queued");
@@ -2436,9 +2410,12 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                 if provider == "opencode" {
                     agent["model"] = "opencode/ling-3.1-flash-free".into();
                 }
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
                 let run = db.add_run_fixture(&json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "createdAt": 0,
                     "startedAt": 100,
                     "status": "failed",
@@ -2452,11 +2429,6 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                     "snapshot": { "agent": agent },
                 }))?;
                 db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "agentId": crate::config::MAIN_AGENT_ID,
-                }))?;
                 let mut saved = RunCheckpoint::from_value(json!({
                     "runnerId": "attempt",
                     "launched": true,
@@ -2486,7 +2458,7 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                     Some("first".into()),
                     100,
                 ));
-                saved.store_in(db, "run")?;
+                saved.store_in(db, "chat")?;
                 db.put_message(&json!({
                     "id": "first",
                     "chatId": "chat",
@@ -2515,7 +2487,7 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                 pause_in(db, "chat", false)?;
                 let message = next_queued(db, "chat")?.unwrap();
                 launch_turn(db, "chat", Some(run.clone()), message, run)?;
-                let next = db.run("run")?.unwrap();
+                let next = db.run("chat")?.unwrap();
                 assert_eq!(next["status"], "queued");
                 assert_eq!(
                     next["chatExecution"]["text"],
@@ -2528,7 +2500,7 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                         .unwrap()
                         .contains("verify external effects")
                 );
-                let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                let saved = RunCheckpoint::load_in(db, "chat")?.unwrap();
                 assert!(!saved.launched());
                 if failed_flush {
                     assert_eq!(
@@ -2543,7 +2515,7 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                     // The next attempt failed in staging, before the relay
                     // could replace the original uncertain launch claim.
                     db.change_run(
-                        "run",
+                        "chat",
                         crate::runs::RunChanges {
                             status: Some(RunStatus::Failed),
                             recovery_pending: Some(false),
@@ -2551,13 +2523,13 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                             ..Default::default()
                         },
                     )?;
-                    let failed = db.run("run")?.unwrap();
+                    let failed = db.run("chat")?.unwrap();
                     settle_turn(db, "chat", &failed)?;
                     assert!(skips_replay(db, "chat", &failed)?);
                     pause_in(db, "chat", false)?;
                     let message = next_queued(db, "chat")?.unwrap();
                     launch_turn(db, "chat", Some(failed.clone()), message, failed)?;
-                    let next = db.run("run")?.unwrap();
+                    let next = db.run("chat")?.unwrap();
                     assert_eq!(next["chatExecution"]["messageId"], "first");
                     assert!(
                         next["chatExecution"]["context"]
@@ -2566,13 +2538,13 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                             .contains("verify external effects")
                     );
 
-                    let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                    let mut saved = RunCheckpoint::load_in(db, "chat")?.unwrap();
                     saved.launched_before = Some(false);
                     saved.launched = Some(true);
                     saved.launched_turn_before = saved.launched_turn.clone();
                     saved.native_initial_turn = Some("second-attempt-turn".into());
                     saved.turn_pending = None;
-                    saved.store_in(db, "run")?;
+                    saved.store_in(db, "chat")?;
                     let mut failed = next;
                     failed["status"] = "failed".into();
                     failed["recoveryPending"] = false.into();
@@ -2603,9 +2575,12 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
         let store = crate::store::Store::open(root.path()).unwrap();
         store
             .transaction(move |db| {
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
                 let run = db.add_run_fixture(&json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": "failed",
                     "sessionId": switching.then_some("previous-session"),
                     "snapshot": {
@@ -2613,11 +2588,6 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
                     },
                 }))?;
                 db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "agentId": crate::config::MAIN_AGENT_ID,
-                }))?;
                 let message = db.put_message(&json!({
                     "id": "input",
                     "chatId": "chat",
@@ -2625,17 +2595,17 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
                     "status": "queued",
                     "createdAt": 1,
                 }))?;
-                RunCheckpoint::fresh(None).store_in(db, "run")?;
+                RunCheckpoint::fresh(None).store_in(db, "chat")?;
                 let mut snapshot = run.clone();
                 if switching {
                     snapshot["snapshot"]["agent"]["provider"] = "claude".into();
                 }
                 launch_turn(db, "chat", Some(run), message, snapshot)?;
-                assert!(db.run("run")?.unwrap()["sessionId"].is_null());
+                assert!(db.run("chat")?.unwrap()["sessionId"].is_null());
                 if !switching && !unchanged && !before_checkpoint {
                     // Switching while waiting for an account goes straight
                     // through continue_run, without claiming a new message.
-                    let original = db.run("run")?.unwrap();
+                    let original = db.run("chat")?.unwrap();
                     let chat = db.conversation_boundary("chat")?.unwrap();
                     let mut replacement = original.clone();
                     replacement["snapshot"]["agent"]["provider"] = "claude".into();
@@ -2643,11 +2613,11 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
                         serde_json::from_value(original["chatExecution"].clone())?;
                     execution.recovery = true;
                     continue_run(db, &chat, &original, &replacement, execution)?;
-                    let switched = db.run("run")?.unwrap();
+                    let switched = db.run("chat")?.unwrap();
                     assert!(original["chatMessageDigest"].is_string());
                     assert_eq!(switched["chatMessageDigest"], original["chatMessageDigest"]);
                 }
-                let mut saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                let mut saved = RunCheckpoint::load_in(db, "chat")?.unwrap();
                 // An explicit POST rejection restores the claim without requiring
                 // a second refusal receipt from an environment that never started.
                 saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
@@ -2657,12 +2627,12 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
                 saved.turn_pending = None;
                 if before_checkpoint {
                     // A Stop while waiting for the first placement has no worker yet.
-                    db.delete_checkpoint("run")?;
+                    db.delete_checkpoint("chat")?;
                 } else {
-                    saved.store_in(db, "run")?;
+                    saved.store_in(db, "chat")?;
                 }
                 db.change_run(
-                    "run",
+                    "chat",
                     crate::runs::RunChanges {
                         status: Some(if before_checkpoint {
                             RunStatus::Cancelled
@@ -2674,7 +2644,7 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
                         ..Default::default()
                     },
                 )?;
-                settle_turn(db, "chat", &db.run("run")?.unwrap())?;
+                settle_turn(db, "chat", &db.run("chat")?.unwrap())?;
                 assert_eq!(
                     find_message(db, "chat", "input")?.unwrap().status,
                     MessageStatus::Queued
@@ -2685,20 +2655,26 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
                     let mut edited = find_message(db, "chat", "input")?.unwrap();
                     edited.text = "Updated".into();
                     db.save_message(&edited)?;
-                    let error =
-                        crate::worker::control::requeue(db, "run", Some("input"), None, None, None)
-                            .unwrap_err();
+                    let error = crate::worker::control::requeue(
+                        db,
+                        "chat",
+                        Some("input"),
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap_err();
                     assert!(error.message.contains("Resume the queue"));
-                    let failed = db.run("run")?.unwrap();
+                    let failed = db.run("chat")?.unwrap();
                     assert!(skips_replay(db, "chat", &failed)?);
                     pause_in(db, "chat", false)?;
                     let message = next_queued(db, "chat")?.unwrap();
                     launch_turn(db, "chat", Some(failed.clone()), message, failed)?;
-                    assert_eq!(db.run("run")?.unwrap()["chatExecution"]["text"], "Updated");
+                    assert_eq!(db.run("chat")?.unwrap()["chatExecution"]["text"], "Updated");
                     return Ok(());
                 }
                 let resumed =
-                    crate::worker::control::requeue(db, "run", Some("input"), None, None, None)?;
+                    crate::worker::control::requeue(db, "chat", Some("input"), None, None, None)?;
                 assert_eq!(resumed["status"], "queued");
                 assert_eq!(
                     find_message(db, "chat", "input")?.unwrap().status,

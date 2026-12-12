@@ -2,7 +2,7 @@
 //! These are not production commands or historical readers.
 #![allow(dead_code)]
 
-use cairn_contracts::RunState;
+use cairn_contracts::ExecutionState;
 use cairn_installation::{
     error::{Result, required},
     runs::RunChanges,
@@ -19,12 +19,13 @@ pub fn complete_snapshot_fixture(input: &Value) -> Value {
         "exclusiveNodes": [], "plugins": [],
     }))
     .unwrap();
-    let task: cairn_contracts::RunTaskSnapshot = serde_json::from_value(serde_json::json!({
-        "id": "00000000-0000-4000-8000-000000000003", "name": "Fixture", "prompt": "Fixture",
-        "agentId": cairn_installation::config::MAIN_AGENT_ID,
-    }))
-    .unwrap();
-    let snapshot = cairn_contracts::RunSnapshot {
+    let task: cairn_contracts::ConversationTaskSnapshot =
+        serde_json::from_value(serde_json::json!({
+            "id": "00000000-0000-4000-8000-000000000003", "name": "Fixture", "prompt": "Fixture",
+            "agentId": cairn_installation::config::MAIN_AGENT_ID,
+        }))
+        .unwrap();
+    let snapshot = cairn_contracts::ConversationSnapshot {
         native_configuration: None,
         task,
         agent,
@@ -70,29 +71,57 @@ pub fn complete_placement_fixture(value: &mut Value) {
     }
 }
 
-/// Insert a controlled conversation run and its conversation together.
+fn normalize_execution_input(input: &Value) -> Value {
+    let mut normalized = input.clone();
+    if let Some(object) = normalized.as_object_mut() {
+        let chat_id = object
+            .get("chatId")
+            .and_then(Value::as_str)
+            .or_else(|| object.get("id").and_then(Value::as_str))
+            .or_else(|| object.get("taskId").and_then(Value::as_str))
+            .map(str::to_owned);
+        if let Some(chat_id) = chat_id {
+            object.insert("chatId".into(), Value::String(chat_id));
+        }
+        object.remove("id");
+        object.remove("taskId");
+        object.remove("workspaceCleanedAt");
+    }
+    normalized
+}
+
+/// Insert a controlled conversation and its execution together.
 pub async fn add_conversation_run_fixture(store: &Store, record: &mut Value) {
-    let chat_id = record["taskId"].as_str().unwrap().to_owned();
+    let chat_id = record["chatId"]
+        .as_str()
+        .or_else(|| record["id"].as_str())
+        .or_else(|| record["taskId"].as_str())
+        .unwrap()
+        .to_owned();
     if record.get("nativeProvenanceUnknown").is_none() {
         record["nativeProvenanceUnknown"] = true.into();
     }
     let record = record.clone();
     store
         .transaction(move |db| {
-            let record = db.add_run_fixture(&record)?;
-            let agent = &record["snapshot"]["agent"];
+            let normalized = normalize_execution_input(&record);
+            let snapshot = normalized.get("snapshot").map_or_else(
+                || complete_snapshot_fixture(&serde_json::json!({})),
+                complete_snapshot_fixture,
+            );
+            let agent = &snapshot["agent"];
             db.save_conversation_boundary(&serde_json::json!({
                 "id": chat_id,
-                "title": record["snapshot"]["task"]["name"].as_str().unwrap_or("Fixture"),
-                "runId": record["id"],
+                "title": snapshot["task"]["name"].as_str().unwrap_or("Fixture"),
                 "agentId": agent["id"],
                 "projectId": record["projectId"].as_str().filter(|project| !project.is_empty()),
                 "nativePrincipals": record["nativePrincipals"],
                 "nativeAuthorityNodes": record["nativeAuthorityNodes"],
-                "nativeParentRunId": record["nativeParentRunId"],
+                "nativeParentChatId": record.get("nativeParentChatId").or_else(|| record.get("nativeParentRunId")).cloned().unwrap_or(Value::Null),
                 "nativeParentAccess": record["nativeParentAccess"],
                 "nativeProvenanceUnknown": record["nativeProvenanceUnknown"],
             }))?;
+            db.add_run_fixture(&normalized)?;
             Ok(())
         })
         .await
@@ -121,8 +150,9 @@ impl DbRunFixture for Db<'_> {
     }
 
     fn add_run_fixture(&self, input: &Value) -> Result<Value> {
-        let state: RunState = serde_json::from_value(input.clone())?;
-        let mut payload = input.clone();
+        let normalized = normalize_execution_input(input);
+        let state: ExecutionState = serde_json::from_value(normalized.clone())?;
+        let mut payload = normalized;
         complete_placement_fixture(&mut payload);
         for key in cairn_installation::runs::RUN_FIELDS {
             if *key != "snapshot" {
@@ -134,22 +164,50 @@ impl DbRunFixture for Db<'_> {
             .unwrap()
             .remove("snapshot")
             .map(|s| complete_snapshot_fixture(&s));
+        let mut state = state;
+        if state.provider.is_none() {
+            state.provider = snapshot
+                .as_ref()
+                .and_then(|value| value["agent"]["provider"].as_str())
+                .and_then(|value| serde_json::from_value(Value::String(value.to_owned())).ok());
+        }
+        if self.conversation(&state.chat_id)?.is_none() {
+            let agent_id = snapshot
+                .as_ref()
+                .and_then(|value| value["agent"]["id"].as_str())
+                .unwrap_or(cairn_installation::config::MAIN_AGENT_ID);
+            let title = snapshot
+                .as_ref()
+                .and_then(|value| value["task"]["name"].as_str())
+                .unwrap_or("Fixture");
+            self.save_conversation_boundary(&serde_json::json!({
+                "id": state.chat_id,
+                "title": title,
+                "agentId": agent_id,
+                "projectId": state.project_id,
+                "nativePrincipals": payload["nativePrincipals"],
+                "nativeAuthorityNodes": payload["nativeAuthorityNodes"],
+                "nativeParentChatId": payload.get("nativeParentChatId").cloned().unwrap_or(Value::Null),
+                "nativeParentAccess": payload["nativeParentAccess"],
+                "nativeProvenanceUnknown": payload.get("nativeProvenanceUnknown").cloned().unwrap_or(Value::Bool(true)),
+            }))?;
+        }
         self.admit_run(&state, None, &payload)?;
         if let Some(snapshot) = snapshot {
             self.0.execute(
-                "UPDATE runs SET snapshot=? WHERE id=?",
-                rusqlite::params![snapshot.to_string(), state.id],
+                "INSERT OR REPLACE INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)",
+                rusqlite::params![state.chat_id, snapshot.to_string()],
             )?;
         }
-        required(self.run(&state.id)?, "Run not found")
+        required(self.run(&state.chat_id)?, "Execution not found")
     }
 }
 
 pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value> {
-    let mut current = required(db.run(id)?, "Run not found")?;
-    merge(&mut current, input);
+    let mut current = required(db.run(id)?, "Execution not found")?;
+    merge(&mut current, &normalize_execution_input(input));
     complete_placement_fixture(&mut current);
-    let state: RunState = serde_json::from_value(current.clone())?;
+    let mut state: ExecutionState = serde_json::from_value(current.clone())?;
     for key in cairn_installation::runs::RUN_FIELDS {
         if *key != "snapshot" {
             current.as_object_mut().unwrap().remove(*key);
@@ -160,10 +218,20 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
         .unwrap()
         .remove("snapshot")
         .map(|value| complete_snapshot_fixture(&value));
-    db.0.execute(
-        "UPDATE runs SET snapshot=? WHERE id=?",
-        rusqlite::params![snapshot.map(|s| s.to_string()), id],
-    )?;
+    if let Some(snapshot) = snapshot {
+        if let Some(provider) = snapshot["agent"]["provider"]
+            .as_str()
+            .and_then(|value| serde_json::from_value(Value::String(value.to_owned())).ok())
+        {
+            state.provider = Some(provider);
+        }
+        db.0.execute(
+            "INSERT OR REPLACE INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)",
+            rusqlite::params![id, snapshot.to_string()],
+        )?;
+    } else {
+        db.0.execute("DELETE FROM conversation_snapshots WHERE chat_id=?", [id])?;
+    }
     let mut placement = serde_json::Map::new();
     for field in cairn_installation::nodes::run_placement::FIELDS {
         if let Some(value) = current.as_object_mut().unwrap().remove(*field) {
@@ -175,7 +243,6 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
     db.change_run(
         id,
         RunChanges {
-            chat_id: Some(state.chat_id),
             project_id: Some(state.project_id),
             status: Some(state.status),
             created_at: Some(state.created_at),
@@ -185,7 +252,6 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
             error: Some(state.error),
             session_id: Some(state.session_id),
             workspace: Some(state.workspace),
-            workspace_cleaned_at: Some(state.workspace_cleaned_at),
             recovery_pending: Some(state.recovery_pending),
             resume_available: Some(state.resume_available),
             resume_count: Some(state.resume_count),
@@ -194,6 +260,7 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
             account_name: Some(state.account_name),
             account_wait_reason: Some(state.account_wait_reason),
             account_required: Some(state.account_required),
+            provider: Some(state.provider),
             capacity_wait_until: Some(state.capacity_wait_until),
             requested_by: Some(state.requested_by),
             retry: Some(state.retry),
@@ -202,7 +269,7 @@ pub fn change_run_fixture(db: &Db<'_>, id: &str, input: &Value) -> Result<Value>
             ..Default::default()
         },
     )?;
-    required(db.run(id)?, "Run not found")
+    required(db.run(id)?, "Execution not found")
 }
 
 pub trait RunFixture {

@@ -20,12 +20,12 @@ class HistoryPagingCostTest {
         "Une **réponse détaillée** avec du texte et une liste.\n\n- Point\n".repeat(16)
 
     /** One turn: a message, eight tool calls, a reply and its status, as the server pages it. */
-    private fun turn(first: Long): List<RunEvent> {
+    private fun turn(first: Long): List<ChatEvent> {
         var id = first
         fun next() = id++
-        val events = mutableListOf<RunEvent>()
+        val events = mutableListOf<ChatEvent>()
         events +=
-            RunEvent(
+            ChatEvent(
                 id = next(),
                 createdAt = first,
                 type = "chat.user",
@@ -36,7 +36,7 @@ class HistoryPagingCostTest {
                     ),
             )
         events +=
-            RunEvent(
+            ChatEvent(
                 id = next(),
                 createdAt = first,
                 type = "turn.started",
@@ -46,7 +46,7 @@ class HistoryPagingCostTest {
             for (status in listOf("in_progress", "completed")) {
                 val event = next()
                 events +=
-                    RunEvent(
+                    ChatEvent(
                         id = event,
                         createdAt = event,
                         type = if (status == "completed") "item.completed" else "item.started",
@@ -72,7 +72,7 @@ class HistoryPagingCostTest {
         }
         val answer = next()
         events +=
-            RunEvent(
+            ChatEvent(
                 id = answer,
                 createdAt = answer,
                 type = "item.completed",
@@ -90,7 +90,7 @@ class HistoryPagingCostTest {
                     ),
             )
         events +=
-            RunEvent(
+            ChatEvent(
                 id = next(),
                 createdAt = answer,
                 type = "status",
@@ -126,7 +126,7 @@ class HistoryPagingCostTest {
         val rows = mutableMapOf<Int, String>()
 
         fun ms(start: Long) = (System.nanoTime() - start) / 1e6
-        fun derive(events: List<RunEvent>): List<TimelineEntry> {
+        fun derive(events: List<ChatEvent>): List<TimelineEntry> {
             val timeline =
                 deliveryTimeline(
                     keys.stabilize(live.history, fixtureEntries(events, chat = true)),

@@ -192,17 +192,17 @@ impl Reads {
                 );
             chat["unread"] = unread.into();
             if unread {
-                chat["preview"] = summary_preview(db, text(chat, "runId"))?;
+                chat["preview"] = summary_preview(db, &id)?;
             }
         }
         Ok(())
     }
 }
 
-fn summary_preview(db: &Db<'_>, run: &str) -> Result<Value> {
+fn summary_preview(db: &Db<'_>, chat_id: &str) -> Result<Value> {
     let summary =
-        db.0.prepare_cached("SELECT summary FROM runs WHERE id=?")?
-            .query_row([run], |row| row.get::<_, String>(0))
+        db.0.prepare_cached("SELECT summary FROM conversation_executions WHERE chat_id=?")?
+            .query_row([chat_id], |row| row.get::<_, String>(0))
             .optional()?
             .map(|summary| preview(&summary));
     Ok(summary.filter(|preview| !preview.is_empty()).into())
@@ -325,12 +325,8 @@ pub(crate) async fn snooze(
             db.start_reading(&account, at)?;
             if let Some(snooze) = snooze {
                 let conversation = crate::chats::conversation(db, &chat)?;
-                let finished_at = conversation
-                    .run_id
-                    .as_deref()
-                    .map(|run| db.conversation_run(run))
-                    .transpose()?
-                    .flatten()
+                let finished_at = db
+                    .conversation_run(&conversation.id)?
                     .and_then(|run| run["finishedAt"].as_i64());
                 let question_at = db.latest_question_at(&chat)?;
                 let failure_at =
@@ -367,32 +363,23 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
+            db.save_conversation_boundary(&serde_json::json!({ "id": "run" }))?;
             let state = serde_json::from_value(serde_json::json!({
-                "id": "run", "taskId": "task", "status": "succeeded", "summary": "## Finished\n\nSaved **answer**.",
+                "chatId": "run", "status": "succeeded", "summary": "## Finished\n\nSaved **answer**.",
             }))?;
             db.admit_run(&state, None, &serde_json::json!({}))?;
+            db.0.execute(
+                "INSERT OR REPLACE INTO conversation_snapshots(chat_id, snapshot) VALUES('run', '{}')",
+                [],
+            )?;
             Ok(())
         }).await.unwrap();
         let connection = rusqlite::Connection::open(root.path().join("manager.db")).unwrap();
-        let columns = connection
-            .prepare("PRAGMA table_xinfo(runs)")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(1))
-            .unwrap()
-            .map(|name| {
-                let name = name.unwrap();
-                if name == "snapshot" {
-                    "snapshot_probe(snapshot) AS snapshot".to_owned()
-                } else {
-                    format!("\"{name}\"")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        connection.execute_batch(&format!("ALTER TABLE runs RENAME TO retained_runs; CREATE VIEW runs AS SELECT {columns} FROM retained_runs;")).unwrap();
-        connection.execute_batch("DROP VIEW run_views").unwrap();
         connection
-            .execute_batch(crate::runs::PROJECTION_SCHEMA)
+            .execute_batch(
+                "ALTER TABLE conversation_snapshots RENAME TO retained_snapshots;
+                 CREATE VIEW conversation_snapshots AS SELECT chat_id, snapshot_probe(snapshot) AS snapshot FROM retained_snapshots;",
+            )
             .unwrap();
         connection
             .create_scalar_function(
@@ -412,12 +399,7 @@ mod tests {
             "Finished. Saved answer."
         );
         assert!(super::summary_preview(&db, "missing").unwrap().is_null());
-        assert_eq!(db.runs(None, None, 10, 0, false).unwrap().len(), 1);
-        assert_eq!(db.run_page(None, None, 10, 0).unwrap().len(), 1);
-        assert!(
-            db.runs(None, None, 10, 0, true).is_err(),
-            "the full SQL wire view must exercise the probe"
-        );
+        assert!(db.conversation_run("run").unwrap().is_some());
         assert!(
             db.run("run").is_err(),
             "the full run read must exercise the probe"

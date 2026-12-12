@@ -1,10 +1,10 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 
-type RunState = Partial<Pick<Run, 'suspendedByExclusive'>> & { status: Run['status'] | 'idle' }
+type RunState = Partial<Pick<ConversationExecution, 'suspendedByExclusive'>> & { status: ConversationExecution['status'] | 'idle' }
 
 export const exclusiveSuspensionLabel = 'Suspended for exclusive work'
 
-export function canStopRun(run?: Pick<Run, 'status' | 'nativeCleanupPending' | 'recoveryPending'> | null) {
+export function canStopRun(run?: Pick<ConversationExecution, 'status' | 'nativeCleanupPending' | 'recoveryPending'> | null) {
   return !!run && (['queued', 'running', 'waiting'].includes(run.status)
     || (run.status === 'succeeded' && run.recoveryPending && run.nativeCleanupPending === true))
 }

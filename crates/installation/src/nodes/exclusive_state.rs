@@ -3,7 +3,7 @@ use crate::{
     error::{Error, Result},
     store::{Db, Store},
 };
-use cairn_contracts::{AcquireExclusiveInput, ExclusiveState, RunId};
+use cairn_contracts::{AcquireExclusiveInput, ConversationId, ExclusiveState};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 pub struct Reservation {
     pub id: String,
     pub node_id: String,
-    pub owner_run_id: String,
+    pub owner_chat_id: String,
     pub owner_attempt_id: String,
     pub member_attempt_ids: Vec<String>,
     pub message_id: Option<String>,
@@ -29,7 +29,7 @@ pub struct Reservation {
     pub acquired_at: Option<i64>,
     pub release_requested_at: Option<i64>,
     #[serde(default)]
-    pub paused_run_ids: Vec<String>,
+    pub paused_chat_ids: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -37,8 +37,8 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE exclusive_reservations(
     id TEXT PRIMARY KEY NOT NULL,
     node_id TEXT NOT NULL REFERENCES nodes(id),
-    owner_run_id TEXT NOT NULL,
-    live_owner_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL CHECK(live_owner_run_id IS NULL OR live_owner_run_id=owner_run_id),
+    owner_chat_id TEXT NOT NULL,
+    live_owner_chat_id TEXT REFERENCES conversations(id) ON DELETE SET NULL CHECK(live_owner_chat_id IS NULL OR live_owner_chat_id=owner_chat_id),
     owner_attempt_id TEXT NOT NULL,
     live_owner_attempt_id TEXT REFERENCES attempts(id) ON DELETE SET NULL CHECK(live_owner_attempt_id IS NULL OR live_owner_attempt_id=owner_attempt_id),
     message_id TEXT,
@@ -59,29 +59,29 @@ CREATE TABLE exclusive_reservations(
     release_requested_at INTEGER CHECK(release_requested_at BETWEEN 0 AND 9007199254740991),
     error TEXT
 );
-CREATE INDEX exclusive_live_owner_run ON exclusive_reservations(live_owner_run_id) WHERE live_owner_run_id IS NOT NULL;
+CREATE INDEX exclusive_live_owner_chat ON exclusive_reservations(live_owner_chat_id) WHERE live_owner_chat_id IS NOT NULL;
 CREATE INDEX exclusive_live_owner_attempt ON exclusive_reservations(live_owner_attempt_id) WHERE live_owner_attempt_id IS NOT NULL;
 CREATE INDEX exclusive_pending ON exclusive_reservations(node_id,queue_order) WHERE state IN ('queued','acquiring','acquired','releasing');
-CREATE INDEX exclusive_owner ON exclusive_reservations(owner_run_id,created_at DESC);
+CREATE INDEX exclusive_owner ON exclusive_reservations(owner_chat_id,created_at DESC);
 CREATE TABLE exclusive_members(
     reservation_id TEXT NOT NULL REFERENCES exclusive_reservations(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 15),
-    run_id TEXT NOT NULL,
-    live_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL CHECK(live_run_id IS NULL OR live_run_id=run_id),
+    chat_id TEXT NOT NULL,
+    live_chat_id TEXT REFERENCES conversations(id) ON DELETE SET NULL CHECK(live_chat_id IS NULL OR live_chat_id=chat_id),
     attempt_id TEXT NOT NULL,
     live_attempt_id TEXT REFERENCES attempts(id) ON DELETE SET NULL CHECK(live_attempt_id IS NULL OR live_attempt_id=attempt_id),
-    PRIMARY KEY(reservation_id,position), UNIQUE(reservation_id,run_id)
+    PRIMARY KEY(reservation_id,position), UNIQUE(reservation_id,chat_id)
 ) WITHOUT ROWID;
-CREATE INDEX exclusive_members_live_run ON exclusive_members(live_run_id) WHERE live_run_id IS NOT NULL;
+CREATE INDEX exclusive_members_live_chat ON exclusive_members(live_chat_id) WHERE live_chat_id IS NOT NULL;
 CREATE INDEX exclusive_members_live_attempt ON exclusive_members(live_attempt_id) WHERE live_attempt_id IS NOT NULL;
-CREATE TABLE exclusive_paused_runs(
+CREATE TABLE exclusive_paused_chats(
     reservation_id TEXT NOT NULL REFERENCES exclusive_reservations(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0),
-    run_id TEXT NOT NULL,
-    live_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL CHECK(live_run_id IS NULL OR live_run_id=run_id),
+    chat_id TEXT NOT NULL,
+    live_chat_id TEXT REFERENCES conversations(id) ON DELETE SET NULL CHECK(live_chat_id IS NULL OR live_chat_id=chat_id),
     PRIMARY KEY(reservation_id,position)
 ) WITHOUT ROWID;
-CREATE INDEX exclusive_paused_live_run ON exclusive_paused_runs(live_run_id) WHERE live_run_id IS NOT NULL;
+CREATE INDEX exclusive_paused_live_chat ON exclusive_paused_chats(live_chat_id) WHERE live_chat_id IS NOT NULL;
 CREATE TABLE exclusive_sequence(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1),
     queue_order INTEGER NOT NULL CHECK(queue_order BETWEEN 0 AND 9007199254740991),
@@ -90,7 +90,7 @@ CREATE TABLE exclusive_sequence(
 INSERT INTO exclusive_sequence VALUES(1,0,0);
 ";
 
-const COLUMNS: &str = "id,node_id,owner_run_id,owner_attempt_id,message_id,reason,duration_seconds,wait_seconds,acquisition_timeout_seconds,minimum_memory_mi_b,created_at,queue_order,wait_until,state,epoch,expires_at,requested_expires_at,acquisition_started_at,acquired_at,release_requested_at,error";
+const COLUMNS: &str = "id,node_id,owner_chat_id,owner_attempt_id,message_id,reason,duration_seconds,wait_seconds,acquisition_timeout_seconds,minimum_memory_mi_b,created_at,queue_order,wait_until,state,epoch,expires_at,requested_expires_at,acquisition_started_at,acquired_at,release_requested_at,error";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reservation> {
     let state: String = row.get(13)?;
@@ -107,7 +107,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reservation> {
     Ok(Reservation {
         id: row.get(0)?,
         node_id: row.get(1)?,
-        owner_run_id: row.get(2)?,
+        owner_chat_id: row.get(2)?,
         owner_attempt_id: row.get(3)?,
         message_id: row.get(4)?,
         reason: row.get(5)?,
@@ -117,7 +117,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reservation> {
             wait_seconds: row.get::<_, i64>(7)? as u64,
             acquisition_timeout_seconds: row.get::<_, i64>(8)? as u64,
             minimum_available_memory_mi_b: row.get::<_, i64>(9)? as u64,
-            member_run_ids: vec![],
+            member_chat_ids: vec![],
         },
         created_at: row.get(10)?,
         order: row.get::<_, i64>(11)? as u64,
@@ -131,7 +131,7 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Reservation> {
         release_requested_at: row.get(19)?,
         error: row.get(20)?,
         member_attempt_ids: vec![],
-        paused_run_ids: vec![],
+        paused_chat_ids: vec![],
     })
 }
 
@@ -148,7 +148,7 @@ impl Db<'_> {
         for ids in ids.chunks(500) {
             let placeholders = vec!["?"; ids.len()].join(",");
             let query = format!(
-                "SELECT reservation_id,run_id,attempt_id FROM exclusive_members WHERE reservation_id IN ({placeholders}) ORDER BY reservation_id,position"
+                "SELECT reservation_id,chat_id,attempt_id FROM exclusive_members WHERE reservation_id IN ({placeholders}) ORDER BY reservation_id,position"
             );
             for member in self.0.prepare_cached(&query)?.query_map(
                 rusqlite::params_from_iter(ids),
@@ -160,18 +160,15 @@ impl Db<'_> {
                     ))
                 },
             )? {
-                let (reservation, run, attempt) = member?;
+                let (reservation, chat, attempt) = member?;
                 let record = &mut records[indexes[&reservation]];
-                record
-                    .input
-                    .member_run_ids
-                    .push(RunId(uuid::Uuid::parse_str(&run).map_err(|_| {
-                        Error::bad("Invalid stored reservation member.")
-                    })?));
+                uuid::Uuid::parse_str(&chat)
+                    .map_err(|_| Error::bad("Invalid stored reservation member."))?;
+                record.input.member_chat_ids.push(ConversationId(chat));
                 record.member_attempt_ids.push(attempt);
             }
             let query = format!(
-                "SELECT reservation_id,run_id FROM exclusive_paused_runs WHERE reservation_id IN ({placeholders}) ORDER BY reservation_id,position"
+                "SELECT reservation_id,chat_id FROM exclusive_paused_chats WHERE reservation_id IN ({placeholders}) ORDER BY reservation_id,position"
             );
             for paused in self
                 .0
@@ -181,7 +178,7 @@ impl Db<'_> {
                 })?
             {
                 let (reservation, run) = paused?;
-                records[indexes[&reservation]].paused_run_ids.push(run);
+                records[indexes[&reservation]].paused_chat_ids.push(run);
             }
         }
         Ok(records)
@@ -225,7 +222,7 @@ impl Db<'_> {
 
     pub fn owned_exclusive_reservations(&self, run: &str) -> Result<Vec<Reservation>> {
         self.snapshot(|db| {
-            let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE owner_run_id=? ORDER BY CASE WHEN state IN ('queued','acquiring','acquired','releasing') THEN 0 ELSE 1 END,created_at DESC LIMIT 20"))?.query_map([run],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            let records = db.0.prepare_cached(&format!("SELECT {COLUMNS} FROM exclusive_reservations WHERE owner_chat_id=? ORDER BY CASE WHEN state IN ('queued','acquiring','acquired','releasing') THEN 0 ELSE 1 END,created_at DESC LIMIT 20"))?.query_map([run],row)?.collect::<rusqlite::Result<Vec<_>>>()?;
             db.hydrate_reservations(records)
         })
     }
@@ -237,37 +234,37 @@ impl Db<'_> {
     fn write_exclusive_reservation(&self, record: &Reservation) -> Result<()> {
         record.input.validate_stored().map_err(Error::bad)?;
         if record.reason != record.input.reason
-            || record.member_attempt_ids.len() != record.input.member_run_ids.len()
+            || record.member_attempt_ids.len() != record.input.member_chat_ids.len()
         {
             return Err(Error::bad("Invalid exclusive reservation membership."));
         }
-        self.0.prepare_cached("INSERT INTO exclusive_reservations(id,node_id,owner_run_id,owner_attempt_id,message_id,reason,duration_seconds,wait_seconds,acquisition_timeout_seconds,minimum_memory_mi_b,created_at,queue_order,wait_until,state,epoch,expires_at,requested_expires_at,acquisition_started_at,acquired_at,release_requested_at,error,live_owner_run_id,live_owner_attempt_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM runs WHERE id=?3),(SELECT id FROM attempts WHERE id=?4)) ON CONFLICT(id) DO UPDATE SET state=excluded.state,epoch=excluded.epoch,expires_at=excluded.expires_at,requested_expires_at=excluded.requested_expires_at,acquisition_started_at=excluded.acquisition_started_at,acquired_at=excluded.acquired_at,release_requested_at=excluded.release_requested_at,error=excluded.error")?.execute(params![
-            record.id,record.node_id,record.owner_run_id,record.owner_attempt_id,record.message_id,record.reason,record.input.duration_seconds as i64,record.input.wait_seconds as i64,record.input.acquisition_timeout_seconds as i64,record.input.minimum_available_memory_mi_b as i64,record.created_at,record.order as i64,record.wait_until,record.state.as_str(),record.epoch.map(|n| n as i64),record.expires_at,record.requested_expires_at,record.acquisition_started_at,record.acquired_at,record.release_requested_at,record.error
+        self.0.prepare_cached("INSERT INTO exclusive_reservations(id,node_id,owner_chat_id,owner_attempt_id,message_id,reason,duration_seconds,wait_seconds,acquisition_timeout_seconds,minimum_memory_mi_b,created_at,queue_order,wait_until,state,epoch,expires_at,requested_expires_at,acquisition_started_at,acquired_at,release_requested_at,error,live_owner_chat_id,live_owner_attempt_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,(SELECT id FROM conversations WHERE id=?3),(SELECT id FROM attempts WHERE id=?4)) ON CONFLICT(id) DO UPDATE SET state=excluded.state,epoch=excluded.epoch,expires_at=excluded.expires_at,requested_expires_at=excluded.requested_expires_at,acquisition_started_at=excluded.acquisition_started_at,acquired_at=excluded.acquired_at,release_requested_at=excluded.release_requested_at,error=excluded.error")?.execute(params![
+            record.id,record.node_id,record.owner_chat_id,record.owner_attempt_id,record.message_id,record.reason,record.input.duration_seconds as i64,record.input.wait_seconds as i64,record.input.acquisition_timeout_seconds as i64,record.input.minimum_available_memory_mi_b as i64,record.created_at,record.order as i64,record.wait_until,record.state.as_str(),record.epoch.map(|n| n as i64),record.expires_at,record.requested_expires_at,record.acquisition_started_at,record.acquired_at,record.release_requested_at,record.error
         ])?;
         self.0.execute(
             "DELETE FROM exclusive_members WHERE reservation_id=?",
             [&record.id],
         )?;
-        for (position, (run, attempt)) in record
+        for (position, (chat, attempt)) in record
             .input
-            .member_run_ids
+            .member_chat_ids
             .iter()
             .zip(&record.member_attempt_ids)
             .enumerate()
         {
             self.0.execute(
-                "INSERT INTO exclusive_members(reservation_id,position,run_id,attempt_id,live_run_id,live_attempt_id) VALUES(?,?,?,?,(SELECT id FROM runs WHERE id=?3),(SELECT id FROM attempts WHERE id=?4))",
-                params![record.id, position as i64, run.to_string(), attempt],
+                "INSERT INTO exclusive_members(reservation_id,position,chat_id,attempt_id,live_chat_id,live_attempt_id) VALUES(?,?,?,?,(SELECT id FROM conversations WHERE id=?3),(SELECT id FROM attempts WHERE id=?4))",
+                params![record.id, position as i64, chat.to_string(), attempt],
             )?;
         }
         self.0.execute(
-            "DELETE FROM exclusive_paused_runs WHERE reservation_id=?",
+            "DELETE FROM exclusive_paused_chats WHERE reservation_id=?",
             [&record.id],
         )?;
-        for (position, run) in record.paused_run_ids.iter().enumerate() {
+        for (position, chat) in record.paused_chat_ids.iter().enumerate() {
             self.0.execute(
-                "INSERT INTO exclusive_paused_runs(reservation_id,position,run_id,live_run_id) VALUES(?,?,?,(SELECT id FROM runs WHERE id=?3))",
-                params![record.id, position as i64, run],
+                "INSERT INTO exclusive_paused_chats(reservation_id,position,chat_id,live_chat_id) VALUES(?,?,?,(SELECT id FROM conversations WHERE id=?3))",
+                params![record.id, position as i64, chat],
             )?;
         }
         Ok(())

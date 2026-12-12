@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Run } from '../../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../../packages/contracts/contracts'
 import {
   computed,
   inject,
@@ -18,7 +18,7 @@ import VirtualSelect from './VirtualSelect.vue'
 
 // Phones keep the installation, its route and the runner here instead of in permanent bars.
 const props = defineProps<{
-  run?: Run | null
+  run?: ConversationExecution | null
   agent?: string
   project?: string | null
   returnFocus?: HTMLElement | (() => HTMLElement | undefined)
@@ -125,7 +125,7 @@ async function openSettings(event: MouseEvent) {
         <div v-if="run && owner" v-show="runnerRelevant">
           <dt>Runner</dt>
           <dd>
-            <NodeExecution :key="run.id" :run="run" @relevance="runnerRelevant = $event" />
+            <NodeExecution :key="run.chatId" :run="run" @relevance="runnerRelevant = $event" />
           </dd>
         </div>
         <div v-if="agent">

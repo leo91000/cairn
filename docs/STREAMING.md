@@ -8,8 +8,7 @@ agent. Closing a viewer never cancels a run.
 
 - `GET /api/chats/stream` follows the conversation list.
 - `GET /api/chats/:id/stream` follows one conversation, including its list, queue,
-  questions, run status, events, and deliverables.
-- `GET /api/runs/:id/stream` follows task activity and deliverables.
+  questions, execution status, events, and deliverables.
 
 The `batch` event carries `{events, state?, reset, more}`. Its SSE `id` is the last
 persisted event delivered. `Last-Event-ID` takes precedence over `?after=`. A fresh

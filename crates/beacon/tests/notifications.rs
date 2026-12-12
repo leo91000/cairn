@@ -399,11 +399,9 @@ async fn chat_run(relay: &common::RelayedInstallation) -> (String, String) {
         .await;
     let chat: Value = response.json().await.unwrap();
     let chat_id = chat["id"].as_str().unwrap().to_owned();
-    let run_id = uuid::Uuid::new_v4().to_string();
     // The execution adapter supplies a running turn; assertions cross the beacon API or push provider.
     let run = json!({
-        "id": run_id,
-        "taskId": chat_id,
+        "chatId": chat_id,
         "status": "running",
         "createdAt": cairn_installation::config::now(),
     });
@@ -411,15 +409,12 @@ async fn chat_run(relay: &common::RelayedInstallation) -> (String, String) {
         .installation
         .store
         .transaction(move |db| {
-            let state: cairn_contracts::RunState = serde_json::from_value(run)?;
-            db.admit_run(&state, None, &json!({}))?;
-            let mut conversation = db.conversation(chat["id"].as_str().unwrap())?.unwrap();
-            conversation.run_id = Some(state.id);
-            db.save_conversation(&conversation)
+            let state: cairn_contracts::ExecutionState = serde_json::from_value(run)?;
+            db.admit_run(&state, None, &json!({}))
         })
         .await
         .unwrap();
-    (chat_id, run_id)
+    (chat_id.clone(), chat_id)
 }
 
 async fn question(relay: &common::RelayedInstallation, run: &str, id: &str) {

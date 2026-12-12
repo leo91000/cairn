@@ -1,5 +1,5 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import type { RunEvent, RunListItem } from '../../../packages/contracts/contracts'
+import type { ChatEvent, ConversationExecution } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { exclusiveSuspensionLabel } from '../src/run-status'
 import {
@@ -21,7 +21,7 @@ import { fixtureEntries } from './timeline-fixture'
 function chat(id: string, values: Partial<ChatView> = {}): ChatView {
   return {
     questions: [],
-    run: null,
+    execution: null,
     messages: [],
     slug: '',
     revision: '',
@@ -34,7 +34,6 @@ function chat(id: string, values: Partial<ChatView> = {}): ChatView {
     title: id,
     agentId: 'main',
     projectId: null,
-    runId: null,
     paused: false,
     createdAt: 1,
     updatedAt: 1,
@@ -61,10 +60,10 @@ it('marks only a focused Fil row or the currently open conversation with E', () 
   expect(filReadShortcutItem(all, 'chat:read', 'open')).toBeUndefined()
 })
 
-function command(id: number, at: number, value: string, running = false): RunEvent {
+function command(id: number, at: number, value: string, running = false): ChatEvent {
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: at,
     type: running ? 'item.started' : 'item.completed',
     text: '',
@@ -79,10 +78,10 @@ function command(id: number, at: number, value: string, running = false): RunEve
   }
 }
 
-function user(id: number, at: number): RunEvent {
+function user(id: number, at: number): ChatEvent {
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: at,
     type: 'chat.user',
     text: 'Check the tests',
@@ -90,10 +89,10 @@ function user(id: number, at: number): RunEvent {
   }
 }
 
-function waiting(id: number, at: number, descriptions: string[]): RunEvent {
+function waiting(id: number, at: number, descriptions: string[]): ChatEvent {
   return {
     id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: at,
     type: 'turn.waiting',
     text: '',
@@ -102,10 +101,10 @@ function waiting(id: number, at: number, descriptions: string[]): RunEvent {
 }
 
 describe('the Fil', () => {
-  const reservation: NonNullable<RunListItem['suspendedByExclusive']> = {
+  const reservation: NonNullable<ConversationExecution['suspendedByExclusive']> = {
     id: 'reservation',
     nodeId: 'node',
-    ownerRunId: 'owner',
+    ownerChatId: 'owner',
     reason: 'Compile',
     state: 'acquired',
     renewalPending: false,
@@ -113,7 +112,7 @@ describe('the Fil', () => {
     createdAt: 1,
     expiresAt: 1000,
     waitUntil: 1000,
-    pausedRunIds: ['chat-run'],
+    pausedChatIds: ['chat-run'],
     minimumAvailableMemoryMiB: 0,
   }
 
@@ -328,7 +327,7 @@ describe('the working indicator', () => {
   it('presents the server’s current background wait and local fallback labels', () => {
     const card = {
       id: 'notice:3',
-      runId: 'run',
+      chatId: 'chat',
       position: 3,
       revision: 3,
       source: 3,
@@ -464,7 +463,7 @@ describe('compact reception tabs', () => {
       status: 'succeeded',
       unread: true,
       finishedAt: 30,
-      requestedBy: { chatId: 'parent', runId: 'run', requestId: null },
+      requestedBy: { chatId: 'parent', requestId: null },
 
     })]))
     expect(views.unread).toEqual([])
@@ -522,7 +521,7 @@ it('brings explicitly snoozed paused and delegated conversations back at their r
       snoozedUntil: 40,
     }),
     chat('delegated', {
-      requestedBy: { chatId: 'parent', runId: 'run', requestId: null },
+      requestedBy: { chatId: 'parent', requestId: null },
       status: 'succeeded',
       unread: true,
       finishedAt: 20,

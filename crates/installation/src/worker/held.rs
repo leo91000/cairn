@@ -237,10 +237,10 @@ pub(super) enum Retirement<'a> {
     Interrupted(&'a str),
 }
 
-pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::RunState) -> Result<bool> {
+pub(super) fn completed_chat(db: &Db<'_>, run: &cairn_contracts::ExecutionState) -> Result<bool> {
     Ok(run.status == RunStatus::Succeeded
         && db
-            .conversation_for_run(&run.id)?
+            .conversation(&run.chat_id)?
             .is_some_and(|chat| chat.wakeup.is_none()))
 }
 
@@ -364,7 +364,7 @@ impl Observation {
 
     pub(super) fn for_held(run: &serde_json::Value, held: &HeldEnvironment) -> Self {
         Self {
-            run: text(run, "id").into(),
+            run: text(run, "chatId").into(),
             execution: crate::waits::execution_id(run).clone(),
             attempt: held.attempt.clone(),
             generation: held.generation.clone(),
@@ -585,7 +585,7 @@ pub(super) async fn observe(
         request,
         ObservationRequest::LookupJob(_) | ObservationRequest::JobStatus(_)
     ) {
-        record_job_control_failure(s, text(run, "id"), attempt, &result).await;
+        record_job_control_failure(s, text(run, "chatId"), attempt, &result).await;
     }
     result
 }
@@ -692,7 +692,7 @@ pub(crate) fn execution_lease(
             ..Default::default()
         });
     }
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let Some(saved) = RunCheckpoint::load_in(db, id)? else {
         return Ok(LeaseGrant::default());
     };
@@ -736,7 +736,7 @@ pub(crate) fn owns_held_work_for_growth(
     attempt: &str,
     at: i64,
 ) -> Result<bool> {
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let Some(saved) = RunCheckpoint::load_in(db, id)? else {
         return Ok(false);
     };
@@ -757,7 +757,7 @@ fn has_foreground_disk_failure(db: &Db<'_>, run_id: &str, attempt: &str, at: i64
     use crate::background_jobs::protocol::DISK_RECOVERY_WINDOW_MS;
 
     Ok(db.0.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND type='engine.notice'
+        "SELECT EXISTS(SELECT 1 FROM events WHERE chat_id=?1 AND type='engine.notice'
          AND created_at BETWEEN ?2 AND ?3 AND json_extract(payload,'$.diskFailureAttempt')=?4)",
         rusqlite::params![run_id, at - DISK_RECOVERY_WINDOW_MS, at, attempt],
         |row| row.get(0),
@@ -803,7 +803,7 @@ pub(super) async fn record_disk_activity(
             }
             for result in writes {
                 let published: bool = db.0.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=?1 AND type='engine.notice'
+                    "SELECT EXISTS(SELECT 1 FROM events WHERE chat_id=?1 AND type='engine.notice'
                  AND json_extract(payload,'$.diskRecoveryId')=?2)",
                     rusqlite::params![run, result.id],
                     |row| row.get(0),
@@ -865,10 +865,10 @@ pub(super) async fn harvest_native_disk_activity(
                 disk.results.remove(0);
             }
         }
-        record_disk_activity(s, text(run, "id"), attempt, &mut Vec::new(), disk).await
+        record_disk_activity(s, text(run, "chatId"), attempt, &mut Vec::new(), disk).await
     };
     if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(1), collect).await {
-        tracing::debug!(run_id = text(run, "id"), %attempt, %error, "Cannot collect cached disk recovery activity");
+        tracing::debug!(run_id = text(run, "chatId"), %attempt, %error, "Cannot collect cached disk recovery activity");
     }
 }
 
@@ -917,7 +917,7 @@ pub(super) async fn settle_failed_native_turn_disk_activity(
     }
     let collect = async {
         let mut seen = Vec::new();
-        let run_id = text(run, "id").to_owned();
+        let run_id = text(run, "chatId").to_owned();
         let owner = attempt.to_owned();
         let mut pending = s
             .store
@@ -927,7 +927,7 @@ pub(super) async fn settle_failed_native_turn_disk_activity(
             match read_native_disk_activity(s, run, attempt).await {
                 Ok(Some(disk)) => {
                     pending = disk.pending;
-                    record_disk_activity(s, text(run, "id"), attempt, &mut seen, disk).await?;
+                    record_disk_activity(s, text(run, "chatId"), attempt, &mut seen, disk).await?;
                     if !pending {
                         break;
                     }
@@ -947,7 +947,7 @@ pub(super) async fn settle_failed_native_turn_disk_activity(
         match tokio::time::timeout(polling, collect).await {
             Ok(Ok(())) => {}
             Ok(Err(error)) => {
-                tracing::debug!(run_id = text(run, "id"), %attempt, %error, "Native disk recovery activity unavailable");
+                tracing::debug!(run_id = text(run, "chatId"), %attempt, %error, "Native disk recovery activity unavailable");
             }
             Err(_) => harvest_native_disk_activity(s, run, attempt).await,
         }
@@ -964,8 +964,8 @@ pub(super) fn foreground_recovery_context(db: &Db<'_>, run_id: &str) -> Result<V
     let reports =
         db.0.prepare(
             "SELECT json_extract(payload,'$.diskRecovery') FROM events
-         WHERE run_id=?1 AND type='engine.notice' AND json_type(payload,'$.diskRecoveryId')='text'
-         AND id>COALESCE((SELECT max(id) FROM events WHERE run_id=?1 AND type='turn.started'),0)
+         WHERE chat_id=?1 AND type='engine.notice' AND json_type(payload,'$.diskRecoveryId')='text'
+         AND id>COALESCE((SELECT max(id) FROM events WHERE chat_id=?1 AND type='turn.started'),0)
          ORDER BY id DESC LIMIT 4",
         )?
         .query_map([run_id], |row| row.get::<_, String>(0))?
@@ -984,7 +984,7 @@ fn owned_hold<'a>(
     saved: &'a RunCheckpoint,
     attempt: &str,
 ) -> Option<&'a HeldEnvironment> {
-    if crate::conversation_lifecycle::require_active_run(db, text(run, "id")).is_err() {
+    if crate::conversation_lifecycle::require_active_run(db, text(run, "chatId")).is_err() {
         return None;
     }
     saved.held_environment.as_ref().filter(|held| {
@@ -1070,7 +1070,7 @@ pub(super) async fn resume_clock(
     use crate::background_jobs::protocol::NATIVE_RESUME_CLOCK_PATH;
     use crate::nodes::disk_capacity::PoolStamp;
 
-    let saved = RunCheckpoint::load(&s.store, text(run, "id"))
+    let saved = RunCheckpoint::load(&s.store, text(run, "chatId"))
         .await?
         .ok_or_else(|| Error::conflict("No active environment."))?;
     require_attempt(&saved, Some(attempt))?;
@@ -1268,7 +1268,7 @@ async fn request_after_preparation(
     on_dispatch: impl AsyncFnOnce() -> Result<()>,
 ) -> crate::error::Result<crate::background_jobs::protocol::Event> {
     use crate::background_jobs::protocol::Request;
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let RequestControl {
         cancel,
         attempted,
@@ -1464,7 +1464,7 @@ async fn job_attempt(
             "Background jobs require a writable execution turn.",
         ));
     }
-    let checkpoint = RunCheckpoint::load(&s.store, text(run, "id"))
+    let checkpoint = RunCheckpoint::load(&s.store, text(run, "chatId"))
         .await?
         .ok_or_else(|| Error::conflict("No active environment."))?;
     require_attempt(&checkpoint, expected_attempt)?;
@@ -1807,8 +1807,7 @@ mod tests {
             .await
             .unwrap();
         service.store.transaction(move |db| {
-            let record = db.add_run_fixture(&json!({"id":"observed","taskId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}))?;
-            db.save_conversation_boundary(&json!({ "id": "observed", "runId": "observed" }))?;
+            let record = db.add_run_fixture(&json!({"chatId":"observed","status":"succeeded","snapshot":{"agent":agent,"projects":[]}}))?;
             let mut saved = RunCheckpoint::fresh(None);
             saved.runner_id = Some(Some("attempt".into()));
             saved.completed = Some(true);

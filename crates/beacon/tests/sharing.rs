@@ -281,8 +281,8 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
             )
             .response_json()
             .await;
-        let run_id = detail["runId"].as_str().unwrap().to_owned();
-        let run_path = format!("{api}/runs/{run_id}/stream");
+        let run_id = detail["id"].as_str().unwrap().to_owned();
+        let run_path = format!("{api}/chats/{run_id}/stream");
         let mut run_stream = relay
             .app
             .session_request(&cookie, &session, Method::GET, &run_path)
@@ -379,7 +379,7 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
                 .unwrap()
                 .is_some()
         );
-        let run: Value = relay.get(&format!("/runs/{run_id}")).response_json().await;
+        let run: Value = relay.get(&format!("/chats/{run_id}")).response_json().await;
         assert_eq!(run["status"], "queued");
         drop(owner);
         relay.close().await;
@@ -1152,7 +1152,7 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         .await
         .unwrap();
     let detail = relay.installation.chat_detail(chat_id).await.unwrap();
-    let run_id = detail["runId"].as_str().unwrap().to_owned();
+    let run_id = detail["id"].as_str().unwrap().to_owned();
 
     relay
         .owner_session_request(
@@ -1183,7 +1183,7 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         owner_stored["creatorAccountId"],
         relay.session["account"]["id"]
     );
-    let admitted: Value = relay.get(&format!("/runs/{run_id}")).response_json().await;
+    let admitted: Value = relay.get(&format!("/chats/{run_id}")).response_json().await;
     assert_eq!(admitted["status"], "queued");
     relay.close().await;
 }

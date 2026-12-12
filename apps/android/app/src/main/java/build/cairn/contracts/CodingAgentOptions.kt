@@ -8,7 +8,6 @@ import kotlinx.serialization.Serializable
 data class CodingAgentOptions(
     val choices: List<CodingAgentChoice> = listOf(),
     val provider: String? = null,
-    val runId: String? = null,
     val switching: CodingAgentSwitch? = null,
     val turnId: String? = null,
 ) {

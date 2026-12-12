@@ -58,7 +58,7 @@ async fn run(s: &Service, project: Value, agent: &str) -> (Value, Value) {
 
 async fn patch_run(s: &Service, run: &Value, patch: Value) {
     s.store
-        .change_run_fixture(text(run, "id"), patch)
+        .change_run_fixture(text(run, "chatId"), patch)
         .await
         .unwrap();
 }
@@ -78,7 +78,7 @@ fn run_home(s: &Service, run: &Value) -> PathBuf {
     s.config
         .data_dir
         .join("runs")
-        .join(text(run, "id"))
+        .join(text(run, "chatId"))
         .join("home")
 }
 
@@ -272,7 +272,7 @@ async fn scoped_access_rejects_other_projects_expired_grants_and_reduced_permiss
             .status,
         403
     );
-    s.mcps.revoke_run(&s, text(&run, "id")).await.unwrap();
+    s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
     assert_eq!(
         project_workspaces::authorize(&s, token)
             .await
@@ -316,7 +316,7 @@ async fn open_imports_once_reuses_seed_and_restores_loaded_catalog_without_check
     .await;
     common::set_checkpoint(
         &s.store,
-        text(&run, "id"),
+        text(&run, "chatId"),
         json!({ "runnerId": id(), "prepared": prepared }),
     )
     .await;
@@ -340,7 +340,7 @@ async fn open_imports_once_reuses_seed_and_restores_loaded_catalog_without_check
         std::fs::read_to_string(Path::new(text(&again, "path")).join("hello")).unwrap(),
         "First"
     );
-    let saved = s.store.run(text(&run, "id")).await.unwrap();
+    let saved = s.store.run(text(&run, "chatId")).await.unwrap();
     assert_eq!(saved["workspaces"].as_array().unwrap().len(), 1);
     let restored = execution::restore(&saved, prepared, &s.config, &RunCredentials::default())
         .await
@@ -376,7 +376,7 @@ async fn open_reports_import_timeout_and_retries_with_the_preserved_seed() {
         let credential = execution::secret(&service.config.data_dir, "runner-secret")
             .await
             .unwrap();
-        let expected = (attempt.clone(), project.clone(), run["id"].clone());
+        let expected = (attempt.clone(), project.clone(), run["chatId"].clone());
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let reading_body = Arc::new(tokio::sync::Notify::new());
@@ -438,7 +438,7 @@ async fn open_reports_import_timeout_and_retries_with_the_preserved_seed() {
         let token = run_token(&service, &run).await;
         common::set_checkpoint(
             &service.store,
-            text(&run, "id"),
+            text(&run, "chatId"),
             json!({ "runnerId": attempt, "prepared": prepared }),
         )
         .await;
@@ -468,7 +468,7 @@ async fn open_reports_import_timeout_and_retries_with_the_preserved_seed() {
             assert!(error.message.contains("execution node could not import"));
         }
         assert!(!error.message.contains("run is active"));
-        let saved = service.store.run(text(&run, "id")).await.unwrap();
+        let saved = service.store.run(text(&run, "chatId")).await.unwrap();
         assert!(saved["workspaces"].as_array().unwrap().is_empty());
         let seed = Path::new(text(&prepared, "projectRoot")).join(&project);
         assert_eq!(
@@ -491,7 +491,7 @@ async fn open_reports_import_timeout_and_retries_with_the_preserved_seed() {
             std::fs::read_to_string(seed.join("hello")).unwrap(),
             "First"
         );
-        let saved = service.store.run(text(&run, "id")).await.unwrap();
+        let saved = service.store.run(text(&run, "chatId")).await.unwrap();
         assert_eq!(saved["workspaces"].as_array().unwrap().len(), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         server.abort();
@@ -512,11 +512,11 @@ async fn delivered_message_retains_its_original_submission_timestamp() {
         .unwrap();
     s.chat_tick(&HashSet::new()).await.unwrap();
     let chat = s.chat_detail(chat_id).await.unwrap();
-    let run = &chat["run"];
-    s.chat_acknowledge(text(run, "id"), text(&message, "id"))
+    let run = &chat["execution"];
+    s.chat_acknowledge(text(run, "chatId"), text(&message, "id"))
         .await
         .unwrap();
-    let run_id = text(run, "id").to_owned();
+    let run_id = text(run, "chatId").to_owned();
     let events = s
         .store
         .read(move |db| db.events_fixture(&run_id, 0, 100))
@@ -624,7 +624,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
             }
         }
     }
-    s.mcps.revoke_run(&s, text(&run, "id")).await.unwrap();
+    s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
     let response = client
         .post(endpoint)
         .bearer_auth(token)
@@ -669,7 +669,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
         json!({ "status": RunStatus::Running, "chatExecution": planning }),
     )
     .await;
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let token = run_token(&s, &run).await;
 
     let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
@@ -771,7 +771,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     assert_eq!(after["plan"], true);
     assert_eq!(after["mode"], "queue");
     // A question asked by a turn that can change files keeps an ordinary answer.
-    let current = s.store.run(text(&run, "id")).await.unwrap();
+    let current = s.store.run(text(&run, "chatId")).await.unwrap();
     let ordinary_token = run_token(&s, &current).await;
     let asked = workspace_rpc(&s, &ordinary_token, "tools/call", ask(&id().to_string())).await;
     assert_ne!(asked["result"]["isError"], true, "{asked}");
@@ -786,7 +786,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     // The next turn's grant offers the whole catalog again.
     let next = json!({ "messageId": "next-message", "text": "Implement", "afterPlan": true });
     patch_run(&s, &run, json!({ "chatExecution": next })).await;
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let token = run_token(&s, &run).await;
     let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
     assert_eq!(tool_names(&listing).len(), 15);
@@ -1060,7 +1060,7 @@ async fn outcome_is_explicit_validated_and_rejected_after_run_revocation() {
     });
     outcome::report(&s, bearer, &input).await.unwrap();
     assert_eq!(
-        s.store.run(text(&run, "id")).await.unwrap()["outcome"]["status"],
+        s.store.run(text(&run, "chatId")).await.unwrap()["outcome"]["status"],
         "blocked"
     );
     let blank = json!({ "status": "completed", "reason": " ", "evidence": [] });
@@ -1087,7 +1087,7 @@ async fn outcome_is_explicit_validated_and_rejected_after_run_revocation() {
     patch_run(&s, &run, json!({ "status": RunStatus::Succeeded })).await;
     assert!(outcome::report(&s, bearer, &input).await.is_err());
     assert_eq!(
-        s.store.run(text(&run, "id")).await.unwrap()["outcome"]["status"],
+        s.store.run(text(&run, "chatId")).await.unwrap()["outcome"]["status"],
         "blocked"
     );
 }
@@ -1102,7 +1102,7 @@ async fn an_old_message_grant_cannot_report_an_outcome_for_a_new_turn() {
         json!({ "status": RunStatus::Running, "chatExecution": { "messageId": "first" } }),
     )
     .await;
-    let first = s.store.run(text(&run, "id")).await.unwrap();
+    let first = s.store.run(text(&run, "chatId")).await.unwrap();
     let old = run_token(&s, &first).await;
     patch_run(
         &s,
@@ -1116,7 +1116,7 @@ async fn an_old_message_grant_cannot_report_an_outcome_for_a_new_turn() {
         "evidence": ["Tests passed"],
     });
     assert!(outcome::report(&s, &old, &input).await.is_err());
-    let second = s.store.run(text(&run, "id")).await.unwrap();
+    let second = s.store.run(text(&run, "chatId")).await.unwrap();
     assert!(second["outcome"].is_null());
     let current = run_token(&s, &second).await;
     let reported = outcome::report(&s, &current, &input).await.unwrap();
@@ -1292,7 +1292,7 @@ async fn question_tools_only_withdraw_the_authorized_conversations_pending_quest
     let chat_id = text(&chat, "id").to_owned();
     let messages = s.chat_detail(&chat_id).await.unwrap()["messages"].clone();
     let question = "a".repeat(64);
-    s.question_receive(text(&run, "id"), json!({
+    s.question_receive(text(&run, "chatId"), json!({
         "id": question, "blocking": true, "fields": [{ "id": "scope", "title": "Still needed?" }],
     })).await.unwrap();
     let call = |name: &str, args: Value| json!({ "name": name, "arguments": args });
@@ -1633,7 +1633,7 @@ async fn common_questionnaires_validate_bounds_complete_groups_and_text_only_alt
     let pending = project_workspaces::rpc(&s, &bearer, "tools/call", &call(pending))
         .await
         .unwrap();
-    s.question_complete(text(&run, "id")).await.unwrap();
+    s.question_complete(text(&run, "chatId")).await.unwrap();
     let detail = s.chat_detail(&chat_id).await.unwrap();
     assert!(
         detail["questions"]
@@ -1734,9 +1734,12 @@ async fn concurrent_large_questionnaire_responses_are_delivered_in_bounded_batch
     let (_root, s, _) = fixture().await;
     let (chat, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
     running_run_token(&s, &run).await;
-    s.chat_acknowledge(text(&run, "id"), text(&run["chatExecution"], "messageId"))
-        .await
-        .unwrap();
+    s.chat_acknowledge(
+        text(&run, "chatId"),
+        text(&run["chatExecution"], "messageId"),
+    )
+    .await
+    .unwrap();
     let chat_id = text(&chat, "id").to_owned();
     let fields = (0..20)
         .map(|i| {
@@ -1759,7 +1762,7 @@ async fn concurrent_large_questionnaire_responses_are_delivered_in_bounded_batch
     for digit in ["3", "4"] {
         let question = digit.repeat(64);
         s.question_receive(
-            text(&run, "id"),
+            text(&run, "chatId"),
             json!({
                 "id": question,
                 "blocking": false,
@@ -1783,7 +1786,7 @@ async fn concurrent_large_questionnaire_responses_are_delivered_in_bounded_batch
         .config
         .data_dir
         .join("runs")
-        .join(text(&run, "id"))
+        .join(text(&run, "chatId"))
         .join("chat-input/messages.json");
     let mut received = Vec::new();
     for _ in 0..2 {
@@ -1798,7 +1801,9 @@ async fn concurrent_large_questionnaire_responses_are_delivered_in_bounded_batch
         let message = text(&messages[0], "id");
         assert!(!received.iter().any(|old| old == message));
         received.push(message.to_owned());
-        s.chat_acknowledge(text(&run, "id"), message).await.unwrap();
+        s.chat_acknowledge(text(&run, "chatId"), message)
+            .await
+            .unwrap();
     }
     assert_eq!(received.len(), 2);
 }
@@ -1816,7 +1821,7 @@ async fn plan_question_can_be_retired_after_chat_clarification_without_answer_or
         }),
     )
     .await;
-    let current = s.store.run(text(&original, "id")).await.unwrap();
+    let current = s.store.run(text(&original, "chatId")).await.unwrap();
     let token = run_token(&s, &current).await;
     let chat_id = text(&chat, "id").to_owned();
     let asked = workspace_rpc(&s, &token, "tools/call", json!({
@@ -1848,7 +1853,7 @@ async fn plan_question_can_be_retired_after_chat_clarification_without_answer_or
     );
     assert_eq!(s.chat_detail(&chat_id).await.unwrap()["messages"], before);
     assert_ne!(sent["plan"], true);
-    s.store.event(text(&current, "id"), &cairn_contracts::EventKind::ItemCompleted, "", Some(json!({
+    s.store.event(text(&current, "chatId"), &cairn_contracts::EventKind::ItemCompleted, "", Some(json!({
         "item": { "id": "approach", "type": "proposed_plan", "text": "Read the web caller, then propose tests.", "request_id": "plan-request" }
     }))).await.unwrap();
     let reopened = Service::new(s.config.clone()).await.unwrap();
@@ -1885,7 +1890,7 @@ async fn plan_policy_read_failure_cannot_write_outcome_or_dispatch_plugin_comman
             }),
         )
         .await;
-        let run = s.store.run(text(&run, "id")).await.unwrap();
+        let run = s.store.run(text(&run, "chatId")).await.unwrap();
         let token = run_token(&s, &run).await;
         let app = cairn_installation::http::router(s.clone()).await.unwrap();
         common::policy_read_fault::fail_next_grant_read(&s.store).await;
@@ -1922,7 +1927,7 @@ async fn plan_policy_read_failure_cannot_write_outcome_or_dispatch_plugin_comman
         // The same token is valid after the single failing reader lookup. The
         // old outcome path could authorize successfully on the writer and write.
         assert!(project_workspaces::authorize(&s, &token).await.is_ok());
-        let stored = s.store.run(text(&run, "id")).await.unwrap();
+        let stored = s.store.run(text(&run, "chatId")).await.unwrap();
         assert!(stored["outcome"].is_null(), "{stored}");
         assert_eq!(stored["chatExecution"]["plan"], true);
         if plugin {

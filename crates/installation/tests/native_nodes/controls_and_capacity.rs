@@ -35,7 +35,7 @@ async fn delegated_native_administration_requires_the_requesters_current_review(
         .service
         .store
         .change_run(
-            text(&parent, "id"),
+            text(&parent, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 placement: Some(Box::new(
@@ -51,7 +51,7 @@ async fn delegated_native_administration_requires_the_requesters_current_review(
         )
         .await
         .unwrap();
-    let parent = f.service.store.run(&parent.id).await.unwrap();
+    let parent = f.service.store.run(&parent.chat_id).await.unwrap();
     let configuration = f
         .service
         .mcps
@@ -88,7 +88,7 @@ async fn delegated_native_administration_requires_the_requesters_current_review(
         .await
         .unwrap();
     f.service.chat_tick(&HashSet::new()).await.unwrap();
-    let child = f.service.chat_detail(text(&task, "chatId")).await.unwrap()["run"].clone();
+    let child = f.service.chat_detail(text(&task, "chatId")).await.unwrap()["execution"].clone();
     let check = |node: Value| {
         let child = child.clone();
         f.service
@@ -123,12 +123,12 @@ async fn task_delegation_has_its_own_revocable_native_authority() {
         .service
         .store
         .change_run(
-            text(&parent, "id"),
+            text(&parent, "chatId"),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
-    let parent = f.service.store.run(&parent.id).await.unwrap();
+    let parent = f.service.store.run(&parent.chat_id).await.unwrap();
     let configuration = f
         .service
         .mcps
@@ -144,11 +144,11 @@ async fn task_delegation_has_its_own_revocable_native_authority() {
     .unwrap();
     let child_id = text(&task, "chatId");
     let child = f.service.conversation_boundary(child_id).await.unwrap();
-    assert_eq!(child["nativeParentRunId"], parent["id"]);
+    assert_eq!(child["nativeParentChatId"], parent["chatId"]);
     assert_eq!(child["nativeParentAccess"], "delegation");
     assert_eq!(child["nativeAuthorityNodes"], json!([f.node["id"]]));
     f.service.chat_tick(&HashSet::new()).await.unwrap();
-    let child = f.service.chat_detail(child_id).await.unwrap()["run"].clone();
+    let child = f.service.chat_detail(child_id).await.unwrap()["execution"].clone();
     assert_eq!(child["nativeParentAccess"], "delegation");
 
     let check = |run: Value| {
@@ -195,7 +195,10 @@ async fn task_delegation_has_its_own_revocable_native_authority() {
     assert!(check(child.clone()).await.unwrap());
     f.service
         .store
-        .update_run_boundary_fixture(text(&parent, "id"), json!({ "nativeAuthorityNodes": [] }))
+        .update_run_boundary_fixture(
+            text(&parent, "chatId"),
+            json!({ "nativeAuthorityNodes": [] }),
+        )
         .await
         .unwrap();
     assert!(
@@ -212,7 +215,7 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
     f.service.store.put_agent_fixture(agent).await.unwrap();
     let (chat, run) = f.conversation().await;
     let chat_id = chat["id"].as_str().unwrap();
-    let run_id = run["id"].as_str().unwrap();
+    let run_id = run["chatId"].as_str().unwrap();
     f.service
         .store
         .change_run(
@@ -252,7 +255,7 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
     for key in [
         "nativePrincipals",
         "nativeAuthorityNodes",
-        "nativeParentRunId",
+        "nativeParentChatId",
         "nativeParentAccess",
         "nativePluginGrants",
         "nativeProvenanceUnknown",
@@ -306,7 +309,7 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
     for key in [
         "nativePrincipals",
         "nativeAuthorityNodes",
-        "nativeParentRunId",
+        "nativeParentChatId",
         "nativeParentAccess",
         "nativePluginGrants",
         "nativeProvenanceUnknown",
@@ -330,7 +333,10 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
 async fn rejected_native_mutations_do_not_become_historical_directors() {
     let f = Fixture::new().await;
     let (chat, run) = f.conversation().await;
-    let (chat_id, run_id) = (chat["id"].as_str().unwrap(), run["id"].as_str().unwrap());
+    let (chat_id, run_id) = (
+        chat["id"].as_str().unwrap(),
+        run["chatId"].as_str().unwrap(),
+    );
     let mut node = f.node.clone();
     node["nativeAccounts"] = json!([TRUSTED, OTHER]);
     f.service
@@ -342,7 +348,7 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         (
             "POST",
             format!("/api/chats/{chat_id}/coding-agent"),
-            json!({ "requestId": id(), "runId": run_id, "turnId": "stale-turn", "provider": "claude" }),
+            json!({ "requestId": id(), "turnId": "stale-turn", "provider": "claude" }),
             StatusCode::CONFLICT,
         ),
         (
@@ -365,7 +371,7 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         ),
         (
             "POST",
-            format!("/api/runs/{run_id}/resume"),
+            format!("/api/chats/{chat_id}/resume"),
             json!({}),
             StatusCode::CONFLICT,
         ),
@@ -396,7 +402,7 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
         for key in [
             "nativePrincipals",
             "nativeAuthorityNodes",
-            "nativeParentRunId",
+            "nativeParentChatId",
             "nativeProvenanceUnknown",
         ] {
             assert_eq!(current_chat[key], chat[key], "{path}: chat {key}");
@@ -437,7 +443,7 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
     for key in [
         "nativePrincipals",
         "nativeAuthorityNodes",
-        "nativeParentRunId",
+        "nativeParentChatId",
         "nativeProvenanceUnknown",
     ] {
         assert_eq!(current_chat[key], chat[key], "MCP chat {key}");
@@ -499,11 +505,11 @@ async fn rejected_native_mutations_do_not_become_historical_directors() {
 
 #[tokio::test]
 async fn native_stop_controls_remain_available_without_host_admission() {
-    for action in ["pause", "cancel", "stop"] {
+    for action in ["pause", "stop-active", "stop"] {
         let f = Fixture::new().await;
         let (mut chat, run) = f.conversation().await;
         let chat_id = chat["id"].as_str().unwrap().to_owned();
-        let run_id = run["id"].as_str().unwrap().to_owned();
+        let run_id = run["chatId"].as_str().unwrap().to_owned();
         if action == "stop" {
             f.service
                 .store
@@ -540,10 +546,10 @@ async fn native_stop_controls_remain_available_without_host_admission() {
             )
             .await
             .unwrap();
-        let path = if action == "cancel" {
-            format!("/api/runs/{run_id}/cancel")
+        let path = if action == "pause" {
+            format!("/api/chats/{chat_id}/pause")
         } else {
-            format!("/api/chats/{chat_id}/{action}")
+            format!("/api/chats/{chat_id}/stop")
         };
         let (status, response) = f
             .call(&f.other, "POST", &path, json!({ "paused": true }))
@@ -553,13 +559,11 @@ async fn native_stop_controls_remain_available_without_host_admission() {
         let run = f.service.store.run(&run_id).await.unwrap();
         assert_eq!(chat["nativePrincipals"], json!([TRUSTED]));
         assert_eq!(run["nativePrincipals"], json!([TRUSTED]));
-        if action != "cancel" {
-            assert_eq!(chat["paused"], true);
-        }
+        assert_eq!(chat["paused"], true);
         if action == "stop" {
             assert!(chat["wakeup"].is_null());
         }
-        if action == "cancel" {
+        if action == "stop-active" {
             assert_eq!(run["status"], "cancelled");
         }
         if action == "pause" {
@@ -593,8 +597,11 @@ async fn accepted_native_run_controls_retain_the_director_on_the_chat_and_run() 
     for action in ["resume", "placement"] {
         let f = Fixture::new().await;
         let (chat, run) = f.conversation().await;
-        let (chat_id, run_id) = (chat["id"].as_str().unwrap(), run["id"].as_str().unwrap());
-        assert_eq!(chat["runId"], run["id"]);
+        let (chat_id, run_id) = (
+            chat["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
+        );
+        assert_eq!(chat["id"], run["chatId"]);
         let mut node = f.node.clone();
         node["nativeAccounts"] = json!([TRUSTED, OTHER]);
         f.service
@@ -613,7 +620,7 @@ async fn accepted_native_run_controls_retain_the_director_on_the_chat_and_run() 
                 )
                 .await
                 .unwrap();
-            ("POST", format!("/api/runs/{run_id}/resume"), json!({}))
+            ("POST", format!("/api/chats/{chat_id}/resume"), json!({}))
         } else {
             (
                 "PUT",
@@ -806,7 +813,7 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     assert_eq!(selected["resources"]["diskMiB"], 32_640);
     // From its first placement, a native volume records the directory allowance,
     // as every later placement does, rather than a VM image's headroom.
-    let volume_id = format!("{}:{}", text(&run, "id"), text(&node, "id"));
+    let volume_id = format!("{}:{}", text(&run, "chatId"), text(&node, "id"));
     let placed = f
         .service
         .store
@@ -820,7 +827,7 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     assert_eq!(attempt.additional_disk_mi_b, 32_640);
     common::set_checkpoint(
         &f.service.store,
-        text(&run, "id"),
+        text(&run, "chatId"),
         json!({
             "nodeId": node["id"], "runnerId": first, "resources": selected["resources"],
         }),
@@ -840,14 +847,14 @@ async fn native_same_node_resume_reuses_retained_capacity_on_a_small_pool() {
     volume["diskMiB"] = 256.into();
     f.service.store.put("node-volumes", volume).await.unwrap();
     node["diskCapacity"]["usedBytes"] = (256 * 1024 * 1024u64).into();
-    node["diskCapacity"]["retainedBytes"] = json!({ text(&run, "id"): 256 * 1024 * 1024u64 });
+    node["diskCapacity"]["retainedBytes"] = json!({ text(&run, "chatId"): 256 * 1024 * 1024u64 });
     f.service.store.put_node_fixture(node).await.unwrap();
     run["status"] = "queued".into();
     run["finishedAt"] = Value::Null;
     run["recoveryPending"] = true.into();
     f.service
         .store
-        .change_run_fixture(text(&run, "id"), run.clone())
+        .change_run_fixture(text(&run, "chatId"), run.clone())
         .await
         .unwrap();
     placement::check(&f.service, &run).await.unwrap();
@@ -892,7 +899,7 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
             .unwrap();
         common::set_checkpoint(
             &f.service.store,
-            text(&run, "id"),
+            text(&run, "chatId"),
             json!({ "nodeId": node["id"], "runnerId": attempt }),
         )
         .await;
@@ -951,7 +958,7 @@ async fn native_disk_growth_is_idempotent_and_competes_atomically_with_admission
         "Retain the exact disk bytes emitted by native Controller::usage"
     );
     assert_eq!(
-        f.service.store.run(text(&runs[0], "id")).await.unwrap()["resources"]["diskMiB"],
+        f.service.store.run(text(&runs[0], "chatId")).await.unwrap()["resources"]["diskMiB"],
         40960
     );
     let mut incoming = f.run();
@@ -996,7 +1003,7 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
     run["status"] = "running".into();
     run["resources"] = json!({ "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 });
     add_conversation_run_fixture(&f.service.store, &mut run).await;
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let attempt = id();
     placement::reserve(&f.service, &run, &attempt)
         .await
@@ -1141,7 +1148,7 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
         run["status"] = "running".into();
         run["resources"] = json!({ "cpu": 2, "memoryMiB": 4096, "diskMiB": 32768 });
         add_conversation_run_fixture(&f.service.store, &mut run).await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let attempt = id();
         placement::reserve(&f.service, &run, &attempt)
             .await
@@ -1184,7 +1191,7 @@ async fn held_background_job_receives_ordinary_native_disk_growth() {
                     if let Some(at) = failed_at {
                         // A foreground disk failure without a job owns the hold briefly.
                         db.0.execute(
-                            "INSERT INTO events(run_id,created_at,type,text,payload)
+                            "INSERT INTO events(chat_id,created_at,type,text,payload)
                              VALUES(?,?,'engine.notice','Disk failure',?)",
                             rusqlite::params![
                                 run_id,
@@ -1330,7 +1337,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
             .unwrap();
         common::set_checkpoint(
             &f.service.store,
-            text(&run, "id"),
+            text(&run, "chatId"),
             json!({
                 "nodeId": node["id"], "runnerId": attempt,
             }),
@@ -1414,7 +1421,7 @@ async fn native_disk_growth_stops_at_the_task_limit_and_preserves_older_allowanc
                 }
             );
             assert_eq!(
-                f.service.store.run(text(&run, "id")).await.unwrap()["resources"]["diskMiB"],
+                f.service.store.run(text(&run, "chatId")).await.unwrap()["resources"]["diskMiB"],
                 expected_mib,
             );
             assert_eq!(
@@ -1465,7 +1472,7 @@ async fn native_growth_counts_only_active_allowances() {
         .unwrap();
     common::set_checkpoint(
         &f.service.store,
-        text(&running, "id"),
+        text(&running, "chatId"),
         json!({
             "nodeId": node["id"], "runnerId": attempt
         }),
@@ -1803,7 +1810,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     let attempt = id();
     common::set_checkpoint(
         &f.service.store,
-        run["id"].as_str().unwrap(),
+        run["chatId"].as_str().unwrap(),
         json!({ "runnerId": attempt, "nodeId": f.node["id"] }),
     )
     .await;
@@ -1811,7 +1818,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
         .store
         .put_attempt_fixture(json!({
             "id": attempt,
-            "runId": run["id"],
+            "runId": run["chatId"],
             "nodeId": f.node["id"],
             "released": false,
             "leaseExpiresAt": now() + 60000,
@@ -1854,7 +1861,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     let plan_file = plans.join(format!("{attempt}.json"));
     std::fs::write(
         &plan_file,
-        json!({ "runId": run["id"], "backend": "native" }).to_string(),
+        json!({ "runId": run["chatId"], "backend": "native" }).to_string(),
     )
     .unwrap();
     let workspace = format!("/internal/node-workspace/{attempt}/plan");
@@ -1884,7 +1891,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
     );
     assert_eq!(send(&workspace, json!({})).await.status(), StatusCode::OK);
     std::fs::write(&plan_file, json!({
-        "runId": run["id"], "backend":"native", "requiresProjectArchives":true, "archiveOnly":true,
+        "runId": run["chatId"], "backend":"native", "requiresProjectArchives":true, "archiveOnly":true,
     }).to_string()).unwrap();
     let refused = send(&workspace, json!({})).await;
     assert_eq!(refused.status(), StatusCode::INSUFFICIENT_STORAGE);
@@ -1895,7 +1902,7 @@ async fn revoking_a_native_person_stops_lease_renewals_and_workspace_access() {
 
     common::set_checkpoint(
         &f.service.store,
-        text(&run, "id"),
+        text(&run, "chatId"),
         json!({
             "runnerId": attempt, "nodeId": f.node["id"],
             "heldEnvironment":{"attempt":attempt,"generation":id(),"expiresAt":now()+60_000},

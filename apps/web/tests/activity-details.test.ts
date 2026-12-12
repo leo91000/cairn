@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { ActivityArtifact } from '../src/activity'
 import {
   afterEach,
@@ -23,7 +23,7 @@ import { api } from '../src/api'
 
 vi.mock('../src/api', () => ({ api: vi.fn() }))
 
-function snapshot(id: number, status: string, output: string, whole: boolean): RunEvent {
+function snapshot(id: number, status: string, output: string, whole: boolean): ChatEvent {
   const type = status === 'completed' ? 'item.completed' : 'item.updated'
   const item: Record<string, unknown> = {
     id: 'build',
@@ -37,7 +37,7 @@ function snapshot(id: number, status: string, output: string, whole: boolean): R
     Object.assign(item, { output_tail: output.split('\n').at(-1), detail_omitted: true })
   return {
     id,
-    runId: 'run',
+    chatId: 'run',
     createdAt: id,
     type,
     text: '',
@@ -46,7 +46,7 @@ function snapshot(id: number, status: string, output: string, whole: boolean): R
 }
 
 /** The event-content endpoint answering with the whole event in one chunk. */
-function serve(events: RunEvent[]) {
+function serve(events: ChatEvent[]) {
   vi.mocked(api).mockImplementation(async (_path, init) => {
     const { eventId } = JSON.parse(String(init?.body)) as { eventId: number }
     const event = events.find(item => item.id === eventId)
@@ -55,7 +55,7 @@ function serve(events: RunEvent[]) {
     const data = JSON.stringify(event)
     return {
       eventId,
-      runId: event.runId,
+      chatId: event.chatId,
       offset: 0,
       totalBytes: new TextEncoder().encode(data).length,
       sha256: 'a'.repeat(64),
@@ -65,7 +65,7 @@ function serve(events: RunEvent[]) {
   })
 }
 
-function row(event: RunEvent): ActivityArtifact {
+function row(event: ChatEvent): ActivityArtifact {
   const [entry] = activityEntries([event])
   return entry!.kind === 'group' ? entry!.artifacts[0]! : undefined!
 }
@@ -101,7 +101,7 @@ it('reads a call’s details only when it opens, then from memory', async () => 
   expect(api).toHaveBeenCalledWith('/chats/c/event-content', expect.objectContaining({
     method: 'POST',
     body: JSON.stringify({
-      runId: 'run',
+      chatId: 'run',
       eventId: 5,
       offset: 0,
       sha256: null,
@@ -162,7 +162,7 @@ it('reads an open running call again at most every half second, even while it ke
 })
 
 it('never shows the details of the call opened before', async () => {
-  const other = (id: number, whole: boolean): RunEvent => {
+  const other = (id: number, whole: boolean): ChatEvent => {
     const event = snapshot(id, 'completed', `other ${id}`, whole)
     return { ...event, payload: { ...event.payload, item: { ...(event.payload!.item as object), id: 'other' } } }
   }
@@ -194,7 +194,7 @@ it('shows a running call\'s details even when it updates faster than one read', 
     const data = JSON.stringify(all[eventId - 1])
     return {
       eventId,
-      runId: 'run',
+      chatId: 'run',
       offset: 0,
       totalBytes: new TextEncoder().encode(data).length,
       sha256: 'a'.repeat(64),
@@ -225,7 +225,7 @@ it('reads a call updating faster than it reads at most every half second', async
     const data = JSON.stringify(all[eventId - 1])
     return {
       eventId,
-      runId: 'run',
+      chatId: 'run',
       offset: 0,
       totalBytes: new TextEncoder().encode(data).length,
       sha256: 'a'.repeat(64),
@@ -271,7 +271,7 @@ it('reads the call opened next at once, without waiting for the previous one', a
     const data = JSON.stringify(eventId === 1 ? first : next)
     return {
       eventId,
-      runId: 'run',
+      chatId: 'run',
       offset: 0,
       totalBytes: new TextEncoder().encode(data).length,
       sha256: 'a'.repeat(64),

@@ -91,7 +91,7 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
 
     let mut relay = RelayedInstallation::new(axum::Router::new()).await;
     let (_, run) = chat_run_fixture(&relay.installation, "Continue independently").await;
-    let run_id = run["id"].as_str().unwrap().to_owned();
+    let run_id = run["chatId"].as_str().unwrap().to_owned();
     let active = run_id.clone();
     relay
         .installation
@@ -114,14 +114,14 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
         })
         .await
         .unwrap();
-    let path = format!("/runs/{run_id}/stream");
+    let path = format!("/chats/{run_id}/stream");
     let mut stream = Stream {
         response: relay.get(&path).response().await,
         pending: String::new(),
     };
     let (cursor, batch) = stream.batch().await;
     let history = batch["history"].as_str().unwrap();
-    assert_eq!(batch["state"]["run"]["status"], "running");
+    assert_eq!(batch["state"]["execution"]["status"], "running");
     relay.stop.cancel();
     (&mut relay.connector).await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -182,7 +182,7 @@ async fn relay_disconnect_replays_activity_and_does_not_stop_the_run() {
     assert_eq!(events.len(), 1);
     assert_eq!(events[0]["text"], "during disconnect");
     assert!(events[0]["id"].as_i64().unwrap() > cursor);
-    assert_eq!(batch["state"]["run"]["status"], "running");
+    assert_eq!(batch["state"]["execution"]["status"], "running");
     drop(resumed);
     relay.close().await;
 }

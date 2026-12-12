@@ -44,8 +44,8 @@ impl Fixture {
             .await
             .unwrap();
         service.chat_tick(&HashSet::new()).await.unwrap();
-        let run = service.chat_detail(&chat).await.unwrap()["run"].clone();
-        let run_id = text(&run, "id").to_owned();
+        let run = service.chat_detail(&chat).await.unwrap()["execution"].clone();
+        let run_id = text(&run, "chatId").to_owned();
         service
             .store
             .change_run(
@@ -145,7 +145,7 @@ async fn delay_is_idempotent_durable_and_resumes_same_workspace_once_without_use
     );
     f.finish().await;
     assert_eq!(
-        f.tick().await["run"]["status"],
+        f.tick().await["execution"]["status"],
         "succeeded",
         "An early tick must not wake the conversation"
     );
@@ -161,12 +161,17 @@ async fn delay_is_idempotent_durable_and_resumes_same_workspace_once_without_use
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     let detail = restarted.chat_detail(&f.chat).await.unwrap();
     assert!(detail["wakeup"].is_null());
-    assert_eq!(detail["run"]["status"], "queued");
-    assert_eq!(detail["run"]["id"], f.run);
-    assert_eq!(detail["run"]["sessionId"], "saved-session");
-    assert_eq!(detail["run"]["workspace"], "/saved/workspace");
-    assert_eq!(detail["run"]["chatExecution"]["messageId"], wake["id"]);
-    assert!(text(&detail["run"]["chatExecution"], "text").contains("original authorized task"));
+    assert_eq!(detail["execution"]["status"], "queued");
+    assert_eq!(detail["execution"]["chatId"], f.run);
+    assert_eq!(detail["execution"]["sessionId"], "saved-session");
+    assert_eq!(detail["execution"]["workspace"], "/saved/workspace");
+    assert_eq!(
+        detail["execution"]["chatExecution"]["messageId"],
+        wake["id"]
+    );
+    assert!(
+        text(&detail["execution"]["chatExecution"], "text").contains("original authorized task")
+    );
     assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     let run = f.run.clone();
@@ -198,14 +203,14 @@ async fn delay_waits_for_success_and_pause_holds_the_original_deadline() {
     let f = Fixture::new().await;
     f.schedule().await;
     f.due().await;
-    assert_eq!(f.tick().await["run"]["status"], "running");
+    assert_eq!(f.tick().await["execution"]["status"], "running");
     f.finish().await;
     f.service.chat_pause(&f.chat, true).await.unwrap();
     let paused = f.tick().await;
-    assert_eq!(paused["run"]["status"], "succeeded");
+    assert_eq!(paused["execution"]["status"], "succeeded");
     assert!(paused["wakeup"].is_object());
     f.service.chat_pause(&f.chat, false).await.unwrap();
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
 }
 
 #[tokio::test]
@@ -234,7 +239,7 @@ async fn replacing_waits_and_expired_turn_grants_cannot_reschedule_the_next_turn
     f.due().await;
     let detail = f.tick().await;
     assert_eq!(
-        detail["run"]["chatExecution"]["messageId"],
+        detail["execution"]["chatExecution"]["messageId"],
         replacement["id"]
     );
     f.service
@@ -248,7 +253,7 @@ async fn replacing_waits_and_expired_turn_grants_cannot_reschedule_the_next_turn
     let configuration = f
         .service
         .mcps
-        .run_configuration(&f.service, &detail["run"])
+        .run_configuration(&f.service, &detail["execution"])
         .await
         .unwrap();
     let token = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
@@ -290,7 +295,7 @@ async fn scheduled_continuation_rechecks_permissions_before_reusing_the_workspac
     f.service.store.put_agent_fixture(agent).await.unwrap();
     let detail = f.tick().await;
     assert_eq!(detail["paused"], true);
-    assert_eq!(detail["run"]["status"], "succeeded");
+    assert_eq!(detail["execution"]["status"], "succeeded");
     assert!(
         text(&detail, "error").contains("Agent access was reduced"),
         "{detail}"
@@ -339,12 +344,12 @@ async fn user_input_cancel_and_deletion_prevent_obsolete_wakeups() {
             );
         } else {
             assert_ne!(
-                detail["run"]["chatExecution"]["messageId"],
+                detail["execution"]["chatExecution"]["messageId"],
                 detail["wakeup"]["id"]
             );
         }
         if action != "message" {
-            assert_ne!(detail["run"]["status"], "queued", "{action}");
+            assert_ne!(detail["execution"]["status"], "queued", "{action}");
         }
     }
 }
@@ -386,7 +391,7 @@ async fn failed_paused_turn_cannot_replay_its_wakeup_after_manual_resume() {
             let failed = f.tick().await;
             assert!(failed["wakeup"].is_null());
             assert_eq!(failed["paused"], true);
-            assert_eq!(failed["run"]["status"], "failed");
+            assert_eq!(failed["execution"]["status"], "failed");
         }
 
         // Resume can race ahead of the first worker tick after the failure.
@@ -408,9 +413,9 @@ async fn failed_paused_turn_cannot_replay_its_wakeup_after_manual_resume() {
             .unwrap();
 
         let finished = f.tick().await;
-        assert_eq!(finished["run"]["status"], "succeeded");
+        assert_eq!(finished["execution"]["status"], "succeeded");
         assert_eq!(
-            finished["run"]["chatExecution"]["messageId"],
+            finished["execution"]["chatExecution"]["messageId"],
             wake["messageId"]
         );
         assert!(finished["wakeup"].is_null());
@@ -432,18 +437,21 @@ async fn queued_follow_ups_start_after_the_continuation_of_an_earlier_wait() {
     f.finish().await;
 
     let held = f.tick().await;
-    assert_eq!(held["run"]["status"], "succeeded");
+    assert_eq!(held["execution"]["status"], "succeeded");
     assert_eq!(held["wakeup"], wake);
     assert_eq!(held["messages"][1]["status"], "queued");
 
     f.due().await;
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wake["id"]);
+    assert_eq!(
+        resumed["execution"]["chatExecution"]["messageId"],
+        wake["id"]
+    );
     assert_eq!(resumed["messages"][1]["status"], "queued");
 
     f.finish().await;
     let next = f.tick().await;
-    assert_eq!(next["run"]["chatExecution"]["messageId"], follow_up);
+    assert_eq!(next["execution"]["chatExecution"]["messageId"], follow_up);
     assert_eq!(next["messages"][1]["status"], "sending");
 }
 
@@ -468,7 +476,7 @@ async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
 
     let detail = f.tick().await;
     assert_eq!(
-        detail["run"]["chatExecution"]["messageId"], follow_up,
+        detail["execution"]["chatExecution"]["messageId"], follow_up,
         "{detail}"
     );
     assert!(detail["wakeup"].is_null());
@@ -550,12 +558,15 @@ async fn common_questionnaires_survive_replacing_the_native_session() {
             .unwrap();
         let detail = f.tick().await;
 
-        assert_eq!(detail["run"]["id"], f.run);
+        assert_eq!(detail["execution"]["chatId"], f.run);
         assert_eq!(
-            detail["run"]["status"], "queued",
+            detail["execution"]["status"], "queued",
             "provider={provider}: {detail}"
         );
-        assert_eq!(detail["run"]["snapshot"]["agent"]["provider"], provider);
+        assert_eq!(
+            detail["execution"]["snapshot"]["agent"]["provider"],
+            provider
+        );
         assert_eq!(detail["pendingQuestions"], 1, "provider={provider}");
         assert_eq!(detail["questions"][0]["status"], "pending");
         f.service
@@ -634,7 +645,7 @@ async fn time_conditions_are_available_without_plugin_or_installation_access() {
     }
     for input in [
         json!({ "conditions": [{ "type": "delay", "seconds": 60 }], "reason": "Wait", "timeoutSeconds": 100 }),
-        json!({ "conditions": [{ "type": "run_finished", "runId": id() }], "reason": "Wait" }),
+        json!({ "conditions": [{ "type": "task_finished", "chatId": id() }], "reason": "Wait" }),
     ] {
         assert!(!jsonschema::is_valid(schema, &input));
         assert!(
@@ -712,7 +723,7 @@ async fn past_dates_complete_immediately_and_replace_pending_waits() {
     );
     let detail = f.service.chat_detail(&f.chat).await.unwrap();
     assert!(detail["wakeup"].is_null());
-    assert_eq!(detail["run"]["status"], "running");
+    assert_eq!(detail["execution"]["status"], "running");
 }
 
 #[tokio::test]
@@ -735,7 +746,7 @@ async fn timer_completion_is_a_result_and_existing_timer_records_still_resume() 
     let restarted = Service::new(f.service.config.clone()).await.unwrap();
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     let detail = restarted.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(detail["run"]["status"], "queued");
+    assert_eq!(detail["execution"]["status"], "queued");
     let run = f.run.clone();
     let events = restarted
         .store
@@ -825,8 +836,8 @@ async fn idle_questionnaire_answers_continue_while_ordinary_followups_stay_pause
         .unwrap();
     let detail = f.tick().await;
     assert_eq!(detail["paused"], true);
-    assert_eq!(detail["run"]["status"], "queued");
-    assert_eq!(detail["run"]["chatExecution"]["messageId"], answer);
+    assert_eq!(detail["execution"]["status"], "queued");
+    assert_eq!(detail["execution"]["chatExecution"]["messageId"], answer);
     let messages = detail["messages"].as_array().unwrap();
     assert_eq!(
         messages.iter().find(|m| m["id"] == followup).unwrap()["status"],
@@ -835,7 +846,7 @@ async fn idle_questionnaire_answers_continue_while_ordinary_followups_stay_pause
     f.service.chat_acknowledge(&f.run, &answer).await.unwrap();
     f.finish().await;
     let detail = f.tick().await;
-    assert_eq!(detail["run"]["status"], "succeeded");
+    assert_eq!(detail["execution"]["status"], "succeeded");
     assert_eq!(detail["paused"], true);
     let events = f
         .service

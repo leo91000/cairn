@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { describe, expect, it } from 'vitest'
 import corpus from '../../../tests/fixtures/timeline-corpus.json'
@@ -10,7 +10,7 @@ import {
 } from '../src/activity'
 
 // The server's UI events and timeline cards for the same three-engine corpus Android renders.
-interface CorpusRun { runId: string, events: RunEvent[], entries: TimelineEntry[] }
+interface CorpusRun { runId: string, events: ChatEvent[], entries: TimelineEntry[] }
 
 const runs = corpus.runs as unknown as CorpusRun[]
 const [codex, claude, opencode, sample] = runs as [CorpusRun, CorpusRun, CorpusRun, CorpusRun]
@@ -37,9 +37,9 @@ describe('conversation activity', () => {
       revision: 10,
       content: { ...user.content, messageId: 'clarified', plan: true },
     }
-    const proposal: RunEvent = {
+    const proposal: ChatEvent = {
       id: 11,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: 11,
       type: 'item.completed',
       text: '',
@@ -52,9 +52,9 @@ describe('conversation activity', () => {
         },
       },
     }
-    const marker: RunEvent = {
+    const marker: ChatEvent = {
       id: 10,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: 10,
       type: 'chat.user',
       text: '',
@@ -114,9 +114,9 @@ describe('conversation activity', () => {
   })
   it('marks plan requests and shows each proposed plan once, apart from replies', () => {
     let id = 0
-    const event = (type: string, payload: Record<string, unknown>): RunEvent => ({
+    const event = (type: string, payload: Record<string, unknown>): ChatEvent => ({
       id: ++id,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: id,
       type,
       text: '',
@@ -144,7 +144,7 @@ describe('conversation activity', () => {
       const user = event.type === 'chat.user'
       return [{
         id: user ? `user:${event.id}` : `reply:${event.id}`,
-        runId: event.runId,
+        chatId: event.chatId,
         position: event.id,
         revision: event.id,
         source: event.id,
@@ -184,9 +184,9 @@ describe('conversation activity', () => {
   })
   it('keeps repeated proposal IDs distinct across timeline-presented turn boundaries', () => {
     let id = 0
-    const event = (type: string, payload: Record<string, unknown>, timeline = false): RunEvent => ({
+    const event = (type: string, payload: Record<string, unknown>, timeline = false): ChatEvent => ({
       id: ++id,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: id,
       type,
       text: '',
@@ -221,9 +221,9 @@ describe('conversation activity', () => {
   })
   it('folds a replayed proposal into its authored request without restoring stale approval', () => {
     let id = 0
-    const event = (type: string, payload: Record<string, unknown>, timeline = false): RunEvent => ({
+    const event = (type: string, payload: Record<string, unknown>, timeline = false): ChatEvent => ({
       id: ++id,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: id,
       type,
       text: '',
@@ -257,9 +257,9 @@ describe('conversation activity', () => {
   })
   it('separates Claude proposal IDs at turn completion without a start event', () => {
     let id = 0
-    const event = (type: string, payload: Record<string, unknown>, timeline = false): RunEvent => ({
+    const event = (type: string, payload: Record<string, unknown>, timeline = false): ChatEvent => ({
       id: ++id,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: id,
       type,
       text: '',
@@ -296,9 +296,9 @@ describe('conversation activity', () => {
     expect(proposedPlanApproval(events)).toBe('chat:8')
   })
   it('keeps proposal approval identity exclusive to its completed lifecycle event', () => {
-    const event = (id: number, type: string, text: string): RunEvent => ({
+    const event = (id: number, type: string, text: string): ChatEvent => ({
       id,
-      runId: 'run',
+      chatId: 'run',
       createdAt: id,
       type,
       text: '',
@@ -313,9 +313,9 @@ describe('conversation activity', () => {
     expect(activityEntries([started, completed, reopened], true)[0]).not.toHaveProperty('sourceId', 'run:2')
   })
   it('invalidates approval on an empty root lifecycle and restores it only on completion', () => {
-    const proposal = (id: number, type: string, name: string, content: string): RunEvent => ({
+    const proposal = (id: number, type: string, name: string, content: string): ChatEvent => ({
       id,
-      runId: 'run',
+      chatId: 'run',
       createdAt: id,
       type,
       text: '',
@@ -337,17 +337,17 @@ describe('conversation activity', () => {
     }
   })
   it('does not renew an authored request boundary when a proposal is replayed', () => {
-    const user = (id: number, messageId: string): RunEvent => ({
+    const user = (id: number, messageId: string): ChatEvent => ({
       id,
-      runId: 'run',
+      chatId: 'run',
       createdAt: id,
       type: 'chat.user',
       text: '',
       payload: { messageId },
     })
-    const proposal = (id: number, requestId: string | null): RunEvent => ({
+    const proposal = (id: number, requestId: string | null): ChatEvent => ({
       id,
-      runId: 'run',
+      chatId: 'run',
       createdAt: id,
       type: 'item.completed',
       text: '',
@@ -371,17 +371,17 @@ describe('conversation activity', () => {
     expect(proposedPlanApproval([proposal(5, 'request-b')])).toBe('run:5')
   })
   it('requires an authored request boundary to approve a proposal', () => {
-    const user = (id: number, messageId: string): RunEvent => ({
+    const user = (id: number, messageId: string): ChatEvent => ({
       id,
-      runId: 'run',
+      chatId: 'run',
       createdAt: id,
       type: 'chat.user',
       text: '',
       payload: { messageId },
     })
-    const unattributedProposal: RunEvent = {
+    const unattributedProposal: ChatEvent = {
       id: 3,
-      runId: 'run',
+      chatId: 'run',
       createdAt: 3,
       type: 'item.completed',
       text: '',
@@ -392,7 +392,7 @@ describe('conversation activity', () => {
       throw new Error('Missing fixture user card')
     const latestCard: TimelineEntry = {
       ...template,
-      runId: 'run',
+      chatId: 'run',
       content: { ...template.content, messageId: 'request-b' },
     }
     expect(
@@ -401,23 +401,23 @@ describe('conversation activity', () => {
     expect(proposedPlanApproval([unattributedProposal])).toBeUndefined()
   })
   it('approves completion after steering independently of display anchoring and page loading', () => {
-    const started: RunEvent = {
+    const started: ChatEvent = {
       id: 10,
-      runId: 'run',
+      chatId: 'run',
       createdAt: 10,
       type: 'item.started',
       text: '',
       payload: { item: { id: 'plan', type: 'proposed_plan', text: 'Draft' } },
     }
-    const steering: RunEvent = {
+    const steering: ChatEvent = {
       id: 11,
-      runId: 'run',
+      chatId: 'run',
       createdAt: 11,
       type: 'chat.user',
       text: 'Clarification',
       payload: { messageId: 'request-b' },
     }
-    const completed: RunEvent = {
+    const completed: ChatEvent = {
       ...started,
       id: 12,
       createdAt: 12,
@@ -436,9 +436,9 @@ describe('conversation activity', () => {
     expect(proposedPlanApproval([started, steering, completed, { ...steering, id: 13 }])).toBeUndefined()
   })
   it.each([false, true])('keeps subagent proposals attributed when they follow the parent proposal=%s', (childLast) => {
-    const event = (id: number, item: Record<string, unknown>): RunEvent => ({
+    const event = (id: number, item: Record<string, unknown>): ChatEvent => ({
       id,
-      runId: 'chat',
+      chatId: 'chat',
       createdAt: id,
       type: 'item.completed',
       text: '',
@@ -499,9 +499,9 @@ describe('conversation activity', () => {
     expect(groups[1].artifacts[2]).toMatchObject({ blocks: [], detail: { eventId: 62 } })
   })
   it('shows pending, failed and unknown events without losing details', () => {
-    const input = (id: number, item: Record<string, unknown>, type = 'item.completed'): RunEvent => ({
+    const input = (id: number, item: Record<string, unknown>, type = 'item.completed'): ChatEvent => ({
       id,
-      runId: 'test',
+      chatId: 'test',
       createdAt: id,
       type,
       text: '',
@@ -539,7 +539,7 @@ describe('operation cards', () => {
   function command(command: string, output = '') {
     const entries = activityEntries([{
       id: 1,
-      runId: 'test',
+      chatId: 'test',
       createdAt: 10,
       type: 'item.completed',
       text: output,
@@ -577,7 +577,7 @@ describe('operation cards', () => {
     const entries = activityEntries([
       {
         id: 1,
-        runId: 'test',
+        chatId: 'test',
         createdAt: 10,
         type: 'item.started',
         text: '',
@@ -592,7 +592,7 @@ describe('operation cards', () => {
       },
       {
         id: 2,
-        runId: 'test',
+        chatId: 'test',
         createdAt: 250,
         type: 'item.completed',
         text: '',
@@ -616,15 +616,15 @@ describe('operation cards', () => {
 })
 
 describe('expected command outcomes and connection recovery', () => {
-  const event = (id: number, type: string, payload: Record<string, unknown>, text = ''): RunEvent => ({
+  const event = (id: number, type: string, payload: Record<string, unknown>, text = ''): ChatEvent => ({
     id,
-    runId: 'test',
+    chatId: 'test',
     createdAt: id,
     type,
     payload,
     text,
   })
-  const artifacts = (events: RunEvent[]) => activityEntries(events).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])
+  const artifacts = (events: ChatEvent[]) => activityEntries(events).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])
   it('labels search misses and diff results without masking command failures', () => {
     const commands = ['rg needle src', '/bin/bash -lc \'grep needle file\'', 'diff before after', 'git diff --exit-code', 'git diff --quiet', 'rg needle src && pnpm test', 'pnpm test', 'git diff']
     const results = artifacts(commands.map((command, index) => event(index, 'item.completed', {
@@ -651,9 +651,9 @@ describe('expected command outcomes and connection recovery', () => {
 })
 
 it.each([false, true])('caps activity groups at thirty tools after folding updates (chat=%s)', (chat) => {
-  const events = Array.from({ length: 1001 }, (_, i): RunEvent => ({
+  const events = Array.from({ length: 1001 }, (_, i): ChatEvent => ({
     id: i + 1,
-    runId: 'r',
+    chatId: 'r',
     createdAt: i,
     type: 'item.completed',
     text: '',
@@ -675,14 +675,14 @@ it.each([false, true])('caps activity groups at thirty tools after folding updat
 })
 
 it('counts visible tools rather than diagnostic events or gaps in global event IDs', () => {
-  const events: RunEvent[] = []
+  const events: ChatEvent[] = []
   for (let i = 0; i < 65; i++) {
     const id = 1000 + i * 100
     const item = { id: `tool-${i}`, type: 'command_execution', command: 'echo ok' }
     events.push(
       {
         id,
-        runId: 'r',
+        chatId: 'r',
         createdAt: id,
         type: 'item.started',
         text: '',
@@ -690,7 +690,7 @@ it('counts visible tools rather than diagnostic events or gaps in global event I
       },
       {
         id: id + 1,
-        runId: 'r',
+        chatId: 'r',
         createdAt: id + 1,
         type: 'diagnostic',
         text: 'heartbeat',
@@ -698,7 +698,7 @@ it('counts visible tools rather than diagnostic events or gaps in global event I
       },
       {
         id: id + 2,
-        runId: 'r',
+        chatId: 'r',
         createdAt: id + 2,
         type: 'item.updated',
         text: '',
@@ -706,7 +706,7 @@ it('counts visible tools rather than diagnostic events or gaps in global event I
       },
       {
         id: id + 3,
-        runId: 'r',
+        chatId: 'r',
         createdAt: id + 3,
         type: 'item.completed',
         text: '',
@@ -730,9 +730,9 @@ it('also caps tool groups in a subagent timeline', () => {
 })
 
 it.each([false, true])('keeps newer tool groups stable when older pages arrive or tools append (chat=%s)', (chat) => {
-  const events = Array.from({ length: 191 }, (_, i): RunEvent => ({
+  const events = Array.from({ length: 191 }, (_, i): ChatEvent => ({
     id: i + 1,
-    runId: 'r',
+    chatId: 'r',
     createdAt: i,
     type: 'item.completed',
     text: '',
@@ -747,9 +747,9 @@ it.each([false, true])('keeps newer tool groups stable when older pages arrive o
   }))
   const groups = new ActivityGroups()
   const loaded = activityEntries(events.slice(100, 160), chat, groups).filter(entry => entry.kind === 'group')
-  const turn: RunEvent = {
+  const turn: ChatEvent = {
     id: 0,
-    runId: 'r',
+    chatId: 'r',
     createdAt: 0,
     type: 'turn.started',
     text: '',
@@ -761,9 +761,9 @@ it.each([false, true])('keeps newer tool groups stable when older pages arrive o
 })
 
 it('preserves full groups through folded older starts and reused tool IDs across turns', () => {
-  const tool = (id: number, item: string, type = 'item.completed'): RunEvent => ({
+  const tool = (id: number, item: string, type = 'item.completed'): ChatEvent => ({
     id,
-    runId: 'r',
+    chatId: 'r',
     createdAt: id,
     type,
     text: '',
@@ -779,9 +779,9 @@ it('preserves full groups through folded older starts and reused tool IDs across
   const older = Array.from({ length: 30 }, (_, i) => tool(i + 1, `tool${i}`, 'item.started'))
   const first = Array.from({ length: 30 }, (_, i) => tool(i + 100, `tool${i}`))
   const second = Array.from({ length: 30 }, (_, i) => tool(i + 200, `tool${i - 5}`))
-  const turn: RunEvent = {
+  const turn: ChatEvent = {
     id: 199,
-    runId: 'r',
+    chatId: 'r',
     createdAt: 199,
     type: 'turn.started',
     text: '',
@@ -796,9 +796,9 @@ it('preserves full groups through folded older starts and reused tool IDs across
 })
 
 it('keeps newer full groups stable when an older start moves a tool before a notice', () => {
-  const tools: RunEvent[] = Array.from({ length: 90 }, (_, i) => ({
+  const tools: ChatEvent[] = Array.from({ length: 90 }, (_, i) => ({
     id: i + 3,
-    runId: 'r',
+    chatId: 'r',
     createdAt: i + 3,
     type: 'item.completed',
     text: '',
@@ -811,9 +811,9 @@ it('keeps newer full groups stable when an older start moves a tool before a not
       },
     },
   }))
-  const notice: RunEvent = {
+  const notice: ChatEvent = {
     id: 2,
-    runId: 'r',
+    chatId: 'r',
     createdAt: 2,
     type: 'diagnostic',
     text: 'heartbeat',
@@ -829,9 +829,9 @@ it('keeps newer full groups stable when an older start moves a tool before a not
 
 it('lets partial groups grow while preserving message boundaries', () => {
   const groups = new ActivityGroups()
-  const tools = Array.from({ length: 12 }, (_, i): RunEvent => ({
+  const tools = Array.from({ length: 12 }, (_, i): ChatEvent => ({
     id: i * 100 + 1,
-    runId: 'r',
+    chatId: 'r',
     createdAt: i,
     type: 'item.completed',
     text: '',
@@ -849,9 +849,9 @@ it('lets partial groups grow while preserving message boundaries', () => {
   expect(extended).toHaveLength(1)
   expect(extended[0]!.kind === 'group' && extended[0].artifacts).toHaveLength(12)
 
-  const message: RunEvent = {
+  const message: ChatEvent = {
     id: 1200,
-    runId: 'r',
+    chatId: 'r',
     createdAt: 1200,
     type: 'chat.user',
     text: 'Continue',
@@ -860,7 +860,7 @@ it('lets partial groups grow while preserving message boundaries', () => {
   }
   const card: TimelineEntry = {
     id: 'user:1200',
-    runId: 'r',
+    chatId: 'r',
     position: 1200,
     revision: 1200,
     source: 1200,

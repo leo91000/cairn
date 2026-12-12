@@ -66,13 +66,13 @@ internal fun isQuotaWait(status: String, reason: String?, accountRequired: Strin
             .containsMatchIn(reason.orEmpty())
 
 /** A saved failure needs manual resume; only the manager's explicit wait is automatic. */
-internal fun chatQuota(run: Run?, cards: List<TimelineCard>): ChatQuota? {
-    if (run == null) return null
+internal fun chatQuota(execution: ConversationExecution?, cards: List<TimelineCard>): ChatQuota? {
+    if (execution == null) return null
     // The server marks the current turn's usage-limit failure, with the reset the engine gave.
     val current =
         cards
             .lastOrNull { card ->
-                card.runId == run.id &&
+                card.chatId == execution.chatId &&
                     (card.content as? build.cairn.contracts.TimelineContent.C)
                         ?.notice
                         ?.quota
@@ -82,34 +82,35 @@ internal fun chatQuota(run: Run?, cards: List<TimelineCard>): ChatQuota? {
     val failureMessage = current?.message.orEmpty()
     val failureReset = current?.resetsAt
     val exhausted =
-        run.active &&
-            run.accountWaitReason.orEmpty().startsWith("Usage exhausted.", ignoreCase = true)
+        execution.active &&
+            execution.accountWaitReason.orEmpty().startsWith("Usage exhausted.", ignoreCase = true)
     val admission =
-        run.active &&
+        execution.active &&
             Regex("^Waiting for a .+ account with available usage\\.", RegexOption.IGNORE_CASE)
-                .containsMatchIn(run.accountWaitReason.orEmpty())
+                .containsMatchIn(execution.accountWaitReason.orEmpty())
     val waiting = exhausted || admission
-    val provider = run.snapshot?.agent?.provider ?: run.provider ?: "codex"
-    val requiresFollowUp = provider == "antigravity" && run.error?.endsWith(FRESH_INPUT) == true
+    val provider = execution.snapshot?.agent?.provider ?: execution.provider ?: "codex"
+    val requiresFollowUp =
+        provider == "antigravity" && execution.error?.endsWith(FRESH_INPUT) == true
     val expiredRefusal =
-        run.error ==
+        execution.error ==
             "Automatic recovery reached its 10-minute limit. Your conversation and files are preserved." &&
-            run.retry?.nextAttemptAt == null &&
-            antigravityRefusalTitle(run.retry?.cause?.message) != null
+            execution.retry?.nextAttemptAt == null &&
+            antigravityRefusalTitle(execution.retry?.cause?.message) != null
     val refusalTitle =
         when {
-            run.status != "failed" || provider != "antigravity" -> null
+            execution.status != "failed" || provider != "antigravity" -> null
             expiredRefusal -> "Reprise automatique Antigravity terminée"
-            else -> antigravityRefusalTitle(run.error?.removeSuffix(FRESH_INPUT))
+            else -> antigravityRefusalTitle(execution.error?.removeSuffix(FRESH_INPUT))
         }
     val savedQuota =
-        run.status == "failed" &&
-            (isQuotaMessage(run.error) ||
-                (failureMessage.isNotEmpty() && failureMessage == run.error))
+        execution.status == "failed" &&
+            (isQuotaMessage(execution.error) ||
+                (failureMessage.isNotEmpty() && failureMessage == execution.error))
     if (!waiting && !savedQuota && refusalTitle == null) return null
     // Admission has no current agent failure; saved failures have an authoritative error.
     val message =
-        if (savedQuota || refusalTitle != null) run.error.orEmpty()
+        if (savedQuota || refusalTitle != null) execution.error.orEmpty()
         else if (exhausted) failureMessage else ""
     return ChatQuota(
         providerLabel(provider),
@@ -126,7 +127,7 @@ internal fun chatQuota(run: Run?, cards: List<TimelineCard>): ChatQuota? {
         // Pausing the follow-up queue does not pause an execution's capacity wait.
         waiting,
         refusalTitle,
-        refusalTitle != null && run.resumeAvailable,
+        refusalTitle != null && execution.resumeAvailable,
         requiresFollowUp,
     )
 }
@@ -372,7 +373,7 @@ internal fun ChatQuotaRecovery(
         switchError = failure ?: readFailure ?: options?.switching?.error,
         switch = { provider ->
             val selected = options
-            if (selected?.runId != null && selected.turnId != null && !sending) {
+            if (selected?.turnId != null && !sending) {
                 sending = true
                 pending = provider
                 failure = null
@@ -383,7 +384,6 @@ internal fun ChatQuotaRecovery(
                             "/chats/${segment(chat.id)}/coding-agent",
                             buildJsonObject {
                                 put("requestId", UUID.randomUUID().toString())
-                                put("runId", selected.runId)
                                 put("turnId", selected.turnId)
                                 put("provider", provider)
                             },

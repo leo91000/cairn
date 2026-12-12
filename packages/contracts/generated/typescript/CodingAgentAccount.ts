@@ -24,7 +24,7 @@ export interface CodingAgentAccount {
   checkedAt: number | null
   lastUsedAt: number | null
   maxConcurrentRuns: number
-  activeRunIds: Array<string>
+  activeChatIds: Array<string>
   usage: AccountUsage | null
   /**
    * Informational model-group quotas from an explicit Antigravity check.

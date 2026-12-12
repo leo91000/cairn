@@ -47,7 +47,7 @@ private fun ActivityKind.icon(): ImageVector =
 
 @Composable
 internal fun ActivityCard(
-    event: RunEvent,
+    event: ChatEvent,
     presentation: ActivityPresentation = presentActivity(event),
 ) {
     var expanded by rememberSaveable(event.id) { mutableStateOf(false) }
@@ -160,18 +160,18 @@ internal fun ActivityDetails(
         after(p)
         return
     }
-    val state = reader.details(p.runId, p.eventId)
+    val state = reader.details(p.chatId, p.eventId)
     val read = (state as? Opened.Read)?.value
     val full = remember(read) { read?.let(::presentActivity) }
     // The details last read stay while a newer snapshot of a running call loads.
     var shown by
-        remember(p.runId, p.item.string("id")) {
+        remember(p.chatId, p.item.string("id")) {
             mutableStateOf<ActivityPresentation?>(null)
         }
     LaunchedEffect(full) { if (full != null) shown = full }
     val scope = rememberCoroutineScope()
     val latest by rememberUpdatedState(p.eventId)
-    LaunchedEffect(reader, p.runId, p.item.string("id")) {
+    LaunchedEffect(reader, p.chatId, p.item.string("id")) {
         // Live output on demand: one read at a time, each of the latest snapshot, at most every
         // half second while newer ones keep arriving.
         var read = -1L
@@ -181,7 +181,7 @@ internal fun ActivityDetails(
                 snapshotFlow { latest }.first { it != read }
                 continue
             }
-            reader.loadDetails(p.runId, target)
+            reader.loadDetails(p.chatId, target)
             read = target
             kotlinx.coroutines.delay(LIVE_DETAILS_INTERVAL_MILLIS)
         }
@@ -195,7 +195,7 @@ internal fun ActivityDetails(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
-            TextButton(onClick = { scope.launch { reader.loadDetails(p.runId, p.eventId) } }) {
+            TextButton(onClick = { scope.launch { reader.loadDetails(p.chatId, p.eventId) } }) {
                 Text("Réessayer")
             }
         }
@@ -689,7 +689,7 @@ private fun ReturnedImage(part: JsonObject?) {
 private fun ResultLink(title: String, url: String) {
     val open = LocalArtifactLinks.current
     val context = LocalContext.current
-    val artifact = url.startsWith("/api/runs/") || url.contains("/artifacts/")
+    val artifact = url.startsWith("/api/chats/") || url.contains("/artifacts/")
     if (artifact)
         TextButton(
             onClick = {

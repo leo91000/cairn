@@ -714,19 +714,13 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
                 "UPDATE chat_messages SET status='delivered' WHERE chat_id=?1",
                 [&first_chat_db],
             )?;
-            let run_id = id();
             db.add_run_fixture(
                 &json!({
-                    "id": run_id,
-                    "taskId": first_chat_db,
+                    "chatId": first_chat_db,
                     "status": "succeeded",
                     "createdAt": now(),
                     "finishedAt": now(),
                 }),
-            )?;
-            db.0.execute(
-                "UPDATE conversations SET run_id=?1 WHERE id=?2",
-                params![run_id, first_chat_db],
             )?;
             let wakeup = serde_json::from_value(json!({
                 "id": "scheduled-review",
@@ -740,7 +734,6 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
             db.save_question(&serde_json::from_value(json!({
                 "id": id(),
                 "chatId": first_chat_db,
-                "runId": run_id,
                 "source": "cairn",
                 "status": "pending",
                 "blocking": false,
@@ -908,7 +901,7 @@ async fn clock_single_date_fires_once_and_never_repeats() {
         .unwrap();
     let detail = app.service.chat_detail(chat).await.unwrap();
     assert_eq!(
-        detail["run"]["chatExecution"]["text"],
+        detail["execution"]["chatExecution"]["text"],
         "Task brief:\n/clear is part of my brief"
     );
 }

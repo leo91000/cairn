@@ -370,7 +370,7 @@ abstract class CairnAccountCases {
             compose.onNodeWithText("Agent selection-home").performScrollTo().assertIsDisplayed()
             compose.onNodeWithText("Créer un agent").performScrollTo().assertIsDisplayed()
             val homeFile = runBlocking {
-                model.value.files.fetch(model.value.api, "/runs/run/artifacts/file", "note.txt")
+                model.value.files.fetch(model.value.api, "/chats/chat/artifacts/file", "note.txt")
             }
             assertTrue(homeFile.exists())
             // The Fil header opens the Connexion sheet, which switches installation.
@@ -432,7 +432,7 @@ abstract class CairnAccountCases {
                 }
             )
             val workFile = runBlocking {
-                model.value.files.fetch(model.value.api, "/runs/run/artifacts/file", "note.txt")
+                model.value.files.fetch(model.value.api, "/chats/chat/artifacts/file", "note.txt")
             }
             assertTrue(workFile.exists())
             val previouslyNotified = setOf("existing-question")
@@ -662,7 +662,7 @@ abstract class CairnAccountCases {
                         .isNotEmpty()
             }
             val downloaded = runBlocking {
-                vm.files.fetch(vm.api, "/runs/run/artifacts/file", "note.txt")
+                vm.files.fetch(vm.api, "/chats/chat/artifacts/file", "note.txt")
             }
             assertTrue(downloaded.exists())
             // A single installation has nothing to switch to.

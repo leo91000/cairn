@@ -1,6 +1,6 @@
 package build.cairn.app.ui
 
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -9,15 +9,15 @@ import org.junit.Test
 class AgentPlanTest {
     private var serial = 0L
 
-    private fun event(type: String, item: JsonObject? = null, text: String = ""): RunEvent {
+    private fun event(type: String, item: JsonObject? = null, text: String = ""): ChatEvent {
         val id = ++serial
-        return RunEvent(
+        return ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
             text = text,
             payload = item?.let { JsonObject(mapOf("item" to it)) },
-            runId = "chat",
+            chatId = "chat",
         )
     }
 
@@ -57,7 +57,7 @@ class AgentPlanTest {
         )
 
     private fun user(text: String) =
-        RunEvent(
+        ChatEvent(
             id = ++serial,
             createdAt = serial * 1000,
             type = "chat.user",

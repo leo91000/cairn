@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineChange, TimelineEntry } from '../../../packages/contracts/live'
 import { FOLDED_ACTIVITY } from './activity'
 
@@ -9,7 +9,7 @@ import { FOLDED_ACTIVITY } from './activity'
  */
 export class LiveTimeline {
   cursor = 0
-  events: RunEvent[] = []
+  events: ChatEvent[] = []
   cards = new Map<string, TimelineEntry>()
   private streamCards = new Map<string, TimelineEntry>()
 
@@ -22,7 +22,7 @@ export class LiveTimeline {
     return next
   }
 
-  restore(events: RunEvent[], cursor: number, cards: TimelineEntry[]) {
+  restore(events: ChatEvent[], cursor: number, cards: TimelineEntry[]) {
     this.cursor = cursor
     this.events = events.slice()
     this.cards = new Map(cards.map(card => [card.id, card]))
@@ -30,7 +30,7 @@ export class LiveTimeline {
   }
 
   /** Applies a live batch: events after the cursor, then the cards they changed. */
-  apply(events: RunEvent[], changes: TimelineChange[] = [], cursor = this.cursor) {
+  apply(events: ChatEvent[], changes: TimelineChange[] = [], cursor = this.cursor) {
     for (const event of events) {
       // A folded run takes its last call's ID, after the steps delivered before it.
       if (event.id <= this.cursor) {
@@ -73,14 +73,14 @@ export class LiveTimeline {
   }
 
   /** Joins an older history page; neither its events nor its cards replace newer copies. */
-  merge(events: RunEvent[], cards: TimelineEntry[]) {
+  merge(events: ChatEvent[], cards: TimelineEntry[]) {
     this.events = [...new Map([...events, ...this.events].map(event => [event.id, event])).values()].sort((a, b) => a.id - b.id)
     for (const card of cards)
       this.upsert(card)
   }
 
   /** Replaces a folded run of calls by the events it stands for, read when the reader opened it. */
-  expand(folded: number, events: RunEvent[]) {
+  expand(folded: number, events: ChatEvent[]) {
     this.events = unfoldEvents(this.events, folded, events.filter(event => event.id <= this.cursor))
   }
 
@@ -100,7 +100,7 @@ export class LiveTimeline {
  * History with a folded run replaced by the events it stands for. Events delivered beside
  * the folded one (steps of subagents, measurements) are not repeated.
  */
-export function unfoldEvents(history: RunEvent[], folded: number, events: RunEvent[]) {
+export function unfoldEvents(history: ChatEvent[], folded: number, events: ChatEvent[]) {
   const kept = history.filter(event => event.id !== folded || event.type !== FOLDED_ACTIVITY)
   return [...new Map([...kept, ...events].map(event => [event.id, event])).values()].sort((a, b) => a.id - b.id)
 }

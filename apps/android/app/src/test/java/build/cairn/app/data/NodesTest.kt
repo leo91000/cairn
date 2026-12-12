@@ -109,7 +109,7 @@ class NodesTest {
                         build.cairn.contracts.ExclusiveReservation(
                             id = "reservation",
                             nodeId = ready.id,
-                            ownerRunId = "run",
+                            ownerChatId = "chat",
                             reason = "Benchmark GPU",
                             state = "acquired",
                             createdAt = 0,
@@ -478,13 +478,13 @@ class NodesTest {
             ExclusiveReservation(
                 id = "reservation",
                 nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                ownerRunId = "owner",
+                ownerChatId = "owner",
                 reason = "Compilation",
                 state = "acquired",
                 createdAt = 100,
                 expiresAt = 1000,
                 renewalPending = true,
-                pausedRunIds = listOf("neighbor"),
+                pausedChatIds = listOf("neighbor"),
                 minimumAvailableMemoryMiB = 4096,
             )
         val encodedNode =
@@ -496,17 +496,18 @@ class NodesTest {
             reservation,
             wireJson.decodeFromString<ExecutionNode>(encodedNode).exclusiveReservation,
         )
-        val run =
-            Run(
-                id = "neighbor",
+        val execution =
+            ConversationExecution(
+                chatId = "neighbor",
                 status = "running",
                 suspendedByExclusive = reservation,
-                taskId = "",
             )
         assertEquals(
             reservation,
             wireJson
-                .decodeFromString<Run>(wireJson.encodeToString(Run.serializer(), run))
+                .decodeFromString<ConversationExecution>(
+                    wireJson.encodeToString(ConversationExecution.serializer(), execution)
+                )
                 .suspendedByExclusive,
         )
         val chat = Chat(id = "chat", status = "running", suspendedByExclusive = reservation)

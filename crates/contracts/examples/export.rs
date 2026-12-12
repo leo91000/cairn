@@ -132,11 +132,11 @@ fn main() {
 
     export!(
         Deserialize,
-        ListRunArtifactsInput,
-        ListRunArtifactsOutput,
-        ReadRunArtifactInput,
-        ReadRunArtifactOutput,
-        SetRunArtifactVisibilityInput,
+        ListChatArtifactsInput,
+        ListChatArtifactsOutput,
+        ReadChatArtifactInput,
+        ReadChatArtifactOutput,
+        SetChatArtifactVisibilityInput,
         Deliverable,
         ReadSkillInput,
         SkillInput,
@@ -374,7 +374,9 @@ fn main() {
         POST "/chats/{chatId}/pause" => setChatPaused(SetChatPausedInput) -> Chat;
         POST "/chats/{chatId}/stop" => stopChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/compact" => compactChat(ChatInput) -> Chat;
-        POST "/chats/{chatId}/resume" => resumeChat(ResumeChatInput) -> Run;
+        POST "/chats/{chatId}/resume" => resumeChat(ResumeChatInput) -> ConversationExecution;
+        GET "/chats/{chatId}/history" => readChatHistory(ReadChatHistoryInput) -> HistoryPage, {"query": ["before", "history"]};
+        POST "/chats/{chatId}/activity" => readChatActivity(ReadChatActivityInput) -> ChatActivityPage;
         POST "/chats/{chatId}/wait/resume" => resumeChatWait(ResumeChatWaitInput) -> Chat;
         DELETE "/chats/{chatId}" => deleteChat(ConfirmChatInput) -> Chat;
     );
@@ -388,61 +390,48 @@ fn main() {
     export!(Deserialize, ReleaseExclusiveInput, AcquireExclusiveInput);
     export!(Serialize, ExclusiveReservation, ExclusiveStatusOutput);
     clients!(root, "node-clients.json",
-        GET "/nodes/placement/{runId}" => getConversationPlacement(GetPlacementInput) -> ConversationPlacement;
-        PUT "/nodes/placement/{runId}" => configureConversationPlacement(ConfigurePlacementInput) -> ConversationPlacement;
-        POST "/nodes/placement/{runId}/move" => moveConversationToNode(MoveToNodeInput) -> MoveToNodeOutput;
+        GET "/nodes/placement/{chatId}" => getConversationPlacement(GetPlacementInput) -> ConversationPlacement;
+        PUT "/nodes/placement/{chatId}" => configureConversationPlacement(ConfigurePlacementInput) -> ConversationPlacement;
+        POST "/nodes/placement/{chatId}/move" => moveConversationToNode(MoveToNodeInput) -> MoveToNodeOutput;
         POST "/nodes/reservations/exclusive/{reservationId}/release" => releaseNodeReservation(ReleaseExclusiveInput) -> ExclusiveReservation;
         POST "/nodes/enrollments" => createNodeEnrollment(CreateNodeEnrollmentInput) -> NodeEnrollment;
         PUT "/nodes/{nodeId}/storage" => updateNodeStorage(UpdateNodeStorageInput) -> ExecutionNode;
         POST "/nodes/{nodeId}/revoke" => revokeNode(RevokeNodeInput) -> NodeRevocation;
     );
-    clients!(root, "run-clients.json",
-        GET "/runs/{runId}/history" => readRunHistory(ReadRunHistoryInput) -> HistoryPage, {"query": ["before", "history"]};
-        POST "/runs/{runId}/activity" => readRunActivity(ReadRunActivityInput) -> RunActivityPage;
-        POST "/runs/{runId}/cancel" => cancelRun(RunInput) -> CancelRunOutput;
-        POST "/runs/{runId}/cleanup" => cleanupRun(RunInput) -> CleanupRunOutput;
-    );
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/run-contracts.json")).unwrap();
-    let states: Vec<RunState> = serde_json::from_value(corpus["states"].clone()).unwrap();
+    let states: Vec<ExecutionState> = serde_json::from_value(corpus["states"].clone()).unwrap();
     let retries: Vec<Retry> = serde_json::from_value(corpus["retries"].clone()).unwrap();
-    let lists: Vec<ListRunsInput> = serde_json::from_value(corpus["lists"].clone()).unwrap();
     fs::write(
         root.join("run-wire.json"),
-        serde_json::to_string_pretty(
-            &serde_json::json!({"states": states, "retries": retries, "lists": lists}),
-        )
-        .unwrap()
+        serde_json::to_string_pretty(&serde_json::json!({"states": states, "retries": retries}))
+            .unwrap()
             + "\n",
     )
     .unwrap();
-    export!(Deserialize, ListRunsInput, GetRunInput, ReadRunContentInput);
-    export!(Serialize, RunContentOutput);
-    export!(Deserialize, RunEvent);
-    export!(Serialize, RunHistoryWindowOutput);
+    export!(Deserialize, ChatEvent);
+    export!(Serialize, ChatHistoryWindowOutput);
     export!(
         Deserialize,
-        ReadRunHistoryInput,
+        ReadChatHistoryInput,
         HistoryPage,
-        ReadRunActivityInput,
-        RunActivityPage
+        ReadChatActivityInput,
+        ChatActivityPage
     );
     export!(Serialize, TimelineEntry, LargeTimelineReference);
     export!(Deserialize, ReadLargeTimelineInput);
     export!(Serialize, TimelineChange);
-    export!(Deserialize, ReadRunTimelineInput);
+    export!(Deserialize, ReadChatTimelineInput);
     export!(
         Serialize,
-        RunTimelineOutput,
-        RunHistoryOutput,
-        Run,
-        RunState,
-        Retry
+        ChatTimelineOutput,
+        ConversationExecution,
+        ExecutionState,
+        Retry,
+        CancelChatOutput,
     );
-    export!(Deserialize, RunInput);
-    export!(Serialize, CancelRunOutput, CleanupRunOutput);
-    export!(Deserialize, ResumeExecutionSelection, ResumeRunInput);
-    export!(Serialize, ResumeRunOutput, QualificationFixture);
+    export!(Deserialize, ResumeExecutionSelection);
+    export!(Serialize, QualificationFixture);
     export!(
         Deserialize,
         CreateProjectInput,
@@ -508,7 +497,7 @@ fn main() {
     export!(Deserialize, InstallHookRuleTemplateInput);
     export!(Serialize, InstallHookRuleTemplateOutput);
     export!(Deserialize, SchedulePreviewInput);
-    export!(Serialize, SchedulePreviewOutput, RunTaskSnapshot);
+    export!(Serialize, SchedulePreviewOutput, ConversationTaskSnapshot);
     clients!(root, "rule-clients.json",
         GET "/hook-rules" => listHookRules(ListHookRulesInput) -> ListHookRulesOutput, {"optionalQuery": ["agentId", "instanceId"], "query": ["agentId", "instanceId"]};
         GET "/hook-rules/catalog" => getHookRuleCatalog(GetHookRuleCatalogInput) -> HookRuleCatalog, {"optionalQuery": ["agentId"], "query": ["agentId"]};
@@ -866,17 +855,6 @@ fn main() {
         serde_json::to_string_pretty(&wire).unwrap() + "\n",
     )
     .unwrap();
-    let descriptor = serde_json::json!({
-        "id": RESUME_RUN_ID,
-        "scope": RESUME_RUN_SCOPE,
-        "path": RESUME_RUN_PATH,
-        "description": RESUME_RUN_DESCRIPTION,
-    });
-    fs::write(
-        root.join("resume-run.json"),
-        serde_json::to_string_pretty(&descriptor).unwrap() + "\n",
-    )
-    .unwrap();
     export!(Deserialize, ReadTarget, ReadMark, MarkReadInput);
     export!(Serialize, MarkReadOutput);
     export!(
@@ -930,7 +908,6 @@ fn main() {
     if bundled {
         schemas.write(root);
     }
-
     let mut definitions = generator.take_definitions(true);
     // Kotlin consumes run views as well as emitting commands. Honor Rust's
     // deserialization defaults (notably absent nullable timestamps in summaries).
@@ -972,18 +949,17 @@ fn main() {
     for (name, schema) in node_decoder.take_definitions(true) {
         definitions.insert(name, schema);
     }
-    let mut run_decoder = SchemaSettings::draft07().for_deserialize().into_generator();
-    run_decoder.subschema_for::<Run>();
-    for (name, schema) in run_decoder.take_definitions(true) {
+    let mut execution_decoder = SchemaSettings::draft07().for_deserialize().into_generator();
+    execution_decoder.subschema_for::<ConversationExecution>();
+    for (name, schema) in execution_decoder.take_definitions(true) {
         if matches!(
             name.as_str(),
-            "Run"
-                | "RunState"
-                | "RunSnapshot"
-                | "RunSkill"
-                | "RunWorkspace"
-                | "RunRequester"
-                | "RunTaskSnapshot"
+            "ConversationExecution"
+                | "ExecutionState"
+                | "ConversationSnapshot"
+                | "ConversationSkill"
+                | "ConversationWorkspace"
+                | "ConversationTaskSnapshot"
                 | "Retry"
                 | "Cause"
         ) {

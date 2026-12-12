@@ -68,13 +68,6 @@ class NativeParityPreviewTest {
     private fun preview(wide: Boolean, compact: Boolean = false, largeText: Boolean = false) {
         MockWebServer().use { server ->
             val now = System.currentTimeMillis()
-            val task =
-                build.cairn.contracts.RunTaskSnapshot(
-                    id = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
-                    name = "Revue hebdomadaire du projet",
-                    prompt = "Vérifier les changements et préparer le compte rendu.",
-                    agentId = MAIN_AGENT_ID,
-                )
             val agent =
                 Agent(
                     exclusiveNodes = emptyList(),
@@ -103,23 +96,26 @@ class NativeParityPreviewTest {
                     now,
                     "reply",
                 )
-            val run =
-                Run(
-                    id = "run",
-                    taskId = task.id,
+            val chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1"
+            val execution =
+                ConversationExecution(
+                    chatId = chatId,
                     status = "succeeded",
-                    taskName = task.name,
-                    snapshot = Snapshot(task = task, agent = agent, project = project),
+                    snapshot =
+                        Snapshot(
+                            agent = agent,
+                            project = project,
+                            task = build.cairn.contracts.ConversationTaskSnapshot(id = chatId),
+                        ),
                     outcome = outcome,
                 )
             val chat =
                 Chat(
-                    id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
+                    id = chatId,
                     title = "Simplifier l’interface mobile",
                     agentName = agent.name,
                     projectName = project.name,
-                    runId = run.id,
-                    run = run,
+                    execution = execution,
                     updatedAt = now,
                 )
             val files =
@@ -127,7 +123,7 @@ class NativeParityPreviewTest {
                     listOf(
                         Deliverable(
                             id = "report",
-                            runId = "run",
+                            chatId = chatId,
                             key = "report",
                             messageId = "reply",
                             title = "Compte rendu de la version",
@@ -140,7 +136,7 @@ class NativeParityPreviewTest {
                         ),
                         Deliverable(
                             id = "notes",
-                            runId = "run",
+                            chatId = chatId,
                             key = "notes",
                             messageId = "reply",
                             title = "Notes de validation",
@@ -153,7 +149,7 @@ class NativeParityPreviewTest {
                         ),
                         Deliverable(
                             id = "changes",
-                            runId = "run",
+                            chatId = chatId,
                             key = "changes",
                             messageId = "reply",
                             title = "Détails des modifications",
@@ -175,13 +171,13 @@ class NativeParityPreviewTest {
                         "une-longue-adresse-".repeat(7)
             val events =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = now - 60000,
                         type = "chat.user",
                         text = "Peux-tu simplifier cette interface ?",
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 2,
                         createdAt = now,
                         type = "item.completed",
@@ -216,7 +212,7 @@ class NativeParityPreviewTest {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         if (
                             request.path!!.startsWith(
-                                "/api/installations/fixture/api/runs/run/artifacts/"
+                                "/api/installations/fixture/api/chats/$chatId/artifacts/"
                             )
                         )
                             return MockResponse()
@@ -256,16 +252,14 @@ class NativeParityPreviewTest {
                                     wireJson.encodeToString(
                                         build.cairn.contracts.ListProjectsOutput(listOf(project))
                                     )
-                                "/api/installations/fixture/api/runs" ->
-                                    wireJson.encodeToString(listOf(run))
                                 "/api/installations/fixture/api/schedule/preview" ->
                                     """{"occurrences":[${now + 86400000},${now + 8 * 86400000}]}"""
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return stream(LiveState(chats = listOf(chat)))
-                                "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream" ->
-                                    return stream(LiveState(chat = chat, run = chat.run))
-                                "/api/installations/fixture/api/runs/run/stream" ->
-                                    return stream(LiveState(run = run))
+                                "/api/installations/fixture/api/chats/$chatId/stream" ->
+                                    return stream(
+                                        LiveState(chat = chat, execution = chat.execution)
+                                    )
                                 "/api/installations/fixture/api/skills" -> "[]"
                                 "/api/installations/fixture/api/mcps" -> """{"mcps":[]}"""
                                 else -> "{}"

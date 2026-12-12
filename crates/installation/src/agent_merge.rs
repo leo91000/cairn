@@ -142,14 +142,23 @@ pub(crate) fn merge(
             ));
         }
     }
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs WHERE json_extract(snapshot,'$.agent.id')=?",
-        [source_id],
-    )?;
+    let run_ids: Vec<String> = db
+        .0
+        .prepare_cached(
+            "SELECT chat_id FROM conversation_snapshots WHERE json_extract(snapshot,'$.agent.id')=?",
+        )?
+        .query_map([source_id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut runs = Vec::with_capacity(run_ids.len());
+    for chat_id in &run_ids {
+        if let Some(run) = db.run(chat_id)? {
+            runs.push(run);
+        }
+    }
     if runs.iter().any(|run| {
         crate::run_status::RunStatus::of(run).is_some_and(crate::run_status::RunStatus::is_active)
             || run["recoveryPending"] == true
-            || executing.iter().any(|id| run["id"] == *id)
+            || executing.iter().any(|id| run["chatId"] == *id)
     }) {
         return Err(Error::conflict(
             "The source agent still has active work. Wait for it to finish before merging.",
@@ -177,12 +186,13 @@ pub(crate) fn merge(
     // Keep each run's provider, model, instructions and access snapshot. Only its
     // profile identity changes so recovery and live authorization find the target.
     for run in &runs {
-        let mut snapshot = required(db.run_snapshot(text(run, "id"))?, "Run snapshot not found")?;
+        let chat_id = text(run, "chatId");
+        let mut snapshot = required(db.run_snapshot(chat_id)?, "Execution snapshot not found")?;
         snapshot.agent.id = target.id;
         if snapshot.task.agent_id == source_id {
             snapshot.task.agent_id = target_id.to_owned();
         }
-        db.change_run(text(run, "id"), crate::runs::RunChanges::snapshot(snapshot))?;
+        db.change_run(chat_id, crate::runs::RunChanges::snapshot(snapshot))?;
     }
     crate::service::forget_agent(db, source_id)?;
     db.remove_agent(source_id)?;

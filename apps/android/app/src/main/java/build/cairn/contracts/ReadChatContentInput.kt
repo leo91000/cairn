@@ -7,11 +7,18 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class ReadChatContentInput(
     val chatId: String,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val entryId: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val eventId: Long? = null,
     val offset: Long = 0,
     val sha256: String? = null,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val timelineSnapshot: TimelineEntry? = null,
 ) {
     init {
         java.util.UUID.fromString(chatId)
+        eventId?.let { require(it in 1L..9007199254740991L) }
         require(offset in 0L..9007199254740991L)
         sha256?.let { require(Regex("^[a-f0-9]{64}\$").containsMatchIn(it)) }
     }

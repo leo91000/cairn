@@ -48,7 +48,7 @@ function event(id: number, text: string, user = false): TimelineEntry {
   const createdAt = 1_700_000_000_000 + id
   return {
     id: user ? `user:${id}` : `message:1:answer-${id}`,
-    runId: 'measurement',
+    chatId: 'measurement',
     position: id,
     revision: id,
     source: id,

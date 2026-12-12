@@ -1,5 +1,5 @@
 import type { ChatDetail, ChatMessage } from '../../../packages/contracts/chats'
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { describe, expect, it } from 'vitest'
 import {
@@ -30,7 +30,7 @@ function message(id: string, overrides: Partial<ChatMessage> = {}): ChatMessage 
   }
 }
 
-function chat(messages: ChatMessage[], run: Partial<Run> | null = null, paused = false): ChatDetail {
+function chat(messages: ChatMessage[], execution: Partial<ConversationExecution> | null = null, paused = false): ChatDetail {
   return {
     slug: '',
     revision: '',
@@ -45,23 +45,22 @@ function chat(messages: ChatMessage[], run: Partial<Run> | null = null, paused =
     agentName: 'Agent',
     projectId: null,
     projectName: null,
-    runId: run?.id ?? null,
     paused,
     createdAt: 1,
     updatedAt: 1,
-    status: run?.status ?? 'idle',
+    status: execution?.status ?? 'idle',
     pendingQuestions: 0,
     pendingSideQuestions: 0,
     canAskSideQuestion: false,
     sideQuestions: [],
     questions: [],
     messages,
-    run: run as Run | null,
+    execution: execution as ConversationExecution | null,
   }
 }
 
 const running = {
-  id: 'run',
+  chatId: 'chat',
   status: 'running' as const,
   chatExecution: {
     attachments: [],
@@ -85,7 +84,7 @@ describe('chat delivery presentation', () => {
     expect(scheduledWakeup(detail)).toBe(detail.wakeup)
     expect(chatDelivery(detail, []).sending).toEqual([])
     for (const status of ['running', 'queued', 'failed'] as const)
-      expect(scheduledWakeup({ ...detail, run: { ...detail.run!, status } })).toBeNull()
+      expect(scheduledWakeup({ ...detail, execution: { ...detail.execution!, status } })).toBeNull()
     expect(scheduledWakeup({ ...detail, paused: true })).toBeNull()
     expect(scheduledWakeup({ ...detail, lifecycle: 'deleted' })).toBeNull()
     expect(scheduledWakeup({ ...detail, wakeup: null })).toBeNull()
@@ -131,17 +130,17 @@ describe('chat delivery presentation', () => {
       accountWaitReason: 'Reconnect your Claude Code account in Connections to continue.',
       accountRequired: 'claude',
     })
-    expect(chatWaitNotice(detail.run)).toEqual({ account: 'Claude Code', message: 'Reconnect your Claude Code account in Connections to continue. Your message is saved and will be sent then.' })
+    expect(chatWaitNotice(detail.execution)).toEqual({ account: 'Claude Code', message: 'Reconnect your Claude Code account in Connections to continue. Your message is saved and will be sent then.' })
     expect(chatDelivery(detail, []).sending[0]).toMatchObject({ label: 'Waiting for a Claude Code account', held: true })
-    detail.run!.status = 'running'
-    expect(chatWaitNotice(detail.run)).toBeNull()
+    detail.execution!.status = 'running'
+    expect(chatWaitNotice(detail.execution)).toBeNull()
     expect(chatDelivery(detail, []).sending[0]).toEqual({ message: detail.messages[0], label: '' })
   })
   it('preserves other waiting reasons without offering an unrelated reconnection', () => {
     const detail = chat([message('first')], { ...running, status: 'queued', accountWaitReason: 'Waiting for the previous execution to stop before recovery.' })
-    expect(chatWaitNotice(detail.run)).toEqual({ account: null, message: detail.run!.accountWaitReason })
+    expect(chatWaitNotice(detail.execution)).toEqual({ account: null, message: detail.execution!.accountWaitReason })
     expect(chatDelivery(detail, []).sending[0]).toEqual({ message: detail.messages[0], label: '', held: true })
-    expect(chatWaitNotice({ ...detail.run!, accountWaitReason: '' })).toBeNull()
+    expect(chatWaitNotice({ ...detail.execution!, accountWaitReason: '' })).toBeNull()
   })
   it('puts the first idle send in the transcript while later messages wait', () => {
     const result = chatDelivery(chat([message('first'), message('next')]), [])
@@ -176,7 +175,7 @@ describe('chat delivery presentation', () => {
     expect(chatDelivery(chat([message('first', { status: 'sending' })], running), [], outgoing).sending).toHaveLength(1)
     const cards: TimelineEntry[] = [{
       id: 'user:1',
-      runId: 'run',
+      chatId: 'chat',
       position: 1,
       revision: 1,
       source: 1,

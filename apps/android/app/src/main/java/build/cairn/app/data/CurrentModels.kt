@@ -34,18 +34,18 @@ typealias Chat = build.cairn.contracts.Chat
 
 val Chat.exclusiveSuspended: Boolean
     get() =
-        (run?.status ?: status) in listOf("running", "queued") &&
-            (suspendedByExclusive != null || run?.suspendedByExclusive != null)
+        (execution?.status ?: status) in listOf("running", "queued") &&
+            (suspendedByExclusive != null || execution?.suspendedByExclusive != null)
 
 typealias Deliverable = build.cairn.contracts.Deliverable
 
 fun Deliverable.path(preview: Boolean = false) =
-    "/runs/${segment(runId)}/artifacts/${segment(id)}" +
+    "/chats/${segment(chatId)}/artifacts/${segment(id)}" +
         if (preview) "?preview=1" else "?download=1"
 
 fun latestArtifacts(items: List<Deliverable>) =
     items
-        .groupBy { it.runId to it.key }
+        .groupBy { it.chatId to it.key }
         .values
         .map { versions -> versions.maxBy { it.version } }
         .sortedBy { it.createdAt }
@@ -53,9 +53,7 @@ fun latestArtifacts(items: List<Deliverable>) =
 @Serializable
 data class LiveState(
     val planTurnsEnabled: Boolean = false,
-    val runConversationPaused: Boolean = false,
-    val workspaceCleanupBlockedByInput: Boolean = false,
-    val run: Run? = null,
+    val execution: ConversationExecution? = null,
     val chat: Chat? = null,
     val chats: List<Chat>? = null,
     val artifacts: List<Deliverable> = emptyList(),
@@ -63,9 +61,13 @@ data class LiveState(
     val historyRevision: String? = null,
 )
 
-/** The conversation's run is the state's own `run`: compact streams and saved copies omit it. */
-fun LiveState.withChatRun(): LiveState =
-    if (chat == null || chat.run != null || run == null) this else copy(chat = chat.copy(run = run))
+/**
+ * The conversation's execution is the state's own `execution`: compact streams and saved copies
+ * omit it.
+ */
+fun LiveState.withChatExecution(): LiveState =
+    if (chat == null || chat.execution != null || execution == null) this
+    else copy(chat = chat.copy(execution = execution))
 
 /** Changes applied to the conversation list sent when the stream opens. */
 @Serializable
@@ -94,7 +96,7 @@ fun List<Chat>.applyChanges(changes: ChatChanges): List<Chat> {
  * list changes on their own; both apply to the list received before.
  */
 fun nextLiveState(previous: LiveState?, state: LiveState?, changes: ChatChanges?): LiveState? {
-    var next = state?.withChatRun() ?: previous
+    var next = state?.withChatExecution() ?: previous
     if (next != null && state != null && state.chats == null && previous?.chats != null)
         next = next.copy(chats = previous.chats)
     val chats = next?.chats
@@ -103,10 +105,7 @@ fun nextLiveState(previous: LiveState?, state: LiveState?, changes: ChatChanges?
     return next
 }
 
-/**
- * The saved stream paths of conversations that left the list: deleted, or no longer shared. Their
- * saved copies go, as on the web, with every saved run log (`HistoryCache.removeRunLogs`).
- */
+/** The saved stream paths of conversations that left the list: deleted, or no longer shared. */
 fun leftChatPaths(previous: List<Chat>?, chats: List<Chat>?): List<String> {
     if (previous == null || chats == null) return emptyList()
     val listed = chats.mapTo(HashSet()) { it.id }
@@ -120,7 +119,7 @@ fun savedChatPath(id: String) = "/chats/${segment(id)}/stream"
 
 @Serializable
 data class LiveBatch(
-    val events: List<RunEvent>,
+    val events: List<ChatEvent>,
     val state: LiveState? = null,
     val reset: Boolean,
     val more: Boolean,
@@ -188,7 +187,7 @@ fun Mcp.settings(
 
 @Serializable data class UrlResult(val url: String)
 
-typealias RunWorkspace = build.cairn.contracts.RunWorkspace
+typealias ConversationWorkspace = build.cairn.contracts.ConversationWorkspace
 
 /**
  * Recognize only a delivered file on the connected origin; tool-provided URLs are never fetched.
@@ -224,11 +223,11 @@ fun artifactPathForLink(
         when {
             url.encodedPath.startsWith("$prefix/") -> url.encodedPath.removePrefix(prefix)
             // Agent messages may carry an installation-relative link.
-            installationId != null && url.encodedPath.startsWith("/api/runs/") ->
+            installationId != null && url.encodedPath.startsWith("/api/chats/") ->
                 url.encodedPath.removePrefix("/api")
             else -> return null
         }
-    return path.takeIf { Regex("/runs/[A-Za-z0-9_-]+/artifacts/[A-Za-z0-9_-]+").matches(it) }
+    return path.takeIf { Regex("/chats/[A-Za-z0-9_-]+/artifacts/[A-Za-z0-9_-]+").matches(it) }
 }
 
 fun build.cairn.contracts.McpInput.replacement() =

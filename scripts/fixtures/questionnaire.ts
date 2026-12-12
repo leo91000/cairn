@@ -27,7 +27,7 @@ window.questionnaireHistory = (text: string) => {
   // The server's card for the person's answer, as the conversation receives it.
   history.value = [{
     id: 'user:1',
-    runId: 'run',
+    chatId: 'chat',
     position: 1,
     revision: 1,
     source: 1,
@@ -49,7 +49,6 @@ window.questionnaireRaw = (fields: unknown) => {
   questions.value = [{
     id: 'question',
     chatId: 'chat',
-    runId: 'run',
     blocking: false,
     status: 'pending',
     source: 'cairn',
@@ -62,7 +61,6 @@ window.questionnaire = (fields: unknown) => {
   const value = {
     id: 'question',
     chatId: 'chat',
-    runId: 'run',
     blocking: false,
     status: 'pending',
     source: 'cairn',

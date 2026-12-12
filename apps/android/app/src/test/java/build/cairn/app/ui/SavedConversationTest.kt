@@ -6,20 +6,22 @@ import org.junit.Test
 
 /** Mirrors the web's `savedIsCurrent`: which saved conversations open before their stream. */
 class SavedConversationTest {
-    private val run =
-        Run(
-            id = "run",
+    private val execution =
+        ConversationExecution(
+            chatId = "chat",
             status = "succeeded",
             finishedAt = 20,
-            taskId = "",
         )
-    private val chat = Chat(id = "chat", runId = "run", updatedAt = 10, status = "succeeded")
+    private val chat = Chat(id = "chat", updatedAt = 10, status = "succeeded")
 
-    private fun saved(run: Run? = this.run, chat: Chat? = this.chat) =
+    private fun saved(
+        execution: ConversationExecution? = this.execution,
+        chat: Chat? = this.chat,
+    ) =
         CachedHistory(
             cursor = 1,
-            history = "v2:run:1",
-            state = LiveState(run = run, chat = chat),
+            history = "v2:chat:1",
+            state = LiveState(execution = execution, chat = chat),
             events = emptyList(),
         )
 
@@ -62,11 +64,10 @@ class SavedConversationTest {
     fun `a later turn, a change or work in progress make it outdated`() {
         assertFalse(savedIsCurrent(saved(), listOf(chat.copy(finishedAt = 30))))
         assertFalse(savedIsCurrent(saved(), listed(chat.copy(updatedAt = 11))))
-        assertFalse(savedIsCurrent(saved(), listed(chat.copy(runId = "other"))))
-        val working = run.copy(status = "running", finishedAt = null)
+        val working = execution.copy(status = "running", finishedAt = null)
         assertFalse(
             savedIsCurrent(
-                saved(run = working),
+                saved(execution = working),
                 listOf(chat.copy(status = "running", finishedAt = null)),
             )
         )

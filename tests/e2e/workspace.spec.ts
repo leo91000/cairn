@@ -183,14 +183,19 @@ test('edits supporting files and cancels work without losing history', async ({
     page.getByRole('heading', { name: 'Checks', exact: true }),
   ).toBeVisible()
   await page.keyboard.press('Escape')
-  const { run } = await startConversation(workspace, 'Keep prior runs', 'fixture:chat-hang')
-  await page.goto(workspacePath(`/runs/${run.id}`))
-  await expect(page.getByRole('button', { name: 'Stop run', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Stop run', exact: true }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Stop run', exact: true }).click()
-  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('cancelled')
-  await page.getByRole('link', { name: 'Back to runs' }).click()
-  await expect(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`).first()).toBeVisible()
+  const { chat } = await startConversation(workspace, 'Keep prior conversations', 'fixture:chat-hang')
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await expect(page.getByRole('button', { name: 'Stop response', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Stop response', exact: true }).click()
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('cancelled')
+  await page.goto(workspacePath('/'))
+  const row = page.locator(`[data-fil-key="chat:${chat.id}"]:visible`).first()
+  await expect(async () => {
+    const recentToggle = page.locator('[data-fil-section="recent"] [data-fil-section-control="toggle"]:visible')
+    if (!await row.isVisible() && await recentToggle.count() && await recentToggle.first().getAttribute('aria-expanded') === 'false')
+      await recentToggle.first().click()
+    await expect(row).toBeVisible({ timeout: 1000 })
+  }).toPass({ timeout: 10000 })
 })
 
 test('approves a scoped OAuth connector and revokes its grant', async ({

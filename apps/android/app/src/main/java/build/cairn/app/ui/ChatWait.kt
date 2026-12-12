@@ -32,11 +32,10 @@ import build.cairn.contracts.ChatWaitResume
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
-/** What a conversation waits for: a timer, a plugin's condition, another Cairn run or several. */
+/** What a conversation waits for: a timer, a plugin's condition, a delegated task or several. */
 internal enum class WaitKind {
     TIMER,
     CONDITION,
-    RUN,
     TASK,
     GROUP,
 }
@@ -60,12 +59,10 @@ internal data class WaitOutcome(val tone: WaitTone, val title: String, val detai
 
 /** One condition of a group, as its card lists it. */
 internal data class WaitMember(
-    /** A native run/task, or a plugin condition. */
+    /** A delegated task or a plugin condition. */
     val kind: WaitKind,
     val title: String,
     val details: List<String>,
-    /** The run it waits for, which its row opens. */
-    val runId: String? = null,
     /** Its result, once it has one; failures included. */
     val outcome: WaitOutcome? = null,
     /**
@@ -73,7 +70,7 @@ internal data class WaitMember(
      */
     val nextCheckAt: Long? = null,
     val lastError: String? = null,
-    /** The delegated conversation, available before its first run starts. */
+    /** The delegated conversation, which its row opens. */
     val chatId: String? = null,
 )
 
@@ -109,8 +106,7 @@ internal data class LiveWait(
     val busy: Boolean = false,
     /** A read-only view shows the wait without pause controls. */
     val canPause: Boolean = true,
-    /** Opens a run a grouped wait waits for. */
-    val openRun: ((String) -> Unit)? = null,
+    /** Opens a delegated conversation a grouped wait waits for. */
     val openChat: ((String) -> Unit)? = null,
     /** Its result arrived while the turn that scheduled it has not ended. */
     val resume: ChatWaitResume? = null,
@@ -191,7 +187,7 @@ internal fun isWaitTool(item: JsonObject?): Boolean {
         (item.string("server") == "cairn_workspace" && tool in setOf("sleep", "wait_for"))
 }
 
-internal fun RunEvent.wakeupPayload(): ChatWakeup? = payload?.let {
+internal fun ChatEvent.wakeupPayload(): ChatWakeup? = payload?.let {
     runCatching { wireJson.decodeFromJsonElement<ChatWakeup>(JsonObject(it)) }.getOrNull()
 }
 
@@ -265,16 +261,7 @@ internal fun waitMembers(
                 final.getOrNull(index).asObject()?.get("result").asObject()
             else recorded
         val outcome = result?.takeIf { it.string("state").isNotEmpty() }?.let(::waitOutcome)
-        if (condition.string("type") == "run_finished") {
-            val runId = condition.string("runId")
-            WaitMember(
-                WaitKind.RUN,
-                "Exécution Cairn",
-                listOfNotNull(runId.take(8).ifBlank { null }),
-                runId.ifBlank { null },
-                outcome,
-            )
-        } else if (condition.string("type") == "task_finished") {
+        if (condition.string("type") == "task_finished") {
             val chatId = condition.string("chatId")
             WaitMember(
                 WaitKind.TASK,
@@ -350,13 +337,6 @@ internal fun waitTarget(wakeup: ChatWakeup, now: Long = System.currentTimeMillis
     val mode = waitGroupMode(condition)
     return when {
         mode != null -> groupTarget(mode, wakeup)
-        condition.string("type") == "run_finished" ->
-            WaitTarget(
-                WaitKind.RUN,
-                "Attente de la fin d’une autre exécution",
-                "Autre exécution",
-                emptyList(),
-            )
         condition.string("type") == "task_finished" ->
             WaitTarget(
                 WaitKind.TASK,
@@ -421,7 +401,7 @@ internal fun waitCountdown(wakeup: ChatWakeup, now: Long = System.currentTimeMil
  */
 internal fun liveWakeup(chat: Chat?): ChatWakeup? {
     val wakeup = chat?.wakeup ?: return null
-    val status = chat.run?.status ?: chat.status
+    val status = chat.execution?.status ?: chat.status
     if (chat.lifecycle != "active") return null
     // A turn stopped to resume its wait keeps that wait.
     if (chat.waitResume?.wakeupId == wakeup.id) return wakeup
@@ -522,27 +502,6 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
             observation.string("error"),
         )
     }
-    if (observation.string("type") == "run_finished")
-        return when (val status = observation.string("status")) {
-            "succeeded" ->
-                WaitOutcome(
-                    WaitTone.OK,
-                    "L’exécution est terminée",
-                    when (observation.string("outcomeStatus")) {
-                        "blocked" -> "Bloquée"
-                        "needs_input" -> "Attend votre réponse"
-                        else -> ""
-                    },
-                )
-            "failed" -> WaitOutcome(WaitTone.ERROR, "L’exécution a échoué", "")
-            else ->
-                WaitOutcome(
-                    WaitTone.WARNING,
-                    if (status == "cancelled") "L’exécution a été annulée"
-                    else "L’exécution a été interrompue",
-                    "",
-                )
-        }
     // A plugin result without its own wording: its conclusion, when it has one.
     val conclusion = observation["conclusion"].text()
     return when {
@@ -616,7 +575,6 @@ private fun waitIcon(kind: WaitKind) =
     when (kind) {
         WaitKind.TIMER -> CairnIcons.Hourglass
         WaitKind.CONDITION -> CairnIcons.Workflow
-        WaitKind.RUN,
         WaitKind.TASK -> CairnIcons.Orbit
         WaitKind.GROUP -> CairnIcons.Layers
     }
@@ -635,7 +593,6 @@ internal fun observedTarget(observation: JsonObject?): String =
             }
         observation.string("type") == "job_finished" -> "Travail de fond"
         observation.string("type") == "task_finished" -> "Tâche déléguée"
-        observation.string("type") == "run_finished" -> "Autre exécution"
         observation.string("type") == "time" -> "Heure prévue"
         else ->
             observation["display"].asObject()?.get("short").text().ifBlank {
@@ -948,7 +905,7 @@ internal fun WaitCard(wait: ActivityWait) {
                             !retrying &&
                             wakeup?.condition != null &&
                             // A group times each of its conditions in its own list.
-                            wakeup.conditionJson.string("type") !in setOf("run_finished", "group")
+                            wakeup.conditionJson.string("type") != "group"
                     val next = latest?.nextCheckAt
                     val checked =
                         if (!polled) ""
@@ -1025,7 +982,6 @@ internal fun WaitCard(wait: ActivityWait) {
                     timedOut = observation.string("state") == "timed_out",
                     folded = finished && !current,
                     now = now,
-                    openRun = live?.openRun,
                     openChat = live?.openChat,
                     modifier = Modifier.padding(start = 58.dp, end = 12.dp, bottom = 12.dp),
                 )
@@ -1121,7 +1077,6 @@ private fun WaitMembers(
     timedOut: Boolean,
     folded: Boolean,
     now: Long,
-    openRun: ((String) -> Unit)?,
     openChat: ((String) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -1234,7 +1189,6 @@ private fun WaitMembers(
                             timedOut,
                             start + index == first,
                             now,
-                            openRun,
                             openChat,
                         )
                     }
@@ -1274,7 +1228,6 @@ private fun WaitMemberRow(
     timedOut: Boolean,
     first: Boolean,
     now: Long,
-    openRun: ((String) -> Unit)?,
     openChat: ((String) -> Unit)?,
 ) {
     val outcome = member.outcome
@@ -1287,7 +1240,7 @@ private fun WaitMemberRow(
                 else "Inutile : un autre résultat est arrivé avant"
             !live -> "Résultat attendu"
             member.lastError != null -> "Contrôle échoué · nouvel essai"
-            member.kind in setOf(WaitKind.RUN, WaitKind.TASK) -> "Attente de sa fin"
+            member.kind == WaitKind.TASK -> "Attente de sa fin"
             member.nextCheckAt != null ->
                 if (member.nextCheckAt > now) "Contrôle dans ${timeLeft(member.nextCheckAt - now)}"
                 else "Contrôle en cours…"
@@ -1301,13 +1254,8 @@ private fun WaitMemberRow(
             live && member.lastError != null -> signal.warning
             else -> MaterialTheme.colorScheme.onSurfaceVariant
         }
-    val openTarget =
-        when {
-            member.chatId != null && openChat != null -> ({ openChat(member.chatId) })
-            member.runId != null && openRun != null -> ({ openRun(member.runId) })
-            else -> null
-        }
-    val openLabel = if (member.chatId != null) "Ouvrir la tâche" else "Ouvrir l’exécution"
+    val openTarget = member.chatId?.let { target -> openChat?.let { { it(target) } } }
+    val openLabel = "Ouvrir la tâche"
     Row(
         Modifier.fillMaxWidth()
             .testTag("wait-member")

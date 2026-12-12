@@ -97,9 +97,9 @@ class EngineStatusTest {
     @Test
     fun `the usage banner gives the reset the engine reported on the current failure`() {
         val resetsAt = 1_893_499_200_000L
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "running",
                 accountWaitReason = "Usage exhausted.",
                 snapshot =
@@ -122,18 +122,15 @@ class EngineStatusTest {
                                 provider = "claude",
                             ),
                         task =
-                            build.cairn.contracts.RunTaskSnapshot(
-                                agentId = build.cairn.app.data.MAIN_AGENT_ID,
-                                id = "00000000-0000-4000-8000-000000000003",
-                                name = "Fixture",
-                                prompt = "Fixture",
+                            build.cairn.contracts.ConversationTaskSnapshot(
+                                id = "00000000-0000-4000-8000-000000000003"
                             ),
                     ),
-                taskId = "",
             )
         fun failure(current: Boolean) =
             TimelineCard(
                 attempt = 0,
+                chatId = "chat",
                 content =
                     TimelineContent.C(
                         TimelineNotice(
@@ -152,16 +149,15 @@ class EngineStatusTest {
                 id = "notice:1",
                 position = 1,
                 revision = 1,
-                runId = "run",
                 source = 1,
                 turn = 1,
                 updatedAt = 1,
             )
-        val quota = chatQuota(run, listOf(failure(true)))!!
+        val quota = chatQuota(execution, listOf(failure(true)))!!
         assertEquals("Your usage allowance is used up for now.", quota.message)
         assertEquals(limitReset(resetsAt), quota.reset)
         // A limit from a turn the conversation moved past lends nothing to a later wait.
-        assertNull(chatQuota(run, listOf(failure(false)))!!.reset)
+        assertNull(chatQuota(execution, listOf(failure(false)))!!.reset)
     }
 
     @Test

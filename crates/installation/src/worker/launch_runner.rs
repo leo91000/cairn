@@ -37,7 +37,7 @@ async fn pause_native_turn(
     let code = status.code().unwrap_or(STOPPED);
     let accepted = matches!(reply, Ok(Event::Accepted { request_id }) if request_id == id);
     let receipt = if accepted && code == NATIVE_TURN_PAUSED {
-        super::super::held::turn_receipt(s, text(&run, "id"), &turn, false)
+        super::super::held::turn_receipt(s, text(&run, "chatId"), &turn, false)
             .await
             .ok()
     } else {

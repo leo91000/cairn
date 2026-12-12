@@ -96,9 +96,9 @@ async function createFailedCodexQuotaChat(
   const chat = await workspace.api('/api/chats', 'POST', {})
   const turnId = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: turnId, text: 'Keep this Codex turn and session' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
-  const before = workspace.service.chats.detail(chat.id).run!
-  workspace.service.store.updateRun(before.id, {
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  const before = workspace.service.chats.detail(chat.id).execution!
+  workspace.service.store.updateRun(chat.id, {
     status: 'failed',
     error: 'Usage limit has been reached',
     resumeAvailable: true,
@@ -112,8 +112,8 @@ async function createFailedCodexQuotaChat(
     },
   })
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
-  workspace.service.store.event(before.id, 'turn.failed', 'Usage limit has been reached', { type: 'turn.failed' })
-  workspace.service.store.event(before.id, 'status', 'failed')
+  workspace.service.store.event(chat.id, 'turn.failed', 'Usage limit has been reached', { type: 'turn.failed' })
+  workspace.service.store.event(chat.id, 'status', 'failed')
 
   return { chat, before, turnId }
 }
@@ -344,7 +344,7 @@ for (const entry of ['command', 'workspace link', 'search draft'] as const) {
       if (entry === 'search draft') {
         await palette.getByRole('combobox', { name: 'Search', exact: true }).fill('Same content, separate conversation')
         const firstChat = attempts[0]!.chatId
-        await expect.poll(() => workspace.service.chats.detail(firstChat).run?.status).toBe('succeeded')
+        await expect.poll(() => workspace.service.chats.detail(firstChat).execution?.status).toBe('succeeded')
         const decoy = await workspace.api('/api/chats', 'POST', {})
         await workspace.api(`/api/chats/${decoy.id}`, 'PUT', { title: 'Same content, separate conversation decoy', revision: decoy.revision })
         const decoyOption = palette.getByRole('option', { name: 'Same content, separate conversation decoy Main agent', exact: true })
@@ -472,13 +472,13 @@ test('a transient agent error shows a retry countdown and resumes without user i
     id: randomUUID(),
     text: 'fixture:agent-failures:[{"codexErrorInfo":"other","message":"workspace routing discovery timed out"}]',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.retry?.attempt).toBe(1)
-  const waiting = (await workspace.api(`/api/chats/${chat.id}`)).run
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.retry?.attempt).toBe(1)
+  const waiting = (await workspace.api(`/api/chats/${chat.id}`)).execution
   expect(waiting.status).toBe('queued')
   waiting.retry.nextAttemptAt = Date.now() + 60_000
-  workspace.service.store.updateRun(waiting.id, { retry: waiting.retry })
+  workspace.service.store.updateRun(chat.id, { retry: waiting.retry })
   // A retry keeps earlier conversation events, including an interrupted background wait.
-  workspace.service.store.event(waiting.id, 'turn.waiting', '', {
+  workspace.service.store.event(chat.id, 'turn.waiting', '', {
     tasks: [{ id: 'old-build', description: 'Earlier background build' }],
   })
   await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -504,8 +504,8 @@ test('a transient agent error shows a retry countdown and resumes without user i
   }
 
   expect((await workspace.api(`/api/chats/${chat.id}`)).paused).toBe(false)
-  workspace.service.store.updateRun(waiting.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() } })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  workspace.service.store.updateRun(chat.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() } })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
   await expect(notice).toHaveCount(0)
   await expect(failure).toHaveCount(1)
@@ -517,9 +517,9 @@ test('cancelling automatic recovery pauses the conversation and preserves its wo
     id: randomUUID(),
     text: 'fixture:agent-failures:[{"code":"server_overloaded","message":"Please try again"}]',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.retry?.attempt).toBe(1)
-  const waiting = (await workspace.api(`/api/chats/${chat.id}`)).run
-  workspace.service.store.updateRun(waiting.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() + 60_000 } })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.retry?.attempt).toBe(1)
+  const waiting = (await workspace.api(`/api/chats/${chat.id}`)).execution
+  workspace.service.store.updateRun(chat.id, { retry: { ...waiting.retry, nextAttemptAt: Date.now() + 60_000 } })
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const notice = page.getByTestId('recovery-notice')
@@ -529,8 +529,8 @@ test('cancelling automatic recovery pauses the conversation and preserves its wo
   await notice.getByRole('button', { name: 'Cancel retry' }).click()
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).paused).toBe(true)
   await expect(notice).toHaveCount(0)
-  const stopped = (await workspace.api(`/api/chats/${chat.id}`)).run
-  expect(stopped.id).toBe(waiting.id)
+  const stopped = (await workspace.api(`/api/chats/${chat.id}`)).execution
+  expect(stopped.chatId).toBe(waiting.chatId)
   expect(stopped.workspace).toBe(waiting.workspace)
   expect(stopped.retry).toBeNull()
   expect(stopped.status).toBe('cancelled')
@@ -543,12 +543,12 @@ test('stopping a chat during native cleanup keeps the later message queued', asy
     text: 'Finish the current reply',
   })
   await expect.poll(() => {
-    const run = workspace.service.chats.detail(chat.id).run
-    return run && { status: run.status, recoveryPending: run.recoveryPending }
+    const execution = workspace.service.chats.detail(chat.id).execution
+    return execution && { status: execution.status, recoveryPending: execution.recoveryPending }
   }).toEqual({ status: 'succeeded', recoveryPending: false })
-  const completed = workspace.service.chats.detail(chat.id).run!
-  workspace.service.store.deferNativeCleanup(completed.id)
-  const closing = workspace.service.chats.detail(chat.id).run
+  const completed = workspace.service.chats.detail(chat.id).execution!
+  workspace.service.store.deferNativeCleanup(chat.id)
+  const closing = workspace.service.chats.detail(chat.id).execution
   expect(closing?.executionBackend).toBe('firecracker')
   expect(closing?.nativeCleanupPending).toBe(true)
   const following = randomUUID()
@@ -557,11 +557,11 @@ test('stopping a chat during native cleanup keeps the later message queued', asy
   await authenticateWorkspace(page)
   await page.getByRole('button', { name: 'Stop response' }).click()
 
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('cancelled')
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('cancelled')
   const stopped = workspace.service.chats.detail(chat.id)
   expect(stopped.paused).toBe(true)
-  expect(stopped.run?.finishedAt).toBe(completed.finishedAt)
-  expect(stopped.run?.sessionId).toBe(completed.sessionId)
+  expect(stopped.execution?.finishedAt).toBe(completed.finishedAt)
+  expect(stopped.execution?.sessionId).toBe(completed.sessionId)
   expect(workspace.service.store.chatMessages(chat.id).find(message => message.id === following)?.status).toBe('queued')
 })
 
@@ -571,7 +571,7 @@ test('native Codex reconnect notices remain visible until work continues', async
     id: randomUUID(),
     text: 'fixture:codex-reconnect fixture:chat-hang',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('running')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('running')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   for (const width of [1280, 390]) {
@@ -582,12 +582,12 @@ test('native Codex reconnect notices remain visible until work continues', async
   }
 
   await expect(page.getByText('Ignored retry notification', { exact: true })).toHaveCount(0)
-  const active = (await workspace.api(`/api/chats/${chat.id}`)).run
+  const active = (await workspace.api(`/api/chats/${chat.id}`)).execution
   expect(active.retry ?? null).toBeNull()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'finish now', mode: 'steer' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
-  const completed = (await workspace.api(`/api/chats/${chat.id}`)).run
-  expect(completed.id).toBe(active.id)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
+  const completed = (await workspace.api(`/api/chats/${chat.id}`)).execution
+  expect(completed.chatId).toBe(active.chatId)
   expect(completed.sessionId).toBe(active.sessionId)
   expect(completed.retry).toBeNull()
   await expect(page.getByText('Connection interrupted', { exact: true })).toHaveCount(0)
@@ -597,8 +597,8 @@ test('queued Claude conversation explains the missing account and continues afte
   test.setTimeout(90000)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep this request while connecting', provider: 'claude' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.accountRequired).toBe('claude')
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.accountWaitReason).toBe('Connect a Claude Code account in Connections before running this agent.')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountRequired).toBe('claude')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution.accountWaitReason).toBe('Connect a Claude Code account in Connections before running this agent.')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await page.setViewportSize({ width: 390, height: 844 })
@@ -614,8 +614,8 @@ test('queued Claude conversation explains the missing account and continues afte
   const dialog = page.getByRole('dialog', { name: 'Connect your Claude account' })
   await dialog.getByLabel('Claude authorization code').fill('fixture-code')
   await dialog.getByRole('button', { name: 'Finish sign-in' }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.accountRequired).toBeNull()
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution.accountRequired).toBeNull()
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await expect(page.getByText('Claude fixture completed', { exact: true })).toBeVisible()
   await expect(page.getByText('Claude Code account needed', { exact: true })).toHaveCount(0)
@@ -627,11 +627,11 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
   const chat = await workspace.api('/api/chats', 'POST', {})
   const turnId = randomUUID()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: turnId, text: 'Keep this Codex turn and session' })
-  await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
-  const before = workspace.service.chats.detail(chat.id).run!
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  const before = workspace.service.chats.detail(chat.id).execution!
   const savedAgent = before.snapshot.agent
   const message = 'Your workspace is out of credits. Ask your workspace owner to refill in order to continue.'
-  workspace.service.store.updateRun(before.id, {
+  workspace.service.store.updateRun(chat.id, {
     status: 'failed',
     error: message,
     resumeAvailable: true,
@@ -647,8 +647,8 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
     },
   })
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, paused: true })
-  workspace.service.store.event(before.id, 'turn.failed', message, { type: 'turn.failed', error: { message, codexErrorInfo: 'usageLimitExceeded' } })
-  workspace.service.store.event(before.id, 'status', 'failed')
+  workspace.service.store.event(chat.id, 'turn.failed', message, { type: 'turn.failed', error: { message, codexErrorInfo: 'usageLimitExceeded' } })
+  workspace.service.store.event(chat.id, 'status', 'failed')
 
   await page.route('**/codex/models', route => route.fulfill({
     json: {
@@ -719,7 +719,6 @@ test('same-provider quota resume submits the saved turn with the picker-applied 
 
   expect(resumeRequests[0]).toMatchObject({
     chatId: chat.id,
-    runId: before.id,
     turnId,
     selection: { model: 'fixture-deep', reasoning: 'ultra', speed: 'standard' },
   })
@@ -732,7 +731,7 @@ test('same-provider quota resume retries a prelaunch turn without selection', as
     reasoning: '',
     speed: '',
   })
-  workspace.service.store.updateRun(failed.before.id, { resumeAvailable: false })
+  workspace.service.store.updateRun(failed.chat.id, { resumeAvailable: false })
   await useRelayForHttpMocks(page)
 
   const requests: Record<string, unknown>[] = []
@@ -753,7 +752,6 @@ test('same-provider quota resume retries a prelaunch turn without selection', as
 
   expect(requests[0]).toMatchObject({
     chatId: failed.chat.id,
-    runId: failed.before.id,
     turnId: failed.turnId,
   })
   expect(requests[0]).not.toHaveProperty('selection')
@@ -838,7 +836,6 @@ test('same-provider quota resume preserves an inherited blank model', async ({ p
   await expectSingleResumeRequest(page, () => requests.get(speedOnly.chat.id)!.length)
   expect(requests.get(speedOnly.chat.id)![0]).toMatchObject({
     chatId: speedOnly.chat.id,
-    runId: speedOnly.before.id,
     turnId: speedOnly.turnId,
     selection: {
       model: '',
@@ -862,7 +859,6 @@ test('same-provider quota resume preserves an inherited blank model', async ({ p
   await expectSingleResumeRequest(page, () => requests.get(reasoningOnly.chat.id)!.length)
   expect(requests.get(reasoningOnly.chat.id)![0]).toMatchObject({
     chatId: reasoningOnly.chat.id,
-    runId: reasoningOnly.before.id,
     turnId: reasoningOnly.turnId,
     selection: {
       model: '',
@@ -1006,7 +1002,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => changedRequests.length)
   expect(changedRequests[0]).toMatchObject({
     chatId: changed.chat.id,
-    runId: changed.before.id,
     turnId: changed.turnId,
     selection: { model: 'fixture-deep', reasoning: 'high', speed: 'standard' },
   })
@@ -1028,7 +1023,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => unchangedRequests.length)
   expect(unchangedRequests[0]).toMatchObject({
     chatId: unchanged.chat.id,
-    runId: unchanged.before.id,
     turnId: unchanged.turnId,
     selection: { model: 'fixture-fast', reasoning: 'high', speed: 'standard' },
   })
@@ -1042,7 +1036,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => inheritedNoChangeRequests.length)
   expect(inheritedNoChangeRequests[0]).toMatchObject({
     chatId: inheritedNoChange.chat.id,
-    runId: inheritedNoChange.before.id,
     turnId: inheritedNoChange.turnId,
   })
   expect(inheritedNoChangeRequests[0]).not.toHaveProperty('selection')
@@ -1065,7 +1058,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => inheritedSpeedRequests.length)
   expect(inheritedSpeedRequests[0]).toMatchObject({
     chatId: inheritedSpeedOnly.chat.id,
-    runId: inheritedSpeedOnly.before.id,
     turnId: inheritedSpeedOnly.turnId,
     selection: { model: 'fixture-fast', reasoning: '', speed: 'standard' },
   })
@@ -1090,7 +1082,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => sameModelDefaultRequests.length)
   expect(sameModelDefaultRequests[0]).toMatchObject({
     chatId: sameModelDefault.chat.id,
-    runId: sameModelDefault.before.id,
     turnId: sameModelDefault.turnId,
     selection: { model: 'fixture-fast', reasoning: 'low', speed: 'standard' },
   })
@@ -1109,7 +1100,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => sameModelEffortRequests.length)
   expect(sameModelEffortRequests[0]).toMatchObject({
     chatId: sameModelEffort.chat.id,
-    runId: sameModelEffort.before.id,
     turnId: sameModelEffort.turnId,
     selection: { model: 'fixture-fast', reasoning: 'low', speed: 'standard' },
   })
@@ -1129,7 +1119,6 @@ test('same-provider quota resume submits the changed model default and unchanged
   await expectSingleResumeRequest(page, () => resetDefaultRequests.length)
   expect(resetDefaultRequests[0]).toMatchObject({
     chatId: resetDefaultIntent.chat.id,
-    runId: resetDefaultIntent.before.id,
     turnId: resetDefaultIntent.turnId,
   })
   expect(resetDefaultRequests[0]).not.toHaveProperty('selection')

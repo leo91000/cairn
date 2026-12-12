@@ -13,8 +13,8 @@ class ConversationPresentationTest {
         val failed = listOf(failureCard(1, old, quota = true))
         val recovered = listOf(failureCard(1, old, quota = true, current = false))
         val admission =
-            Run(
-                id = "run",
+            ConversationExecution(
+                chatId = "chat",
                 status = "queued",
                 accountWaitReason = "Waiting for a Codex account with available usage.",
                 snapshot =
@@ -37,14 +37,10 @@ class ConversationPresentationTest {
                                 provider = "codex",
                             ),
                         task =
-                            build.cairn.contracts.RunTaskSnapshot(
-                                agentId = build.cairn.app.data.MAIN_AGENT_ID,
-                                id = "00000000-0000-4000-8000-000000000003",
-                                name = "Fixture",
-                                prompt = "Fixture",
+                            build.cairn.contracts.ConversationTaskSnapshot(
+                                id = "00000000-0000-4000-8000-000000000003"
                             ),
                     ),
-                taskId = "",
             )
         val quota = chatQuota(admission, recovered)!!
         assertEquals("Codex", quota.provider)
@@ -69,52 +65,57 @@ class ConversationPresentationTest {
     @Test
     fun `quota waits stop the working label and saved failures require manual resume`() {
         val message = "You've hit your individual spend limit · your weekly limit resets 3pm (UTC)"
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "running",
                 accountWaitReason =
                     "Usage exhausted. Waiting for an available Claude Code account to resume.",
-                taskId = "",
             )
-        val chat = Chat(id = "chat", run = run)
+        val chat = Chat(id = "chat", execution = execution)
         assertEquals(
             ConversationState("En attente de quota", working = false),
             conversationState(chat, "Agent", null),
         )
-        assertTrue(chatQuota(run, emptyList())!!.automatic)
+        assertTrue(chatQuota(execution, emptyList())!!.automatic)
         val paused = chat.copy(paused = true)
         assertEquals("En pause", conversationState(paused, "Agent", null).status)
-        assertTrue(chatQuota(paused.run, emptyList())!!.automatic)
-        val saved = chatQuota(run.copy(status = "failed", error = message), emptyList())!!
+        assertTrue(chatQuota(paused.execution, emptyList())!!.automatic)
+        val saved = chatQuota(execution.copy(status = "failed", error = message), emptyList())!!
         assertFalse(saved.automatic)
         assertEquals("3pm (UTC)", saved.reset)
         assertTrue(saved.spend)
         assertNull(
-            chatQuota(run.copy(status = "failed", error = "Authentication failed"), emptyList())
+            chatQuota(
+                execution.copy(status = "failed", error = "Authentication failed"),
+                emptyList(),
+            )
         )
-        assertNull(chatQuota(run.copy(status = "succeeded", accountWaitReason = null), emptyList()))
+        assertNull(
+            chatQuota(execution.copy(status = "succeeded", accountWaitReason = null), emptyList())
+        )
     }
 
     @Test
     fun `Antigravity 429 refusals have their own recovery title`() {
-        val run =
-            Run(
-                id = "run",
-                taskId = "",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "failed",
                 provider = "antigravity",
                 error =
                     "Antigravity refused the request (429). Try again or choose another coding agent.",
             )
-        val refusal = chatQuota(run, emptyList())!!
+        val refusal = chatQuota(execution, emptyList())!!
         assertEquals("Antigravity a refusé la requête (429)", refusal.refusalTitle)
         assertFalse(refusal.automatic)
         assertFalse(refusal.canResumeRefusal)
         assertNull(refusal.reset)
-        assertNull(chatQuota(run.copy(provider = "codex"), emptyList()))
-        assertTrue(chatQuota(run.copy(resumeAvailable = true), emptyList())!!.canResumeRefusal)
-        val status = conversationState(Chat(id = "chat", run = run), "Agent", null)
+        assertNull(chatQuota(execution.copy(provider = "codex"), emptyList()))
+        assertTrue(
+            chatQuota(execution.copy(resumeAvailable = true), emptyList())!!.canResumeRefusal
+        )
+        val status = conversationState(Chat(id = "chat", execution = execution), "Agent", null)
         assertEquals("Échec", status.status)
         assertTrue(status.failed)
     }
@@ -122,21 +123,20 @@ class ConversationPresentationTest {
     @Test
     fun `Antigravity quota after a steer requires a new message`() {
         val followUp = "Usage limit reached for Antigravity. Send a new message to continue."
-        val run =
-            Run(
-                id = "run",
-                taskId = "",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "failed",
                 provider = "antigravity",
                 error = followUp,
             )
-        val quota = chatQuota(run, listOf(failureCard(1, followUp, quota = true)))!!
+        val quota = chatQuota(execution, listOf(failureCard(1, followUp, quota = true)))!!
         assertEquals("Antigravity", quota.provider)
         assertTrue(quota.requiresFollowUp)
         assertFalse(quota.automatic)
         assertEquals(
             ConversationState("Échec", working = false, failed = true),
-            conversationState(Chat(id = "chat", run = run), "Agent", null),
+            conversationState(Chat(id = "chat", execution = execution), "Agent", null),
         )
     }
 
@@ -147,28 +147,32 @@ class ConversationPresentationTest {
         val chat =
             Chat(
                 id = "chat",
-                run =
-                    Run(
-                        id = "run",
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
                         status = "failed",
                         error = capacity,
-                        taskId = "",
                     ),
             )
         assertTrue(failureShown(chat, listOf(failure)))
         assertFalse(failureShown(chat, emptyList()))
-        assertFalse(failureShown(chat, listOf(failure.copy(runId = "other"))))
+        assertFalse(failureShown(chat, listOf(failure.copy(chatId = "other"))))
         assertFalse(failureShown(chat.copy(error = "Preparation failed"), listOf(failure)))
         assertFalse(
-            failureShown(chat.copy(run = chat.run!!.copy(status = "queued")), listOf(failure))
+            failureShown(
+                chat.copy(execution = chat.execution!!.copy(status = "queued")),
+                listOf(failure),
+            )
         )
         // The server keeps an adapter's stop echo and usage-limit bookkeeping out of the
         // conversation: such a card cannot stand for the reason.
         val stop = "Claude execution stopped."
         val echo = failureCard(1, stop, prominent = false)
-        assertFalse(failureShown(chat.copy(run = chat.run!!.copy(error = stop)), listOf(echo)))
-        // A run records at most 10,000 characters of its error.
-        val truncated = chat.copy(run = chat.run!!.copy(error = capacity.take(20)))
+        assertFalse(
+            failureShown(chat.copy(execution = chat.execution!!.copy(error = stop)), listOf(echo))
+        )
+        // An execution records at most 10,000 characters of its error.
+        val truncated = chat.copy(execution = chat.execution!!.copy(error = capacity.take(20)))
         assertTrue(failureShown(truncated, listOf(failure)))
     }
 
@@ -199,11 +203,11 @@ class ConversationPresentationTest {
                         state = "error",
                     )
                 ),
+            chatId = "chat",
             createdAt = id,
             id = "notice:$id",
             position = id,
             revision = id,
-            runId = "run",
             source = id,
             turn = 1,
             updatedAt = id,
@@ -213,8 +217,8 @@ class ConversationPresentationTest {
     private val second = ChatMessage(id = "two", text = "Ensuite")
 
     private val retryRun =
-        Run(
-            id = "retry",
+        ConversationExecution(
+            chatId = "retry",
             status = "queued",
             accountWaitReason = "Temporary agent error. Retrying in 30 seconds (attempt 1/5).",
             retry =
@@ -228,7 +232,6 @@ class ConversationPresentationTest {
                             message = "Temporary timeout",
                         ),
                 ),
-            taskId = "",
         )
 
     @Test
@@ -275,8 +278,8 @@ class ConversationPresentationTest {
     @Test
     fun `retry shared contract decodes nullable and absent records and deadlines`() {
         val decoded =
-            wireJson.decodeFromString<Run>(
-                """{"id":"retry","status":"queued","retry":{"attempt":2,"limit":5,"nextAttemptAt":31000,"cause":{"kind":"timeout","message":"Temporary timeout"}},"taskId":"fixture-task"}"""
+            wireJson.decodeFromString<ConversationExecution>(
+                """{"chatId":"retry","status":"queued","retry":{"attempt":2,"limit":5,"nextAttemptAt":31000,"cause":{"kind":"timeout","message":"Temporary timeout"}}}"""
             )
         assertEquals(31_000L, decoded.retry!!.nextAttemptAt)
         assertEquals("timeout", decoded.retry.cause.kind)
@@ -284,22 +287,22 @@ class ConversationPresentationTest {
         assertEquals(
             null,
             wireJson
-                .decodeFromString<Run>("""{"id":"r","status":"queued","taskId":"fixture-task"}""")
+                .decodeFromString<ConversationExecution>("""{"chatId":"r","status":"queued"}""")
                 .retry,
         )
         assertEquals(
             null,
             wireJson
-                .decodeFromString<Run>(
-                    """{"id":"r","status":"queued","retry":null,"taskId":"fixture-task"}"""
+                .decodeFromString<ConversationExecution>(
+                    """{"chatId":"r","status":"queued","retry":null}"""
                 )
                 .retry,
         )
         assertEquals(
             null,
             wireJson
-                .decodeFromString<Run>(
-                    """{"id":"r","status":"queued","retry":{"attempt":1,"limit":5,"nextAttemptAt":null,"cause":{"kind":"server","message":"Busy"}},"taskId":"fixture-task"}"""
+                .decodeFromString<ConversationExecution>(
+                    """{"chatId":"r","status":"queued","retry":{"attempt":1,"limit":5,"nextAttemptAt":null,"cause":{"kind":"server","message":"Busy"}}}"""
                 )
                 .retry!!
                 .nextAttemptAt,
@@ -312,18 +315,17 @@ class ConversationPresentationTest {
             ExclusiveReservation(
                 id = "reservation",
                 nodeId = "node",
-                ownerRunId = "owner",
+                ownerChatId = "owner",
                 reason = "Build",
                 state = "acquired",
             )
         val running =
-            Run(
-                id = "run",
+            ConversationExecution(
+                chatId = "chat",
                 status = "running",
                 suspendedByExclusive = reservation,
-                taskId = "",
             )
-        val chat = Chat(id = "chat", status = "running", run = running)
+        val chat = Chat(id = "chat", status = "running", execution = running)
         assertEquals(
             ConversationState("Suspendue (exclusivité)", working = false),
             conversationState(chat, "Cairn", BackgroundWait(listOf("Build"), 1), "Site"),
@@ -331,7 +333,7 @@ class ConversationPresentationTest {
         assertEquals(
             ConversationState("Suspendue (exclusivité)", working = false),
             conversationState(
-                chat.copy(run = null, suspendedByExclusive = reservation),
+                chat.copy(execution = null, suspendedByExclusive = reservation),
                 "Cairn",
                 null,
             ),
@@ -340,7 +342,7 @@ class ConversationPresentationTest {
         assertEquals(
             ConversationState("Échec", working = false, failed = true),
             conversationState(
-                chat.copy(run = running.copy(status = "failed")),
+                chat.copy(execution = running.copy(status = "failed")),
                 "Cairn",
                 null,
                 "Site",
@@ -352,17 +354,16 @@ class ConversationPresentationTest {
     @Test
     fun `condition wait distinguishes a result from its fallback deadline`() {
         val condition = buildJsonObject {
-            put("type", "run_finished")
-            put("runId", "other-run")
+            put("type", "task_finished")
+            put("chatId", "other-chat")
         }
         val chat =
             Chat(
                 id = "chat",
-                run =
-                    Run(
-                        id = "run",
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
                         status = "succeeded",
-                        taskId = "",
                     ),
                 wakeup =
                     wakeupFixture(
@@ -386,12 +387,12 @@ class ConversationPresentationTest {
 
     @Test
     fun `a turn blocking its ready wait is named in the header`() {
-        val running = Run(id = "run", status = "running", taskId = "")
+        val running = ConversationExecution(chatId = "chat", status = "running")
         val wakeup = wakeupFixture("wake", "one", "Attendre le job", 420, 1, 420001)
         fun chat(state: String) =
             Chat(
                 id = "chat",
-                run = running,
+                execution = running,
                 wakeup = wakeup,
                 waitResume =
                     build.cairn.contracts.ChatWaitResume(
@@ -416,11 +417,10 @@ class ConversationPresentationTest {
         val chat =
             Chat(
                 id = "chat",
-                run =
-                    Run(
-                        id = "run",
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
                         status = "succeeded",
-                        taskId = "",
                     ),
                 wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001),
             )
@@ -436,11 +436,10 @@ class ConversationPresentationTest {
         assertNull(
             scheduledWakeup(
                 chat.copy(
-                    run =
-                        Run(
-                            id = "run",
+                    execution =
+                        ConversationExecution(
+                            chatId = "chat",
                             status = "running",
-                            taskId = "",
                         )
                 )
             )
@@ -453,11 +452,10 @@ class ConversationPresentationTest {
         val chat =
             Chat(
                 id = "chat",
-                run =
-                    Run(
-                        id = "run",
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
                         status = "succeeded",
-                        taskId = "",
                     ),
                 messages = listOf(second),
                 wakeup = wakeupFixture("wake", "one", "Attendre la CI", 420, 1, 420001),
@@ -471,26 +469,25 @@ class ConversationPresentationTest {
 
     @Test
     fun `queued Claude message explains the missing account and clears notice when running`() {
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "queued",
                 chatExecution = ChatExecution(messageId = "one"),
                 accountWaitReason =
                     "Reconnect your Claude Code account in Connections to continue.",
                 accountRequired = "claude",
-                taskId = "",
             )
-        val chat = Chat(id = "chat", run = run, messages = listOf(first))
-        assertEquals("Claude Code", chatWaitNotice(run)!!.account)
+        val chat = Chat(id = "chat", execution = execution, messages = listOf(first))
+        assertEquals("Claude Code", chatWaitNotice(execution)!!.account)
         assertEquals(
             "En attente d’un compte Claude Code",
             chatDelivery(chat, emptyList()).sending.single().label,
         )
-        assertNull(chatWaitNotice(run.copy(status = "running")))
+        assertNull(chatWaitNotice(execution.copy(status = "running")))
         assertEquals(
             SendingMessage(first, ""),
-            chatDelivery(chat.copy(run = run.copy(status = "running")), emptyList())
+            chatDelivery(chat.copy(execution = execution.copy(status = "running")), emptyList())
                 .sending
                 .single(),
         )
@@ -499,24 +496,26 @@ class ConversationPresentationTest {
     @Test
     fun `other waiting reasons stay visible without a reconnect action`() {
         val reason = "Waiting for the previous execution to stop before recovery."
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "queued",
                 accountWaitReason = reason,
                 chatExecution = ChatExecution(messageId = "one"),
-                taskId = "",
             )
-        assertEquals(ChatWaitNotice(reason), chatWaitNotice(run))
+        assertEquals(ChatWaitNotice(reason), chatWaitNotice(execution))
         // The conversation's notice explains the wait; the message itself says nothing.
         assertEquals(
             SendingMessage(first, "", held = true),
-            chatDelivery(Chat(id = "chat", run = run, messages = listOf(first)), emptyList())
+            chatDelivery(
+                    Chat(id = "chat", execution = execution, messages = listOf(first)),
+                    emptyList(),
+                )
                 .sending
                 .single(),
         )
-        assertNull(chatWaitNotice(run.copy(accountWaitReason = "")))
-        assertNull(chatWaitNotice(run.copy(status = "succeeded")))
+        assertNull(chatWaitNotice(execution.copy(accountWaitReason = "")))
+        assertNull(chatWaitNotice(execution.copy(status = "succeeded")))
     }
 
     @Test
@@ -529,16 +528,15 @@ class ConversationPresentationTest {
 
     @Test
     fun `dispatch of the first message does not turn it into a queued followup`() {
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "running",
                 chatExecution = ChatExecution(messageId = "one"),
-                taskId = "",
             )
         val delivery =
             chatDelivery(
-                Chat(id = "chat", run = run, messages = listOf(first, second)),
+                Chat(id = "chat", execution = execution, messages = listOf(first, second)),
                 emptyList(),
             )
         assertEquals("", delivery.sending.single().label)
@@ -558,7 +556,7 @@ class ConversationPresentationTest {
         val chat =
             Chat(
                 id = "chat",
-                run = Run(id = "run", status = "cancelled", taskId = ""),
+                execution = ConversationExecution(chatId = "chat", status = "cancelled"),
                 wakeup = wakeupFixture("wake", "old", "Attendre la CI", 420, 1, 420001),
                 messages = listOf(first),
             )
@@ -639,14 +637,13 @@ class ConversationPresentationTest {
 
     @Test
     fun `a held queue is resumed rather than written to`() {
-        val run =
-            Run(
-                id = "r",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "failed",
-                taskId = "",
                 error = "Process exited with status 1.",
             )
-        val held = Chat(id = "chat", paused = true, run = run, messages = listOf(first))
+        val held = Chat(id = "chat", paused = true, execution = execution, messages = listOf(first))
         assertEquals(
             "Process exited with status 1. Reprenez la file pour continuer.",
             conversationError(held),
@@ -657,13 +654,13 @@ class ConversationPresentationTest {
         )
         assertEquals(
             "La réponse s’est arrêtée avant la fin. Reprenez la file pour continuer.",
-            conversationError(held.copy(run = run.copy(error = null))),
+            conversationError(held.copy(execution = execution.copy(error = null))),
         )
         // Someone without access to the agent is told nothing to do.
         assertEquals("Process exited with status 1.", conversationError(held, readOnly = true))
         assertEquals(
             "La réponse s’est arrêtée avant la fin.",
-            conversationError(held.copy(run = run.copy(error = null)), readOnly = true),
+            conversationError(held.copy(execution = execution.copy(error = null)), readOnly = true),
         )
     }
 
@@ -671,27 +668,40 @@ class ConversationPresentationTest {
     fun `the next message resumes only an empty queue paused by a stop or failure`() {
         listOf("failed", "interrupted", "cancelled").forEach {
             val chat =
-                Chat(id = "chat", paused = true, run = Run(id = "r", status = it, taskId = ""))
+                Chat(
+                    id = "chat",
+                    paused = true,
+                    execution = ConversationExecution(chatId = "chat", status = it),
+                )
             assertTrue(resumesOnSend(chat, 0))
             assertFalse(resumesOnSend(chat, 1))
         }
         val succeeded =
-            Chat(id = "chat", paused = true, run = Run(id = "r", status = "succeeded", taskId = ""))
+            Chat(
+                id = "chat",
+                paused = true,
+                execution = ConversationExecution(chatId = "chat", status = "succeeded"),
+            )
         assertFalse(resumesOnSend(succeeded, 0))
-        // A Stop still settling: the run has not ended yet.
+        // A Stop still settling: the execution has not ended yet.
         val stopping =
             Chat(
                 id = "chat",
                 paused = true,
-                run = Run(id = "r", status = "running", taskId = "", cancelRequestedAt = 1),
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
+                        status = "running",
+                        cancelRequestedAt = 1,
+                    ),
             )
         assertTrue(resumesOnSend(stopping, 0))
         // Its own message still starting, or steering it already claimed, may be held: Resume
         // then replays the turn first.
         val starting =
             stopping.copy(
-                run =
-                    stopping.run?.copy(
+                execution =
+                    stopping.execution?.copy(
                         chatExecution = ChatExecution(messageId = "turn", text = "Turn")
                     ),
                 messages = listOf(ChatMessage(id = "turn", text = "Turn", status = "sending")),
@@ -715,32 +725,28 @@ class ConversationPresentationTest {
     @Test
     fun `a message written after a failed or stopped turn starts the next one`() {
         listOf("failed", "interrupted", "cancelled").forEach {
-            val run = Run(id = "r", status = it, taskId = "")
-            val chat = Chat(id = "chat", run = run, messages = listOf(first))
+            val execution = ConversationExecution(chatId = "chat", status = it)
+            val chat = Chat(id = "chat", execution = execution, messages = listOf(first))
             assertEquals(first, chatDelivery(chat, emptyList()).sending.single().message)
         }
     }
 
     @Test
     fun `steering and acknowledgements do not duplicate or expose private replies`() {
-        val run =
-            Run(
-                id = "run",
-                status = "running",
-                taskId = "",
-            )
+        val execution = ConversationExecution(chatId = "chat", status = "running")
         val privateAnswer =
             first.copy(id = "private", questionId = "question", mode = "steer", text = "secret")
         val chat =
             Chat(
                 id = "chat",
-                run = run,
+                execution = execution,
                 messages = listOf(first.copy(mode = "steer"), privateAnswer),
             )
         assertEquals(listOf("one"), chatDelivery(chat, emptyList()).sending.map { it.message.id })
         val ack =
             TimelineCard(
                 attempt = 0,
+                chatId = "chat",
                 content =
                     build.cairn.contracts.TimelineContent.A(
                         attachments = emptyList(),
@@ -752,7 +758,6 @@ class ConversationPresentationTest {
                 id = "user:1",
                 position = 1,
                 revision = 1,
-                runId = "run",
                 source = 1,
                 turn = 0,
                 updatedAt = 1,
@@ -770,14 +775,14 @@ class ConversationPresentationTest {
     fun `the header stays quiet while the agent works and names a background wait or a failure`() {
         // The ring on the avatar shows work; the subtitle names the project, or the agent without
         // one.
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "running",
                 startedAt = 1,
-                taskId = "",
             )
-        val chat = Chat(id = "chat", agentName = "Cairn", projectName = "Site", run = run)
+        val chat =
+            Chat(id = "chat", agentName = "Cairn", projectName = "Site", execution = execution)
         assertEquals(
             ConversationState("Site", working = true),
             conversationState(chat, "Cairn", null, "Site"),
@@ -795,8 +800,8 @@ class ConversationPresentationTest {
             conversationState(chat, "Cairn", BackgroundWait(listOf("Build", "Lint"), 1), "Site")
                 .status,
         )
-        // A wait announced earlier does not outlive the run.
-        val failed = chat.copy(run = run.copy(status = "failed"))
+        // A wait announced earlier does not outlive the execution.
+        val failed = chat.copy(execution = execution.copy(status = "failed"))
         assertEquals(
             ConversationState("Échec", working = false, failed = true),
             conversationState(failed, "Cairn", BackgroundWait(listOf("Build"), 1), "Site"),
@@ -804,7 +809,7 @@ class ConversationPresentationTest {
         assertEquals(
             ConversationState("Interrompue", working = false, failed = true),
             conversationState(
-                chat.copy(run = run.copy(status = "interrupted")),
+                chat.copy(execution = execution.copy(status = "interrupted")),
                 "Cairn",
                 null,
                 "Site",
@@ -818,12 +823,17 @@ class ConversationPresentationTest {
         // A turn waiting to start names nothing: its indicator explains a lasting wait.
         assertEquals(
             ConversationState("Site", working = false),
-            conversationState(chat.copy(run = run.copy(status = "queued")), "Cairn", null, "Site"),
+            conversationState(
+                chat.copy(execution = execution.copy(status = "queued")),
+                "Cairn",
+                null,
+                "Site",
+            ),
         )
         assertEquals(
             ConversationState("Site", working = false),
             conversationState(
-                chat.copy(run = run.copy(status = "succeeded")),
+                chat.copy(execution = execution.copy(status = "succeeded")),
                 "Cairn",
                 null,
                 "Site",
@@ -846,19 +856,20 @@ class ConversationPresentationTest {
 
     @Test
     fun `a failed run explains why the response stopped`() {
-        val run =
-            Run(
-                id = "run",
+        val execution =
+            ConversationExecution(
+                chatId = "chat",
                 status = "failed",
-                taskId = "",
             )
         assertEquals(
             "La réponse s’est arrêtée avant la fin. Envoyez un message pour continuer.",
-            conversationError(Chat(id = "chat", run = run)),
+            conversationError(Chat(id = "chat", execution = execution)),
         )
         assertEquals(
             "Usage limit reached",
-            conversationError(Chat(id = "chat", run = run.copy(error = "Usage limit reached"))),
+            conversationError(
+                Chat(id = "chat", execution = execution.copy(error = "Usage limit reached"))
+            ),
         )
         // The conversation's own error comes first.
         assertEquals(
@@ -866,14 +877,18 @@ class ConversationPresentationTest {
             conversationError(
                 Chat(
                     id = "chat",
-                    run = run.copy(error = "Usage limit reached"),
+                    execution = execution.copy(error = "Usage limit reached"),
                     error = "Upload failed",
                 )
             ),
         )
-        assertNull(conversationError(Chat(id = "chat", run = run.copy(status = "succeeded"))))
         assertNull(
-            conversationError(Chat(id = "chat", run = run.copy(error = " ", status = "running")))
+            conversationError(Chat(id = "chat", execution = execution.copy(status = "succeeded")))
+        )
+        assertNull(
+            conversationError(
+                Chat(id = "chat", execution = execution.copy(error = " ", status = "running"))
+            )
         )
         assertNull(conversationError(null))
     }

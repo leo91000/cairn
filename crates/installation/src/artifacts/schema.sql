@@ -1,11 +1,11 @@
 CREATE TABLE artifacts(
- run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  key TEXT NOT NULL CHECK(length(CAST(key AS BLOB)) BETWEEN 1 AND 160),
- PRIMARY KEY(run_id,key)
+ PRIMARY KEY(chat_id,key)
 ) WITHOUT ROWID;
 CREATE TABLE artifact_versions(
  id TEXT PRIMARY KEY NOT NULL,
- run_id TEXT NOT NULL,
+ chat_id TEXT NOT NULL,
  key TEXT NOT NULL,
  version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 9007199254740991),
  message_id TEXT,
@@ -23,10 +23,10 @@ CREATE TABLE artifact_versions(
  height INTEGER CHECK(height BETWEEN 0 AND 4294967295),
  duration REAL CHECK(duration>=0 AND duration<=1.7976931348623157e308),
  excerpt TEXT,
- FOREIGN KEY(run_id,key) REFERENCES artifacts(run_id,key) ON DELETE CASCADE,
- UNIQUE(run_id,key,version)
+ FOREIGN KEY(chat_id,key) REFERENCES artifacts(chat_id,key) ON DELETE CASCADE,
+ UNIQUE(chat_id,key,version)
 );
-CREATE INDEX artifact_versions_run ON artifact_versions(run_id,created_at,id);
+CREATE INDEX artifact_versions_chat ON artifact_versions(chat_id,created_at,id);
 CREATE TABLE artifact_visibility(
  version_id TEXT PRIMARY KEY NOT NULL REFERENCES artifact_versions(id) ON DELETE CASCADE,
  visibility TEXT NOT NULL CHECK(visibility IN ('private','public')),

@@ -29,12 +29,12 @@ async fn running(f: &Fixture, chat: Value) -> Actor {
         .service
         .store
         .change_run(
-            text(&chat, "runId"),
+            text(&chat, "id"),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
-    let run = f.service.store.run(&run.id).await.unwrap();
+    let run = f.service.store.run(&run.chat_id).await.unwrap();
     let configuration = f
         .service
         .mcps
@@ -59,7 +59,7 @@ async fn on_backend(f: &Fixture, actor: Actor, backend: &str) -> Actor {
     f.service
         .store
         .change_run(
-            text(&actor.run, "id"),
+            text(&actor.run, "chatId"),
             cairn_installation::runs::RunChanges::snapshot(
                 serde_json::from_value(snapshot).unwrap(),
             ),
@@ -132,7 +132,12 @@ async fn send(f: &Fixture, caller: &Actor, destination: &Actor, message: &str) -
 }
 
 async fn allowed(f: &Fixture, actor: &Actor) -> bool {
-    let run = f.service.store.run(text(&actor.run, "id")).await.unwrap();
+    let run = f
+        .service
+        .store
+        .run(text(&actor.run, "chatId"))
+        .await
+        .unwrap();
     let node = f.node.clone();
     f.service
         .store
@@ -161,17 +166,22 @@ async fn delegated_native_child_cannot_make_its_requester_depend_on_it() {
     let f = fixture("native").await;
     let parent = root(&f).await;
     let child = delegated(&f, &parent).await;
-    assert!(parent.run["nativeParentRunId"].is_null());
-    assert_eq!(child.run["nativeParentRunId"], parent.run["id"]);
+    assert!(parent.run["nativeParentChatId"].is_null());
+    assert_eq!(child.run["nativeParentChatId"], parent.run["chatId"]);
     assert_eq!(child.run["nativeParentAccess"], "delegation");
     assert!(allowed(&f, &parent).await);
     assert!(allowed(&f, &child).await);
 
     let message = id();
     let response = send(&f, &child, &parent, &message).await;
-    let saved_parent = f.service.store.run(text(&parent.run, "id")).await.unwrap();
+    let saved_parent = f
+        .service
+        .store
+        .run(text(&parent.run, "chatId"))
+        .await
+        .unwrap();
     assert!(
-        saved_parent["nativeParentRunId"].is_null(),
+        saved_parent["nativeParentChatId"].is_null(),
         "A child's directing call must not commit a native parent cycle"
     );
     assert_eq!(response["result"]["isError"], true, "{response}");
@@ -180,7 +190,7 @@ async fn delegated_native_child_cannot_make_its_requester_depend_on_it() {
         .conversation_boundary(text(&parent.chat, "id"))
         .await
         .unwrap();
-    assert!(saved_chat["nativeParentRunId"].is_null());
+    assert!(saved_chat["nativeParentChatId"].is_null());
     assert!(!messages(&f, &parent).await.contains(&message));
     assert!(allowed(&f, &parent).await);
     assert!(allowed(&f, &child).await);
@@ -192,10 +202,10 @@ async fn self_direction_keeps_existing_ancestry_on_either_backend() {
         let f = fixture(backend).await;
         let parent = root(&f).await;
         let child = delegated(&f, &parent).await;
-        assert!(parent.run["nativeParentRunId"].is_null());
-        assert_eq!(child.run["nativeParentRunId"], parent.run["id"]);
+        assert!(parent.run["nativeParentChatId"].is_null());
+        assert_eq!(child.run["nativeParentChatId"], parent.run["chatId"]);
         for actor in [&parent, &child] {
-            let run_id = text(&actor.run, "id");
+            let run_id = text(&actor.run, "chatId");
             let before_run = f.service.store.run(run_id).await.unwrap();
             let before_chat = f
                 .service
@@ -212,11 +222,11 @@ async fn self_direction_keeps_existing_ancestry_on_either_backend() {
                 .conversation_boundary(text(&actor.chat, "id"))
                 .await
                 .unwrap();
-            assert_ne!(saved_run["nativeParentRunId"], run_id);
+            assert_ne!(saved_run["nativeParentChatId"], run_id);
             for field in [
                 "nativePrincipals",
                 "nativeAuthorityNodes",
-                "nativeParentRunId",
+                "nativeParentChatId",
                 "nativeParentAccess",
                 "nativeProvenanceUnknown",
                 "nativePluginGrants",
@@ -238,7 +248,7 @@ async fn a_longer_management_chain_cannot_be_closed_into_a_cycle() {
     let parent = root(&f).await;
     let child = delegated(&f, &parent).await;
     let grandchild = managed(&f, &child).await;
-    assert_eq!(grandchild.run["nativeParentRunId"], child.run["id"]);
+    assert_eq!(grandchild.run["nativeParentChatId"], child.run["chatId"]);
     assert_eq!(grandchild.run["nativeParentAccess"], "installation");
     assert!(allowed(&f, &grandchild).await);
     let before = messages(&f, &parent).await;
@@ -255,8 +265,13 @@ async fn a_vm_descendant_cannot_poison_its_root_native_provenance() {
     let f = fixture("firecracker").await;
     let parent = root(&f).await;
     let child = managed(&f, &parent).await;
-    assert_eq!(child.run["nativeParentRunId"], parent.run["id"]);
-    let before_parent = f.service.store.run(text(&parent.run, "id")).await.unwrap();
+    assert_eq!(child.run["nativeParentChatId"], parent.run["chatId"]);
+    let before_parent = f
+        .service
+        .store
+        .run(text(&parent.run, "chatId"))
+        .await
+        .unwrap();
     let before_chat = f
         .service
         .conversation_boundary(text(&parent.chat, "id"))
@@ -271,7 +286,11 @@ async fn a_vm_descendant_cannot_poison_its_root_native_provenance() {
             .contains("cyclic native authority lineage")
     );
     assert_eq!(
-        f.service.store.run(text(&parent.run, "id")).await.unwrap(),
+        f.service
+            .store
+            .run(text(&parent.run, "chatId"))
+            .await
+            .unwrap(),
         before_parent
     );
     assert_eq!(
@@ -313,14 +332,14 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
         .await
         .unwrap();
     let child = managed_as(&f, &parent, text(&native_agent, "id")).await;
-    assert_eq!(child.run["nativeParentRunId"], parent.run["id"]);
+    assert_eq!(child.run["nativeParentChatId"], parent.run["chatId"]);
     assert!(allowed(&f, &child).await);
 
     // Model the normal terminal expiration state without creating/converting a
     // disk. The public migration call below must reject before any conversion.
     let (chat_id, run_id) = (
         text(&parent.chat, "id").to_owned(),
-        text(&parent.run, "id").to_owned(),
+        text(&parent.run, "chatId").to_owned(),
     );
     f.service
         .store
@@ -359,7 +378,12 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
         .await
         .unwrap();
     assert!(allowed(&f, &child).await);
-    let before_run = f.service.store.run(text(&parent.run, "id")).await.unwrap();
+    let before_run = f
+        .service
+        .store
+        .run(text(&parent.run, "chatId"))
+        .await
+        .unwrap();
     let before_chat = f
         .service
         .conversation_boundary(text(&parent.chat, "id"))
@@ -368,7 +392,7 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
     let before_checkpoint = f
         .service
         .store
-        .checkpoint_boundary(text(&parent.run, "id"))
+        .checkpoint_boundary(text(&parent.run, "chatId"))
         .await
         .unwrap();
     let before_messages = messages(&f, &parent).await;
@@ -391,7 +415,11 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
             .contains("cyclic native authority lineage")
     );
     assert_eq!(
-        f.service.store.run(text(&parent.run, "id")).await.unwrap(),
+        f.service
+            .store
+            .run(text(&parent.run, "chatId"))
+            .await
+            .unwrap(),
         before_run
     );
     assert_eq!(
@@ -404,7 +432,7 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
     assert_eq!(
         f.service
             .store
-            .checkpoint_boundary(text(&parent.run, "id"))
+            .checkpoint_boundary(text(&parent.run, "chatId"))
             .await
             .unwrap(),
         before_checkpoint
@@ -419,14 +447,19 @@ async fn migrating_an_expired_vm_requester_cannot_adopt_its_native_child() {
             "POST",
             &format!(
                 "/api/nodes/placement/{}/backend-migration",
-                text(&parent.run, "id")
+                text(&parent.run, "chatId")
             ),
             json!({ "nodeId": f.node["id"], "backend": "native", "confirm": true }),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{result}");
-    let adopted = f.service.store.run(text(&parent.run, "id")).await.unwrap();
-    assert!(adopted["nativeParentRunId"].is_null());
+    let adopted = f
+        .service
+        .store
+        .run(text(&parent.run, "chatId"))
+        .await
+        .unwrap();
+    assert!(adopted["nativeParentChatId"].is_null());
     assert_eq!(adopted["nativePrincipals"], json!([OTHER]));
     assert_eq!(adopted["snapshot"]["agent"]["access"]["backend"], "native");
     assert!(allowed(&f, &child).await);
@@ -451,24 +484,29 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
         let source = on_backend(&f, root(&f).await, source_backend).await;
         let director = on_backend(&f, root(&f).await, "firecracker").await;
         let descendant = on_backend(&f, managed(&f, &source).await, "firecracker").await;
-        assert_eq!(descendant.run["nativeParentRunId"], source.run["id"]);
+        assert_eq!(descendant.run["nativeParentChatId"], source.run["chatId"]);
         let (_origin, destination) = if destination_backend == "native" {
             (&vm, &f.node)
         } else {
             (&f.node, &vm)
         };
-        let _point = json!({ "id": id(), "runId": source.run["id"], "destination": "s3" });
+        let _point = json!({ "id": id(), "runId": source.run["chatId"], "destination": "s3" });
         let mut snapshot = source.run["snapshot"].clone();
         snapshot["agent"]["access"]["backend"] = destination_backend.into();
         let grant = json!({
             "nativePrincipals": director.run["nativePrincipals"],
             "nativeAuthorityNodes": director.run["nativeAuthorityNodes"],
-            "nativeParentRunId": director.run["id"],
+            "nativeParentChatId": director.run["chatId"],
             "nativeParentAccess": "installation",
             "nativeProvenanceUnknown": false,
             "nativePluginGrants": [],
         });
-        let mut candidate = f.service.store.run(text(&source.run, "id")).await.unwrap();
+        let mut candidate = f
+            .service
+            .store
+            .run(text(&source.run, "chatId"))
+            .await
+            .unwrap();
         candidate["snapshot"] = snapshot;
         for (field, value) in grant.as_object().unwrap() {
             candidate[field] = value.clone();
@@ -484,7 +522,7 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
             .store
             .transaction(move |db| {
                 db.change_run(
-                    text(&saved, "id"),
+                    text(&saved, "chatId"),
                     cairn_installation::runs::RunChanges {
                         snapshot: Some(serde_json::from_value(saved["snapshot"].clone())?),
                         placement: Some(Box::new(PlacementChanges {
@@ -498,14 +536,14 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
                 for key in [
                     "nativePrincipals",
                     "nativeAuthorityNodes",
-                    "nativeParentRunId",
+                    "nativeParentChatId",
                     "nativeParentAccess",
                     "nativeProvenanceUnknown",
                     "nativePluginGrants",
                 ] {
                     lineage[key] = saved[key].clone();
                 }
-                db.update_run_boundary(text(&saved, "id"), &lineage)
+                db.update_run_boundary(text(&saved, "chatId"), &lineage)
             })
             .await
             .unwrap();
@@ -517,15 +555,22 @@ async fn fresh_environment_cannot_reserve_or_materialize_after_a_back_edge() {
             .unwrap();
         // Model a legacy/corrupted ancestry change after admission. Current
         // directing operations correctly refuse to commit this back edge.
-        f.service.store.update_run_boundary_fixture(text(&director.run, "id"), json!({ "nativeParentRunId": descendant.run["id"], "nativeParentAccess": "installation" })).await.unwrap();
+        f.service
+            .store
+            .update_run_boundary_fixture(
+                text(&director.run, "chatId"),
+                json!({ "nativeParentChatId": descendant.run["chatId"], "nativeParentAccess": "installation" }),
+            )
+            .await
+            .unwrap();
 
         let changed = f
             .service
             .store
-            .run(text(&director.run, "id"))
+            .run(text(&director.run, "chatId"))
             .await
             .unwrap();
-        assert_eq!(changed["nativeParentRunId"], descendant.run["id"]);
+        assert_eq!(changed["nativeParentChatId"], descendant.run["chatId"]);
         let attempts_before = f.service.store.attempts().await.unwrap();
         let volumes_before = f.service.store.list("node-volumes").await.unwrap();
         let rejected = id();
@@ -569,10 +614,10 @@ async fn concurrent_opposing_directions_commit_only_one_acyclic_effect() {
     assert_ne!(a_ok, b_ok, "Exactly one opposing direction must commit");
     assert_eq!(messages(&f, &b).await.contains(&a_message), a_ok);
     assert_eq!(messages(&f, &a).await.contains(&b_message), b_ok);
-    let saved_a = f.service.store.run(text(&a.run, "id")).await.unwrap();
-    let saved_b = f.service.store.run(text(&b.run, "id")).await.unwrap();
-    assert_eq!(saved_a["nativeParentRunId"].is_null(), a_ok);
-    assert_eq!(saved_b["nativeParentRunId"].is_null(), b_ok);
+    let saved_a = f.service.store.run(text(&a.run, "chatId")).await.unwrap();
+    let saved_b = f.service.store.run(text(&b.run, "chatId")).await.unwrap();
+    assert_eq!(saved_a["nativeParentChatId"].is_null(), a_ok);
+    assert_eq!(saved_b["nativeParentChatId"].is_null(), b_ok);
     assert!(allowed(&f, &a).await);
     assert!(allowed(&f, &b).await);
 }
@@ -589,10 +634,10 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
         for _ in 0..15 {
             let mut run = f.run();
             run["status"] = "running".into();
-            run["nativeParentRunId"] = previous;
+            run["nativeParentChatId"] = previous;
             run["nativeParentAccess"] = "installation".into();
             add_conversation_run_fixture(&f.service.store, &mut run).await;
-            previous = run["id"].clone();
+            previous = run["chatId"].clone();
             last = run;
         }
         let configuration = f
@@ -611,17 +656,17 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
         let saved = f
             .service
             .store
-            .run(text(&accepted.run, "id"))
+            .run(text(&accepted.run, "chatId"))
             .await
             .unwrap();
-        assert_eq!(saved["nativeParentRunId"], caller.run["id"]);
+        assert_eq!(saved["nativeParentChatId"], caller.run["chatId"]);
         if backend == "native" {
             assert!(allowed(&f, &accepted).await);
         }
 
         let mut extra = f.run();
         extra["status"] = "running".into();
-        extra["nativeParentRunId"] = caller.run["id"].clone();
+        extra["nativeParentChatId"] = caller.run["chatId"].clone();
         extra["nativeParentAccess"] = "installation".into();
         add_conversation_run_fixture(&f.service.store, &mut extra).await;
         let configuration = f
@@ -635,12 +680,21 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             run: extra,
             configuration,
         };
-        let before = f.service.store.run(text(&refused.run, "id")).await.unwrap();
+        let before = f
+            .service
+            .store
+            .run(text(&refused.run, "chatId"))
+            .await
+            .unwrap();
         let before_messages = messages(&f, &refused).await;
         let response = send(&f, &over_limit, &refused, &id()).await;
         assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
         assert_eq!(
-            f.service.store.run(text(&refused.run, "id")).await.unwrap(),
+            f.service
+                .store
+                .run(text(&refused.run, "chatId"))
+                .await
+                .unwrap(),
             before
         );
         assert_eq!(messages(&f, &refused).await, before_messages);
@@ -659,7 +713,7 @@ async fn a_rejected_message_rolls_back_an_otherwise_valid_prospective_parent() {
     let saved = f
         .service
         .store
-        .run(text(&destination.run, "id"))
+        .run(text(&destination.run, "chatId"))
         .await
         .unwrap();
     let chat = f
@@ -667,8 +721,8 @@ async fn a_rejected_message_rolls_back_an_otherwise_valid_prospective_parent() {
         .conversation_boundary(text(&destination.chat, "id"))
         .await
         .unwrap();
-    assert!(saved["nativeParentRunId"].is_null());
-    assert!(chat["nativeParentRunId"].is_null());
+    assert!(saved["nativeParentChatId"].is_null());
+    assert!(chat["nativeParentChatId"].is_null());
     assert!(allowed(&f, &caller).await);
     assert!(allowed(&f, &destination).await);
 }
@@ -681,12 +735,12 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
         .service
         .store
         .change_run(
-            text(&conversation, "id"),
+            text(&conversation, "chatId"),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
-    let run = f.service.store.run(&current.id).await.unwrap();
+    let run = f.service.store.run(&current.chat_id).await.unwrap();
     let configuration = f
         .service
         .mcps
@@ -696,7 +750,7 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
     let origin = Actor {
         chat: f
             .service
-            .conversation_boundary(text(&run, "taskId"))
+            .conversation_boundary(text(&run, "chatId"))
             .await
             .unwrap(),
         run,
@@ -706,7 +760,7 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
     f.service
         .store
         .change_run(
-            text(&conversation, "id"),
+            text(&conversation, "chatId"),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
         )
         .await
@@ -714,15 +768,15 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
     let before = f
         .service
         .store
-        .run(text(&conversation, "id"))
+        .run(text(&conversation, "chatId"))
         .await
         .unwrap();
     assert!(allowed(&f, &child).await);
     let response = delegated_call(
         &f,
         &child.configuration,
-        "resume_run",
-        json!({ "runId": conversation["id"] }),
+        "resume_chat",
+        json!({ "chatId": conversation["chatId"] }),
     )
     .await;
     assert_eq!(response["result"]["isError"], true, "{response}");
@@ -735,7 +789,7 @@ async fn a_child_cannot_create_a_cycle_when_resuming_its_conversation_origin() {
     assert_eq!(
         f.service
             .store
-            .run(text(&conversation, "id"))
+            .run(text(&conversation, "chatId"))
             .await
             .unwrap(),
         before
@@ -752,14 +806,19 @@ async fn equivalent_parent_directions_and_task_reports_preserve_revocation() {
         let response = send(&f, &parent, &child, &id()).await;
         assert_ne!(response["result"]["isError"], true, "{response}");
     }
-    let saved = f.service.store.run(text(&child.run, "id")).await.unwrap();
-    assert_eq!(saved["nativeParentRunId"], parent.run["id"]);
+    let saved = f
+        .service
+        .store
+        .run(text(&child.run, "chatId"))
+        .await
+        .unwrap();
+    assert_eq!(saved["nativeParentChatId"], parent.run["chatId"]);
     assert_eq!(saved["nativeParentAccess"], "delegation");
     assert!(allowed(&f, &child).await);
     f.service
         .store
         .change_run(
-            text(&child.run, "id"),
+            text(&child.run, "chatId"),
             cairn_installation::runs::RunChanges {
                 summary: Some("Independent review report".into()),
                 ..Default::default()
@@ -775,8 +834,13 @@ async fn equivalent_parent_directions_and_task_reports_preserve_revocation() {
     .await
     .unwrap();
     assert_eq!(report["tasks"][0]["report"], "Independent review report");
-    let saved_parent = f.service.store.run(text(&parent.run, "id")).await.unwrap();
-    assert!(saved_parent["nativeParentRunId"].is_null());
+    let saved_parent = f
+        .service
+        .store
+        .run(text(&parent.run, "chatId"))
+        .await
+        .unwrap();
+    assert!(saved_parent["nativeParentChatId"].is_null());
 
     let mut revoked = f.agent.clone();
     revoked["access"]["delegation"] = false.into();
@@ -791,7 +855,7 @@ async fn equivalent_parent_directions_and_task_reports_preserve_revocation() {
     f.service
         .store
         .change_run(
-            text(&parent.run, "id"),
+            text(&parent.run, "chatId"),
             cairn_installation::runs::RunChanges::cancel_requested_at(Some(now())),
         )
         .await

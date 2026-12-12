@@ -73,7 +73,7 @@ fn validate_answer(field: &QuestionField, answer: &FieldAnswer) -> Result<()> {
 }
 
 fn receive(db: &Db<'_>, mut question: Question) -> Result<()> {
-    let Some(chat) = db.conversation_for_run(&question.run_id)? else {
+    let Some(chat) = db.conversation(&question.chat_id)? else {
         return Ok(());
     };
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
@@ -89,15 +89,12 @@ fn receive(db: &Db<'_>, mut question: Question) -> Result<()> {
     notifications::enqueue(db, &question)
 }
 
-/// Closes every open question of the run, including Cairn's own.
-pub(crate) fn close_open(db: &Db<'_>, run_id: &str) -> Result<()> {
-    let Some(chat) = chat_for_run(db, run_id)? else {
+/// Closes every open question of the conversation, including Cairn's own.
+pub(crate) fn close_open(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    let Some(chat) = chat_for_run(db, chat_id)? else {
         return Ok(());
     };
     for mut question in questions(db, text(&chat, "id"))? {
-        if question.run_id != run_id {
-            continue;
-        }
         let pending = question.status == QuestionStatus::Pending;
         if pending || question.blocking {
             if pending {
@@ -146,8 +143,11 @@ pub async fn ask(s: &Service, bearer: &str, input: Value) -> Result<Value> {
         .store
         .transaction(move |db| {
             let run = crate::project_workspaces::authorize_in(db, &bearer)?;
-            let run_id = text(&run, "id");
-            let chat = required(chat_for_run(db, run_id)?, "This run has no conversation.")?;
+            let chat_id = text(&run, "chatId");
+            let chat = required(
+                chat_for_run(db, chat_id)?,
+                "This execution has no conversation.",
+            )?;
             crate::conversation_lifecycle::require_active(&chat)?;
             let chat_id = text(&chat, "id");
             let id = crate::auth::hex_digest(&format!("{chat_id}:{}", input.request_id));
@@ -167,7 +167,6 @@ pub async fn ask(s: &Service, bearer: &str, input: Value) -> Result<Value> {
                 Question {
                     id: id.clone(),
                     chat_id: chat_id.to_owned(),
-                    run_id: run_id.to_owned(),
                     blocking: false,
                     source: "cairn".into(),
                     status: QuestionStatus::Pending,
@@ -232,24 +231,22 @@ pub async fn for_agent(s: &Service, bearer: &str, input: Option<&Value>) -> Resu
         .store
         .transaction(move |db| {
             let run = crate::project_workspaces::authorize_in(db, &bearer)?;
-            let run_id = text(&run, "id");
-            let chat = required(chat_for_run(db, run_id)?, "This run has no conversation.")?;
+            let chat_id = text(&run, "chatId");
+            let chat = required(
+                chat_for_run(db, chat_id)?,
+                "This execution has no conversation.",
+            )?;
             let chat_id = text(&chat, "id");
 
             if let Some(input) = input {
                 let id = &input.question_id;
-                let question = required(find_question(db, chat_id, id)?, "Question not found")?;
-                if question.run_id != run_id {
-                    return Err(Error::forbidden("This question belongs to another run."));
-                }
+                required(find_question(db, chat_id, id)?, "Question not found")?;
                 return Ok(serde_json::to_value(cancel(db, chat_id, id)?)?);
             }
 
             let pending = questions(db, chat_id)?
                 .into_iter()
-                .filter(|question| {
-                    question.run_id == run_id && question.status == QuestionStatus::Pending
-                })
+                .filter(|question| question.status == QuestionStatus::Pending)
                 .map(|question| PendingQuestion {
                     question_id: question.id,
                     fields: question.fields,
@@ -338,7 +335,7 @@ pub(crate) fn answer(
     // turn, and otherwise waits for its own rather than joining a turn that can write.
     let plan = db.plan_question(chat_id, &question.id)?;
     let joins_plan = db
-        .run(text(&chat(db, chat_id)?, "runId"))?
+        .run(chat_id)?
         .is_some_and(|run| super::planning(&run) && super::run_is_active(&run));
     let mode = if plan && !joins_plan {
         "queue"
@@ -374,8 +371,7 @@ impl Service {
         validate_fields(&fields)?;
         let question = Question {
             id: id.to_owned(),
-            chat_id: String::new(),
-            run_id: run_id.to_owned(),
+            chat_id: run_id.to_owned(),
             blocking,
             source: "cairn".into(),
             status: QuestionStatus::Pending,

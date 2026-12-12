@@ -231,7 +231,7 @@ pub(crate) async fn fence_authorized(
     run: &Value,
     authorize: crate::authorization::Authorization,
 ) -> Result<()> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     fence_attempt_authorized(s, run, checkpoint.as_ref(), authorize)
         .await
@@ -286,7 +286,7 @@ async fn fence_attempt_authorized(
     expected: Option<&RunCheckpoint>,
     authorize: crate::authorization::Authorization,
 ) -> Result<FenceDisposition> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let checkpoint = RunCheckpoint::load(&s.store, run_id).await?;
     if !same_execution(checkpoint.as_ref(), expected) {
         return Err(Error::conflict(

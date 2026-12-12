@@ -50,12 +50,12 @@ abstract class CacheRefreshCases {
                 val batch =
                     timelineBatch(
                         listOf(
-                            RunEvent(
+                            ChatEvent(
                                 id = id,
                                 createdAt = id,
                                 type = "chat.user",
                                 text = "Output $id",
-                                runId = "fixture",
+                                chatId = "fixture",
                             )
                         ),
                         LiveState(chat = Chat(id = "f59b275f-667e-58c8-a788-33a78b29fa25")),

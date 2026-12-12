@@ -8,4 +8,8 @@ import kotlinx.serialization.json.encodeToJsonElement
 suspend fun CairnApi.configureConversationPlacement(
     input: ConfigurePlacementInput
 ): ConversationPlacement =
-    send("PUT", "/nodes/placement/${segment(input.runId)}", contractJson.encodeToJsonElement(input))
+    send(
+        "PUT",
+        "/nodes/placement/${segment(input.chatId)}",
+        contractJson.encodeToJsonElement(input),
+    )

@@ -910,10 +910,9 @@ mod tests {
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
-        let detail = s.chat_detail(&chat_id).await.unwrap();
-        let run = s.store.run(text(&detail, "runId")).await.unwrap();
+        let run = s.store.run(&chat_id).await.unwrap();
         s.store
-            .change_run(text(&run, "id"), RunChanges::status(RunStatus::Running))
+            .change_run(text(&run, "chatId"), RunChanges::status(RunStatus::Running))
             .await
             .unwrap();
         let configuration = s.mcps.run_configuration(&s, &run).await.unwrap();
@@ -1065,7 +1064,7 @@ mod tests {
         // the background request is still awaiting the upstream response.
         s.mcps.test(&s, id).await.unwrap();
         assert!(s.mcps.gateway_catalogs.get(id, identity).is_some());
-        s.mcps.revoke_run(&s, text(&run, "id")).await.unwrap();
+        s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
         revoked_release.notify_one();
         wait_for_refresh_release(&s.mcps.gateway_catalogs, id).await;
         assert!(s.mcps.gateway_catalogs.get(id, identity).is_none());
@@ -1094,7 +1093,7 @@ mod tests {
         let access = Access::for_grant(&s, id, bearer).await.unwrap();
         access.authorize.recheck().await.unwrap();
         let (previous, _) = s.mcps.gateway_catalogs.get(id, identity).unwrap();
-        s.mcps.revoke_run(&s, text(&run, "id")).await.unwrap();
+        s.mcps.revoke_run(&s, text(&run, "chatId")).await.unwrap();
         assert!(access.lookup_local(&s).await.is_err());
         let publication = publish_refresh(
             &s,

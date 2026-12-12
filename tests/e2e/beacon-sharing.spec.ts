@@ -223,27 +223,15 @@ test('owner shares an installation and member works without management controls'
     expect(requestingResponse.ok()).toBe(true)
     const requesting = await requestingResponse.json()
     const runCreatedAt = Date.now()
-    const requestingRunId = randomUUID()
-    seed!.store.addRun({
-      id: requestingRunId,
-      taskId: requesting.id,
+    seed!.chatRun(requesting.id, 'Conversation demandeuse')
+    seed!.store.updateRun(requesting.id, {
       status: 'succeeded',
       createdAt: runCreatedAt,
       startedAt: runCreatedAt - 1000,
       finishedAt: runCreatedAt,
-      snapshot: {
-        agent: { id: agents[0].id },
-        task: {
-          id: requesting.id,
-          name: 'Conversation demandeuse',
-          prompt: 'Lancer une vérification déléguée.',
-          agentId: agents[0].id,
-        },
-      },
     })
     seed!.store.put('chats', {
       id: requesting.id,
-      runId: requestingRunId,
       status: 'succeeded',
       finishedAt: runCreatedAt,
     })
@@ -253,118 +241,23 @@ test('owner shares an installation and member works without management controls'
     })
     expect(delegatedResponse.ok()).toBe(true)
     const delegated = await delegatedResponse.json()
-    const cleanupRunId = randomUUID()
-    const worktrees = [
-      { projectId: randomUUID(), path: '/fixture/private-worktree/first', kind: 'worktree' },
-      { projectId: randomUUID(), path: '/fixture/private-worktree/second', kind: 'worktree' },
-    ]
-    seed!.store.addRun({
-      id: cleanupRunId,
-      taskId: delegated.id,
+    seed!.chatRun(delegated.id, 'Private delegated work')
+    seed!.store.updateRun(delegated.id, {
       status: 'failed',
       createdAt: runCreatedAt,
       startedAt: runCreatedAt - 1000,
       finishedAt: runCreatedAt,
-      workspace: '/fixture/private-worktree',
-      workspaces: worktrees,
-      snapshot: {
-        agent: { id: privateAgent.id },
-        task: {
-          id: delegated.id,
-          name: 'Private delegated work',
-          prompt: 'Review the private workspace.',
-          agentId: privateAgent.id,
-        },
-      },
     })
     seed!.store.put('chats', {
       id: delegated.id,
-      requestedBy: { runId: requestingRunId, chatId: requesting.id, requestId: null },
-      runId: cleanupRunId,
+      title: 'Private delegated work',
+      requestedBy: { chatId: requesting.id, requestId: null },
       status: 'failed',
       finishedAt: runCreatedAt,
     })
-    await member.goto(`${installationUrl}runs/${cleanupRunId}`)
-    await expect(member).toHaveURL(new RegExp(`/runs/${cleanupRunId}$`))
+    await member.goto(`${installationUrl}chats/${delegated.id}`)
+    await expect(member).toHaveURL(new RegExp(`/chats/${delegated.id}$`))
     await expect(member.getByRole('heading', { name: 'Private delegated work', exact: true })).toBeVisible()
-    await member.getByRole('button', { name: 'Run details', exact: true }).click()
-    await expect(member.getByRole('heading', { name: 'Original instructions', exact: true })).toBeVisible()
-    await expect(member.getByRole('button', { name: 'Clean up worktree', exact: true })).toHaveCount(0)
-    await page.goto(`${installationUrl}runs/${cleanupRunId}`)
-    await page.getByRole('button', { name: 'Run details', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toBeVisible()
-    const copy = { projectId: randomUUID(), path: '/fixture/copy', kind: 'copy' }
-    const clone = { projectId: randomUUID(), path: '/fixture/clone', kind: 'clone' }
-    const direct = { projectId: randomUUID(), path: '/fixture/direct', kind: 'direct' }
-    for (const workspaces of [[direct], [copy], [clone], [...worktrees, clone], [...worktrees, copy]]) {
-      seed!.store.updateRun(cleanupRunId, { workspaces })
-      await page.reload()
-      await page.getByRole('button', { name: 'Run details', exact: true }).click()
-      await expect(page.getByRole('heading', { name: 'Original instructions', exact: true })).toBeVisible()
-      await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toHaveCount(0)
-    }
-
-    const mixedCleanup = await page.request.post(`${apiRoot}/runs/${cleanupRunId}/cleanup`, {
-      headers: { 'origin': url, 'x-csrf-token': ownerSession.csrf },
-      data: { runId: cleanupRunId },
-    })
-    expect(mixedCleanup.status()).toBe(409)
-    expect(await mixedCleanup.json()).toMatchObject({ error: expect.stringContaining('workspace copies') })
-    expect(seed!.store.run(cleanupRunId)?.workspace).toBe('/fixture/private-worktree')
-
-    seed!.store.updateRun(cleanupRunId, { workspaces: [clone] })
-    const cloneCleanup = await page.request.post(`${apiRoot}/runs/${cleanupRunId}/cleanup`, {
-      headers: { 'origin': url, 'x-csrf-token': ownerSession.csrf },
-      data: { runId: cleanupRunId },
-    })
-    expect(cloneCleanup.status()).toBe(409)
-    expect(await cloneCleanup.json()).toMatchObject({ error: expect.stringContaining('Git clone') })
-    expect(seed!.store.run(cleanupRunId)?.workspaceCleanedAt).toBeNull()
-
-    seed!.store.updateRun(cleanupRunId, {
-      workspaces: null,
-      snapshot: {
-        ...seed!.store.run(cleanupRunId)?.snapshot,
-        project: { id: randomUUID(), name: 'Older project' },
-      },
-    })
-    await page.reload()
-    await page.getByRole('button', { name: 'Run details', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toHaveCount(0)
-
-    const turnId = randomUUID()
-    const wakeup = {
-      id: randomUUID(),
-      messageId: turnId,
-      reason: 'Check on the workspace later',
-      seconds: 3600,
-      createdAt: Date.now(),
-      wakeAt: Date.now() + 3_600_000,
-    }
-    seed!.store.updateRun(cleanupRunId, {
-      status: 'succeeded',
-      workspaces: worktrees,
-      chatExecution: { messageId: turnId, text: 'Review the private workspace.', attachments: [] },
-    })
-    await page.reload()
-    await page.getByRole('button', { name: 'Run details', exact: true }).click()
-    await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toBeVisible()
-
-    seed!.store.put('chats', { id: delegated.id, wakeup, paused: true })
-    await page.reload()
-    await expect(page.getByRole('button', { name: 'Stop run', exact: true })).toBeVisible()
-    await expect(page.getByRole('link', { name: 'Open chat', exact: true })).toBeVisible()
-    await expect(page.getByRole('status').filter({ hasText: 'Scheduled continuation paused' })).toBeVisible()
-    await page.getByRole('button', { name: 'Run details', exact: true }).click()
-    await expect(page.getByRole('heading', { name: 'Original instructions', exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Clean up worktree', exact: true })).toHaveCount(0)
-    const waitingCleanup = await page.request.post(`${apiRoot}/runs/${cleanupRunId}/cleanup`, {
-      headers: { 'origin': url, 'x-csrf-token': ownerSession.csrf },
-      data: { runId: cleanupRunId },
-    })
-    expect(waitingCleanup.status()).toBe(409)
-    expect(await waitingCleanup.json()).toMatchObject({ error: expect.stringContaining('scheduled continuation') })
-    expect(seed!.store.get('chats', delegated.id).wakeup.id).toBe(wakeup.id)
 
     await member.goto(`${installationUrl}rules?rule=${task.id}`)
     await expect(member.getByRole('heading', { name: 'Member commitment' })).toBeVisible()
@@ -422,12 +315,12 @@ test('owner shares an installation and member works without management controls'
     })
     expect(runResponse.status()).toBe(200)
     const launched = async () => (await (await member.request.get(`${apiRoot}/chats`)).json())
-      .find((chat: any) => chat.originRule?.ruleId === task.id && chat.runId)
+      .find((chat: any) => chat.originRule?.ruleId === task.id && chat.status !== 'idle')
     await expect.poll(launched).toBeTruthy()
-    const runId = (await launched()).runId
+    const launchedChatId = (await launched()).id
     const report = {
       id: randomUUID(),
-      runId,
+      chatId: launchedChatId,
       messageId: null,
       key: 'shared-report',
       version: 1,
@@ -446,15 +339,15 @@ test('owner shares an installation and member works without management controls'
     await mkdir(join(root, 'data', 'artifacts'), { recursive: true })
     await writeFile(join(root, 'data', 'artifacts', report.id), '# Shared report')
     seed.store.insertArtifact(report)
-    seed.store.event(runId, 'artifact', report.title, report)
-    await member.goto(`${installationUrl}runs/${runId}`)
+    seed.store.event(launchedChatId, 'artifact', report.title, report)
+    await member.goto(`${installationUrl}chats/${launchedChatId}`)
     await member.getByRole('button', { name: 'Open Shared report', exact: true }).click()
     await member.getByRole('button', { name: 'Share file', exact: true }).click()
     const memberSharing = member.getByRole('region', { name: 'File sharing' })
     await expect(memberSharing.getByRole('button', { name: 'Enable public link', exact: true })).toHaveCount(0)
     await expect(memberSharing.getByText('The installation owner controls public links.', { exact: true })).toBeVisible()
     await member.getByRole('button', { name: 'Close viewer', exact: true }).click()
-    await page.goto(`${installationUrl}runs/${runId}`)
+    await page.goto(`${installationUrl}chats/${launchedChatId}`)
     await page.getByRole('button', { name: 'Open Shared report', exact: true }).click()
     await page.getByRole('button', { name: 'Share file', exact: true }).click()
     const ownerSharing = page.getByRole('region', { name: 'File sharing' })
@@ -489,9 +382,9 @@ test('owner shares an installation and member works without management controls'
       createdAt: Date.now() - 11 * 60_000,
       wakeAt: Date.now() - 10 * 60_000,
     }
-    seed!.store.updateRun(requestingRunId, { status: 'running', finishedAt: null })
+    seed!.store.updateRun(requesting.id, { status: 'running', finishedAt: null })
     seed!.store.put('chats', { ...seed!.store.get('chats', requesting.id), wakeup: waiting })
-    seed!.store.event(requestingRunId, 'chat.sleep', waiting.reason, waiting)
+    seed!.store.event(requesting.id, 'chat.sleep', waiting.reason, waiting)
     await member.goto(`${installationUrl}chats/${requesting.id}`)
     const wait = member.locator('.chat-wait')
     await expect(wait).toContainText('The previous turn is blocking the resume')

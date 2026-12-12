@@ -281,7 +281,7 @@ fn stale_disks(
     let mut state = db.0.prepare_cached(
         "SELECT CASE WHEN json_type(c.state,'$.nodeId')='text'
                   THEN json_extract(c.state,'$.nodeId') END
-         FROM runs r LEFT JOIN run_checkpoints c ON c.run_id=r.id WHERE r.id=?",
+         FROM conversation_executions r LEFT JOIN conversation_checkpoints c ON c.chat_id=r.chat_id WHERE r.chat_id=?",
     )?;
     let mut stale = Vec::new();
     for volume in volumes.iter().filter(|v| v["materialized"] == true) {
@@ -448,29 +448,29 @@ pub async fn admin(s: &Service, input: &Input) -> Result<Value> {
         .split('/')
         .collect::<Vec<_>>();
     let command = match (input.method.as_str(), segments.as_slice()) {
-        ("GET", ["nodes", "placement", run]) => {
-            Some(("get_conversation_placement", json!({"runId":run})))
+        ("GET", ["nodes", "placement", chat]) => {
+            Some(("get_conversation_placement", json!({"chatId": chat})))
         }
-        ("PUT", ["nodes", "placement", run]) => {
+        ("PUT", ["nodes", "placement", chat]) => {
             let mut body = input.body.clone();
             if !body.is_object() {
                 return Err(Error::bad("Invalid placement selection."));
             }
-            if body.get("runId").is_some_and(|id| id != *run) {
+            if body.get("chatId").is_some_and(|id| id != *chat) {
                 return Err(Error::bad("Conversation identity differs from path."));
             }
-            body["runId"] = (*run).into();
+            body["chatId"] = (*chat).into();
             Some(("configure_conversation_placement", body))
         }
-        ("POST", ["nodes", "placement", run, "move"]) => {
+        ("POST", ["nodes", "placement", chat, "move"]) => {
             let mut body = input.body.clone();
             if !body.is_object() {
                 return Err(Error::bad("Invalid movement request."));
             }
-            if body.get("runId").is_some_and(|id| id != *run) {
+            if body.get("chatId").is_some_and(|id| id != *chat) {
                 return Err(Error::bad("Conversation identity differs from path."));
             }
-            body["runId"] = (*run).into();
+            body["chatId"] = (*chat).into();
             Some(("move_to_node", body))
         }
         ("POST", ["nodes", _, "exclusive", reservation, "release"]) => Some((
@@ -1112,19 +1112,28 @@ pub(crate) async fn revoke_live(
 /// Clears pins and preferences naming `node`. A pinned conversation otherwise waits
 /// for a machine that can never return under this identity.
 fn release_placements(db: &Db<'_>, node: &str) -> Result<u64> {
-    let runs = db.json_rows(
-        "SELECT data FROM run_views AS runs
+    let mut stmt = db.0.prepare(
+        "SELECT chat_id, placement_pinned_node_id, placement_preferred_node_id
+         FROM conversation_executions
          WHERE placement_pinned_node_id=?1 OR placement_preferred_node_id=?1",
-        [node],
     )?;
+    let rows = stmt
+        .query_map([node], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut released = 0;
-    for run in runs {
+    for (chat_id, pinned, preferred) in rows {
         let changes = run_placement::PlacementChanges {
-            pinned_node_id: (run["pinnedNodeId"] == node).then_some(None),
-            preferred_node_id: (run["preferredNodeId"] == node).then_some(None),
+            pinned_node_id: (pinned.as_deref() == Some(node)).then_some(None),
+            preferred_node_id: (preferred.as_deref() == Some(node)).then_some(None),
             ..Default::default()
         };
-        db.update_run_placement(text(&run, "id"), changes)?;
+        db.update_run_placement(&chat_id, changes)?;
         released += 1;
     }
     Ok(released)

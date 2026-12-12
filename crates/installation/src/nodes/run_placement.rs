@@ -113,7 +113,9 @@ impl Db<'_> {
     pub fn run_placement(&self, id: &str) -> Result<RunPlacement> {
         Ok(self
             .0
-            .prepare_cached(&format!("SELECT {COLUMNS} FROM runs WHERE id=?"))?
+            .prepare_cached(&format!(
+                "SELECT {COLUMNS} FROM conversation_executions WHERE chat_id=?"
+            ))?
             .query_row([id], |r| row(r, 0))?)
     }
 
@@ -121,7 +123,7 @@ impl Db<'_> {
         if let Some(resources) = &value.resources {
             resources.validate_allocation().map_err(Error::bad)?;
         }
-        self.0.prepare_cached("UPDATE runs SET placement_node_id=?,placement_node_state=?,placement_pinned_node_id=?,placement_preferred_node_id=?,placement_target_node_id=?,placement_required_tags=?,placement_resources=?,placement_native_mode=?,placement_native_mode_interruption=?,placement_execution_backend=?,placement_suspended_by_exclusive=? WHERE id=?")?.execute(params![value.node_id,value.node_state,value.pinned_node_id,value.preferred_node_id,value.target_node_id,value.required_tags.as_ref().map(serde_json::to_string).transpose()?,value.resources.as_ref().map(serde_json::to_string).transpose()?,value.native_mode.as_ref().map(serde_json::to_string).transpose()?,value.native_mode_interruption,value.execution_backend,value.suspended_by_exclusive.as_ref().map(serde_json::to_string).transpose()?,id])?;
+        self.0.prepare_cached("UPDATE conversation_executions SET placement_node_id=?,placement_node_state=?,placement_pinned_node_id=?,placement_preferred_node_id=?,placement_target_node_id=?,placement_required_tags=?,placement_resources=?,placement_native_mode=?,placement_native_mode_interruption=?,placement_execution_backend=?,placement_suspended_by_exclusive=? WHERE chat_id=?")?.execute(params![value.node_id,value.node_state,value.pinned_node_id,value.preferred_node_id,value.target_node_id,value.required_tags.as_ref().map(serde_json::to_string).transpose()?,value.resources.as_ref().map(serde_json::to_string).transpose()?,value.native_mode.as_ref().map(serde_json::to_string).transpose()?,value.native_mode_interruption,value.execution_backend,value.suspended_by_exclusive.as_ref().map(serde_json::to_string).transpose()?,id])?;
         Ok(())
     }
 }

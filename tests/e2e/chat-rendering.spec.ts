@@ -125,7 +125,7 @@ test('compact links and code language updates invalidate only their affected out
 })
 
 test('raw HTML retains parser normalization for SVG, MathML and raw text containers', async ({ page }) => {
-  const content = '<svg width="600" height="100"><text x="0" y="30">/api/runs/r/artifacts/a</text></svg>\n\n<math><mtext>/api/runs/r/artifacts/a</mtext></math>\n\n<textarea>/api/runs/r/artifacts/a</textarea>\n\n<div><style>/api/runs/r/artifacts/a</style></div>'
+  const content = '<svg width="600" height="100"><text x="0" y="30">/api/chats/c/artifacts/a</text></svg>\n\n<math><mtext>/api/chats/c/artifacts/a</mtext></math>\n\n<textarea>/api/chats/c/artifacts/a</textarea>\n\n<div><style>/api/chats/c/artifacts/a</style></div>'
   for (const text of [content, `${content}\n\nAnother fragment`]) {
     await page.evaluate(source => window.chatRendering.markdown(source, true), text)
     const svg = page.locator('#app .markdown svg a')
@@ -143,7 +143,7 @@ test('raw SVG links retain Markdown link handling and diagram labels retain thei
     const { state } = await import(path)
     state.installationId = 'fixture'
   }, apiPath)
-  const source = '<figure class="diagram"><svg width="400" height="100"><a href="https://example.test/docs"><text y="30">Docs</text></a></svg></figure>\n\n<svg width="400" height="100"><a href="/api/runs/r/artifacts/a"><text y="30">/api/runs/r/artifacts/a</text></a></svg>'
+  const source = '<figure class="diagram"><svg width="400" height="100"><a href="https://example.test/docs"><text y="30">Docs</text></a></svg></figure>\n\n<svg width="400" height="100"><a href="/api/chats/c/artifacts/a"><text y="30">/api/chats/c/artifacts/a</text></a></svg>'
   await page.evaluate(text => window.chatRendering.markdown(text, true), source)
   const links = page.locator('#app .markdown svg a')
   await expect(links).toHaveCount(2)
@@ -152,7 +152,7 @@ test('raw SVG links retain Markdown link handling and diagram labels retain thei
     await expect(link).toHaveAttribute('rel', 'noopener noreferrer')
   }
 
-  await expect(links.nth(1)).toHaveAttribute('href', '/api/installations/fixture/api/runs/r/artifacts/a')
+  await expect(links.nth(1)).toHaveAttribute('href', '/api/installations/fixture/api/chats/c/artifacts/a')
   await expect(links.nth(1)).toHaveText('View file')
   await page.evaluate(text => window.chatRendering.markdown(text, true), '\`\`\`mermaid\nflowchart TD\nA[https://example.test/docs]\nclick A "https://example.test/docs"\n\`\`\`')
   await expect(page.locator('#app figure.diagram svg a text')).toHaveText('https://example.test/docs')
@@ -282,12 +282,12 @@ test('full-screen artifact nodes retain installation routing and the file viewer
     const { state } = await import(path)
     state.installationId = 'fixture'
   }, '/apps/web/src/api.ts')
-  const path = '/api/installations/fixture/api/runs/run-1/artifacts'
+  const path = '/api/installations/fixture/api/chats/chat-1/artifacts'
   const first = Promise.withResolvers<void>()
   let lists = 0
   const file = {
     id: 'file-1',
-    runId: 'run-1',
+    chatId: 'chat-1',
     messageId: null,
     key: 'report',
     version: 1,
@@ -298,7 +298,7 @@ test('full-screen artifact nodes retain installation routing and the file viewer
     mediaType: 'text/plain',
     size: 20,
     createdAt: 1,
-    url: '/api/runs/run-1/artifacts/file-1',
+    url: '/api/chats/chat-1/artifacts/file-1',
     previewStatus: 'none',
   }
   await page.route(`**${path}`, async (route) => {
@@ -313,7 +313,7 @@ test('full-screen artifact nodes retain installation routing and the file viewer
   })
   await page.route(`**${path}/file-1`, route => route.fulfill({ contentType: 'text/plain', body: 'Scoped file contents' }))
   const beforeUrl = page.url()
-  const target = `${new URL(beforeUrl).origin}/api/runs/run-1/artifacts/file-1`
+  const target = `${new URL(beforeUrl).origin}/api/chats/chat-1/artifacts/file-1`
   await page.evaluate(source => window.chatRendering.markdown(source), `\`\`\`mermaid\nflowchart TD\nA[Report]\nclick A "${target}"\n\`\`\``)
   await expect(page.locator('#app figure.diagram svg a')).toHaveAttribute('href', `${path}/file-1`)
   await page.getByRole('button', { name: 'Open diagram' }).click()

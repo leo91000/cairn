@@ -62,14 +62,14 @@ class ScrollResumeTest {
                         if (empty) emptyList()
                         else
                             (end - 19..end).map { n ->
-                                RunEvent(
+                                ChatEvent(
                                     id = n.toLong(),
                                     createdAt = n.toLong(),
                                     type = "chat.user",
                                     text =
                                         "Message %03d\nUne ligne de diagnostic.\nUne autre ligne de diagnostic."
                                             .format(n),
-                                    runId = "fixture",
+                                    chatId = "fixture",
                                 )
                             }
                     val json =
@@ -155,7 +155,6 @@ class ScrollResumeTest {
                                         workspace,
                                         "aa61a476-87e5-5034-b813-8a63564107d7",
                                         openChat = {},
-                                        openRun = {},
                                     )
                                 }
                             }

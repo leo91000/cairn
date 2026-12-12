@@ -12,7 +12,6 @@ pub(crate) mod progress;
 mod retry;
 mod schedule;
 
-pub use control::routes;
 pub(crate) use schedule::finish_native_cleanup_before_detach;
 
 use crate::{
@@ -243,7 +242,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
     crate::nodes::placement::release_unclaimed(db, None)?;
     // A controller may still own jobs after manager loss. Fence its existing
     // environment before settling native receipts that did not arrive on startup.
-    let held = db.0.prepare("SELECT run_id,state FROM run_checkpoints WHERE json_type(state,'$.heldEnvironment')='object'")?
+    let held = db.0.prepare("SELECT chat_id,state FROM conversation_checkpoints WHERE json_type(state,'$.heldEnvironment')='object'")?
         .query_map([], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, state) in held {
@@ -372,7 +371,7 @@ fn restore_after_restart(db: &mut Db<'_>) -> Result<()> {
         }
     }
     for run in db.active_run_states()? {
-        let id = &run.id;
+        let id = &run.chat_id;
         if run.status != RunStatus::Running {
             let unbound_retry = run.status == RunStatus::Queued
                 && !run.recovery_pending
@@ -630,38 +629,48 @@ mod tests {
                 let deadline = at + if expired { -1_000 } else { 60_000 };
                 let agent = crate::agents::new_agent(serde_json::from_value(json!({
                     "name": "Wait fixture",
-                    "access": cairn_contracts::AccessPolicy { installation: true, ..Default::default() },
+                    "access": cairn_contracts::AccessPolicy { installation: true, delegation: true, ..Default::default() },
                     "exclusiveNodes": [], "plugins": [],
                 }))?, None);
                 db.save_agent(&agent)?;
                 let agent_snapshot = db.agent_snapshot(&agent.id.to_string())?.unwrap();
-                let run = db.add_run_fixture(
-                    &json!({
-                        "id": "run", "taskId": "chat", "status": "succeeded",
-                        "sessionId": "saved-session", "snapshot": {"agent": agent_snapshot},
-                        "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
-                    }),
-                )?;
                 let mut wakeup = json!({
                     "id": "wake", "messageId": "previous-turn", "reason": "Wait for the build",
                     "createdAt": at, "wakeAt": if deferred { deadline + 60_000 } else { at + 100 }, "seconds": 1,
                 });
-                if expired {
+                let target = if expired {
                     let target = crate::config::id();
                     db.add_run_fixture(&json!({
-                        "id": target, "taskId": "target", "status": "succeeded", "finishedAt": at,
+                        "chatId": target, "status": "succeeded", "finishedAt": at,
                     }))?;
-                    wakeup["condition"] = json!({"type": "run_finished", "runId": target});
+                    wakeup["condition"] = json!({"type": "task_finished", "chatId": target});
                     wakeup["createdAt"] = (deadline - 100).into();
-                }
+                    Some(target)
+                } else {
+                    None
+                };
                 db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run", "paused": paused, "wakeup": wakeup,
+                    "id": "chat", "paused": paused, "wakeup": wakeup,
+                }))?;
+                if let Some(target) = &target {
+                    db.save_lineage(
+                        target,
+                        Some(&cairn_contracts::ConversationRequester {
+                            chat_id: "chat".into(),
+                            request_id: None,
+                        }),
+                    )?;
+                }
+                let run = db.add_run_fixture(&json!({
+                    "chatId": "chat", "status": "succeeded",
+                    "sessionId": "saved-session", "snapshot": {"agent": agent_snapshot},
+                    "chatExecution": {"messageId": "previous-turn", "text": "Wait", "attachments": []},
                 }))?;
                 if expired {
                     let observed = crate::waits::observation(db, "chat", &run, at)?.unwrap();
                     assert_eq!(observed["finishedAt"], at, "The target resolved after hold expiry");
                 }
-                db.save_checkpoint_boundary("run", &json!({
+                db.save_checkpoint_boundary("chat", &json!({
                     "prepared": { "backend": "native", "isolated": true },
                     "runnerId": "attempt", "completed": true,
                     "heldEnvironment": { "attempt": "attempt", "generation": "generation", "expiresAt": deadline },
@@ -670,12 +679,12 @@ mod tests {
                 if restarting {
                     restore_after_restart(db)?;
                 } else {
-                    let mut saved = checkpoint::RunCheckpoint::load_in(db, "run")?.unwrap();
+                    let mut saved = checkpoint::RunCheckpoint::load_in(db, "chat")?.unwrap();
                     saved.held_environment = None;
-                    held::settle_retirement(db, "run", &mut saved, held::Retirement::Close, deadline, None)?;
-                    saved.store_in(db, "run")?;
+                    held::settle_retirement(db, "chat", &mut saved, held::Retirement::Close, deadline, None)?;
+                    saved.store_in(db, "chat")?;
                 }
-                let saved = checkpoint::RunCheckpoint::load_in(db, "run")?.unwrap();
+                let saved = checkpoint::RunCheckpoint::load_in(db, "chat")?.unwrap();
                 assert!(saved.held_environment.is_none());
                 assert_eq!(
                     saved.retired_native_wake,
@@ -1001,8 +1010,7 @@ mod tests {
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
-        let detail = s.chat_detail(chat_id).await.unwrap();
-        let run = s.store.run(text(&detail, "runId")).await.unwrap();
+        let run = s.store.run(chat_id).await.unwrap();
         s.worker
             .deployment_lease(&s, "test".into(), false)
             .await
@@ -1010,7 +1018,7 @@ mod tests {
         s.worker.tick(&s).await.unwrap();
         assert!(s.worker.active.lock().await.is_empty());
         assert_eq!(
-            s.store.run(text(&run, "id")).await.unwrap()["status"],
+            s.store.run(text(&run, "chatId")).await.unwrap()["status"],
             "queued"
         );
         s.worker

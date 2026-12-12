@@ -89,8 +89,8 @@ async function openLink(event: MouseEvent) {
   loading.value = true
   error.value = ''
   try {
-    const items = await api<Deliverable[]>(`/runs/${target.runId}/artifacts`, { signal: controller.signal })
-    if (!items.some(item => item.id === target.id && item.runId === target.runId))
+    const items = await api<Deliverable[]>(`/chats/${target.chatId}/artifacts`, { signal: controller.signal })
+    if (!items.some(item => item.id === target.id && item.chatId === target.chatId))
       throw new Error('This file is no longer available.')
     if (!controller.signal.aborted)
       opening.value = { items, id: target.id }
@@ -203,7 +203,7 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     }
 
     for (const node of nodes) {
-      const matches = [...node.data.matchAll(/(?<![\w/])\/api\/runs\/[\w-]+\/artifacts\/[\w-]+/g)]
+      const matches = [...node.data.matchAll(/(?<![\w/])\/api\/chats\/[\w-]+\/artifacts\/[\w-]+/g)]
       if (!matches.length)
         continue
       const fragment = document.createDocumentFragment()

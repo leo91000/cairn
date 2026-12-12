@@ -205,7 +205,7 @@ test('new agent reasoning inherits the installation without an implicit personal
   expect(created.codingAgentDefaults.codex.reasoning).toBe('ultra')
   const chat = await workspace.api('/api/chats', 'POST', { agentId: id })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Use the inherited effort' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.snapshot.agent.reasoning).toBe('ultra')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.snapshot.agent.reasoning).toBe('ultra')
 })
 
 test('native form and text share comments and advanced options across save and reload', async ({ page, workspace }) => {
@@ -402,7 +402,7 @@ isolatedWorkspaceTest('an existing conversation displays and launches the change
   await save(workspace, 'model = "fixture-fast"\nmodel_context_window = 200000\n')
   const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'First native preferences' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   await save(workspace, 'model = "fixture-deep"\nmodel_context_window = 1000000\n')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await expect(page.getByRole('button', { name: /^Agent, model, reasoning and speed/ })).toHaveAccessibleName(/Deep thinker/)
@@ -410,7 +410,7 @@ isolatedWorkspaceTest('an existing conversation displays and launches the change
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect.poll(async () => {
     const current = await workspace.api(`/api/chats/${chat.id}`)
-    return { model: current.run?.snapshot.agent.model, document: current.run?.snapshot.nativeConfiguration?.document }
+    return { model: current.execution?.snapshot.agent.model, document: current.execution?.snapshot.nativeConfiguration?.document }
   }).toEqual({ model: 'fixture-deep', document: expect.stringContaining('model_context_window = 1000000') })
 })
 

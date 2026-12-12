@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import {
   activityEntries,
@@ -10,10 +10,10 @@ import {
 import { actionSentence, agentSteps } from '../src/agent-steps'
 import { LiveTimeline, unfoldEvents } from '../src/live-timeline'
 
-function event(id: number, item: Record<string, unknown>, type = 'item.completed', createdAt = id * 1000): RunEvent {
+function event(id: number, item: Record<string, unknown>, type = 'item.completed', createdAt = id * 1000): ChatEvent {
   return {
     id,
-    runId: 'run',
+    chatId: 'chat',
     createdAt,
     type,
     text: '',
@@ -21,11 +21,11 @@ function event(id: number, item: Record<string, unknown>, type = 'item.completed
   }
 }
 
-function folded(id: number, from: number, kinds: Record<string, number>): RunEvent {
+function folded(id: number, from: number, kinds: Record<string, number>): ChatEvent {
   const count = Object.values(kinds).reduce((total, value) => total + value, 0)
   return {
     id,
-    runId: 'run',
+    chatId: 'chat',
     createdAt: id * 1000,
     type: 'activity.folded',
     text: '',
@@ -39,7 +39,7 @@ function folded(id: number, from: number, kinds: Record<string, number>): RunEve
   }
 }
 
-const artifacts = (events: RunEvent[]) => activityEntries(events).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])
+const artifacts = (events: ChatEvent[]) => activityEntries(events).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])
 
 describe('summarized calls', () => {
   it('keeps the event holding a working subagent\'s prompt while its updates repeat it', () => {
@@ -140,7 +140,7 @@ describe('summarized calls', () => {
       time: 2000,
       durationMs: 3000,
       detail: {
-        runId: 'run',
+        chatId: 'chat',
         eventId: 5,
         type: 'item.completed',
         createdAt: 5000,
@@ -291,7 +291,7 @@ describe('summarized calls', () => {
       ['subagent', 'Nested'],
       ['plan', 'Updated the plan'],
     ])
-    expect(steps[1]!.subagent).toMatchObject({ runId: 'run', itemIds: ['nested'] })
+    expect(steps[1]!.subagent).toMatchObject({ chatId: 'chat', itemIds: ['nested'] })
   })
 })
 
@@ -315,7 +315,7 @@ describe('folded runs', () => {
       time: 1500,
       durationMs: 4500,
       folded: {
-        runId: 'run',
+        chatId: 'chat',
         eventId: 6,
         from: 2,
         to: 6,

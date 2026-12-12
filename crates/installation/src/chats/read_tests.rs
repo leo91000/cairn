@@ -170,23 +170,25 @@ async fn lightweight_cards_match_full_execution_metadata() {
             for provider in ["codex", "claude", "opencode", "unknown"] {
                 for fresh in [false, true] {
                     let id = format!("{status}-{provider}-{fresh}");
+                    let chat: Conversation = serde_json::from_value(json!({ "id": id, "agentName": "Retained agent" }))?;
+                    db.save_conversation(&chat)?;
                     // Side-question availability reads the stop request and the announcement.
                     let state = serde_json::from_value(json!({
-                        "id": id, "taskId": id, "status": status, "sessionId": "saved",
+                        "chatId": id, "status": status, "sessionId": "saved",
                         "finishedAt": 123, "accountWaitReason": "fixture wait", "accountRequired": "codex",
                         "cancelRequestedAt": if fresh { Value::Null } else { json!(7) },
                     }))?;
                     let reservation = (!fresh).then(|| cairn_contracts::ExclusiveReservation {
                         id: format!("reservation-{id}"),
                         node_id: crate::nodes::LOCAL_NODE_ID.into(),
-                        owner_run_id: id.clone(),
+                        owner_chat_id: id.clone(),
                         reason: "fixture".into(),
                         state: cairn_contracts::ExclusiveState::Acquired,
                         created_at: 0,
                         expires_at: Some(1_000),
                         renewal_pending: false,
                         wait_until: 1,
-                        paused_run_ids: vec![],
+                        paused_chat_ids: vec![],
                         minimum_available_memory_mi_b: 0,
                         error: None,
                     });
@@ -196,13 +198,15 @@ async fn lightweight_cards_match_full_execution_metadata() {
                         "chatExecution": { "operation": if index == 1 { "compact" } else { "message" } },
                         "sideQuestions": fresh,
                     }))?;
-                    db.0.execute("UPDATE runs SET snapshot=? WHERE id=?", rusqlite::params![
-                        json!({ "agent": { "provider": provider, "instructions": "x".repeat(128 * 1024) } }).to_string(), id,
+                    db.0.execute("INSERT OR REPLACE INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)", rusqlite::params![
+                        id, json!({ "agent": { "provider": provider, "instructions": "x".repeat(128 * 1024) } }).to_string(),
                     ])?;
-                    db.0.execute("INSERT INTO run_checkpoints(run_id,state) VALUES(?,?)", rusqlite::params![
+                    if provider != "unknown" {
+                        db.0.execute("UPDATE conversation_executions SET provider=? WHERE chat_id=?", rusqlite::params![provider, id])?;
+                    }
+                    db.0.execute("INSERT INTO conversation_checkpoints(chat_id,state) VALUES(?,?)", rusqlite::params![
                         id, json!({ "prepared": { "fixture": "y".repeat(128 * 1024) } }).to_string(),
                     ])?;
-                    let chat: Conversation = serde_json::from_value(json!({ "id": id, "runId": id, "agentName": "Retained agent" }))?;
                     let full_run = db.run(&id)?;
                     let expected = conversation_view_with_run(db, chat.clone(), full_run.as_ref())?;
                     let actual = conversation_view(db, chat)?;
@@ -217,8 +221,10 @@ async fn lightweight_cards_match_full_execution_metadata() {
             (true, true, false), (false, false, true), (true, true, true),
         ] {
             let id = format!("side-{stopping}-{compacting}-{closed}");
+            let chat: Conversation = serde_json::from_value(json!({ "id": id }))?;
+            db.save_conversation(&chat)?;
             let state = serde_json::from_value(json!({
-                "id": id, "taskId": id, "status": "running",
+                "chatId": id, "status": "running",
                 "cancelRequestedAt": if stopping { json!(7) } else { Value::Null },
             }))?;
             db.admit_run(&state, None, &json!({
@@ -226,10 +232,10 @@ async fn lightweight_cards_match_full_execution_metadata() {
                 "sideQuestionsCompacting": compacting,
                 "sideQuestionsClosed": closed,
             }))?;
-            db.0.execute("UPDATE runs SET snapshot=? WHERE id=?", rusqlite::params![
-                json!({ "agent": { "provider": "claude" } }).to_string(), id,
+            db.0.execute("INSERT OR REPLACE INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)", rusqlite::params![
+                id, json!({ "agent": { "provider": "claude" } }).to_string(),
             ])?;
-            let chat: Conversation = serde_json::from_value(json!({ "id": id, "runId": id }))?;
+            db.0.execute("UPDATE conversation_executions SET provider='claude' WHERE chat_id=?", [&id])?;
             let full_run = db.run(&id)?;
             let expected = conversation_view_with_run(db, chat.clone(), full_run.as_ref())?;
             let actual = conversation_view(db, chat)?;
@@ -261,8 +267,8 @@ async fn lightweight_runs_keep_the_plan_boundary_of_the_turn() {
                     json!({ "messageId": "m", "plan": false, "afterPlan": false }),
                 ),
             ] {
-                let state =
-                    serde_json::from_value(json!({ "id": id, "taskId": id, "status": "running" }))?;
+                db.save_conversation_boundary(&json!({ "id": id }))?;
+                let state = serde_json::from_value(json!({ "chatId": id, "status": "running" }))?;
                 db.admit_run(&state, None, &json!({ "chatExecution": execution }))?;
                 let full = db.run(id)?.unwrap();
                 let light = db.conversation_run(id)?.unwrap();
@@ -340,7 +346,6 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         let chat = "00000000-0000-4000-8000-0000000000c1".to_owned();
-        let run = "00000000-0000-4000-8000-0000000000r1".to_owned();
         let answers = json!({
             "secret_field": { "selected": ["second", "first"], "comment": "Private current comment" },
         });
@@ -348,7 +353,6 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
         let question: cairn_contracts::ChatQuestion = serde_json::from_value(json!({
             "id": "00000000-0000-4000-8000-0000000000q1",
             "chatId": chat,
-            "runId": run,
             "blocking": true,
             "source": "cairn",
             "status": "answered",
@@ -366,22 +370,19 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
         replacement.fields[0].secret = !private;
 
         let chat_seed = chat.clone();
-        let run_seed = run.clone();
         let answers_seed = answers.clone();
         store
             .transaction(move |db| {
-                let state: cairn_contracts::RunState = serde_json::from_value(json!({
-                    "id": run_seed,
-                    "taskId": chat_seed,
+                db.save_conversation_boundary(&json!({
+                    "id": chat_seed,
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                let state: cairn_contracts::ExecutionState = serde_json::from_value(json!({
+                    "chatId": chat_seed,
                     "status": "running",
                     "createdAt": 1,
                 }))?;
                 db.admit_run(&state, None, &json!({}))?;
-                db.save_conversation_boundary(&json!({
-                    "id": chat_seed,
-                    "runId": run_seed,
-                    "agentId": crate::config::MAIN_AGENT_ID,
-                }))?;
                 db.save_question(&question)?;
                 for id in MESSAGE_IDS {
                     let message: Message = serde_json::from_value(json!({
@@ -404,7 +405,6 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
         for _ in 0..2 {
             let store = crate::store::Store::open(root.path()).unwrap();
             let chat = chat.clone();
-            let run = run.clone();
             let expected = answers.clone();
             let replacement = replacement.clone();
             store
@@ -456,10 +456,10 @@ async fn answers_preserve_choice_order_and_saved_privacy() {
                         for mut message in db.conversation_messages(&chat)? {
                             message.status = MessageStatus::Queued;
                             db.save_message(&message)?;
-                            acknowledge(db, &run, &message.id)?;
+                            acknowledge(db, &chat, &message.id)?;
                             let (event_text, payload): (String, String) = db.0.query_row(
-                                "SELECT text,payload FROM events WHERE run_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
-                                [&run], |row| Ok((row.get(0)?, row.get(1)?)),
+                                "SELECT text,payload FROM events WHERE chat_id=? AND type='chat.user' ORDER BY id DESC LIMIT 1",
+                                [&chat], |row| Ok((row.get(0)?, row.get(1)?)),
                             )?;
                             let expected_text = if private { PRIVATE_ANSWER_TEXT } else { delivery };
                             assert_eq!(event_text, expected_text);

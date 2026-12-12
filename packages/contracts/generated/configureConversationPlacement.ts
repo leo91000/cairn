@@ -3,5 +3,5 @@ import type { ConfigurePlacementInput } from './typescript/ConfigurePlacementInp
 import type { ConversationPlacement } from './typescript/ConversationPlacement'
 
 export function configureConversationPlacement(request: <T>(path: string, options: RequestInit) => Promise<T>, input: ConfigurePlacementInput): Promise<ConversationPlacement> {
-  return request<ConversationPlacement>(`/nodes/placement/${encodeURIComponent(input.runId)}`, { method: 'PUT', body: JSON.stringify(input) })
+  return request<ConversationPlacement>(`/nodes/placement/${encodeURIComponent(input.chatId)}`, { method: 'PUT', body: JSON.stringify(input) })
 }

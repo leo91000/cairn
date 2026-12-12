@@ -60,7 +60,6 @@ class FilUnreadJourneyTest {
                 title = "Rédiger le changelog 0.53",
                 agentName = "Rédacteur",
                 status = "succeeded",
-                runId = "done-run",
                 updatedAt = now - 4 * 60_000,
                 finishedAt = now - 3 * 60_000,
                 provider = "claude",
@@ -405,14 +404,15 @@ class FilUnreadJourneyTest {
                         if (path.endsWith("/chats/a2b21257-b699-5665-82a6-6ee68c85fe62/stream")) {
                             started.set(true)
                             check(release.await(20, TimeUnit.SECONDS))
-                            val run =
-                                Run(
-                                    id = "done-run",
-                                    taskId = "a2b21257-b699-5665-82a6-6ee68c85fe62",
+                            val execution =
+                                ConversationExecution(
+                                    chatId = "a2b21257-b699-5665-82a6-6ee68c85fe62",
                                     status = "succeeded",
                                     finishedAt = chats.first().finishedAt,
                                 )
-                            return stream(LiveState(chat = chats.first().copy(run = run)))
+                            return stream(
+                                LiveState(chat = chats.first().copy(execution = execution))
+                            )
                         }
                         if (path.endsWith("/chats/stream")) return stream(LiveState(chats = chats))
                         val response =
@@ -468,7 +468,6 @@ class FilUnreadJourneyTest {
                             state,
                             "a2b21257-b699-5665-82a6-6ee68c85fe62",
                             openChat = {},
-                            openRun = {},
                         )
                 }
             }

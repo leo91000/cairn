@@ -7,7 +7,7 @@ import kotlinx.serialization.Serializable
 @Serializable
 data class CodingAgentAccount(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val activeRunIds: List<String> = listOf(),
+    val activeChatIds: List<String> = listOf(),
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val antigravityQuota: AntigravityQuota? = null,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)

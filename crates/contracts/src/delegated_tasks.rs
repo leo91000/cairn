@@ -155,7 +155,6 @@ pub struct DelegatedTask {
     #[schemars(with="Option<std::collections::BTreeMap<String,serde_json::Value>>",extend("x-kotlin-type"="TaskOutcome"))]
     #[ts(type = "import('../../contracts').TaskOutcome | null")]
     pub outcome: Option<serde_json::Value>,
-    pub run_id: Option<String>,
     #[ts(type = "number | null")]
     pub finished_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

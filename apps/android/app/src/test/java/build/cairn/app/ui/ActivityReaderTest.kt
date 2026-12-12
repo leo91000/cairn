@@ -13,19 +13,19 @@ import org.junit.Test
 
 /** What a reader opens of summarized activity: details, folded runs and subagent steps. */
 class ActivityReaderTest {
-    private val runId = "7d0f3a2e-5b1c-4e8f-9a6d-2c4b8e1f0a35"
+    private val chatId = "7d0f3a2e-5b1c-4e8f-9a6d-2c4b8e1f0a35"
 
     private fun item(
         id: Long,
         type: String = "item.completed",
         body: JsonObjectBuilder.() -> Unit,
     ) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
             text = "",
-            runId = runId,
+            chatId = chatId,
             payload = buildJsonObject { put("item", buildJsonObject(body)) },
         )
 
@@ -66,21 +66,21 @@ class ActivityReaderTest {
 
     /** Records what the reader asked for and answers from fixed events. */
     private class Source(
-        val content: Map<Long, RunEvent> = emptyMap(),
+        val content: Map<Long, ChatEvent> = emptyMap(),
         val pages: MutableList<OpenedActivity> = mutableListOf(),
     ) : ActivitySource {
         val contentReads = mutableListOf<Long>()
         val activityReads = mutableListOf<Triple<Long, Long, List<String>?>>()
         var failing = false
 
-        override suspend fun content(runId: String, eventId: Long): RunEvent {
+        override suspend fun content(chatId: String, eventId: Long): ChatEvent {
             contentReads += eventId
             if (failing) error("Hors ligne")
             return content.getValue(eventId)
         }
 
         override suspend fun activity(
-            runId: String,
+            chatId: String,
             after: Long,
             before: Long,
             parentIds: List<String>?,
@@ -99,11 +99,11 @@ class ActivityReaderTest {
                 command(it, "build", "cargo build", output = "line $it")
             }
         val reader = ActivityReader(Source(events), CoroutineScope(Dispatchers.Unconfined))
-        events.keys.forEach { reader.loadDetails(runId, it) }
+        events.keys.forEach { reader.loadDetails(chatId, it) }
         // The oldest snapshots are forgotten, the latest ones kept.
-        assertNull(reader.details(runId, 1))
-        assertTrue(reader.details(runId, MAX_DETAILS + 20L) is Opened.Read)
-        assertTrue(reader.details(runId, 21) is Opened.Read)
+        assertNull(reader.details(chatId, 1))
+        assertTrue(reader.details(chatId, MAX_DETAILS + 20L) is Opened.Read)
+        assertTrue(reader.details(chatId, 21) is Opened.Read)
     }
 
     @Test
@@ -129,17 +129,17 @@ class ActivityReaderTest {
         assertEquals(0, p.exitCode)
         assertEquals(1000L, p.startedAt)
         assertEquals(3000L, p.durationMs)
-        assertEquals(runId, p.runId)
+        assertEquals(chatId, p.chatId)
         assertEquals(4L, p.eventId)
         assertFalse(presentActivity(command(5, "c", "ls", output = "a\nb")).omitted)
 
         val folded =
-            RunEvent(
+            ChatEvent(
                 id = 9,
                 createdAt = 9000,
                 type = FOLDED_ACTIVITY,
                 text = "",
-                runId = runId,
+                chatId = chatId,
                 payload =
                     buildJsonObject {
                         put("from", 5)
@@ -175,14 +175,14 @@ class ActivityReaderTest {
         val source = Source(content = mapOf(4L to full))
         val reader = ActivityReader(source, this)
         source.failing = true
-        reader.loadDetails(runId, 4)
-        assertTrue(reader.details(runId, 4) is Opened.Failed)
+        reader.loadDetails(chatId, 4)
+        assertTrue(reader.details(chatId, 4) is Opened.Failed)
 
         source.failing = false
-        reader.loadDetails(runId, 4)
-        reader.loadDetails(runId, 4)
+        reader.loadDetails(chatId, 4)
+        reader.loadDetails(chatId, 4)
         assertEquals(listOf(4L, 4L), source.contentReads)
-        val read = (reader.details(runId, 4) as Opened.Read).value
+        val read = (reader.details(chatId, 4) as Opened.Read).value
         assertEquals("Compiling\nFinished", presentActivity(read).output)
     }
 
@@ -190,7 +190,7 @@ class ActivityReaderTest {
     fun `a folded run reads the calls between its bounds and replaces itself`() = runBlocking {
         val calls = (5L..9L).map { command(it, "c$it", "ls") }
         val source = Source(pages = mutableListOf(OpenedActivity(calls, 9)))
-        val expanded = mutableListOf<Pair<Long, List<RunEvent>>>()
+        val expanded = mutableListOf<Pair<Long, List<ChatEvent>>>()
         val generations = mutableListOf<Long>()
         val scope = CoroutineScope(Dispatchers.Unconfined + Job())
         var generation = 3L
@@ -209,7 +209,7 @@ class ActivityReaderTest {
             ActivityPresentation(
                 ActivityKind.FOLDED,
                 "5 actions",
-                runId = runId,
+                chatId = chatId,
                 eventId = 9,
                 folded = FoldedRun(5, 9, 5, 5000, mapOf("command_execution" to 5L)),
             )

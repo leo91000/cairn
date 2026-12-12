@@ -353,7 +353,7 @@ pub(crate) async fn run_now(
                     author.unblocked(db, &writer)?;
                     let depth = crate::installation_mcp::authorize_in(db, bearer)
                         .ok()
-                        .and_then(|run| run["id"].as_str().map(str::to_owned))
+                        .and_then(|run| run["chatId"].as_str().map(str::to_owned))
                         .map(|run_id| conversations::source_depth(db, Some(&run_id)))
                         .transpose()?
                         .unwrap_or(0);

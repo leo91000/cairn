@@ -18,7 +18,7 @@ interface Migration {
   reason?: string | null
 }
 
-const props = defineProps<{ runId: string }>()
+const props = defineProps<{ chatId: string }>()
 const emit = defineEmits<{ completed: [] }>()
 const state = ref<Migration>()
 const destination = ref('')
@@ -37,7 +37,7 @@ onUnmounted(() => {
 
 async function load() {
   try {
-    const value = await api<Migration>(`/nodes/placement/${props.runId}/backend-migration`)
+    const value = await api<Migration>(`/nodes/placement/${props.chatId}/backend-migration`)
     if (stopped)
       return
     if (state.value?.pending && !value.pending && value.fromBackend === state.value.toBackend && value.fromBackend !== state.value.fromBackend) {
@@ -68,7 +68,7 @@ async function migrate() {
   busy.value = true
   error.value = ''
   try {
-    await api(`/nodes/placement/${props.runId}/backend-migration`, {
+    await api(`/nodes/placement/${props.chatId}/backend-migration`, {
       method: 'POST',
       body: JSON.stringify({
         nodeId: destination.value,

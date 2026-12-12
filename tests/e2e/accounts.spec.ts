@@ -78,8 +78,8 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
 
   const codex = page.getByRole('region', { name: 'Codex accounts' })
   await expect(codex.getByRole('button', { name: /^Work,/ })).toContainText('Next up')
-  // A run holds a slot on the account with the most capacity, whose avatar shows the comet.
-  const { run } = await startConversation(workspace, 'Long review', 'fixture:chat-hang', undefined)
+  // A conversation holds a slot on the account with the most capacity, whose avatar shows the comet.
+  const { chat } = await startConversation(workspace, 'Long review', 'fixture:chat-hang', undefined)
   await expect(codex.getByRole('button', { name: /^Work,/ })).toContainText('1 running', { timeout: 20000 })
   await expect(codex.getByRole('button', { name: /^Work,/ }).locator('.avatar-orbit')).toBeVisible()
   await expect(codex.getByRole('button', { name: /^Almost empty,/ })).toContainText('Low')
@@ -104,7 +104,7 @@ test('both coding agents share one account list, detail panel and sign-in', asyn
     expect((await label.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(30)
   }
 
-  await workspace.api(`/api/runs/${run.id}/cancel`, 'POST')
+  await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
   await expect(codex.getByRole('button', { name: /^Work,/ })).not.toContainText('running', { timeout: 20000 })
 
   // Everything else about an account is in its detail panel.
@@ -210,7 +210,7 @@ test('statuses come from the server: stale, unknown and expired accounts stay un
     checkedAt: now,
     lastUsedAt: null,
     maxConcurrentRuns: 4,
-    activeRunIds: [],
+    activeChatIds: [],
     error: '',
     exhausted: false,
     resetsAt: null,

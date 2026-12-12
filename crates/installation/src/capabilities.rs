@@ -2,7 +2,6 @@
 use crate::{
     error::{Error, Result},
     http::Input,
-    native::policy::{self, Origin},
     service::Service,
     store::Db,
 };
@@ -43,141 +42,6 @@ pub(crate) fn member_account(
             identity.role == crate::auth::InstallationRole::Member && identity.mcp_scopes.is_none()
         })
         .map(|identity| identity.account_id.clone())
-}
-
-pub(crate) struct ResumeRun;
-
-pub(crate) const RESUME_RUN: ResumeRun = ResumeRun;
-
-impl ResumeRun {
-    pub(crate) fn decode(&self, input: Value) -> Result<ResumeRunInput> {
-        serde_json::from_value(input).map_err(|error| Error::bad(error.to_string()))
-    }
-
-    /// All adapters invoke this definition; the worker remains the only writer.
-    pub(crate) async fn invoke(
-        &self,
-        s: &Arc<Service>,
-        input: ResumeRunInput,
-        context: ResumeContext,
-        member_account: Option<String>,
-    ) -> Result<ResumeRunOutput> {
-        if input
-            .turn_id
-            .as_ref()
-            .is_some_and(|turn| turn.is_empty() || turn.chars().count() > 200)
-        {
-            return Err(Error::bad("Invalid turn identifier."));
-        }
-        if input.selection.is_some() && input.turn_id.is_none() {
-            return Err(Error::bad(
-                "A turn identifier is required when selecting a model for resume.",
-            ));
-        }
-        let id = input.run_id.to_string();
-        let (origin, bearer) = match context {
-            ResumeContext::Human(account) => (Origin::Human(account), None),
-            ResumeContext::Public(scopes, _) => {
-                if !scopes
-                    .iter()
-                    .any(|scope| scope == cairn_contracts::RESUME_RUN_SCOPE)
-                {
-                    return Err(Error::forbidden("The run scope is required."));
-                }
-                // Scopes alone grant no native authority; only the verified
-                // public transport can supply the originating person's identity.
-                (policy::public_origin(), None)
-            }
-            ResumeContext::Installation(bearer) => {
-                let run = crate::installation_mcp::authorize(s, &bearer).await?;
-                let caller = crate::validation::text(&run, "id").to_owned();
-                (Origin::Run(caller), Some(bearer))
-            }
-        };
-        let mut selection = input.selection;
-        let selected_resume = selection.is_some();
-        let authorize_id = id.clone();
-        let authorize_origin = origin.clone();
-        let run = s
-            .store
-            .read(move |db| {
-                let run = crate::error::required(db.run(&authorize_id)?, "Run not found")?;
-                if selected_resume || crate::resume_selection::has_saved_opencode_auto(&run) {
-                    policy::run_grant(db, &run, &authorize_origin)?;
-                }
-                Ok(run)
-            })
-            .await?;
-        let saved_auto_catalog = if !selected_resume {
-            crate::resume_selection::saved_opencode_auto_catalog(s, &run).await
-        } else {
-            None
-        };
-        let selected_provider = if let Some(selection) = selection.as_mut() {
-            let expected_turn_id = input.turn_id.as_deref().ok_or_else(|| {
-                Error::bad("A turn identifier is required when selecting a model for resume.")
-            })?;
-            Some(crate::resume_selection::validate(s, &run, selection, expected_turn_id).await?)
-        } else {
-            None
-        };
-        if origin.known() && policy::supports(&run["snapshot"]["agent"], "native") {
-            policy::refresh_for(s, &run["snapshot"]["agent"]).await?;
-        }
-        let commit_id = id.clone();
-        let authorize = crate::installation_mcp::management_authorization(s, bearer.as_deref())
-            .await?
-            .with_publication(move |db| policy::authorize_run_in(db, &commit_id, &origin));
-        let authorize = if let Some(account) = member_account {
-            let run_id = id.clone();
-            authorize.with_guard(move |db| {
-                crate::agent_access::authorize_member_run_in(db, &account, &run_id)
-            })
-        } else {
-            authorize
-        };
-        s.worker
-            .resume_selected_live(
-                s,
-                &id,
-                crate::worker::ResumeSelectionContext {
-                    expected_turn_id: input.turn_id,
-                    selection,
-                    selected_provider,
-                    saved_auto_catalog,
-                },
-                authorize,
-            )
-            .await?;
-        Ok(ResumeRunOutput {
-            run_id: input.run_id,
-        })
-    }
-
-    pub(crate) fn descriptor(&self) -> Value {
-        let input_schema =
-            cairn_contracts::schema_for::<ResumeRunInput>(cairn_contracts::Contract::Deserialize);
-        let output_schema =
-            cairn_contracts::schema_for::<ResumeRunOutput>(cairn_contracts::Contract::Serialize);
-        serde_json::json!({
-            "name": cairn_contracts::RESUME_RUN_ID,
-            "description": cairn_contracts::RESUME_RUN_DESCRIPTION,
-            "inputSchema": input_schema,
-            "outputSchema": output_schema,
-            "_meta": {
-                "securitySchemes": [{
-                    "type": "oauth2",
-                    "scopes": [cairn_contracts::RESUME_RUN_SCOPE],
-                }],
-            },
-            "annotations": {
-                "readOnlyHint": false,
-                "destructiveHint": true,
-                "idempotentHint": false,
-                "openWorldHint": true,
-            },
-        })
-    }
 }
 
 // Management operations keep their schemas with the route and scope. Each family
@@ -624,8 +488,6 @@ impl ManagePlugin {
         )?)
     }
 }
-
-pub(crate) use crate::runs::{RUN_OPERATIONS, RunOperation, run_operation};
 
 pub(crate) mod plugin_packages;
 

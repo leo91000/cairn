@@ -57,12 +57,12 @@ class OlderPagesScopeTest {
                                                         HistoryPage(
                                                             events =
                                                                 listOf(
-                                                                    RunEvent(
+                                                                    ChatEvent(
                                                                         id = 9,
                                                                         createdAt = 9,
                                                                         type = "chat.user",
                                                                         text = "Older $label",
-                                                                        runId = "r1",
+                                                                        chatId = "r1",
                                                                     )
                                                                 ),
                                                             history = "v2:r1:1",
@@ -83,12 +83,12 @@ class OlderPagesScopeTest {
                                         val batch =
                                             timelineBatch(
                                                 listOf(
-                                                    RunEvent(
+                                                    ChatEvent(
                                                         id = 10,
                                                         createdAt = 10,
                                                         type = "chat.user",
                                                         text = "$label $path",
-                                                        runId = "r1",
+                                                        chatId = "r1",
                                                     )
                                                 ),
                                                 LiveState(

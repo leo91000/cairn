@@ -193,7 +193,7 @@ pub(crate) async fn http(
         let conversation = active(&db, &chat)?;
         let share = required(db.kv_as::<ChatShare>(&format!("conversation-share:{chat}"))?, MISSING)?;
         if share.token.as_deref() != Some(&token) { return Err(Error::not_found(MISSING)); }
-        let run = conversation.run_id.as_deref().unwrap_or("");
+        let run = conversation.id.as_str();
         if let Some(artifact) = artifact {
             return Ok((String::new(), Some(required(db.artifact(run, &artifact)?, MISSING)?)));
         }

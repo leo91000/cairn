@@ -62,13 +62,11 @@ class FilPagerDeviceTest {
                 title = "Refonte de l’application",
                 agentName = "Agent principal",
                 status = "running",
-                runId = "live-run",
-                run =
-                    Run(
-                        id = "live-run",
+                execution =
+                    ConversationExecution(
+                        chatId = "451f26a2-b83b-5559-b07e-9a031e6de7cb",
                         status = "running",
                         startedAt = now - 14 * 60_000,
-                        taskId = "",
                     ),
                 updatedAt = now - 120_000,
             ),

@@ -74,18 +74,11 @@ impl Service {
         }
         let id = id.to_owned();
 
-        // A succeeded run's worker may still be saving its checkpoint: the compaction resets
-        // it, so it waits for that worker to release the run, like resuming does.
+        // A succeeded execution's worker may still be saving its checkpoint: the compaction resets
+        // it, so it waits for that worker to release the conversation, like resuming does.
         let active = self.worker.active.lock().await;
         authorize.recheck().await?;
-        let run_id = self
-            .store
-            .read({
-                let id = id.clone();
-                move |db| Ok(conversation(db, &id)?.run_id.unwrap_or_default())
-            })
-            .await?;
-        if active.contains_key(&run_id) {
+        if active.contains_key(&id) {
             return Err(Error::conflict(
                 "Wait for the current turn to finish before compacting.",
             ));
@@ -143,10 +136,7 @@ impl Service {
                 }
             }
             if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
-                || chat
-                    .run_id
-                    .as_ref()
-                    .is_some_and(|run| expiring.contains(run))
+                || expiring.contains(&chat.id)
             {
                 continue;
             }
@@ -161,13 +151,16 @@ impl Service {
             {
                 continue;
             }
-            let run = match chat.run_id.as_deref() {
-                Some(run) => Some(self.store.run(run).await?),
-                None => None,
-            };
+            let run = self
+                .store
+                .read({
+                    let id = chat.id.clone();
+                    move |db| db.run(&id)
+                })
+                .await?;
             if let Some(run) = run.as_ref().filter(|run| run_is_active(run)) {
                 // Messages sent while compacting wait for the next turn instead of steering.
-                // A queued run has no process to read steering yet: it is claimed once one
+                // A queued execution has no process to read steering yet: it is claimed once one
                 // runs, so a turn that never ran gives it back with its message.
                 if !is_compaction(run) && run["status"] != RunStatus::Queued {
                     self.publish_steering(&chat, run, side_open.contains(&chat.id))
@@ -182,16 +175,14 @@ impl Service {
                 continue;
             }
             let busy = run.as_ref().is_some_and(|run| {
-                active.contains(text(run, "id")) || run["recoveryPending"] == true
+                active.contains(text(run, "chatId")) || run["recoveryPending"] == true
             });
             if busy {
                 continue;
             }
             // The provider-active snapshot may predate the final handoff from
             // a held worker. It still owns admission until housekeeping ends.
-            if let Some(run_id) = chat.run_id.as_deref()
-                && self.worker.has_native_cleanup_handoff(run_id).await
-            {
+            if self.worker.has_native_cleanup_handoff(&chat.id).await {
                 continue;
             }
             let id = chat.id.clone();
@@ -244,12 +235,12 @@ impl Service {
                         .config
                         .data_dir
                         .join("runs")
-                        .join(text(run, "id"))
+                        .join(text(run, "chatId"))
                         .join("chat-input");
                     if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
                         side_questions::publish_inbox(
                             &self.store,
-                            text(run, "id"),
+                            text(run, "chatId"),
                             "",
                             &directory,
                             Vec::new(),
@@ -263,11 +254,13 @@ impl Service {
                     continue;
                 }
             }
-            if let Some(run_id) = chat.run_id.clone()
-                && self
-                    .store
-                    .read(move |db| RunCheckpoint::awaiting_native_retirement_in(db, &run_id))
-                    .await?
+            if self
+                .store
+                .read({
+                    let chat_id = chat.id.clone();
+                    move |db| RunCheckpoint::awaiting_native_retirement_in(db, &chat_id)
+                })
+                .await?
             {
                 continue;
             }
@@ -369,7 +362,7 @@ impl Service {
                 break;
             }
             if index < message_count {
-                self.prepare_chat_files(text(run, "id"), &message["attachments"])
+                self.prepare_chat_files(text(run, "chatId"), &message["attachments"])
                     .await?;
             }
             steering.push(message);
@@ -379,13 +372,13 @@ impl Service {
             .config
             .data_dir
             .join("runs")
-            .join(chat.run_id.as_deref().unwrap_or(""))
+            .join(&chat.id)
             .join("chat-input");
         // Nor may this write restore side questions an attempt removed meanwhile, or hand
         // one turn's side questions to the next.
         side_questions::publish_inbox(
             &self.store,
-            text(run, "id"),
+            text(run, "chatId"),
             &side_turn,
             &directory,
             steering,
@@ -441,7 +434,7 @@ impl Service {
                 .as_ref()
                 .is_some_and(crate::waits::waits_for_job)
         {
-            Some(self.worker.lock_job_receipts(text(run, "id")).await.0)
+            Some(self.worker.lock_job_receipts(text(run, "chatId")).await.0)
         } else {
             None
         };

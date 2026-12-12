@@ -44,30 +44,28 @@ abstract class ImagePasteCases {
                     id = MAIN_AGENT_ID,
                     name = "Agent principal",
                 )
-            val run =
-                Run(
-                    id = "run",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "succeeded",
                     snapshot =
                         Snapshot(
                             agent = agent,
                             task =
-                                build.cairn.contracts.RunTaskSnapshot(
+                                build.cairn.contracts.ConversationTaskSnapshot(
                                     agentId = build.cairn.app.data.MAIN_AGENT_ID,
                                     id = "00000000-0000-4000-8000-000000000003",
                                     name = "Fixture",
                                     prompt = "Fixture",
                                 ),
                         ),
-                    taskId = "",
                 )
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Capture",
-                    runId = "run",
                     agentName = agent.name,
-                    run = run,
+                    execution = execution,
                 )
             server.dispatcher =
                 object : Dispatcher() {
@@ -78,7 +76,7 @@ abstract class ImagePasteCases {
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream"
                         ) {
                             val frame =
-                                "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, run = run), true, false))}\n\n"
+                                "event: batch\nid: 1\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = chat, execution = execution), true, false))}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame + ": keepalive\n\n".repeat(10000))
@@ -172,7 +170,6 @@ abstract class ImagePasteCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                         )
                 }
             }

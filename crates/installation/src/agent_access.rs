@@ -16,7 +16,6 @@ use crate::{
     error::{Error, Result, required},
     service::Service,
     store::Db,
-    validation::text,
 };
 use cairn_contracts::{AgentAccount, AgentId, ConversationLifecycle, ListAgentAccountsOutput};
 use cairn_protocol::TaskAuthorPolicy;
@@ -220,45 +219,11 @@ pub(crate) fn authorize_member_agent_in(db: &Db<'_>, account: &str, agent: &str)
     authorize_admission(require_agent(db, &identity, agent)?)
 }
 
-/// Resume follows a conversation when the run belongs to one, otherwise its agent.
-pub(crate) fn authorize_member_run_in(db: &Db<'_>, account: &str, id: &str) -> Result<()> {
-    let identity = InstallationIdentity::trusted(InstallationRole::Member, account);
-    authorize_admission(require_run(db, &identity, id)?)
-}
-
-/// Cleanup always affects the workspace of the run's own agent.
-pub(crate) fn authorize_member_run_cleanup_in(db: &Db<'_>, account: &str, id: &str) -> Result<()> {
-    let identity = InstallationIdentity::trusted(InstallationRole::Member, account);
-    authorize_admission(require_run_cleanup(db, &identity, id)?)
-}
-
 fn authorize_admission(admission: Admission) -> Result<()> {
     match admission {
         Admission::Denied => Err(Error::forbidden(DENIED)),
         Admission::Granted | Admission::Unrestricted => Ok(()),
     }
-}
-
-/// A conversation's run follows its conversation; a task run follows its agent.
-fn require_run(db: &Db<'_>, identity: &InstallationIdentity, id: &str) -> Result<Admission> {
-    if let Some(chat) = db.conversation_for_run(id)? {
-        return Ok(require(uses_chat(db, identity, &chat)?, member(identity)));
-    }
-    let run = required(db.run(id)?, "Run not found")?;
-    // An earlier run of a conversation still follows the conversation.
-    if let Some(chat) = db.conversation(text(&run, "taskId"))? {
-        return Ok(require(uses_chat(db, identity, &chat)?, member(identity)));
-    }
-    require_agent(db, identity, crate::nodes::run_agent(&run))
-}
-
-fn require_run_cleanup(
-    db: &Db<'_>,
-    identity: &InstallationIdentity,
-    id: &str,
-) -> Result<Admission> {
-    let run = required(db.run(id)?, "Run not found")?;
-    require_agent(db, identity, crate::nodes::run_agent(&run))
 }
 
 /// Read-only admission preflight for people, before dispatch, like native authority.
@@ -406,10 +371,6 @@ fn gate(
         ("POST", ["chats", id, "pause"]) if body["paused"] != true => {
             require_chat(db, identity, id)
         }
-        ("POST", ["runs", id, "resume"]) => require_run(db, identity, id),
-        // Cleanup deletes the workspace belonging to this run's agent. Delegated access
-        // through a requesting conversation only authorizes directing the delegated chat.
-        ("POST", ["runs", id, "cleanup"]) => require_run_cleanup(db, identity, id),
         _ => Ok(Admission::Unrestricted),
     }
 }
@@ -582,7 +543,9 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{agent_fixture::AgentFixture, relay_fixture, run_fixture::DbRunFixture};
+    use crate::{
+        agent_fixture::AgentFixture, relay_fixture, run_fixture::DbRunFixture, validation::text,
+    };
 
     const MEMBER: &str = "member-account";
 
@@ -748,8 +711,7 @@ mod tests {
                 ));
                 authorize_member_agent_in(db, MEMBER, &reviewer_id)?;
                 authorize_member_chat_agent_in(db, MEMBER, &chat_id)?;
-                authorize_member_chat_in(db, MEMBER, &chat_id)?;
-                authorize_member_run_in(db, MEMBER, "run")
+                authorize_member_chat_in(db, MEMBER, &chat_id)
             })
             .await
             .unwrap();
@@ -781,11 +743,6 @@ mod tests {
         let result = s
             .store
             .transaction(move |db| authorize_member_chat_agent_in(db, MEMBER, &chat_id))
-            .await;
-        assert_eq!(result.unwrap_err().status, 403);
-        let result = s
-            .store
-            .transaction(move |db| authorize_member_run_in(db, MEMBER, "run"))
             .await;
         assert_eq!(result.unwrap_err().status, 403);
     }

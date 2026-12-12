@@ -183,7 +183,6 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
             &relay_token,
             &format!("/api/chats/{chat_id}/resume"),
             json!({
-                "runId": run_id,
                 "turnId": turn_id,
                 "selection": { "model": model, "reasoning": "high", "speed": "" },
             }),
@@ -203,7 +202,6 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
         &relay_token,
         &format!("/api/chats/{chat_id}/resume"),
         json!({
-            "runId": run_id,
             "turnId": turn_id,
             "selection": { "model": "", "reasoning": "high", "speed": "" },
         }),
@@ -227,7 +225,6 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
         &relay_token,
         &format!("/api/chats/{chat_id}/resume"),
         json!({
-            "runId": run_id,
             "turnId": turn_id,
             "selection": { "model": "", "reasoning": "high", "speed": "" },
         }),
@@ -256,10 +253,10 @@ async fn chat_resume_selection_resolves_opencode_catalog_default_before_adapter_
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["snapshot"], expected_snapshot);
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(completed[field], cancelled[field], "{field}");
     }
-    assert_eq!(completed["id"], run_id);
+    assert_eq!(completed["chatId"], run_id);
     assert_eq!(completed["chatExecution"]["messageId"], turn_id);
     assert_eq!(
         fixture.checkpoint(&run_id).await["generation"],
@@ -410,18 +407,11 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     );
 
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
-    for (label, path, body) in [
-        (
-            "omitted run resume",
-            format!("/api/runs/{run_id}/resume"),
-            json!({ "turnId": turn_id }),
-        ),
-        (
-            "omitted chat resume",
-            format!("/api/chats/{chat_id}/resume"),
-            json!({ "runId": run_id, "turnId": turn_id }),
-        ),
-    ] {
+    for (label, path, body) in [(
+        "omitted chat resume",
+        format!("/api/chats/{chat_id}/resume"),
+        json!({ "turnId": turn_id }),
+    )] {
         let (status, response) = api_post(&app, &relay_token, &path, body).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{label}: {response}");
         assert_eq!(
@@ -467,7 +457,6 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
             &relay_token,
             &format!("/api/chats/{chat_id}/resume"),
             json!({
-                "runId": run_id,
                 "turnId": turn_id,
                 "selection": { "model": model, "reasoning": "", "speed": "" },
             }),
@@ -516,7 +505,6 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
         &relay_token,
         &format!("/api/chats/{chat_id}/resume"),
         json!({
-            "runId": run_id,
             "turnId": turn_id,
             "selection": {
                 "model": "opencode/retired-model",
@@ -534,7 +522,7 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     expected_snapshot["agent"]["speed"] = "".into();
     assert_eq!(queued["status"], RunStatus::Queued);
     assert_eq!(queued["snapshot"], expected_snapshot);
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(queued[field], cancelled[field], "{field}");
     }
 
@@ -546,7 +534,7 @@ async fn opencode_hidden_auto_resume_rejects_omission_and_selection_but_keeps_pi
     let completed = fixture.until_finished(&run_id).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["snapshot"], expected_snapshot);
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(completed[field], cancelled[field], "{field}");
     }
     assert_eq!(
@@ -678,7 +666,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     });
 
     let active_refusal = resume(json!({
-        "runId": run_id,
         "turnId": turn_id,
         "selection": override_selection,
     }))
@@ -709,17 +696,16 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert!(checkpoint_before["prepared"].is_object());
     let checkpoint_generation_before = checkpoint_before.get("generation").cloned();
 
-    let stale_run = resume(json!({
-        "runId": id(),
+    let stale_chat = resume(json!({
+        "chatId": id(),
         "turnId": turn_id,
         "selection": override_selection,
     }))
     .send()
     .await
     .unwrap();
-    assert_eq!(stale_run.status(), StatusCode::CONFLICT);
+    assert_eq!(stale_chat.status(), StatusCode::CONFLICT);
     let stale_turn = resume(json!({
-        "runId": run_id,
         "turnId": "stale-turn",
         "selection": override_selection,
     }))
@@ -729,8 +715,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(stale_turn.status(), StatusCode::CONFLICT);
     for body in [
         json!({ "selection": override_selection }),
-        json!({ "runId": run_id, "selection": override_selection }),
-        json!({ "turnId": turn_id, "selection": override_selection }),
+        json!({ "chatId": chat_id, "selection": override_selection }),
     ] {
         let missing_guard = resume(body).send().await.unwrap();
         assert_eq!(missing_guard.status(), StatusCode::BAD_REQUEST);
@@ -744,7 +729,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         RunStatus::Cancelled
     );
     let unknown_model = resume(json!({
-        "runId": run_id,
         "turnId": turn_id,
         "selection": {
             "model": "gpt-6-not-in-catalog",
@@ -765,7 +749,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         RunStatus::Cancelled
     );
     let invalid_default_speed = resume(json!({
-        "runId": run_id,
         "turnId": turn_id,
         "selection": {
             "model": "gpt-6-luna",
@@ -838,7 +821,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     let relay_token = text(&session, "value");
     let switch_id = id();
     let switch = json!({
-        "runId": run_id,
         "turnId": turn_id,
         "requestId": switch_id,
         "provider": "claude",
@@ -877,7 +859,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         &app,
         relay_token,
         &format!("/api/chats/{chat_id}/resume"),
-        json!({ "runId": run_id, "turnId": turn_id }),
+        json!({ "turnId": turn_id }),
     )
     .await;
     assert_eq!(
@@ -908,7 +890,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert!(preserved_switch.pending);
 
     let resume_body = json!({
-        "runId": run_id,
         "turnId": turn_id,
         "selection": override_selection,
     });
@@ -938,7 +919,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert!(!cancelled_switch.pending);
 
     let late_switch = json!({
-        "runId": run_id,
         "turnId": turn_id,
         "requestId": id(),
         "provider": "claude",
@@ -987,7 +967,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     expected_snapshot["agent"]["reasoning"] = "xhigh".into();
     expected_snapshot["agent"]["speed"] = "priority".into();
     assert_eq!(completed["snapshot"], expected_snapshot);
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(completed[field], before[field], "{field}");
     }
     assert_eq!(completed["chatExecution"]["messageId"], turn_id);
@@ -1040,7 +1020,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
                 && run["chatExecution"]["messageId"] == later_turn_id
         })
         .await;
-    assert_eq!(later_turn["id"], run_id);
+    assert_eq!(later_turn["chatId"], run_id);
     eventually(
         Duration::from_secs(20),
         Duration::from_millis(30),
@@ -1077,7 +1057,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         later_turn_id
     );
     let stale_existing_turn = resume(json!({
-        "runId": run_id,
         "turnId": turn_id,
         "selection": override_selection,
     }))
@@ -1099,7 +1078,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     let standard_plan_boundary = controller.plans.lock().await.len();
     let (standard_resume, standard_snapshot) = (
         resume(json!({
-            "runId": run_id,
             "turnId": later_turn_id,
             "selection": {
                 "model": "gpt-6-luna",
@@ -1120,7 +1098,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     let standard_completed = fixture.until_finished(&run_id).await;
     assert_eq!(standard_completed["status"], RunStatus::Succeeded);
     assert_eq!(standard_completed["snapshot"], standard_snapshot);
-    for field in ["id", "taskId", "workspace", "sessionId"] {
+    for field in ["chatId", "workspace", "sessionId"] {
         assert_eq!(
             standard_completed[field], later_turn_stopped[field],
             "{field}"
@@ -1164,7 +1142,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         .unwrap();
     let normal_switch_id = id();
     let normal_switch = json!({
-        "runId": run_id,
         "turnId": later_turn_id,
         "requestId": normal_switch_id,
         "provider": "claude",
@@ -1207,7 +1184,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
             run["snapshot"]["agent"]["provider"] == "claude"
         })
         .await;
-    assert_eq!(switched["id"], run_id);
+    assert_eq!(switched["chatId"], run_id);
     assert_eq!(switched["chatExecution"]["messageId"], later_turn_id);
     let completed_switch = fixture.until_finished(&run_id).await;
     assert_eq!(completed_switch["snapshot"]["agent"]["provider"], "claude");
@@ -1386,7 +1363,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         text(&session, "value"),
         &format!("/api/chats/{default_model_chat_id}/resume"),
         json!({
-            "runId": default_model_run_id,
             "turnId": default_model_turn_id,
             "selection": {
                 "model": "",
@@ -1505,7 +1481,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         relay_token,
         &format!("/api/chats/{preserved_model_chat_id}/resume"),
         json!({
-            "runId": preserved_model_run_id,
             "turnId": preserved_model_turn_id,
             "selection": {
                 "model": "",
@@ -1522,7 +1497,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(preserved_queued["snapshot"]["agent"]["model"], "");
     assert_eq!(preserved_queued["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(preserved_queued["snapshot"]["agent"]["speed"], "standard");
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(
             preserved_queued[field], preserved_model_before[field],
             "{field}"
@@ -1673,7 +1648,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         .unwrap();
 
     let changed_alias = json!({
-        "runId": alias_run_id,
         "turnId": alias_turn_id,
         "selection": {
             "model": "new-alias",
@@ -1690,7 +1664,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     .await;
     assert_eq!(changed_alias_status, StatusCode::BAD_REQUEST);
     let changed_alias_reasoning = json!({
-        "runId": alias_run_id,
         "turnId": alias_turn_id,
         "selection": {
             "model": "my-alias",
@@ -1718,7 +1691,6 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
         relay_token,
         &format!("/api/chats/{alias_chat_id}/resume"),
         json!({
-            "runId": alias_run_id,
             "turnId": alias_turn_id,
             "selection": {
                 "model": "my-alias",
@@ -1738,7 +1710,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(alias_queued["snapshot"]["agent"]["model"], "my-alias");
     assert_eq!(alias_queued["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(alias_queued["snapshot"]["agent"]["speed"], "standard");
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(alias_queued[field], alias_before[field], "{field}");
     }
     assert_eq!(alias_queued["chatExecution"]["messageId"], alias_turn_id);
@@ -1753,7 +1725,7 @@ async fn chat_resume_selection_keeps_saved_identity_and_reaches_the_worker_plan(
     assert_eq!(alias_completed["snapshot"]["agent"]["reasoning"], "high");
     assert_eq!(alias_completed["snapshot"]["agent"]["speed"], "standard");
     assert_eq!(alias_completed["chatExecution"]["messageId"], alias_turn_id);
-    for field in ["id", "taskId", "workspace", "sessionId", "chatExecution"] {
+    for field in ["chatId", "workspace", "sessionId", "chatExecution"] {
         assert_eq!(alias_completed[field], alias_before[field], "{field}");
     }
     assert_eq!(
@@ -1790,7 +1762,7 @@ async fn unlimited_runs_cancel_and_resume_without_creating_a_deadline() {
     let mut fixture = Fixture::new().await;
     let s = fixture.service.clone();
     let run = fixture.enqueue("fixture:restart").await;
-    let id = text(&run, "id");
+    let id = text(&run, "chatId");
     assert_eq!(run["snapshot"]["agent"]["timeoutMinutes"], 0);
     fixture.until_restart_ready(id).await;
     assert_eq!(s.store.run(id).await.unwrap()["status"], RunStatus::Running);
@@ -1802,11 +1774,11 @@ async fn unlimited_runs_cancel_and_resume_without_creating_a_deadline() {
     let client = reqwest::Client::new();
     let command = |action: &str| {
         client
-            .post(format!("{}/api/runs/{id}/{action}", fixture.url))
+            .post(format!("{}/api/chats/{id}/{action}", fixture.url))
             .header("x-test-relay-token", text(&session, "value"))
             .json(&json!({}))
     };
-    command("cancel")
+    command("stop")
         .send()
         .await
         .unwrap()
@@ -1873,7 +1845,7 @@ async fn quiet_chat_protocol_keeps_a_finite_checkpoint_deadline() {
     fixture.clock = Some(FixtureClock::new(fixture.root.path()));
     let s = fixture.service.clone();
     let run = fixture.enqueue("fixture:hang").await;
-    let id = text(&run, "id");
+    let id = text(&run, "chatId");
     let mut snapshot = run["snapshot"].clone();
     snapshot["agent"]["timeoutMinutes"] = 1.into();
     s.store
@@ -1949,7 +1921,7 @@ async fn queued_work_uses_current_node_grants_without_rejecting_unrelated_policy
     agent["access"]["nodes"] = json!([LOCAL_NODE_ID]);
     s.store.put_agent_fixture(agent).await.unwrap();
     fixture.start().await;
-    let completed = fixture.until_finished(text(&run, "id")).await;
+    let completed = fixture.until_finished(text(&run, "chatId")).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(
         completed["snapshot"]["agent"]["access"]["nodes"],
@@ -1966,7 +1938,7 @@ async fn queued_work_continues_with_equivalent_or_wider_access_but_not_reduced_a
     let run = fixture
         .enqueue("Inspect the fixture after an equivalent access change")
         .await;
-    let id = text(&run, "id");
+    let id = text(&run, "chatId");
     let mut agent = s.agent_snapshot(MAIN_AGENT_ID).await.unwrap();
     agent["name"] = "Renamed agent".into();
     s.store.put_agent_fixture(agent.clone()).await.unwrap();
@@ -1981,7 +1953,7 @@ async fn queued_work_continues_with_equivalent_or_wider_access_but_not_reduced_a
     agent["access"]["sandbox"] = "read-only".into();
     s.store.put_agent_fixture(agent).await.unwrap();
     fixture.start().await;
-    let failed = fixture.until_finished(text(&reduced_run, "id")).await;
+    let failed = fixture.until_finished(text(&reduced_run, "chatId")).await;
     assert_eq!(failed["status"], RunStatus::Failed, "{failed}");
     assert!(
         text(&failed, "error").contains("Agent access was reduced"),
@@ -2018,7 +1990,7 @@ async fn queued_work_waits_for_node_capacity_without_failing() {
     agent["access"]["nodes"] = json!([node]);
     s.store.put_agent_fixture(agent).await.unwrap();
     let run = fixture.enqueue("Waits for shared RAM headroom").await;
-    let run_id = text(&run, "id");
+    let run_id = text(&run, "chatId");
     let resources = json!({"cpu": 2, "memoryMiB": 4096, "diskMiB": 32768});
     s.store
         .update_run_boundary_fixture(run_id, json!({"requestedResources": resources}))

@@ -125,7 +125,7 @@ impl Snapshot {
             })
             .await?;
         snapshot.run_id = Some((
-            text(run, "id").into(),
+            text(run, "chatId").into(),
             crate::waits::execution_id(run).clone(),
         ));
         Ok(snapshot)
@@ -279,7 +279,7 @@ fn authorize_requester(
 }
 
 fn requesting_agent(db: &Db<'_>, run: &Value) -> Result<Option<(String, String)>> {
-    let Some(chat) = db.conversation_for_run(text(run, "id"))? else {
+    let Some(chat) = db.conversation(text(run, "chatId"))? else {
         return Ok(None);
     };
     let Some(lineage) = chat.requested_by else {

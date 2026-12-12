@@ -126,19 +126,7 @@ ${sideQuestionCases}
 }
 `)
 
-const resumeDefinition = JSON.parse(readFileSync(path.join(generated, 'resume-run.json'), 'utf8'))
-const clients = [
-  {
-    name: 'resumeRun',
-    tsFile: 'resume-run.ts',
-    method: 'POST',
-    path: resumeDefinition.path,
-    input: 'ResumeRunInput',
-    output: 'ResumeRunOutput',
-    idConst: { name: 'resumeRunId', value: resumeDefinition.id },
-  },
-  ...readdirSync(generated).filter(file => file.endsWith('-clients.json')).sort().flatMap(consumeIntermediate),
-]
+const clients = readdirSync(generated).filter(file => file.endsWith('-clients.json')).sort().flatMap(consumeIntermediate)
 const names = new Set()
 for (const client of clients) {
   if (names.has(client.name))

@@ -1,7 +1,7 @@
 package build.cairn.app.data
 
-import build.cairn.contracts.ReadRunActivityInput
-import build.cairn.contracts.RunActivityPage
+import build.cairn.contracts.ChatActivityPage
+import build.cairn.contracts.ReadChatActivityInput
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.encodeToJsonElement
 
@@ -9,7 +9,7 @@ import kotlinx.serialization.json.encodeToJsonElement
 const val FOLDED_ACTIVITY = "activity.folded"
 
 /** Activity a reader opened, in event order, and where to continue reading it. */
-data class OpenedActivity(val events: List<RunEvent>, val nextAfter: Long)
+data class OpenedActivity(val events: List<ChatEvent>, val nextAfter: Long)
 
 /**
  * Activity a reader opens: the calls of a folded run (events strictly between [after] and [before])
@@ -19,25 +19,25 @@ data class OpenedActivity(val events: List<RunEvent>, val nextAfter: Long)
  */
 suspend fun CairnApi.readActivity(
     path: String,
-    runId: String,
+    chatId: String,
     after: Long,
     before: Long = 9_007_199_254_740_991,
     parentIds: List<String>? = null,
     finishedFrom: Long? = null,
 ): OpenedActivity {
-    val events = mutableListOf<RunEvent>()
+    val events = mutableListOf<ChatEvent>()
     var cursor = after
     while (true) {
         val page =
-            send<RunActivityPage>(
+            send<ChatActivityPage>(
                 "POST",
                 path.removeSuffix("/stream") + "/activity",
                 wireJson.encodeToJsonElement(
-                    ReadRunActivityInput(
+                    ReadChatActivityInput(
                         after = cursor,
                         before = before,
                         parentIds = parentIds?.takeIf { it.isNotEmpty() },
-                        runId = runId,
+                        chatId = chatId,
                         finishedFrom = finishedFrom,
                     )
                 ),
@@ -68,7 +68,7 @@ suspend fun CairnApi.readOpening(chatId: String): CachedHistory? {
 /** Applies opening batches to a fresh reader state, as [live] applies stream batches. */
 internal suspend fun openingCopy(
     page: OpeningPage,
-    resolve: suspend (LiveBatch) -> Pair<List<RunEvent>, List<TimelineCard>> = { batch ->
+    resolve: suspend (LiveBatch) -> Pair<List<ChatEvent>, List<TimelineCard>> = { batch ->
         batch.events to emptyList()
     },
 ): CachedHistory? {
@@ -84,7 +84,9 @@ internal suspend fun openingCopy(
         val reset =
             batch.reset ||
                 (history != null && batch.history != history) ||
-                (batch.state != null && state?.run?.id != batch.state.run?.id && state != null)
+                (batch.state != null &&
+                    state?.execution?.chatId != batch.state.execution?.chatId &&
+                    state != null)
         if (reset) accumulator.clear()
         accumulator.append(
             events,
@@ -114,9 +116,9 @@ internal suspend fun openingCopy(
 
 /** Replaces each expanded folded run by the calls it stood for, in event order. */
 internal fun spliceFolded(
-    events: List<RunEvent>,
-    expanded: Map<Long, List<RunEvent>>,
-): List<RunEvent> {
+    events: List<ChatEvent>,
+    expanded: Map<Long, List<ChatEvent>>,
+): List<ChatEvent> {
     if (expanded.isEmpty() || events.none { it.type == FOLDED_ACTIVITY && it.id in expanded })
         return events
     return events

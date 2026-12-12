@@ -40,8 +40,7 @@ fn summarized_run(index: usize, run: &str) -> Value {
         _ => COMPLETE.into(),
     };
     json!({
-        "id": run,
-        "taskId": id(),
+        "chatId": run,
         "projectId": null,
         "status": status,
         "createdAt": 1,
@@ -318,8 +317,7 @@ async fn run_transitions_from_two_connections_preserve_each_others_fields() {
     let second = Store::open(root.path()).unwrap();
     let run_id = id();
     let run = json!({
-        "id": run_id,
-        "taskId": id(),
+        "chatId": run_id,
         "status": RunStatus::Queued,
         "createdAt": now(),
     });
@@ -434,28 +432,15 @@ async fn concurrent_messages_and_answers_are_idempotent_and_survive_restart() {
         service.chat_send(chat_id, message.clone())
     );
     assert_eq!(a.unwrap(), b.unwrap());
-    let run_id = id();
+    let run_id = chat_id.to_owned();
     let run = json!({
-        "id": run_id,
-        "taskId": chat_id,
+        "chatId": run_id,
         "projectId": null,
         "status": RunStatus::Running,
         "createdAt": now(),
         "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } },
     });
     common::add_run(&service.store, &run).await;
-    let mut current = service
-        .store
-        .conversation_boundary(chat_id)
-        .await
-        .unwrap()
-        .unwrap();
-    current["runId"] = run_id.clone().into();
-    service
-        .store
-        .save_conversation_boundary(current)
-        .await
-        .unwrap();
     let question = json!({
         "id": "a".repeat(64),
         "blocking": false,

@@ -324,7 +324,7 @@ async fn first_start_recovery_remains_manually_resumable_after_stop_or_exhaustio
             let response = fixture
                 .service
                 .http
-                .post(format!("{}/api/runs/{run_id}/resume", fixture.url))
+                .post(format!("{}/api/chats/{chat}/resume", fixture.url))
                 .header("x-test-relay-token", text(&context, "value"))
                 .json(&json!({}))
                 .send()
@@ -676,7 +676,7 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     let run = fixture
         .enqueue("fixture:agent-failures:[{\"message\":\"workspace routing discovery timed out\"}]")
         .await;
-    let run_id = text(&run, "id");
+    let run_id = text(&run, "chatId");
     let waiting = fixture
         .until(run_id, |run| run["retry"].is_object() || finished(run))
         .await;
@@ -695,7 +695,7 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     let other = fixture
         .enqueue("Inspect another workspace during backoff")
         .await;
-    let completed = fixture.until_finished(text(&other, "id")).await;
+    let completed = fixture.until_finished(text(&other, "chatId")).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["accountId"], account_id);
     assert_eq!(
@@ -736,7 +736,7 @@ async fn preparing_runs_keep_their_original_cancellation_reservation() {
         .chat_run_fixture(MAIN_AGENT_ID, None, "Inspect the workspace.")
         .await
         .unwrap();
-    let run_id = text(&run, "id");
+    let run_id = text(&run, "chatId");
     service.worker.initialize(&service).await.unwrap();
 
     // Admission reserves the run before asynchronous preparation marks it running.
@@ -887,7 +887,10 @@ async fn chat_switches_codex_claude_and_back_without_losing_workspace_or_replayi
     assert!(text(&last, "summary").contains("Claude fixture completed"));
     assert!(text(&last, "summary").contains("Keep the existing design"));
     assert_eq!(std::fs::read_to_string(&marker).unwrap(), "completed work");
-    assert_eq!(s.chat_detail(&chat_id).await.unwrap()["runId"], run_id);
+    assert_eq!(
+        s.chat_detail(&chat_id).await.unwrap()["execution"]["chatId"],
+        run_id
+    );
     fixture.stop(false).await;
 }
 
@@ -999,7 +1002,7 @@ async fn usage_exhaustion_switches_accounts_and_preserves_the_conversation() {
         .unwrap();
     fixture.start().await;
     let run = fixture.enqueue("fixture:exhaust").await;
-    let completed = fixture.until_finished(text(&run, "id")).await;
+    let completed = fixture.until_finished(text(&run, "chatId")).await;
     assert_eq!(completed["status"], RunStatus::Succeeded, "{completed}");
     assert_eq!(completed["accountId"], accounts[1]);
     assert_eq!(completed["accountName"], "Backup");
@@ -1198,7 +1201,7 @@ async fn claude_individual_spend_limit_waits_for_capacity_and_remains_cancellabl
     assert!(saved["exhausted"].is_object(), "{saved}");
     let session = common::relay_fixture::context(&s).await;
     reqwest::Client::new()
-        .post(format!("{}/api/runs/{run_id}/cancel", fixture.url))
+        .post(format!("{}/api/chats/{chat}/stop", fixture.url))
         .header("x-test-relay-token", text(&session, "value"))
         .json(&json!({}))
         .send()

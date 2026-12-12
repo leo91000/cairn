@@ -20,7 +20,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
@@ -42,15 +42,15 @@ class SubagentViewsTest {
 
     private var serial = 0L
 
-    private fun item(type: String, body: JsonObjectBuilder.() -> Unit): RunEvent {
+    private fun item(type: String, body: JsonObjectBuilder.() -> Unit): ChatEvent {
         val id = ++serial
-        return RunEvent(
+        return ChatEvent(
             id = id,
             createdAt = System.currentTimeMillis() - 60_000 + id * 1000,
             type = type,
             text = "",
             payload = kotlinx.serialization.json.JsonObject(mapOf("item" to buildJsonObject(body))),
-            runId = "run",
+            chatId = "chat",
         )
     }
 
@@ -104,12 +104,12 @@ class SubagentViewsTest {
         // A subagent's steps are read when it opens: here, from the same events.
         val source =
             object : ActivitySource {
-                override suspend fun content(runId: String, eventId: Long) = events.first {
+                override suspend fun content(chatId: String, eventId: Long) = events.first {
                     it.id == eventId
                 }
 
                 override suspend fun activity(
-                    runId: String,
+                    chatId: String,
                     after: Long,
                     before: Long,
                     parentIds: List<String>?,

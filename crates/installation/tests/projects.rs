@@ -214,8 +214,7 @@ async fn project_deletion_keeps_current_reference_rules_and_historical_snapshots
         StatusCode::OK
     );
     let run = json!({
-        "id": cairn_installation::config::id(),
-        "taskId": "snapshot",
+        "chatId": cairn_installation::config::id(),
         "status": "running",
         "createdAt": 0,
         "snapshot": { "projects": [project] },
@@ -224,14 +223,14 @@ async fn project_deletion_keeps_current_reference_rules_and_historical_snapshots
     assert!(s.delete_project(project.id, |_| Ok(())).await.is_err());
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
     s.delete_project(project.id, |_| Ok(())).await.unwrap();
     assert_eq!(
-        s.store.run(run["id"].as_str().unwrap()).await.unwrap()["snapshot"]["projects"][0]["id"],
+        s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["snapshot"]["projects"][0]["id"],
         id
     );
 }

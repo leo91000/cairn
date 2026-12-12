@@ -16,7 +16,6 @@ import { state } from '../api'
 import { chatList } from '../chat-list'
 import { paletteRunsHighlightedCommand } from '../command-palette-keys'
 import {
-  Activity,
   BookOpen,
   CalendarClock,
   CornerDownLeft,
@@ -106,14 +105,6 @@ const commands = computed<Command[]>(() => {
       keys: ['G', 'S'],
       keywords: 'atelier notifications appearance password account agents projects skills',
       to: '/settings',
-    },
-    {
-      id: 'journal',
-      group: 'Actions',
-      label: 'Open the run journal',
-      icon: Activity,
-      keywords: 'runs history activity',
-      to: '/runs',
     },
     {
       id: 'schedule-agent',

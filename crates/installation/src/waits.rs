@@ -6,12 +6,11 @@ use crate::{
     config::{id, now},
     error::{Error, Result, required},
     plugins::conditions,
-    run_status::RunStatus,
-    service::{Service, covers, policy},
+    service::{Service, covers},
     store::Db,
     validation::{text, uuid},
 };
-use cairn_contracts::{EventKind, RunEvent};
+use cairn_contracts::{ChatEvent, EventKind};
 use chrono::{DateTime, SecondsFormat, Utc};
 use futures_util::{StreamExt, stream};
 use rusqlite::{OptionalExtension, params};
@@ -22,7 +21,7 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
     this agent turn ends, then cairn_workspace.wait_for with job_finished and its jobId. Use \
     managed jobs instead of shell backgrounding or nohup. A job finishes only after its process \
     tree stops; the result includes exit status, duration and a bounded log tail. \
-    wait_for accepts delay, at, job_finished, authorized run/task completion and granted plugin \
+    wait_for accepts delay, at, job_finished, authorized task completion and granted plugin \
     conditions. A single time condition takes no timeoutSeconds. Other waits require a timeout; \
     combine a time condition with job_finished in mode any to resume at the first result. \
     If deferred=false, inspect the observation and continue this turn. If deferred=true, end \
@@ -35,18 +34,6 @@ pub const INSTRUCTIONS: &str = "Use cairn_workspace.start_job({name, command}) f
 
 /// Probe one observer-sized batch on registration; the durable observer checks the rest.
 const INITIAL_PLUGIN_CHECKS: usize = 4;
-
-fn run_finished() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "type": { "const": "run_finished" },
-            "runId": { "type": "string", "format": "uuid" },
-        },
-        "required": ["type", "runId"],
-        "additionalProperties": false,
-    })
-}
 
 fn job_finished() -> Value {
     json!({ "type": "object", "properties": {
@@ -106,10 +93,10 @@ fn date_millis(condition: &Value) -> Result<i64> {
     Ok(date.timestamp_millis() + extra_millisecond)
 }
 
-/// The single wait tool: native time/run conditions and conditions of granted plugins. Only a
+/// The single wait tool: native time/job/task conditions and conditions of granted plugins. Only a
 /// conversation that may delegate is offered the delegated-task condition.
 pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
-    let mut conditions = vec![delay(), at(), run_finished(), job_finished()];
+    let mut conditions = vec![delay(), at(), job_finished()];
     if delegates {
         conditions.push(task_finished());
     }
@@ -117,8 +104,8 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
     json!({
         "name": "wait_for",
         "outputSchema": cairn_contracts::schema_for::<cairn_contracts::WaitForOutput>(cairn_contracts::Contract::Serialize),
-        "description": "Wait durably for a duration (delay), a date (at), an authorized Cairn run \
-            to finish, a managed job to finish (job_finished), a task this conversation delegated to finish (task_finished), or a condition \
+        "description": "Wait durably for a duration (delay), a date (at), \
+            a managed job to finish (job_finished), a task this conversation delegated to finish (task_finished), or a condition \
             provided by a plugin granted to this agent. List one condition, \
             or several conditions with mode all (every result) or any (the first result). \
             A time condition alone takes no timeoutSeconds. Groups may combine time and job conditions; external conditions and groups require \
@@ -128,12 +115,12 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
             conversation when the time or result arrives or the timeout expires, subject to capacity. \
             A time reached is completed, not timed_out. External completion includes failure and \
             cancellation; a group result lists each condition with its result, or null when it has none yet. Plugin-owned result fields are preserved in pluginResult. \
-            Inspect the results before acting. Start local background work with start_job, then wait for its jobId; shell backgrounding is not supervised. Run dependencies require installation access; delegated \
+            Inspect the results before acting. Start local background work with start_job, then wait for its jobId; shell backgrounding is not supervised. Delegated \
             tasks require delegation; plugin \
             conditions use the agent's plugin grants. One wait is stored per conversation. Identical \
             repeated requests preserve the deadline; a different request replaces the previous wait. \
             Queued follow-ups start after the continuation. A new user message, stop, deletion, \
-            terminal turn failure or manual run resume cancels the wait; queue pause holds it.",
+            terminal turn failure or manual conversation resume cancels the wait; queue pause holds it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -297,7 +284,9 @@ async fn external(s: &Service, agent_id: &str, condition: &Value) -> Result<Valu
     } else if condition["type"] == "task_finished" {
         (task_finished(), "chatId")
     } else {
-        (run_finished(), "runId")
+        return Err(Error::bad(
+            "Provide supported conditions and a concrete reason. Time conditions take no timeoutSeconds; external conditions require 1 to 86400 seconds.",
+        ));
     };
     if !jsonschema::is_valid(&schema, condition) {
         return Err(Error::bad(
@@ -500,8 +489,8 @@ fn input_revision(
     chat: &crate::chats::Conversation,
 ) -> Result<(i64, Vec<String>)> {
     let acknowledged = db.0.query_row(
-        "SELECT COALESCE(MAX(id),0) FROM events WHERE run_id=? AND type='chat.user'",
-        [text(run, "id")],
+        "SELECT COALESCE(MAX(id),0) FROM events WHERE chat_id=? AND type='chat.user'",
+        [text(run, "chatId")],
         |r| r.get(0),
     )?;
     let submitted =
@@ -526,32 +515,23 @@ fn registering(db: &Db<'_>, bearer: &str, request: &Request) -> Result<(Value, O
     let mut dependencies = Vec::new();
     if let Some(condition) = &request.condition {
         access_typed(db, &run, condition)?;
-        if sources(condition)
-            .iter()
-            .any(|c| matches!(c, WaitCondition::RunFinished { .. }))
-        {
-            crate::installation_mcp::authorize_in(db, bearer)?;
-        }
         for member in sources(condition) {
             if is_native(member)
                 && native_result(db, &run, member, now())?.is_none()
-                && let Some(target) = dependency(db, member)?
+                && let Some(target) = dependency(member)
             {
                 dependencies.push(target);
             }
         }
     }
-    check_dependencies(db, text(&run, "id"), dependencies)?;
+    check_dependencies(db, text(&run, "chatId"), dependencies)?;
     Ok((run, owner))
 }
 
-fn dependency(db: &Db<'_>, condition: &WaitCondition) -> Result<Option<String>> {
+fn dependency(condition: &WaitCondition) -> Option<String> {
     match condition {
-        WaitCondition::RunFinished { run_id } => Ok(Some(run_id.clone())),
-        WaitCondition::TaskFinished { chat_id } => {
-            Ok(db.conversation(chat_id)?.and_then(|c| c.run_id))
-        }
-        _ => Ok(None),
+        WaitCondition::TaskFinished { chat_id } => Some(chat_id.clone()),
+        _ => None,
     }
 }
 
@@ -575,7 +555,7 @@ fn check_dependencies(db: &Db<'_>, caller: &str, targets: Vec<String>) -> Result
             && let Some(condition) = &wakeup.condition
         {
             for member in sources(condition) {
-                if let Some(target) = dependency(db, member)? {
+                if let Some(target) = dependency(member) {
                     next.push(target);
                 }
             }
@@ -610,18 +590,6 @@ fn access_typed(db: &Db<'_>, run: &Value, condition: &WaitCondition) -> Result<(
                 access_typed(db, run, member)?;
             }
         }
-        WaitCondition::RunFinished { run_id } => {
-            if policy(agent)["installation"] != true {
-                return Err(Error::forbidden(
-                    "Waiting for another run requires installation access.",
-                ));
-            }
-            if run_id == text(run, "id") {
-                return Err(Error::bad("A conversation cannot wait for its own run."));
-            }
-            db.run(run_id)?
-                .ok_or_else(|| Error::not_found("The target run no longer exists."))?;
-        }
         WaitCondition::TaskFinished { chat_id } => {
             crate::delegation::wait_access(db, run, chat_id)?;
         }
@@ -642,8 +610,7 @@ fn access_typed(db: &Db<'_>, run: &Value, condition: &WaitCondition) -> Result<(
 fn is_native(condition: &WaitCondition) -> bool {
     matches!(
         condition,
-        WaitCondition::RunFinished { .. }
-            | WaitCondition::TaskFinished { .. }
+        WaitCondition::TaskFinished { .. }
             | WaitCondition::JobFinished { .. }
             | WaitCondition::Delay { .. }
             | WaitCondition::At { .. }
@@ -663,46 +630,19 @@ pub(crate) fn waits_for_job(wakeup: &ChatWakeup) -> bool {
         .is_some_and(condition_includes_job)
 }
 
-fn run_dependency_finished(
-    db: &Db<'_>,
-    chat: &crate::chats::Conversation,
-    run: &Value,
-    status: RunStatus,
-) -> Result<bool> {
-    if status.is_active() {
-        return Ok(false);
-    }
-    if continuation::retirement_blocks_wait(db, chat, run)? {
-        return Ok(true);
-    }
-    Ok(!(status == RunStatus::Succeeded && chat.wakeup.is_some()
-        || continuation::takeover_pending(db, chat, run)?
-        || (status == RunStatus::Succeeded || !chat.paused)
-            && db.has_pending_messages(&chat.id)?))
-}
-
 /// Defer observation until the writer has finished changing the target. For
 /// example, sending new input can remove a wakeup and then queue a message.
 pub(crate) fn mark_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> {
     db.0.prepare_cached(
         "INSERT OR IGNORE INTO wait_dependency_changes(chat_id)
-         SELECT id FROM conversations c WHERE c.id=?1 AND (
-           EXISTS(SELECT 1 FROM wait_conditions WHERE target_chat_id=c.id AND observation IS NULL)
-           OR EXISTS(SELECT 1 FROM wait_conditions WHERE target_run_id=c.run_id AND observation IS NULL)
-         )",
+         SELECT id FROM conversations c WHERE c.id=?1
+           AND EXISTS(SELECT 1 FROM wait_conditions WHERE target_chat_id=c.id AND observation IS NULL)",
     )?.execute([chat_id])?;
     Ok(())
 }
 
-pub(crate) fn mark_run_dependency_changed(db: &Db<'_>, run_id: &str) -> Result<()> {
-    let chat_id =
-        db.0.prepare_cached("SELECT id FROM conversations WHERE run_id=?")?
-            .query_row([run_id], |row| row.get::<_, String>(0))
-            .optional()?;
-    if let Some(chat_id) = chat_id {
-        mark_dependency_changed(db, &chat_id)?;
-    }
-    Ok(())
+pub(crate) fn mark_run_dependency_changed(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    mark_dependency_changed(db, chat_id)
 }
 
 pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
@@ -715,18 +655,6 @@ pub(crate) fn record_changed_dependencies(db: &Db<'_>) -> Result<()> {
         let Some(chat) = db.conversation(&chat_id)? else {
             continue;
         };
-        if let Some(run_id) = &chat.run_id
-            && let Some(result) = finished_run_result(db, run_id)?
-        {
-            record_dependency_result(
-                db,
-                &WaitCondition::RunFinished {
-                    run_id: run_id.clone(),
-                },
-                &result,
-                time,
-            )?;
-        }
         if chat.requested_by.is_some()
             && let Some(result) = crate::delegation::wait_result(db, &chat.id)?
         {
@@ -749,36 +677,30 @@ fn record_dependency_result(
     result: &WaitObservation,
     time: i64,
 ) -> Result<()> {
-    let (target_column, target_id) = match condition {
-        WaitCondition::RunFinished { run_id } => ("target_run_id", run_id),
-        WaitCondition::TaskFinished { chat_id } => ("target_chat_id", chat_id),
-        _ => return Ok(()),
+    let WaitCondition::TaskFinished { chat_id: target_id } = condition else {
+        return Ok(());
     };
-    let sql = format!(
-        "SELECT w.key,c.position,w.group_mode IS NOT NULL,owner.run_id,w.message_id,owner.id
+    let sql = "SELECT w.key,c.position,w.group_mode IS NOT NULL,w.message_id,owner.id
          FROM wait_conditions c JOIN durable_wakeups w ON w.key=c.wakeup_key
          JOIN conversations owner ON owner.id=w.chat_id
-         WHERE c.{target_column}=?1 AND c.observation IS NULL AND w.observation IS NULL
+         WHERE c.target_chat_id=?1 AND c.observation IS NULL AND w.observation IS NULL
            AND w.created_at<=?2 AND w.wake_at>=?2 AND owner.lifecycle='active'
-           AND owner.run_id IS NOT NULL
-         ORDER BY w.key,c.position"
-    );
+         ORDER BY w.key,c.position";
     let waiting =
-        db.0.prepare_cached(&sql)?
+        db.0.prepare_cached(sql)?
             .query_map(params![target_id, time], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, bool>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
     let encoded = serde_json::to_string(result)?;
-    for (key, position, grouped, run_id, message_id, chat_id) in waiting {
-        let Some(run) = db.run(&run_id)? else {
+    for (key, position, grouped, message_id, chat_id) in waiting {
+        let Some(run) = db.run(&chat_id)? else {
             continue;
         };
         if execution_id(&run).as_str() != message_id.as_deref()
@@ -797,7 +719,7 @@ fn record_dependency_result(
             if changed == 0 {
                 continue;
             }
-            if let Some(mut wakeup) = db.wakeup(true, &chat_id)?
+            if let Some(mut wakeup) = db.wakeup(&chat_id)?
                 && let Some(observation) = current_observation(db, &run, &wakeup, time)?
                 && record_group_completion(db, &run, &mut wakeup, &observation)?
             {
@@ -834,40 +756,8 @@ fn native_result(
             Ok((now() >= deadline).then(|| time_result(deadline)))
         }
         WaitCondition::TaskFinished { chat_id } => crate::delegation::wait_result(db, chat_id),
-        WaitCondition::RunFinished { run_id } => finished_run_result(db, run_id),
         _ => Ok(None),
     }
-}
-
-fn finished_run_result(db: &Db<'_>, run_id: &str) -> Result<Option<WaitObservation>> {
-    let target = db
-        .run(run_id)?
-        .ok_or_else(|| Error::not_found("The target run no longer exists."))?;
-    let status =
-        RunStatus::of(&target).ok_or_else(|| Error::bad_gateway("Unknown target run state."))?;
-    // A conversation continues while input waits: after a success, or after a
-    // failure that no longer pauses it (ADR-0091). A turn stopped to resume its
-    // wait continues too.
-    let finished = if status.is_active() || target["recoveryPending"] == true {
-        false
-    } else if let Some(chat) = db.conversation_for_run(run_id)? {
-        run_dependency_finished(db, &chat, &target, status)?
-    } else {
-        true
-    };
-    if !finished {
-        return Ok(None);
-    }
-    Ok(Some(WaitObservation {
-        state: "completed".into(),
-        kind: Some("run_finished".into()),
-        run_id: Some(run_id.to_owned()),
-        status: Some(status.as_str().into()),
-        outcome_status: target["outcome"]["status"].as_str().map(str::to_owned),
-        waiting_on: target["outcome"]["waitingOn"].as_str().map(str::to_owned),
-        finished_at: target["finishedAt"].as_i64(),
-        ..Default::default()
-    }))
 }
 
 fn persisted_native_result(
@@ -880,23 +770,17 @@ fn persisted_native_result(
     if let WaitCondition::JobFinished { job_id } = condition {
         return crate::worker::jobs::result_before(db, run, job_id, false, Some(wakeup.wake_at));
     }
-    if deadline_elapsed {
+    if deadline_elapsed && matches!(condition, WaitCondition::TaskFinished { .. }) {
         // Mutable conversation completions are recorded on the outstanding
         // wait. A last turn's old finish time does not prove timely readiness.
-        match condition {
-            WaitCondition::TaskFinished { .. } => return Ok(None),
-            WaitCondition::RunFinished { run_id } if db.conversation_for_run(run_id)?.is_some() => {
-                return Ok(None);
-            }
-            _ => {}
-        }
+        return Ok(None);
     }
     let Some(result) = native_result(db, run, condition, wakeup.created_at)? else {
         return Ok(None);
     };
     let timely = match result.wake_at.or(result.finished_at) {
         Some(at) => at <= wakeup.wake_at,
-        None => !deadline_elapsed || !matches!(condition, WaitCondition::RunFinished { .. }),
+        None => true,
     };
     Ok(timely.then_some(result))
 }
@@ -972,7 +856,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         .as_ref()
         .is_some_and(condition_includes_job)
     {
-        Some(s.worker.lock_job_receipts(text(&run, "id")).await.0)
+        Some(s.worker.lock_job_receipts(text(&run, "chatId")).await.0)
     } else {
         None
     };
@@ -1036,7 +920,7 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             announced["immediate"] = true.into();
             record_ready_event(
                 db,
-                text(&run, "id"),
+                text(&run, "chatId"),
                 &wakeup_id,
                 "Wait condition already completed",
                 announced,
@@ -1063,11 +947,11 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
             progress,
         };
         owner.wakeup = Some(wakeup.clone());
-        crate::nodes::exclusive::release_before_wait(db, text(&run, "id"))?;
+        crate::nodes::exclusive::release_before_wait(db, text(&run, "chatId"))?;
         owner.touch(created);
         owner.save(db)?;
         db.event(
-            text(&run, "id"),
+            text(&run, "chatId"),
             &EventKind::ChatWait,
             &wakeup.reason,
             Some(&serde_json::to_value(&wakeup)?),
@@ -1183,20 +1067,20 @@ pub(crate) fn record_members(db: &Db<'_>, owner: &mut Owner, run: &Value) -> Res
 
 /// Commit a ready any-group snapshot with its first observable job receipt.
 /// The caller still owns the receipt writer and its database transaction.
-pub(crate) fn record_any_job_observation(db: &Db<'_>, run_id: &str, job: &str) -> Result<()> {
+pub(crate) fn record_any_job_observation(db: &Db<'_>, chat_id: &str, job: &str) -> Result<()> {
     let owner_id =
         db.0.prepare_cached(
             "SELECT c.id FROM conversations c JOIN durable_wakeups w ON w.chat_id=c.id
          JOIN wait_conditions m ON m.wakeup_key=w.key
-         WHERE c.run_id=?1 AND c.lifecycle='active' AND w.group_mode='any' AND w.observation IS NULL
+         WHERE c.id=?1 AND c.lifecycle='active' AND w.group_mode='any' AND w.observation IS NULL
            AND m.kind='job_finished' AND m.condition_type=?2 LIMIT 1",
         )?
-        .query_row(params![run_id, job], |row| row.get::<_, String>(0))
+        .query_row(params![chat_id, job], |row| row.get::<_, String>(0))
         .optional()?;
     let Some(owner_id) = owner_id else {
         return Ok(());
     };
-    let (Some(chat), Some(run)) = (db.conversation(&owner_id)?, db.run(run_id)?) else {
+    let (Some(chat), Some(run)) = (db.conversation(&owner_id)?, db.run(&owner_id)?) else {
         return Ok(());
     };
     let mut owner = Owner::conversation(chat);
@@ -1265,7 +1149,7 @@ pub(crate) fn record_group_completion(
     wakeup.progress.observation = Some(observed.clone());
     record_ready_event(
         db,
-        text(run, "id"),
+        text(run, "chatId"),
         &wakeup.id,
         "Wait condition resolved",
         serde_json::to_value(observed)?,
@@ -1336,10 +1220,7 @@ pub(crate) fn needs_dependency_observation(wakeup: &ChatWakeup, time: i64) -> bo
     wakeup.progress.observation.is_none()
         && (wakeup.members.is_some()
             || (time <= wakeup.wake_at
-                && matches!(
-                    wakeup.condition,
-                    Some(WaitCondition::RunFinished { .. } | WaitCondition::TaskFinished { .. })
-                )))
+                && matches!(wakeup.condition, Some(WaitCondition::TaskFinished { .. }))))
 }
 
 pub(crate) fn group_has_progress(db: &Db<'_>, run: &Value, wakeup: &ChatWakeup) -> bool {
@@ -1382,7 +1263,7 @@ pub(crate) fn observation(
     run: &Value,
     time: i64,
 ) -> Result<Option<Value>> {
-    let Some(wakeup) = db.wakeup(true, owner_id)? else {
+    let Some(wakeup) = db.wakeup(owner_id)? else {
         return Ok(None);
     };
     current_observation(db, run, &wakeup, time)?
@@ -1467,13 +1348,13 @@ pub(crate) fn record_observation_source(
         // History keeps its first observation. The current waiting display can
         // be observed again through a different authorized instance.
         db.0.prepare_cached(
-            "INSERT INTO wait_observation_sources(run_id,wakeup_id,observation_digest,source,latest_display_source)
+            "INSERT INTO wait_observation_sources(chat_id,wakeup_id,observation_digest,source,latest_display_source)
              VALUES(?1,?2,?3,?4,CASE WHEN ?5 THEN ?4 ELSE NULL END)
-             ON CONFLICT(run_id,wakeup_id,observation_digest)
+             ON CONFLICT(chat_id,wakeup_id,observation_digest)
              DO UPDATE SET latest_display_source=excluded.latest_display_source
              WHERE excluded.latest_display_source IS NOT NULL",
         )?.execute(params![
-            text(run, "id"),
+            text(run, "chatId"),
             wakeup_id,
             observation_digest(condition, value)?,
             serde_json::to_string(source)?,
@@ -1506,11 +1387,11 @@ fn authorize_observation_source(
     let source: Option<String> =
         db.0.prepare_cached(
             "SELECT source, coalesce(latest_display_source,source), resumed_display_source
-             FROM wait_observation_sources WHERE run_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+             FROM wait_observation_sources WHERE chat_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
         )?
         .query_row(
             params![
-                text(run, "id"),
+                text(run, "chatId"),
                 wakeup_id,
                 observation_digest(condition, &serde_json::to_value(value)?)?,
             ],
@@ -1540,9 +1421,9 @@ pub(crate) fn record_resumed_display_sources(
         {
             db.0.prepare_cached(
                 "UPDATE wait_observation_sources SET resumed_display_source=coalesce(latest_display_source,source)
-                 WHERE run_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
+                 WHERE chat_id=?1 AND wakeup_id=?2 AND observation_digest=?3",
             )?.execute(params![
-                text(run, "id"),
+                text(run, "chatId"),
                 wakeup.id,
                 observation_digest(condition, &serde_json::to_value(display)?)?,
             ])?;
@@ -1628,7 +1509,7 @@ pub(crate) fn record_ready_event(
 pub(crate) fn revalidate_wait_events(
     db: &Db<'_>,
     run_id: &str,
-    events: &mut [RunEvent],
+    events: &mut [ChatEvent],
 ) -> Result<()> {
     let mut waits = events
         .iter_mut()
@@ -1827,7 +1708,7 @@ impl Owner {
 
     pub(crate) fn for_run(db: &Db<'_>, run: &Value) -> Result<Self> {
         Ok(Self::conversation(
-            db.conversation_for_run(text(run, "id"))?
+            db.conversation(text(run, "chatId"))?
                 .ok_or_else(|| Error::conflict("The conversation no longer exists."))?,
         ))
     }
@@ -1839,7 +1720,7 @@ impl Owner {
     }
 
     pub(crate) fn run_id(&self) -> &str {
-        self.conversation.run_id.as_deref().unwrap_or_default()
+        &self.conversation.id
     }
 
     pub(crate) fn touch(&mut self, time: i64) {

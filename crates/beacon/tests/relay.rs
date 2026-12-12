@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 async fn history_compression_is_negotiated_and_preserved_through_the_relay() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let (_, run) = chat_run_fixture(&relay.installation, "Test").await;
-    let run_id = run["id"].as_str().unwrap().to_owned();
+    let run_id = run["chatId"].as_str().unwrap().to_owned();
     let id = run_id.clone();
     relay
         .installation
@@ -36,7 +36,7 @@ async fn history_compression_is_negotiated_and_preserved_through_the_relay() {
         .await
         .unwrap();
     let path = format!(
-        "/runs/{run_id}/history?before={}&history=v2:{run_id}:{first}",
+        "/chats/{run_id}/history?before={}&history=v2:{run_id}:{first}",
         i64::MAX
     );
     let response = relay
@@ -65,7 +65,7 @@ async fn history_compression_is_negotiated_and_preserved_through_the_relay() {
     assert!(!plain.headers().contains_key("content-encoding"));
     assert_eq!(plain.json::<Value>().await.unwrap(), page);
     let stream = relay
-        .get(&format!("/runs/{run_id}/stream?window=1"))
+        .get(&format!("/chats/{run_id}/stream?window=1"))
         .header("accept-encoding", "gzip")
         .response()
         .await;
@@ -82,7 +82,7 @@ async fn history_endpoint_measurement() {
     for workload in ["repetitive", "mixed", "noise"] {
         let relay = RelayedInstallation::new(axum::Router::new()).await;
         let (_, run) = chat_run_fixture(&relay.installation, "Test").await;
-        let run_id = run["id"].as_str().unwrap().to_owned();
+        let run_id = run["chatId"].as_str().unwrap().to_owned();
         let id = run_id.clone();
         relay.installation.store.transaction(move |db| {
             let mut rng = rand::rngs::StdRng::seed_from_u64(391);
@@ -107,7 +107,7 @@ async fn history_endpoint_measurement() {
             .unwrap();
         let request = |before| {
             let path =
-                format!("/runs/{run_id}/history?before={before}&history=v2:{run_id}:{first}");
+                format!("/chats/{run_id}/history?before={before}&history=v2:{run_id}:{first}");
             let pending = relay.get(&path).header("accept-encoding", "gzip");
             async move {
                 let started = Instant::now();

@@ -49,7 +49,7 @@ const geminiLabel = computed(() => {
     return 'Gemini · Out of date'
   return 'Gemini'
 })
-const running = computed(() => props.account.activeRunIds.length)
+const running = computed(() => props.account.activeChatIds.length)
 const paused = computed(() => props.account.status === 'paused')
 const muted = computed(() => {
   if (paused.value)

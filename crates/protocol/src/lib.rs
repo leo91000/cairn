@@ -262,15 +262,15 @@ pub fn file_path(path: &str) -> bool {
     let (route, query) = path.split_once('?').unwrap_or((path, ""));
     route.starts_with("/api/shared-artifacts/")
         || (route.starts_with("/api/shared-conversations/") && route.contains("/artifacts/"))
-        || run_artifact_file(route, query)
+        || chat_artifact_file(route, query)
 }
 
 /// Artifact metadata and the bounded 960 px preview thumbnail remain finite.
 /// These are the parameters the installation's artifact handler uses to select them.
-fn run_artifact_file(route: &str, query: &str) -> bool {
+fn chat_artifact_file(route: &str, query: &str) -> bool {
     let file = matches!(
         route.split('/').collect::<Vec<_>>().as_slice(),
-        ["", "api", "runs", run, "artifacts", artifact] if !run.is_empty() && !artifact.is_empty()
+        ["", "api", "chats", chat, "artifacts", artifact] if !chat.is_empty() && !artifact.is_empty()
     );
     let finite = query.split('&').any(|parameter| {
         parameter == "metadata=1" || parameter.split('=').next() == Some("preview")
@@ -331,32 +331,32 @@ mod tests {
     #[test]
     fn private_artifact_files_stream_like_public_downloads() {
         for path in [
-            "/api/runs/run/artifacts/file",
-            "/api/runs/run/artifacts/file?download=1",
-            "/api/runs/run/artifacts/file?download=1&metadata=0",
+            "/api/chats/chat/artifacts/file",
+            "/api/chats/chat/artifacts/file?download=1",
+            "/api/chats/chat/artifacts/file?download=1&metadata=0",
             "/api/shared-artifacts/token",
-            "/api/runs/run/stream?after=0",
+            "/api/chats/chat/stream?after=0",
         ] {
             assert!(stream_path(path), "{path} must stream");
         }
-        assert!(file_path("/api/runs/run/artifacts/file?download=1"));
+        assert!(file_path("/api/chats/chat/artifacts/file?download=1"));
         assert!(file_path("/api/shared-artifacts/token"));
-        assert!(!file_path("/api/runs/run/stream?after=0"));
-        assert!(!file_path("/api/runs/run/artifacts/file/stream"));
+        assert!(!file_path("/api/chats/chat/stream?after=0"));
+        assert!(!file_path("/api/chats/chat/artifacts/file/stream"));
     }
 
     #[test]
     fn artifact_metadata_previews_and_lists_stay_finite() {
         for path in [
-            "/api/runs/run/artifacts/file?metadata=1",
-            "/api/runs/run/artifacts/file?download=1&metadata=1",
-            "/api/runs/run/artifacts/file?preview=1",
-            "/api/runs/run/artifacts/file?preview",
-            "/api/runs/run/artifacts",
-            "/api/runs/run/artifacts/",
-            "/api/runs/run/artifacts/file/visibility",
-            "/api/runs//artifacts/file",
-            "/api/chats/chat/artifacts/file",
+            "/api/chats/chat/artifacts/file?metadata=1",
+            "/api/chats/chat/artifacts/file?download=1&metadata=1",
+            "/api/chats/chat/artifacts/file?preview=1",
+            "/api/chats/chat/artifacts/file?preview",
+            "/api/chats/chat/artifacts",
+            "/api/chats/chat/artifacts/",
+            "/api/chats/chat/artifacts/file/visibility",
+            "/api/chats//artifacts/file",
+            "/api/runs/run/artifacts/file",
         ] {
             assert!(!stream_path(path), "{path} must stay finite");
             assert!(!file_path(path), "{path} must stay finite");

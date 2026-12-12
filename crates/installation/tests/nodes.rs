@@ -337,14 +337,13 @@ fn schedulable_node(id: &str, limits: &Value) -> Value {
 
 /// A run owned by `agent`, as seen by placement.
 fn agent_run(run: &str, agent: &str) -> Value {
-    json!({ "id": run, "snapshot": { "agent": { "id": agent, "provider": "codex" } } })
+    json!({ "chatId": run, "snapshot": { "agent": { "id": agent, "provider": "codex" } } })
 }
 
 /// A persisted run record in `status`.
 fn run_record(run: &str, status: RunStatus) -> Value {
     json!({
-        "id": run,
-        "taskId": "fixture",
+        "chatId": run,
         "createdAt": 0,
         "status": status,
         "nativeProvenanceUnknown": true,
@@ -545,7 +544,6 @@ async fn component_version_mismatches_are_explicitly_rejected() {
         );
         let (run_id, attempt) = (id(), id());
         let mut run = run_record(&run_id, RunStatus::Queued);
-        run["taskId"] = run_id.clone().into();
         run["snapshot"] = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } });
         run["isolated"] = true.into();
         run["resources"] = limits(1, 512, 1024);
@@ -1004,7 +1002,7 @@ async fn a_conversation_cannot_use_the_local_runner_without_node_permission() {
         .await
         .unwrap();
     let detail = owner.service.chat_detail(chat_id).await.unwrap();
-    assert!(detail["runId"].is_null(), "{detail}");
+    assert!(detail["execution"].is_null(), "{detail}");
     assert_eq!(detail["messages"], json!([]), "{detail}");
     let run = owner
         .service
@@ -1269,7 +1267,6 @@ async fn workspace_seed_omits_projects_only_for_an_explicit_vm_resume() {
     ] {
         let (run, attempt) = (id(), id());
         let mut record = run_record(&run, RunStatus::Running);
-        record["taskId"] = run.clone().into();
         record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
         owner.add_run_fixture(&record).await;
         owner
@@ -1531,7 +1528,6 @@ async fn node_preparations_isolate_conversations_and_coalesce_duplicate_attempts
     for _ in 0..2 {
         let (run, attempt) = (id(), id());
         let mut record = run_record(&run, RunStatus::Running);
-        record["taskId"] = run.clone().into();
         record["snapshot"] = json!({"agent":{"id":MAIN_AGENT_ID}});
         owner.add_run_fixture(&record).await;
         owner
@@ -2576,9 +2572,14 @@ async fn remote_plan_rechecks_the_wait_result_at_publication() {
     owner.register_node(&node, &token).await;
     let agent = json!({
         "id": MAIN_AGENT_ID, "provider": "codex",
-        "access": { "nodes": [node], "installation": true },
+        "access": { "nodes": [node], "delegation": true },
     });
     owner.put("agents", agent.clone()).await;
+    owner
+        .save_conversation_boundary(json!({
+            "id": target, "title": "Target", "requestedBy": { "chatId": run },
+        }))
+        .await;
     owner
         .add_run_fixture(&run_record(&target, RunStatus::Failed))
         .await;
@@ -2597,7 +2598,7 @@ async fn remote_plan_rechecks_the_wait_result_at_publication() {
         .await;
 
     let observation = json!({
-        "type": "run_finished", "state": "completed", "runId": target, "status": "failed",
+        "type": "task_finished", "state": "completed", "chatId": target, "status": "failed",
         "error": "Private result from the prior run",
     });
     let saved = observation.clone();
@@ -2612,7 +2613,7 @@ async fn remote_plan_rechecks_the_wait_result_at_publication() {
                 "",
                 Some(&json!({
                     "id": "wake", "reason": "Wait", "seconds": 1, "createdAt": 1, "wakeAt": 1001,
-                    "condition": { "type": "run_finished", "runId": saved["runId"] },
+                    "condition": { "type": "task_finished", "chatId": saved["chatId"] },
                     "observation": saved,
                 })),
             )?;
@@ -2710,7 +2711,6 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     let snapshot = json!({ "agent": { "id": MAIN_AGENT_ID, "provider": "codex", "access": { "nodes": [node] } } });
     let mut record = run_record(&run, RunStatus::Running);
     record["snapshot"] = snapshot.clone();
-    record["taskId"] = id().into();
     common::run_fixture::add_conversation_run_fixture(&owner.service.store, &mut record).await;
     owner
         .set_checkpoint(&run, json!({ "nodeId": node, "runnerId": attempt }))
@@ -2778,7 +2778,6 @@ async fn remote_vm_agents_reach_workspace_tools_only_through_their_node_session(
     }
     // Another run in progress on the same installation.
     let mut other_run = run_record(&id(), RunStatus::Running);
-    other_run["taskId"] = id().into();
     other_run["snapshot"] = snapshot;
     common::run_fixture::add_conversation_run_fixture(&owner.service.store, &mut other_run).await;
     let other = owner
@@ -3208,12 +3207,13 @@ async fn agents_choose_nodes_and_legacy_resource_limits_are_not_exposed() {
 #[tokio::test]
 async fn node_alerts_reach_the_conversation_and_clients_without_repeating() {
     let owner = Owner::new().await;
-    let (run, chat) = (id(), id());
+    let chat = id();
+    let run = chat.clone();
+    owner
+        .save_conversation_boundary(json!({ "id": chat, "title": "Fixture" }))
+        .await;
     let record = run_record(&run, RunStatus::Running);
     owner.add_run_fixture(&record).await;
-    owner
-        .save_conversation_boundary(json!({ "id": chat, "runId": run, "title": "Fixture" }))
-        .await;
     for _ in 0..2 {
         alerts::raise(
             &owner.service,

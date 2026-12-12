@@ -223,7 +223,12 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
     let mut queued = Vec::new();
     let mut running = 0;
     for run in &runs {
-        let current = fixture.service.store.run(text(run, "id")).await.unwrap();
+        let current = fixture
+            .service
+            .store
+            .run(text(run, "chatId"))
+            .await
+            .unwrap();
         if current["status"] == RunStatus::Queued {
             queued.push(current);
         } else {
@@ -247,7 +252,7 @@ async fn node_slots_exceed_manager_concurrency_without_overpreparing_the_queue()
         .store(false, std::sync::atomic::Ordering::Relaxed);
     for run in &runs {
         assert_eq!(
-            fixture.until_finished(text(run, "id")).await["status"],
+            fixture.until_finished(text(run, "chatId")).await["status"],
             RunStatus::Succeeded
         );
     }
@@ -262,7 +267,7 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
     fixture.stop(false).await;
     let controller = Arc::new(Controller::new(&fixture));
     // A token granted to another run of the same installation.
-    let other_run = json!({ "id": id(), "taskId": id(), "status": "succeeded", "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
+    let other_run = json!({ "chatId": id(), "status": "succeeded", "snapshot": { "agent": { "id": MAIN_AGENT_ID, "provider": "codex" } } });
     let admitted = other_run.clone();
     fixture
         .service
@@ -299,7 +304,7 @@ async fn vm_agents_call_workspace_tools_through_their_run_channel_without_a_publ
     let run = fixture.enqueue("Open a project").await;
     fixture.start().await;
 
-    let finished = fixture.until_finished(text(&run, "id")).await;
+    let finished = fixture.until_finished(text(&run, "chatId")).await;
 
     assert_eq!(finished["status"], RunStatus::Succeeded, "{finished}");
     let calls = probe.calls.lock().await.clone();
@@ -423,7 +428,7 @@ async fn paid_recovery_survives_confirmed_capacity_rejection_and_restart() {
         let run = fixture
             .enqueue("Preserve paid admission after refusal")
             .await;
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         fixture.start().await;
         let first = fixture
             .until(&id, |run| {
@@ -590,7 +595,7 @@ async fn controller_capacity_rejection_waits_and_retries_without_an_agent_sessio
             .await
             .unwrap();
         let run = fixture.enqueue("Wait for an available VM slot").await;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         fixture.start().await;
         let waiting = fixture
             .until(run_id, |run| {

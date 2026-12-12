@@ -13,14 +13,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 
-/** Where a reader's opened activity comes from: its conversation's or run's own endpoints. */
+/** Where a reader's opened activity comes from: its conversation's own endpoints. */
 internal interface ActivitySource {
     /** A stored event whole: the details its summary left out. */
-    suspend fun content(runId: String, eventId: Long): RunEvent
+    suspend fun content(chatId: String, eventId: Long): ChatEvent
 
     /** Activity between two events, or the steps of a subagent, every page followed. */
     suspend fun activity(
-        runId: String,
+        chatId: String,
         after: Long,
         before: Long = 9_007_199_254_740_991,
         parentIds: List<String>? = null,
@@ -30,16 +30,16 @@ internal interface ActivitySource {
 
 internal fun CairnApi.activitySource(path: String) =
     object : ActivitySource {
-        override suspend fun content(runId: String, eventId: Long) =
-            readEventContent(path, runId, eventId)
+        override suspend fun content(chatId: String, eventId: Long) =
+            readEventContent(path, chatId, eventId)
 
         override suspend fun activity(
-            runId: String,
+            chatId: String,
             after: Long,
             before: Long,
             parentIds: List<String>?,
             finishedFrom: Long?,
-        ) = readActivity(path, runId, after, before, parentIds, finishedFrom)
+        ) = readActivity(path, chatId, after, before, parentIds, finishedFrom)
     }
 
 /** Details read for the open conversation that stay cached, as on the web. */
@@ -56,7 +56,7 @@ internal sealed interface Opened<out T> {
 
 /** A subagent's steps read so far, and where its next poll continues. */
 internal data class OpenedSteps(
-    val events: List<RunEvent> = emptyList(),
+    val events: List<ChatEvent> = emptyList(),
     val nextAfter: Long = 0,
     val read: Boolean = false,
     val loading: Boolean = false,
@@ -70,7 +70,7 @@ private fun failure(error: Exception) =
  * Joins newer step events. Every snapshot stays: a step keeps the place of its first event and the
  * state of its latest one, as the agent's own activity does.
  */
-internal fun mergeSteps(previous: List<RunEvent>, next: List<RunEvent>): List<RunEvent> =
+internal fun mergeSteps(previous: List<ChatEvent>, next: List<ChatEvent>): List<ChatEvent> =
     if (next.isEmpty()) previous else (previous + next).distinctBy { it.id }.sortedBy { it.id }
 
 /**
@@ -82,7 +82,7 @@ internal fun mergeSteps(previous: List<RunEvent>, next: List<RunEvent>): List<Ru
 internal class ActivityReader(
     private val source: ActivitySource,
     private val scope: CoroutineScope,
-    private val expandFolded: (folded: Long, calls: List<RunEvent>, generation: Long) -> Boolean =
+    private val expandFolded: (folded: Long, calls: List<ChatEvent>, generation: Long) -> Boolean =
         { _, _, _ ->
             false
         },
@@ -91,21 +91,21 @@ internal class ActivityReader(
      */
     private val generation: () -> Long = { 0 },
 ) {
-    private val details = mutableStateMapOf<String, Opened<RunEvent>>()
+    private val details = mutableStateMapOf<String, Opened<ChatEvent>>()
     /** The order details were read in; the state map keeps none. */
     private val detailOrder = ArrayDeque<String>()
     private val steps = mutableStateMapOf<String, OpenedSteps>()
     private val folds = mutableStateMapOf<Long, Opened<Unit>>()
 
-    private fun detailKey(runId: String, eventId: Long) = "$runId:$eventId"
+    private fun detailKey(chatId: String, eventId: Long) = "$chatId:$eventId"
 
     /** A call's details, once read: cached by event for as long as the reader stays open. */
-    fun details(runId: String, eventId: Long): Opened<RunEvent>? =
-        details[detailKey(runId, eventId)]
+    fun details(chatId: String, eventId: Long): Opened<ChatEvent>? =
+        details[detailKey(chatId, eventId)]
 
     /** Reads the event a summary stands for, unless it is read or being read already. */
-    suspend fun loadDetails(runId: String, eventId: Long) {
-        val key = detailKey(runId, eventId)
+    suspend fun loadDetails(chatId: String, eventId: Long) {
+        val key = detailKey(chatId, eventId)
         when (details[key]) {
             is Opened.Read,
             Opened.Loading -> return
@@ -116,7 +116,7 @@ internal class ActivityReader(
         detailOrder.addLast(key)
         details[key] =
             try {
-                Opened.Read(source.content(runId, eventId))
+                Opened.Read(source.content(chatId, eventId))
             } catch (e: CancellationException) {
                 details.remove(key)
                 throw e
@@ -156,7 +156,7 @@ internal class ActivityReader(
         try {
             val page =
                 source.activity(
-                    agent.runId,
+                    agent.chatId,
                     after = current.nextAfter,
                     parentIds = agent.itemIds.take(16),
                 )
@@ -204,7 +204,7 @@ internal class ActivityReader(
                 val calls =
                     source
                         .activity(
-                            folded.runId,
+                            folded.chatId,
                             after = run.from - 1,
                             before = run.to + 1,
                             finishedFrom = run.first,
@@ -223,7 +223,7 @@ internal class ActivityReader(
     }
 }
 
-/** Opens the activity of the conversation or run streamed from [path], for as long as it shows. */
+/** Opens the activity of the conversation streamed from [path], for as long as it shows. */
 @Composable
 internal fun rememberActivityReader(
     vm: CairnViewModel,
@@ -247,5 +247,5 @@ internal fun rememberActivityReader(
     }
 }
 
-/** The reader of the conversation or run on screen; absent where activity cannot be opened. */
+/** The reader of the conversation on screen; absent where activity cannot be opened. */
 internal val LocalActivityReader = staticCompositionLocalOf<ActivityReader?> { null }

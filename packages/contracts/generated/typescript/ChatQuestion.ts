@@ -5,7 +5,6 @@ import type { QuestionStatus } from './QuestionStatus'
 export interface ChatQuestion {
   id: string
   chatId: string
-  runId: string
   blocking: boolean
   source: string
   status: QuestionStatus

@@ -34,9 +34,9 @@ pub struct Attempt {
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE placements(
     id TEXT PRIMARY KEY NOT NULL CHECK(length(id)>0),
-    run_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
     -- Keep historical ownership when its conversation is purged, like the old records.
-    live_run_id TEXT REFERENCES runs(id) ON DELETE SET NULL CHECK(live_run_id IS NULL OR live_run_id=run_id),
+    live_chat_id TEXT REFERENCES conversations(id) ON DELETE SET NULL CHECK(live_chat_id IS NULL OR live_chat_id=chat_id),
     node_id TEXT NOT NULL CHECK(length(node_id)>0),
     -- The virtual development runner is usable before its first inventory observation.
     inventory_node_id TEXT GENERATED ALWAYS AS (nullif(node_id,'00000000-0000-4000-8000-000000000002')) VIRTUAL REFERENCES nodes(id),
@@ -46,8 +46,8 @@ CREATE TABLE placements(
     runtime_id TEXT NOT NULL,
     created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991)
 ) WITHOUT ROWID;
-CREATE INDEX placements_run ON placements(run_id);
-CREATE INDEX placements_live_run ON placements(live_run_id) WHERE live_run_id IS NOT NULL;
+CREATE INDEX placements_chat ON placements(chat_id);
+CREATE INDEX placements_live_chat ON placements(live_chat_id) WHERE live_chat_id IS NOT NULL;
 CREATE INDEX placements_node ON placements(node_id);
 CREATE TABLE attempts(
     id TEXT PRIMARY KEY NOT NULL REFERENCES placements(id) ON DELETE CASCADE,
@@ -65,7 +65,7 @@ CREATE TABLE attempts(
 CREATE INDEX attempts_released ON attempts(released_at);
 ";
 
-const COLUMNS: &str = "p.id,p.run_id,p.node_id,p.cpu,p.memory_mi_b,p.disk_mi_b,p.runtime_id,p.created_at,a.lease_expires_at,a.released,a.native_mode,a.native_generation,a.additional_disk_mi_b,a.disk_materialized,a.released_at,a.lease_required,a.lease_duration_ms";
+const COLUMNS: &str = "p.id,p.chat_id,p.node_id,p.cpu,p.memory_mi_b,p.disk_mi_b,p.runtime_id,p.created_at,a.lease_expires_at,a.released,a.native_mode,a.native_generation,a.additional_disk_mi_b,a.disk_materialized,a.released_at,a.lease_required,a.lease_duration_ms";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Attempt> {
     let mode: Option<String> = row.get(10)?;
@@ -124,7 +124,7 @@ impl Db<'_> {
         Ok(self
             .0
             .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM placements p JOIN attempts a ON a.id=p.id WHERE p.run_id=?"
+                "SELECT {COLUMNS} FROM placements p JOIN attempts a ON a.id=p.id WHERE p.chat_id=?"
             ))?
             .query_map([run], row)?
             .collect::<rusqlite::Result<_>>()?)
@@ -150,7 +150,7 @@ impl Db<'_> {
                 "Attempt identity is already bound.",
             ));
         }
-        self.0.prepare_cached("INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at,live_run_id) VALUES(?,?,?,?,?,?,?,?,(SELECT id FROM runs WHERE id=?2)) ON CONFLICT(id) DO UPDATE SET live_run_id=excluded.live_run_id,cpu=excluded.cpu,memory_mi_b=excluded.memory_mi_b,disk_mi_b=excluded.disk_mi_b")?.execute(params![
+        self.0.prepare_cached("INSERT INTO placements(id,chat_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at,live_chat_id) VALUES(?,?,?,?,?,?,?,?,(SELECT id FROM conversations WHERE id=?2)) ON CONFLICT(id) DO UPDATE SET live_chat_id=excluded.live_chat_id,cpu=excluded.cpu,memory_mi_b=excluded.memory_mi_b,disk_mi_b=excluded.disk_mi_b")?.execute(params![
             attempt.id, attempt.run_id, attempt.node_id, attempt.resources.cpu, attempt.resources.memory_mi_b as i64, attempt.resources.disk_mi_b as i64, attempt.runtime_id, attempt.created_at
         ])?;
         self.0.prepare_cached("INSERT INTO attempts(id,lease_expires_at,released,native_mode,native_generation,additional_disk_mi_b,disk_materialized,released_at,lease_required,lease_duration_ms) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET lease_expires_at=excluded.lease_expires_at,released=excluded.released,native_mode=excluded.native_mode,native_generation=excluded.native_generation,additional_disk_mi_b=excluded.additional_disk_mi_b,disk_materialized=excluded.disk_materialized,released_at=excluded.released_at,lease_required=excluded.lease_required,lease_duration_ms=excluded.lease_duration_ms")?.execute(params![

@@ -98,12 +98,12 @@ impl Fixture {
             .store
             .transaction(move |db| {
                 db.0.execute(
-                    "UPDATE events SET created_at=? WHERE run_id=?",
+                    "UPDATE events SET created_at=? WHERE chat_id=?",
                     rusqlite::params![now() - age, &run],
                 )?;
                 db.0.execute(
                     "UPDATE wait_turn_activity SET advanced_at=min(advanced_at,?1), marker_at=min(marker_at,?1)
-                     WHERE run_id=?2",
+                     WHERE chat_id=?2",
                     rusqlite::params![now() - age, &run],
                 )?;
                 Ok(())
@@ -133,7 +133,7 @@ impl Fixture {
                     "providerStarted": true, "persistedAt": old,
                 });
                 db.0.execute(
-                    "INSERT INTO run_progress(run_id,state) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state",
+                    "INSERT INTO conversation_progress(chat_id,state) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state",
                     [run, progress.to_string()],
                 )?;
                 Ok(())
@@ -149,7 +149,7 @@ impl Fixture {
             .store
             .read(move |db| {
                 let mut statement = db.0.prepare(
-                    "SELECT payload FROM events WHERE run_id=? AND type='status' AND json_type(payload,'$.waitBlocked')='object'",
+                    "SELECT payload FROM events WHERE chat_id=? AND type='status' AND json_type(payload,'$.waitBlocked')='object'",
                 )?;
                 let rows = statement
                     .query_map([run], |row| row.get::<_, String>(0))?
@@ -198,7 +198,7 @@ async fn a_silent_turn_blocking_a_finished_job_wait_resumes_on_request_with_its_
     let job = f.finished_job().await;
     let detail = f.tick().await;
     let wakeup = detail["wakeup"]["id"].clone();
-    assert_eq!(detail["run"]["status"], "running");
+    assert_eq!(detail["execution"]["status"], "running");
     // A turn seen recently is not blocking: the wait is ready but the turn may still end.
     assert_eq!(
         detail["waitResume"]["state"], "waiting_for_turn",
@@ -216,7 +216,7 @@ async fn a_silent_turn_blocking_a_finished_job_wait_resumes_on_request_with_its_
         .await;
     f.record(EventKind::Diagnostic, json!({})).await;
     let blocked = f.tick().await;
-    assert_eq!(blocked["run"]["status"], "running");
+    assert_eq!(blocked["execution"]["status"], "running");
     assert_eq!(
         blocked["wakeup"]["id"], wakeup,
         "The wait and its receipt are kept"
@@ -253,13 +253,13 @@ async fn a_silent_turn_blocking_a_finished_job_wait_resumes_on_request_with_its_
     );
 
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
-    assert_eq!(resumed["run"]["sessionId"], "saved-session");
-    assert_eq!(resumed["run"]["workspace"], "/saved/workspace");
+    assert_eq!(resumed["execution"]["status"], "queued", "{resumed}");
+    assert_eq!(resumed["execution"]["sessionId"], "saved-session");
+    assert_eq!(resumed["execution"]["workspace"], "/saved/workspace");
     assert!(resumed["wakeup"].is_null());
     assert!(resumed["waitResume"].is_null());
-    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
-    let prompt = text(&resumed["run"]["chatExecution"], "text");
+    assert_eq!(resumed["execution"]["chatExecution"]["messageId"], wakeup);
+    let prompt = text(&resumed["execution"]["chatExecution"], "text");
     let observation = f.resumed_observation().await;
     assert!(observation.contains(&job), "{observation}");
     assert!(observation.contains("3152 tests passed"), "{observation}");
@@ -291,9 +291,9 @@ async fn a_turn_that_ends_normally_resumes_with_its_receipt_without_a_request() 
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     f.finish().await;
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     assert!(f.resumed_observation().await.contains(&job));
-    assert!(!text(&resumed["run"]["chatExecution"], "text").contains("Cairn stopped it"));
+    assert!(!text(&resumed["execution"]["chatExecution"], "text").contains("Cairn stopped it"));
 }
 
 #[tokio::test]
@@ -321,7 +321,10 @@ async fn a_request_after_natural_completion_only_succeeds_when_the_wait_is_ready
     let finished = f.s.store.run(&f.run).await.unwrap();
     assert_eq!(finished["status"], "succeeded");
     assert!(finished["cancelRequestedAt"].is_null());
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(
+        f.tick().await["execution"]["chatExecution"]["messageId"],
+        wakeup
+    );
 }
 
 #[tokio::test]
@@ -564,7 +567,7 @@ async fn replayed_reasoning_prefixes_do_not_extend_the_silence_window() {
     f.s.store
         .transaction(move |db| {
             db.0.execute(
-                "UPDATE run_progress SET state=json_set(state,'$.advancedAt',?1) WHERE run_id=?2",
+                "UPDATE conversation_progress SET state=json_set(state,'$.advancedAt',?1) WHERE chat_id=?2",
                 rusqlite::params![now(), run],
             )?;
             Ok(())
@@ -678,13 +681,13 @@ async fn the_http_wait_resume_checks_the_body_and_path() {
 async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_rechecks_access() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target = text(&target, "id");
+    let target = text(&target, "chatId");
     f.github_state("completed", Some("success"), 0);
     let wait = wait_for::schedule(
         &f.s,
         &f.token,
         &json!({
-            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
             "mode": "all",
             "timeoutSeconds": 420,
             "reason": "Wait for results",
@@ -748,7 +751,7 @@ async fn an_accepted_resume_keeps_the_observation_when_the_target_restarts_and_r
 
     let resumed = f.tick().await;
     assert_eq!(
-        resumed["run"]["chatExecution"]["messageId"], wakeup,
+        resumed["execution"]["chatExecution"]["messageId"], wakeup,
         "{resumed}"
     );
     let prompt = f.resumed_observation().await;
@@ -807,10 +810,10 @@ async fn unpausing_after_retirement_starts_unclaimed_queued_work_without_replayi
     let resumed = f.tick().await;
     assert_eq!(resumed["paused"], false);
     assert_eq!(
-        resumed["run"]["chatExecution"]["messageId"], next,
+        resumed["execution"]["chatExecution"]["messageId"], next,
         "{resumed}"
     );
-    assert_eq!(resumed["run"]["chatExecution"]["recovery"], false);
+    assert_eq!(resumed["execution"]["chatExecution"]["recovery"], false);
 }
 
 #[tokio::test]
@@ -849,7 +852,6 @@ async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
                 status: Some(cairn_contracts::RunStatus::Cancelled),
                 session_id: Some(None),
                 workspace: Some(None),
-                workspace_cleaned_at: Some(None),
                 boundary: Some(json!({
                     "environmentExpired": true,
                     "retiredWait": { "messageId": blocked["wakeup"]["messageId"] },
@@ -861,7 +863,7 @@ async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
         .unwrap();
 
     let detail = f.tick().await;
-    assert_eq!(detail["run"]["status"], "cancelled");
+    assert_eq!(detail["execution"]["status"], "cancelled");
     assert_eq!(detail["wakeup"]["id"], wakeup);
     assert_eq!(detail["waitResume"]["state"], "environment_lost");
     if late {
@@ -893,7 +895,7 @@ async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
             .body(Body::from(
                 json!({
                     "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                    "params": common::mcp_arguments("read_run_content", &args),
+                    "params": common::mcp_arguments("read_chat_content", &args),
                 })
                 .to_string(),
             ))
@@ -905,13 +907,16 @@ async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
         let chunk = &response["result"]["structuredContent"]["result"];
         serde_json::from_str::<Value>(text(chunk, "data")).unwrap()
     };
-    let metadata = read(json!({ "runId": f.run, "offset": 0 })).await;
+    let metadata = read(json!({ "chatId": f.chat, "offset": 0 })).await;
     if late {
-        assert_eq!(metadata["wakeup"]["observation"]["state"], "timed_out");
+        assert_eq!(
+            metadata["chat"]["wakeup"]["observation"]["state"],
+            "timed_out"
+        );
     }
     assert_eq!(
-        metadata["wakeup"]["observation"]["jobResult"]["receipt"]["logTail"],
-        "backend: 3152 tests passed"
+        metadata["chat"]["wakeup"]["observation"]["jobResult"]["receipt"]["exitCode"],
+        0
     );
     f.s.chat_send(
         &f.chat,
@@ -923,12 +928,12 @@ async fn verify_receipt_after_retirement(late: bool, accepted: bool) {
     let (run, original_wait) = (f.run.clone(), wakeup.as_str().unwrap().to_owned());
     let event_id = f.s.store.read(move |db| {
         Ok(db.0.query_row(
-            "SELECT id FROM events WHERE run_id=? AND json_extract(payload,'$.retiredWaitReceipts.wakeupId')=?",
+            "SELECT id FROM events WHERE chat_id=? AND json_extract(payload,'$.retiredWaitReceipts.wakeupId')=?",
             [run, original_wait],
             |row| row.get::<_, i64>(0),
         )?)
     }).await.unwrap();
-    let archived = read(json!({ "runId": f.run, "eventId": event_id, "offset": 0 })).await;
+    let archived = read(json!({ "chatId": f.chat, "eventId": event_id, "offset": 0 })).await;
     assert_eq!(
         archived["payload"]["retiredWaitReceipts"]["results"][0]["jobResult"]["receipt"]["logTail"],
         "backend: 3152 tests passed"
@@ -945,7 +950,7 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
         &json!({
             "conditions": [
                 { "type": "delay", "seconds": 120 },
-                { "type": "run_finished", "runId": target["id"] },
+                { "type": "task_finished", "chatId": target["chatId"] },
             ],
             "mode": "any",
             "timeoutSeconds": 60,
@@ -962,7 +967,7 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
     f.s.store.save_conversation_boundary(chat).await.unwrap();
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges::finished(
                 cairn_contracts::RunStatus::Succeeded,
                 now(),
@@ -972,7 +977,10 @@ async fn a_takeover_keeps_the_group_timeout_when_its_timer_and_dependency_finish
         .unwrap();
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(
+        f.tick().await["execution"]["chatExecution"]["messageId"],
+        wakeup
+    );
     let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(received["state"], "timed_out");
     assert!(received["members"][0]["result"].is_null());
@@ -992,8 +1000,8 @@ async fn stopping_a_single_dependency_after_the_deadline_does_not_complete_the_w
 async fn verify_dependency_stopped_after_deadline(grouped: bool) {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target_id = text(&target, "id");
-    let target_chat_id = text(&target, "taskId");
+    let target_id = text(&target, "chatId");
+    let target_chat_id = target_id;
     f.s.store
         .change_run(
             target_id,
@@ -1014,12 +1022,12 @@ async fn verify_dependency_stopped_after_deadline(grouped: bool) {
         .save_conversation_boundary(target_chat)
         .await
         .unwrap();
-    let dependency = json!({ "type": "run_finished", "runId": target_id });
+    let dependency = json!({ "type": "task_finished", "chatId": target_id });
     let scheduled = if grouped {
         let completed = f.target().await;
         f.s.store
             .change_run(
-                text(&completed, "id"),
+                text(&completed, "chatId"),
                 cairn_installation::runs::RunChanges::finished(
                     cairn_contracts::RunStatus::Succeeded,
                     now() - 60_000,
@@ -1031,7 +1039,7 @@ async fn verify_dependency_stopped_after_deadline(grouped: bool) {
             &f.s,
             &f.token,
             &json!({
-                "conditions": [dependency, { "type": "run_finished", "runId": completed["id"] }],
+                "conditions": [dependency, { "type": "task_finished", "chatId": completed["chatId"] }],
                 "mode": "all", "timeoutSeconds": 60,
                 "reason": "Wait for the other conversation",
             }),
@@ -1055,7 +1063,10 @@ async fn verify_dependency_stopped_after_deadline(grouped: bool) {
     assert!(stopped["wakeup"].is_null());
     assert_eq!(f.tick().await["waitResume"]["state"], "blocked");
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(
+        f.tick().await["execution"]["chatExecution"]["messageId"],
+        wakeup
+    );
     let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(received["state"], "timed_out");
     if grouped {
@@ -1073,8 +1084,8 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
         &f.token,
         &json!({
             "conditions": [
-                { "type": "run_finished", "runId": first["id"] },
-                { "type": "run_finished", "runId": second["id"] },
+                { "type": "task_finished", "chatId": first["chatId"] },
+                { "type": "task_finished", "chatId": second["chatId"] },
             ],
             "mode": "any", "timeoutSeconds": 420,
             "reason": "Wait for either conversation",
@@ -1086,7 +1097,7 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
     f.age_wait().await;
     f.s.store
         .change_run(
-            text(&first, "id"),
+            text(&first, "chatId"),
             cairn_installation::runs::RunChanges::finished(
                 cairn_contracts::RunStatus::Succeeded,
                 now(),
@@ -1104,10 +1115,13 @@ async fn an_observed_group_dependency_survives_the_deadline_while_the_turn_stays
     f.s.store.save_conversation_boundary(chat).await.unwrap();
 
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(
+        f.tick().await["execution"]["chatExecution"]["messageId"],
+        wakeup
+    );
     let received: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(received["state"], "completed");
-    assert_eq!(received["members"][0]["result"]["runId"], first["id"]);
+    assert_eq!(received["members"][0]["result"]["chatId"], first["chatId"]);
     assert!(received["members"][1]["result"].is_null());
     assert_eq!(f.ready_events().await, ready);
 }
@@ -1120,8 +1134,8 @@ async fn a_running_turn_retains_a_partial_group_result_when_its_dependency_resta
         .group(
             "all",
             vec![
-                json!({ "type": "run_finished", "runId": first["id"] }),
-                json!({ "type": "run_finished", "runId": second["id"] }),
+                json!({ "type": "task_finished", "chatId": first["chatId"] }),
+                json!({ "type": "task_finished", "chatId": second["chatId"] }),
             ],
         )
         .await
@@ -1133,8 +1147,8 @@ async fn a_running_turn_retains_a_partial_group_result_when_its_dependency_resta
     let waiting = f.tick().await;
     assert!(waiting["waitResume"].is_null());
     assert_eq!(
-        waiting["wakeup"]["members"][0]["observation"]["runId"],
-        first["id"]
+        waiting["wakeup"]["members"][0]["observation"]["chatId"],
+        first["chatId"]
     );
     assert!(f.ready_events().await.is_empty());
 
@@ -1144,7 +1158,7 @@ async fn a_running_turn_retains_a_partial_group_result_when_its_dependency_resta
     f.tick().await;
     let observed: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(observed["state"], "timed_out");
-    assert_eq!(observed["members"][0]["result"]["runId"], first["id"]);
+    assert_eq!(observed["members"][0]["result"]["chatId"], first["chatId"]);
     assert!(observed["members"][1]["result"].is_null());
 }
 
@@ -1217,8 +1231,8 @@ async fn a_native_winner_freezes_its_group_before_other_targets_finish() {
         .group(
             "any",
             vec![
-                json!({ "type": "run_finished", "runId": first["id"] }),
-                json!({ "type": "run_finished", "runId": second["id"] }),
+                json!({ "type": "task_finished", "chatId": first["chatId"] }),
+                json!({ "type": "task_finished", "chatId": second["chatId"] }),
             ],
         )
         .await
@@ -1228,7 +1242,7 @@ async fn a_native_winner_freezes_its_group_before_other_targets_finish() {
     f.set_status(&first, "succeeded").await;
     let ready = f.ready_events().await;
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0]["members"][0]["result"]["runId"], first["id"]);
+    assert_eq!(ready[0]["members"][0]["result"]["chatId"], first["chatId"]);
     assert!(ready[0]["members"][1]["result"].is_null());
 
     f.set_status(&second, "succeeded").await;
@@ -1236,7 +1250,7 @@ async fn a_native_winner_freezes_its_group_before_other_targets_finish() {
     f.tick().await;
     let observed: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(observed["state"], "completed");
-    assert_eq!(observed["members"][0]["result"]["runId"], first["id"]);
+    assert_eq!(observed["members"][0]["result"]["chatId"], first["chatId"]);
     assert!(observed["members"][1]["result"].is_null());
     assert_eq!(f.ready_events().await, ready);
 }
@@ -1245,8 +1259,8 @@ async fn a_native_winner_freezes_its_group_before_other_targets_finish() {
 async fn a_run_dependency_keeps_its_on_time_result_after_new_work() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target_chat = text(&target, "taskId");
-    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+    let target_chat = text(&target, "chatId");
+    f.schedule(json!({ "type": "task_finished", "chatId": target_chat }))
         .await;
     f.finish().await;
     f.s.chat_pause(&f.chat, true).await.unwrap();
@@ -1264,10 +1278,10 @@ async fn a_run_dependency_keeps_its_on_time_result_after_new_work() {
         .unwrap();
     assert_eq!(queued["status"], "queued");
     let next = f.s.chat_detail(target_chat).await.unwrap();
-    assert_eq!(next["run"]["id"], target["id"]);
+    assert_eq!(next["execution"]["chatId"], target["chatId"]);
 
     f.s.chat_pause(&f.chat, false).await.unwrap();
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
     let observation: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(observation["state"], "completed");
     assert_eq!(observation["status"], "succeeded");
@@ -1286,8 +1300,8 @@ async fn run_wait_records_success_when_recovery_releases_unchanged_status() {
 async fn verify_run_dependency_after_recovery(status: cairn_contracts::RunStatus) {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target_id = text(&target, "id");
-    f.schedule(json!({ "type": "run_finished", "runId": target_id }))
+    let target_id = text(&target, "chatId");
+    f.schedule(json!({ "type": "task_finished", "chatId": target_id }))
         .await;
     f.finish().await;
     f.s.chat_pause(&f.chat, true).await.unwrap();
@@ -1321,7 +1335,7 @@ async fn verify_run_dependency_after_recovery(status: cairn_contracts::RunStatus
     paused["wakeup"]["wakeAt"] = now().into();
     f.s.store.save_conversation_boundary(paused).await.unwrap();
     f.s.chat_pause(&f.chat, false).await.unwrap();
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
     let observation: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(observation["state"], "completed");
     assert_eq!(observation["status"], status.as_str());
@@ -1331,7 +1345,7 @@ async fn verify_run_dependency_after_recovery(status: cairn_contracts::RunStatus
 async fn replacing_a_target_wakeup_with_a_message_does_not_finish_the_dependency() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target_chat = text(&target, "taskId");
+    let target_chat = text(&target, "chatId");
     let mut waiting = f.s.conversation_boundary(target_chat).await.unwrap();
     waiting["wakeup"] = json!({
         "id": id(), "messageId": target["chatExecution"]["messageId"],
@@ -1340,7 +1354,7 @@ async fn replacing_a_target_wakeup_with_a_message_does_not_finish_the_dependency
     });
     f.s.store.save_conversation_boundary(waiting).await.unwrap();
     f.set_status(&target, "succeeded").await;
-    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+    f.schedule(json!({ "type": "task_finished", "chatId": target_chat }))
         .await;
     f.finish().await;
     f.s.chat_pause(&f.chat, true).await.unwrap();
@@ -1357,7 +1371,7 @@ async fn replacing_a_target_wakeup_with_a_message_does_not_finish_the_dependency
     f.s.store.save_conversation_boundary(paused).await.unwrap();
 
     f.s.chat_pause(&f.chat, false).await.unwrap();
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
     let observation: Value = serde_json::from_str(&f.resumed_observation().await).unwrap();
     assert_eq!(observation["state"], "timed_out");
 }
@@ -1389,7 +1403,7 @@ async fn verify_retired_group_receipt(accepted: bool) {
     let target = f.target().await;
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges::finished(
                 cairn_contracts::RunStatus::Succeeded,
                 now() - 5_000,
@@ -1403,7 +1417,7 @@ async fn verify_retired_group_receipt(accepted: bool) {
         &json!({
             "conditions": [
                 { "type": "job_finished", "jobId": job },
-                { "type": "run_finished", "runId": target["id"] },
+                { "type": "task_finished", "chatId": target["chatId"] },
             ],
             "mode": "all",
             "timeoutSeconds": 420,
@@ -1478,13 +1492,13 @@ async fn verify_retired_group_receipt(accepted: bool) {
 async fn retirement_displays_the_frozen_group_result_with_current_access() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target = text(&target, "id");
+    let target = text(&target, "chatId");
     f.github_state("completed", Some("success"), 0);
     wait_for::schedule(
         &f.s,
         &f.token,
         &json!({
-            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
             "mode": "all",
             "timeoutSeconds": 420,
             "reason": "Wait for results",
@@ -1543,13 +1557,12 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
     let result = &detail["wakeup"]["observation"];
     assert_eq!(result["members"][0]["result"]["state"], "unavailable");
     assert!(result["members"][0]["result"]["pluginResult"].is_null());
-    assert_eq!(result["members"][1]["result"]["runId"], target);
+    assert_eq!(result["members"][1]["result"]["chatId"], target);
     assert_eq!(result["members"][1]["result"]["status"], "succeeded");
     assert_eq!(
         detail["wakeup"]["members"][1]["observation"],
         result["members"][1]["result"]
     );
-    assert_eq!(detail["run"]["wakeup"]["observation"], *result);
     let listed =
         f.s.chat_list()
             .await
@@ -1568,42 +1581,30 @@ async fn retirement_displays_the_frozen_group_result_with_current_access() {
         ("/mcp", public_token.as_str()),
         ("/mcp-installation", agent_token),
     ] {
-        for (command, args) in [
-            ("get_chat", json!({ "chatId": f.chat })),
-            ("get_run", json!({ "runId": f.run })),
-        ] {
-            let request = common::request("POST", endpoint)
-                .header("authorization", format!("Bearer {token}"))
-                .header("content-type", "application/json")
-                .body(Body::from(
-                    json!({
-                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": common::mcp_arguments(command, &args),
-                    })
-                    .to_string(),
-                ))
-                .unwrap();
-            let response = common::send(&app, request).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            let response = common::read_json(response).await;
-            assert_ne!(response["result"]["isError"], true, "{response}");
-            let output = &response["result"]["structuredContent"]["result"];
-            if command == "get_chat" {
-                let wakeup = &output["chat"]["wakeup"];
-                assert_eq!(wakeup["observation"]["state"], result["state"]);
-                assert!(wakeup["observation"]["members"].is_null());
-                for index in 0..2 {
-                    assert_eq!(
-                        wakeup["members"][index]["observation"], result["members"][index]["result"],
-                        "{endpoint} {command}: {response}"
-                    );
-                }
-            } else {
-                assert_eq!(
-                    output["run"]["run"]["wakeup"]["observation"], *result,
-                    "{endpoint} {command}: {response}"
-                );
-            }
+        let request = common::request("POST", endpoint)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": common::mcp_arguments("get_chat", &json!({ "chatId": f.chat })),
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = common::send(&app, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = common::read_json(response).await;
+        assert_ne!(response["result"]["isError"], true, "{response}");
+        let output = &response["result"]["structuredContent"]["result"];
+        let wakeup = &output["chat"]["wakeup"];
+        assert_eq!(wakeup["observation"]["state"], result["state"]);
+        assert!(wakeup["observation"]["members"].is_null());
+        for index in 0..2 {
+            assert_eq!(
+                wakeup["members"][index]["observation"], result["members"][index]["result"],
+                "{endpoint} get_chat: {response}"
+            );
         }
     }
 }
@@ -1669,8 +1670,8 @@ async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
     let (status, accepted) = f.resume_wait(wakeup).await;
     assert_eq!(status, StatusCode::OK, "{accepted}");
     let queued = f.tick().await;
-    assert_eq!(queued["run"]["status"], "queued");
-    assert_eq!(queued["run"]["chatExecution"]["messageId"], *wakeup);
+    assert_eq!(queued["execution"]["status"], "queued");
+    assert_eq!(queued["execution"]["chatExecution"]["messageId"], *wakeup);
     assert!(queued["wakeup"].is_null());
 
     f.s.store
@@ -1745,7 +1746,7 @@ async fn revoke_node_before_accepted_resume_starts(stage: RevokedWaitStage) {
             .any(|message| { message["id"] == followup && message["status"] == "queued" })
     );
     if let Some(manager) = manager {
-        assert_eq!(expired["run"]["status"], "cancelled");
+        assert_eq!(expired["execution"]["status"], "cancelled");
         assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::CONFLICT);
         manager.abort();
     }
@@ -1784,7 +1785,7 @@ async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
     assert_eq!(observed["type"], "time");
 
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    for path in [format!("/api/runs/{}", f.run), "/api/runs".into()] {
+    for path in [format!("/api/chats/{}", f.chat), "/api/chats".into()] {
         let request = common::request("GET", &path)
             .extension(InstallationIdentity::trusted(
                 InstallationRole::Owner,
@@ -1795,8 +1796,8 @@ async fn retirement_keeps_an_accepted_timer_in_run_detail_and_list() {
         let response = common::send(&app, request).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let response = common::read_json(response).await;
-        let entry = if let Some(runs) = response.as_array() {
-            runs.iter().find(|run| run["id"] == f.run).unwrap()
+        let entry = if let Some(chats) = response.as_array() {
+            chats.iter().find(|chat| chat["id"] == f.chat).unwrap()
         } else {
             &response
         };
@@ -1868,7 +1869,12 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
             .unwrap_or_else(|| panic!("Wait event missing: {output}"))
             .clone()
     };
-    let authorized = call("get_run", json!({ "runId": f.run })).await;
+    let initial_chat = call("get_chat", json!({ "chatId": f.chat })).await;
+    let authorized = call(
+        "read_chat_history",
+        json!({ "chatId": f.chat, "history": initial_chat["history"] }),
+    )
+    .await;
     let event = wait_event(&authorized);
     let event_id = event["id"].as_i64().unwrap();
     assert_eq!(
@@ -1903,7 +1909,6 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
     .await
     .unwrap();
     let pending = f.s.chat_detail(&f.chat).await.unwrap();
-    let listed = call("get_run", json!({ "runId": f.run })).await;
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
     let chat_list_request = common::request("GET", "/api/chats")
         .extension(InstallationIdentity::trusted(
@@ -1921,29 +1926,7 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         .iter()
         .find(|chat| chat["id"] == f.chat)
         .unwrap();
-    let list_request = common::request("GET", "/api/runs")
-        .extension(InstallationIdentity::trusted(
-            InstallationRole::Owner,
-            "fixture-owner",
-        ))
-        .body(Body::empty())
-        .unwrap();
-    let list_response = common::send(&app, list_request).await;
-    assert_eq!(list_response.status(), StatusCode::OK);
-    let list_data = common::read_json(list_response).await;
-    let entry = list_data
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|run| run["id"] == f.run)
-        .unwrap();
-    for wakeup in [
-        &pending["wakeup"],
-        &pending["run"]["wakeup"],
-        &listed_chat["wakeup"],
-        &listed["run"]["run"]["wakeup"],
-        &entry["wakeup"],
-    ] {
+    for wakeup in [&pending["wakeup"], &listed_chat["wakeup"]] {
         assert_eq!(
             wakeup["members"][0]["observation"]["state"], "unavailable",
             "{wakeup}"
@@ -1986,26 +1969,26 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
             .find(|chat| chat["id"] == f.chat)
             .unwrap();
     assert_eq!(listed["wakeup"]["members"], *members);
-    let remaining = call("get_run", json!({ "runId": f.run })).await;
+    let remaining = call("get_chat", json!({ "chatId": f.chat })).await;
     let historical = call(
-        "read_run_history",
-        json!({ "runId": f.run, "before": event_id + 1, "history": remaining["history"] }),
+        "read_chat_history",
+        json!({ "chatId": f.chat, "before": event_id + 1, "history": remaining["history"] }),
     )
     .await;
     let content = call(
-        "read_run_content",
-        json!({ "runId": f.run, "eventId": event_id }),
+        "read_chat_content",
+        json!({ "chatId": f.chat, "eventId": event_id }),
     )
     .await;
     let chunk: Value = serde_json::from_str(content["data"].as_str().unwrap()).unwrap();
-    for event in [wait_event(&remaining), wait_event(&historical), chunk] {
+    for event in [wait_event(&historical), chunk] {
         let member = &event["payload"]["members"][0];
         assert_eq!(member["observation"]["state"], "unavailable", "{event}");
         assert!(member["observation"]["pluginResult"].is_null(), "{event}");
         assert!(member["display"].is_null(), "{event}");
         assert_eq!(event["payload"]["members"].as_array().unwrap().len(), 2);
     }
-    for path in [format!("/api/runs/{}", f.run), "/api/runs".into()] {
+    for path in [format!("/api/chats/{}", f.chat), "/api/chats".into()] {
         let request = common::request("GET", &path)
             .extension(InstallationIdentity::trusted(
                 InstallationRole::Owner,
@@ -2016,8 +1999,8 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
         let response = common::send(&app, request).await;
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         let response = common::read_json(response).await;
-        let visible = if let Some(runs) = response.as_array() {
-            runs.iter().find(|run| run["id"] == f.run).unwrap()
+        let visible = if let Some(chats) = response.as_array() {
+            chats.iter().find(|chat| chat["id"] == f.chat).unwrap()
         } else {
             &response
         };
@@ -2029,12 +2012,12 @@ async fn retirement_rechecks_recorded_results_even_without_an_accepted_resume() 
 async fn live_display_can_be_observed_again_without_changing_historys_source() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target = text(&target, "id");
+    let target = text(&target, "chatId");
     let wait = wait_for::schedule(
         &f.s,
         &f.token,
         &json!({
-            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
             "mode": "any", "timeoutSeconds": 420, "reason": "Wait for either result",
         }),
     )
@@ -2069,7 +2052,7 @@ async fn live_display_can_be_observed_again_without_changing_historys_source() {
         )
         .await
         .unwrap();
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
     let run = f.run.clone();
     let (registered, resumed) =
         f.s.store
@@ -2136,13 +2119,13 @@ async fn history_rechecks_immediate_plugin_results_without_a_pending_wait() {
 async fn history_rechecks_wait_results_after_the_resume_was_launched() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target = text(&target, "id");
+    let target = text(&target, "chatId");
     f.github_state("completed", Some("success"), 0);
     let wait = wait_for::schedule(
         &f.s,
         &f.token,
         &json!({
-            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
             "mode": "all",
             "timeoutSeconds": 420,
             "reason": "Wait for results",
@@ -2164,10 +2147,10 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
     let wakeup = &wait["wakeup"]["id"];
     assert_eq!(f.resume_wait(wakeup).await.0, StatusCode::OK);
     let detail = f.tick().await;
-    assert_eq!(detail["run"]["chatExecution"]["messageId"], *wakeup);
+    assert_eq!(detail["execution"]["chatExecution"]["messageId"], *wakeup);
     for prompt in [
-        &detail["run"]["chatExecution"]["text"],
-        &detail["run"]["snapshot"]["task"]["prompt"],
+        &detail["execution"]["chatExecution"]["text"],
+        &detail["execution"]["snapshot"]["task"]["prompt"],
     ] {
         assert!(prompt.is_string());
         assert!(
@@ -2209,7 +2192,7 @@ async fn history_rechecks_wait_results_after_the_resume_was_launched() {
     assert_eq!(result["state"], "unavailable", "{published}");
     assert!(result["pluginResult"].is_null());
     assert_eq!(
-        published["observation"]["members"][1]["result"]["runId"],
+        published["observation"]["members"][1]["result"]["chatId"],
         target
     );
 }
@@ -2270,13 +2253,13 @@ async fn history_uses_the_project_origin_observed_before_a_later_run_snapshot() 
 async fn resume_does_not_publish_revoked_member_results_in_the_response_or_event() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target = text(&target, "id");
+    let target = text(&target, "chatId");
     f.github_state("completed", Some("success"), 0);
     let wait = wait_for::schedule(
         &f.s,
         &f.token,
         &json!({
-            "conditions": [f.github_condition(), { "type": "run_finished", "runId": target }],
+            "conditions": [f.github_condition(), { "type": "task_finished", "chatId": target }],
             "mode": "all",
             "timeoutSeconds": 420,
             "reason": "Wait for results",
@@ -2328,11 +2311,14 @@ async fn resume_does_not_publish_revoked_member_results_in_the_response_or_event
     assert_eq!(accepted["wakeup"]["id"], wakeup);
     assert!(accepted["wakeup"]["members"].is_null());
 
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(
+        f.tick().await["execution"]["chatExecution"]["messageId"],
+        wakeup
+    );
     let run = f.run.clone();
     let published: Value = f.s.store.read(move |db| {
         let payload: String = db.0.query_row(
-            "SELECT payload FROM events WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+            "SELECT payload FROM events WHERE chat_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
             [run],
             |row| row.get(0),
         )?;
@@ -2723,7 +2709,7 @@ async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
     let stopped = f.tick().await;
     assert!(stopped["wakeup"].is_null());
     assert_eq!(stopped["paused"], true);
-    assert_ne!(stopped["run"]["status"], "queued");
+    assert_ne!(stopped["execution"]["status"], "queued");
 
     // A new message replaces the wait, as before: the takeover cannot revive it.
     let f = Fixture::new().await;
@@ -2741,7 +2727,10 @@ async fn pause_stop_and_new_input_keep_their_meaning_for_a_blocked_wait() {
     f.tick().await;
     let next = f.tick().await;
     assert!(next["wakeup"].is_null());
-    assert_eq!(next["run"]["chatExecution"]["messageId"], message, "{next}");
+    assert_eq!(
+        next["execution"]["chatExecution"]["messageId"], message,
+        "{next}"
+    );
 }
 
 #[tokio::test]
@@ -2782,7 +2771,7 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
     // While the worker still owns the run, nothing starts beside it.
     f.s.chat_tick(&executing).await.unwrap();
     let held = f.s.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(held["run"]["status"], "running");
+    assert_eq!(held["execution"]["status"], "running");
     assert_eq!(held["waitResume"]["state"], "stopping");
     assert_eq!(held["wakeup"]["id"], wakeup);
     assert_eq!(held["paused"], false);
@@ -2800,8 +2789,8 @@ async fn an_executing_turn_is_stopped_through_its_worker_before_the_wait_resumes
         .await
         .unwrap();
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
-    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(resumed["execution"]["status"], "queued", "{resumed}");
+    assert_eq!(resumed["execution"]["chatExecution"]["messageId"], wakeup);
     assert!(f.resumed_observation().await.contains(&job));
     assert_eq!(resumed["paused"], false);
 }
@@ -2853,7 +2842,7 @@ async fn input_the_stopped_turn_claimed_keeps_an_ordinary_stop() {
     let stopped = f.tick().await;
     assert!(stopped["wakeup"].is_null(), "{stopped}");
     assert_eq!(stopped["paused"], true);
-    assert_ne!(stopped["run"]["status"], "queued");
+    assert_ne!(stopped["execution"]["status"], "queued");
 }
 
 #[tokio::test]
@@ -2952,14 +2941,14 @@ async fn steering_an_edit_during_the_stop_keeps_the_unclaimed_queue() {
     let next = f.tick().await;
     assert_eq!(next["paused"], false, "{next}");
     assert_eq!(
-        next["run"]["chatExecution"]["messageId"], follow_up,
+        next["execution"]["chatExecution"]["messageId"], follow_up,
         "{next}"
     );
     assert_eq!(
-        next["run"]["chatExecution"]["text"],
+        next["execution"]["chatExecution"]["text"],
         "Check the edited logs"
     );
-    assert_eq!(next["run"]["chatExecution"]["recovery"], false);
+    assert_eq!(next["execution"]["chatExecution"]["recovery"], false);
 }
 
 #[tokio::test]
@@ -3032,7 +3021,7 @@ async fn an_accepted_resume_survives_a_long_pause() {
         .await;
     assert_eq!(status, StatusCode::OK, "{unpaused}");
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(resumed["execution"]["chatExecution"]["messageId"], wakeup);
     assert!(f.resumed_observation().await.contains(&job));
     assert!(
         resumed["messages"]
@@ -3048,10 +3037,8 @@ async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
     let f = Fixture::new().await;
     // Another conversation's silent turn: its wait was due long ago.
     let target = f.target().await;
-    let (target_run, target_chat) = (
-        text(&target, "id").to_owned(),
-        text(&target, "taskId").to_owned(),
-    );
+    let target_chat = text(&target, "chatId").to_owned();
+    let target_run = target_chat.clone();
     f.s.store
         .change_run(
             &target_run,
@@ -3068,8 +3055,8 @@ async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
         })
     ));
     f.s.store.save_conversation_boundary(chat).await.unwrap();
-    // This conversation waits for that run to finish.
-    f.schedule(json!({ "type": "run_finished", "runId": target_run }))
+    // This conversation waits for that delegated task to finish.
+    f.schedule(json!({ "type": "task_finished", "chatId": target_chat }))
         .await;
     f.finish().await;
     assert_eq!(
@@ -3084,28 +3071,23 @@ async fn a_run_stopped_to_resume_its_wait_is_not_finished_for_its_observers() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{stopping}");
-    // A pause holds the stopped run before its continuation: it is still not finished.
-    f.s.chat_pause(&target_chat, true).await.unwrap();
-    let observer = f.tick().await;
+    // While the target is stopped before its continuation starts, it is still not finished.
+    f.s.chat_tick(&HashSet::from([target_run.clone()]))
+        .await
+        .unwrap();
+    let observer = f.s.chat_detail(&f.chat).await.unwrap();
     assert_eq!(
         f.s.store.run(&target_run).await.unwrap()["status"],
         "cancelled"
     );
-    assert_eq!(observer["run"]["status"], "succeeded", "{observer}");
+    assert_eq!(observer["execution"]["status"], "succeeded", "{observer}");
     assert!(observer["wakeup"].is_object(), "The observer keeps waiting");
 
-    // Resuming the queue through the apps' route continues the wait, never the stopped turn.
-    let (status, resumed) = f
-        .post(
-            &format!("/api/chats/{target_chat}/pause"),
-            json!({ "paused": false }),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{resumed}");
+    // Once the target ticks, its wait continues (never replaying the stopped turn).
     f.tick().await;
     let continued = f.s.chat_detail(&target_chat).await.unwrap();
-    assert_eq!(continued["run"]["status"], "queued", "{continued}");
-    assert_eq!(continued["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(continued["execution"]["status"], "queued", "{continued}");
+    assert_eq!(continued["execution"]["chatExecution"]["messageId"], wakeup);
     assert!(
         f.tick().await["wakeup"].is_object(),
         "The observer still waits"
@@ -3142,11 +3124,11 @@ async fn resuming_before_worker_restoration_keeps_the_old_attempt_pending() {
     f.s.chat_pause(&f.chat, true).await.unwrap();
     let held = f.tick().await;
     assert_eq!(held["wakeup"]["id"], wakeup);
-    assert_eq!(held["run"]["recoveryPending"], true);
+    assert_eq!(held["execution"]["recoveryPending"], true);
     let run = f.run.clone();
     let premature_terminal_event = f.s.store.read(move |db| {
         Ok(db.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND type='status' AND text='cancelled')",
+            "SELECT EXISTS(SELECT 1 FROM events WHERE chat_id=? AND type='status' AND text='cancelled')",
             [run],
             |row| row.get::<_, bool>(0),
         )?)
@@ -3181,16 +3163,16 @@ async fn a_restart_while_the_turn_stops_still_resumes_the_wait() {
     .await;
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     let resumed = restarted.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(resumed["run"]["status"], "queued", "{resumed}");
-    assert_eq!(resumed["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(resumed["execution"]["status"], "queued", "{resumed}");
+    assert_eq!(resumed["execution"]["chatExecution"]["messageId"], wakeup);
     assert!(f.resumed_observation().await.contains(&job));
     assert_eq!(resumed["paused"], false);
     // Observers which poll only after the continuation still see the stop boundary.
     let run = f.run.clone();
     let stopped_before_resume = restarted.store.read(move |db| {
         Ok(db.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM events stop JOIN events wake ON wake.run_id=stop.run_id
-             WHERE stop.run_id=? AND stop.type='status' AND stop.text='cancelled'
+            "SELECT EXISTS(SELECT 1 FROM events stop JOIN events wake ON wake.chat_id=stop.chat_id
+             WHERE stop.chat_id=? AND stop.type='status' AND stop.text='cancelled'
              AND wake.type='chat.wakeup' AND stop.id<wake.id
              AND json_extract(stop.payload,'$.waitTakeoverWakeupId')=json_extract(wake.payload,'$.id'))",
             [run],
@@ -3215,7 +3197,7 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
     let queued = f.tick().await;
-    assert_eq!(queued["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(queued["execution"]["chatExecution"]["messageId"], wakeup);
     f.s.store
         .save_checkpoint_boundary(
             &f.run,
@@ -3243,12 +3225,12 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
     )
     .await;
     let detail = restarted.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(detail["run"]["status"], "interrupted");
-    assert_eq!(detail["run"]["sessionId"], "saved-session");
-    assert_eq!(detail["run"]["workspace"], "/saved/workspace");
-    assert_eq!(detail["run"]["resumeAvailable"], false);
+    assert_eq!(detail["execution"]["status"], "interrupted");
+    assert_eq!(detail["execution"]["sessionId"], "saved-session");
+    assert_eq!(detail["execution"]["workspace"], "/saved/workspace");
+    assert_eq!(detail["execution"]["resumeAvailable"], false);
     assert_eq!(
-        detail["run"]["error"],
+        detail["execution"]["error"],
         "The wait continuation was interrupted before completion was confirmed. Check its effects before repeating any work."
     );
     assert!(f.resumed_observation().await.contains(&job));
@@ -3262,7 +3244,7 @@ async fn restart_after_a_wait_dispatch_preserves_the_receipt_without_resubmittin
 
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     let next = restarted.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(next["run"]["chatExecution"]["messageId"], followup);
+    assert_eq!(next["execution"]["chatExecution"]["messageId"], followup);
 }
 
 #[tokio::test]
@@ -3279,7 +3261,10 @@ async fn ordinary_resume_cannot_resubmit_a_stopped_wait_continuation() {
     f.age_wait().await;
     let wakeup = f.tick().await["wakeup"]["id"].clone();
     assert_eq!(f.resume_wait(&wakeup).await.0, StatusCode::OK);
-    assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], wakeup);
+    assert_eq!(
+        f.tick().await["execution"]["chatExecution"]["messageId"],
+        wakeup
+    );
 
     f.s.store
         .save_checkpoint_boundary(
@@ -3310,13 +3295,13 @@ async fn ordinary_resume_cannot_resubmit_a_stopped_wait_continuation() {
         StatusCode::OK
     );
     let (status, error) = f
-        .post(&format!("/api/runs/{}/resume", f.run), json!({}))
+        .post(&format!("/api/chats/{}/resume", f.chat), json!({}))
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{error}");
     let stopped = f.tick().await;
-    assert_eq!(stopped["run"]["status"], "cancelled");
-    assert_eq!(stopped["run"]["resumeAvailable"], false);
-    assert_eq!(stopped["run"]["sessionId"], "saved-session");
+    assert_eq!(stopped["execution"]["status"], "cancelled");
+    assert_eq!(stopped["execution"]["resumeAvailable"], false);
+    assert_eq!(stopped["execution"]["sessionId"], "saved-session");
     assert!(f.resumed_observation().await.contains(&job));
     assert!(
         stopped["messages"]
@@ -3334,7 +3319,7 @@ async fn ordinary_resume_cannot_resubmit_a_stopped_wait_continuation() {
         .await;
     assert_eq!(status, StatusCode::OK, "{resumed}");
     assert_eq!(
-        f.tick().await["run"]["chatExecution"]["messageId"],
+        f.tick().await["execution"]["chatExecution"]["messageId"],
         followup
     );
 }
@@ -3363,8 +3348,8 @@ async fn reduced_workspace_access_prevents_stopping_the_waits_turn() {
 
     let detail = f.tick().await;
     assert_eq!(detail["wakeup"]["id"], wakeup);
-    assert_eq!(detail["run"]["status"], "running");
-    assert!(detail["run"]["cancelRequestedAt"].is_null());
+    assert_eq!(detail["execution"]["status"], "running");
+    assert!(detail["execution"]["cancelRequestedAt"].is_null());
     assert_eq!(detail["paused"], false);
 }
 
@@ -3384,7 +3369,7 @@ async fn a_turn_cairn_suspended_never_blocks_its_wait() {
     };
     // Another conversation's exclusive reservation paused this turn's environment.
     let reservation = json!({
-        "id": id(), "nodeId": "node", "ownerRunId": id(), "reason": "Benchmark",
+        "id": id(), "nodeId": "node", "ownerChatId": id(), "reason": "Benchmark",
         "state": "acquired", "expiresAt": null, "error": null,
     });
     place(PlacementChanges {
@@ -3476,9 +3461,9 @@ async fn a_message_sent_while_the_turn_stops_starts_the_next_turn_without_replay
     f.tick().await;
     let next = f.tick().await;
     assert_eq!(next["paused"], false, "{next}");
-    assert_eq!(next["run"]["status"], "queued");
-    assert_eq!(next["run"]["chatExecution"]["messageId"], follow_up);
-    assert_eq!(next["run"]["chatExecution"]["recovery"], false);
+    assert_eq!(next["execution"]["status"], "queued");
+    assert_eq!(next["execution"]["chatExecution"]["messageId"], follow_up);
+    assert_eq!(next["execution"]["chatExecution"]["recovery"], false);
     assert!(
         next["messages"]
             .as_array()

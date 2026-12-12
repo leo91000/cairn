@@ -1,5 +1,5 @@
 import type { EffectScope } from 'vue'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { CachedHistory } from '../src/history-cache'
 import {
   afterEach,
@@ -69,11 +69,11 @@ it('releases list delivery when a conversation is terminally unavailable', async
 it('loads a referenced card before exposing a completed stream batch', async () => {
   const scope = effectScope()
   scopes.push(scope)
-  const live = scope.run(() => useLiveRun(() => '/runs/r/stream'))!
+  const live = scope.run(() => useLiveRun(() => '/chats/r/stream'))!
   await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
   const card = {
     id: 'message:1:a',
-    runId: 'r',
+    chatId: 'r',
     position: 1,
     revision: 2,
     source: 2,
@@ -105,7 +105,7 @@ it('loads a referenced card before exposing a completed stream batch', async () 
   expect(live.timeline.value).toHaveLength(0)
   resolve?.({
     entryId: card.id,
-    runId: card.runId,
+    chatId: card.chatId,
     offset: 0,
     totalBytes: new TextEncoder().encode(data).length,
     sha256: 'a'.repeat(64),
@@ -125,11 +125,11 @@ it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history whe
     history: 'v2:r:1',
     oldest: 20,
     hasOlder: true,
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [{
       id: 20,
-      runId: 'r',
+      chatId: 'a',
       createdAt: 1,
       type: 'output',
       text: 'Recent message',
@@ -191,20 +191,20 @@ it('keeps the list of a compact stream and applies its changes', async () => {
   const live = scope.run(() => useLiveRun(() => '/chats/a/stream', { list: true }))!
   await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
   const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
-  const run = { id: 'r', status: 'succeeded' }
+  const execution = { chatId: 'a', status: 'succeeded' }
   await accept({
     events: [],
     reset: false,
     more: false,
     history: 'v2:r:1',
     state: {
-      run,
+      execution,
       chat: { id: 'a', messages: [] },
       chats: [{ id: 'a' }, { id: 'b' }],
       artifacts: [],
     },
   } as never, 1)
-  expect(live.snapshot.value?.chat?.run).toEqual(run)
+  expect(live.snapshot.value?.chat?.execution).toEqual(execution)
   expect(live.carriesList.value).toBe(true)
 
   await accept({
@@ -225,7 +225,7 @@ it('treats a saved copy completed over several batches as the server list', asyn
     version: 2,
     cursor: 5,
     history: 'v2:r:1',
-    state: { run: null, chat: { id: 'a', messages: [] } as never, artifacts: [] },
+    state: { execution: null, chat: { id: 'a', messages: [] } as never, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),
@@ -243,7 +243,7 @@ it('treats a saved copy completed over several batches as the server list', asyn
     more: true,
     history: 'v2:r:1',
     state: {
-      run: null,
+      execution: null,
       chat: { id: 'a', messages: [] },
       chats: [{ id: 'a' }],
       artifacts: [],
@@ -273,7 +273,7 @@ it('saves nothing for a stream whose state is saved elsewhere', async () => {
     more: false,
     history: 'v2::0',
     state: {
-      run: null,
+      execution: null,
       chat: null,
       chats: [{ id: 'a' }],
       artifacts: [],
@@ -295,7 +295,7 @@ it('adopts a first history revision without clearing, and clears on a later chan
     version: 2,
     cursor: 0,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),
@@ -311,7 +311,7 @@ it('adopts a first history revision without clearing, and clears on a later chan
     more: false,
     history: 'v2:r:1',
     state: {
-      run: null,
+      execution: null,
       chat: null,
       artifacts: [],
       historyRevision,
@@ -324,10 +324,10 @@ it('adopts a first history revision without clearing, and clears on a later chan
   expect(peekHistory(scope, other)).toBeUndefined()
 })
 
-function call(id: number, itemId = `c${id}`): RunEvent {
+function call(id: number, itemId = `c${id}`): ChatEvent {
   return {
     id,
-    runId: 'r',
+    chatId: 'a',
     createdAt: id,
     type: 'item.completed',
     text: '',
@@ -344,10 +344,10 @@ function call(id: number, itemId = `c${id}`): RunEvent {
   }
 }
 
-function foldedRun(to: number, from: number): RunEvent {
+function foldedRun(to: number, from: number): ChatEvent {
   return {
     id: to,
-    runId: 'r',
+    chatId: 'a',
     createdAt: to,
     type: 'activity.folded',
     text: '',
@@ -368,7 +368,7 @@ it('replaces an opened folded run by its calls and saves them with the history',
   const live = scope.run(() => useLiveRun(() => '/chats/a/stream'))!
   await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
   const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
-  const step: RunEvent = {
+  const step: ChatEvent = {
     ...call(5, 'step'),
     payload: {
       item: {
@@ -384,7 +384,7 @@ it('replaces an opened folded run by its calls and saves them with the history',
     reset: true,
     more: false,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
   }, 6)
   expect(live.events.value.map(event => event.id)).toEqual([1, 4, 5, 6])
 
@@ -392,7 +392,7 @@ it('replaces an opened folded run by its calls and saves them with the history',
     .mockResolvedValueOnce({ events: [call(2), call(3)], nextAfter: 3, hasMore: true })
     .mockResolvedValueOnce({ events: [call(4)], nextAfter: 4, hasMore: false })
   await live.expandFolded({
-    runId: 'r',
+    chatId: 'a',
     eventId: 4,
     from: 2,
     first: 2,
@@ -402,13 +402,13 @@ it('replaces an opened folded run by its calls and saves them with the history',
   })
   expect(vi.mocked(api).mock.calls.map(([path, init]) => [path, JSON.parse(String(init?.body))])).toEqual([
     ['/chats/a/activity', {
-      runId: 'r',
+      chatId: 'a',
       after: 1,
       before: 5,
       finishedFrom: 2,
     }],
     ['/chats/a/activity', {
-      runId: 'r',
+      chatId: 'a',
       after: 3,
       before: 5,
       finishedFrom: 2,
@@ -438,14 +438,14 @@ it('says so when the history is replaced while a folded run is read and no longe
     reset: true,
     more: false,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
   }, 4)
   let answer!: (page: unknown) => void
   vi.mocked(api).mockReturnValueOnce(new Promise((resolve) => {
     answer = resolve
   }))
   const expanding = live.expandFolded({
-    runId: 'r',
+    chatId: 'a',
     eventId: 4,
     from: 2,
     first: 2,
@@ -459,7 +459,7 @@ it('says so when the history is replaced while a folded run is read and no longe
     reset: true,
     more: false,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
   }, 7)
   answer({ events: [call(2), call(3), call(4)], nextAfter: 4, hasMore: false })
   await expect(expanding).rejects.toThrow('The history changed')
@@ -478,7 +478,7 @@ it('reads a conversation’s opening ahead and saves it, so opening resumes from
         history: 'v2:r:1',
         oldest: 1,
         hasOlder: true,
-        state: { run: null, chat: null, artifacts: [] },
+        state: { execution: null, chat: null, artifacts: [] },
       },
       {
         events: [foldedRun(9, 3)],
@@ -526,7 +526,7 @@ it('reads nothing ahead offline, nor from an incomplete opening', async () => {
       reset: true,
       more: true,
       history: 'v2:r:1',
-      state: { run: null, chat: null, artifacts: [] },
+      state: { execution: null, chat: null, artifacts: [] },
     }],
     cursor: 1,
   })

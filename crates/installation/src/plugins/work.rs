@@ -429,7 +429,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                     });
                 let usable = match usable {
                     Some(chat) => {
-                        let previous = db.run(text(&chat, "runId"))?;
+                        let previous = db.run(text(&chat, "id"))?;
                         let agent = db.agent_snapshot(&connection.agent_id)?
                             .ok_or_else(|| Error::forbidden("Agent no longer exists."))?;
                         let compatible = previous.as_ref().is_none_or(|run| {
@@ -473,8 +473,11 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
     // next turn, as a person's does (ADR-0091).
     let chat = s.conversation_boundary(&chat_id).await?;
     let mut native_queue = None;
-    if let Some(run_id) = chat["runId"].as_str() {
-        let run = s.store.run(run_id).await?;
+    let existing_run = {
+        let chat_id = chat_id.clone();
+        s.store.read(move |db| db.run(&chat_id)).await?
+    };
+    if let Some(run) = existing_run {
         // A turn whose message went back to its author is over, held messages or not.
         let (held, resume_queue) = s
             .store
@@ -482,7 +485,7 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
                 let (chat_id, run) = (chat_id.clone(), run.clone());
                 move |db| {
                     let held = crate::chats::turn_held(db, &chat_id, &run)?
-                        && !crate::chats::turn_returned(db, text(&run, "id"))?;
+                        && !crate::chats::turn_returned(db, &chat_id)?;
                     Ok((held, held && crate::chats::resume_native_queue(db, &run)?))
                 }
             })
@@ -494,14 +497,14 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
         {
             if resume_queue {
                 // Commit the author's grant only with the unpause and message below.
-                native_queue = Some(run_id.to_owned());
+                native_queue = Some(run["chatExecution"]["messageId"].clone());
             } else {
                 let expected = expected.clone();
                 let event = event.clone();
                 let origin = origin.clone();
-                let resumed = run_id.to_owned();
+                let resumed = chat_id.clone();
                 s.worker
-                    .resume_authorized(s, run_id, move |db| {
+                    .resume_authorized(s, &chat_id, move |db| {
                         admit(db, &expected, &event)?;
                         crate::native::policy::authorize_run_in(db, &resumed, &origin)
                     })
@@ -533,11 +536,17 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
-            if let Some(run) = native_queue {
-                if chat["runId"] != run {
+            if let Some(expected_turn) = native_queue {
+                let current = db.run(&chat_id)?;
+                let same_turn = current.as_ref().is_some_and(|current| {
+                    current["chatExecution"]["messageId"] == expected_turn
+                        && crate::run_status::RunStatus::of(current)
+                            .is_some_and(crate::run_status::RunStatus::is_resumable)
+                });
+                if !same_turn {
                     return Err(Error::conflict("Conversation changed before queue resume."));
                 }
-                crate::native::policy::authorize_run_in(db, &run, &origin)?;
+                crate::native::policy::authorize_run_in(db, &chat_id, &origin)?;
                 crate::chats::pause_in(db, &chat_id, false)?;
             } else {
                 chat["paused"] = json!(false);
@@ -738,11 +747,11 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     if !crate::conversation_lifecycle::is_active(&chat) {
         return Err(Error::forbidden("Conversation is no longer active."));
     }
-    let run_id = text(&chat, "runId").to_owned();
-    if run_id.is_empty() {
+    let run_id = delivery.chat_id.clone();
+    let run = db.run(&run_id)?;
+    if run.is_none() {
         return Ok(Turn::Waiting);
     }
-    let run = db.run(&run_id)?;
     let mut pending_wakeup = None;
     if let Some(wakeup) = chat["wakeup"]["id"].as_str()
         && let Some(conversation) = db.conversation(&delivery.chat_id)?
@@ -753,7 +762,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
     }
     let delivered: Option<(i64, Option<String>)> = db.0.query_row(
         "SELECT id,json_extract(payload,'$.turnMessageId') FROM events
-         WHERE run_id=?1 AND type='chat.user' AND json_extract(payload,'$.messageId')=?2 ORDER BY id LIMIT 1",
+         WHERE chat_id=?1 AND type='chat.user' AND json_extract(payload,'$.messageId')=?2 ORDER BY id LIMIT 1",
         rusqlite::params![run_id, delivery.id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)),
     ).optional()?;
     let Some((delivered, delivered_turn)) = delivered else {
@@ -783,19 +792,19 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             CASE WHEN e.type='status' AND e.text='cancelled' THEN stopped_turn_events.turn_id END,
             CASE WHEN e.type='chat.user' THEN json_extract(e.payload,'$.turnMessageId') END
          FROM events e LEFT JOIN stopped_turn_events ON stopped_turn_events.event_id=e.id
-         WHERE e.run_id=?1 AND e.id>?2
+         WHERE e.chat_id=?1 AND e.id>?2
          AND (e.type IN ('turn.started','turn.completed','turn.failed','retry.scheduled')
               OR (e.type='chat.user' AND json_type(e.payload,'$.turnMessageId')='text')
               OR (e.type='status' AND e.text IN ('failed','cancelled','interrupted'))
               OR (e.type='chat.wakeup' AND EXISTS (
-                  SELECT 1 FROM events stop WHERE stop.run_id=e.run_id AND stop.id<e.id
+                  SELECT 1 FROM events stop WHERE stop.chat_id=e.chat_id AND stop.id<e.id
                     AND stop.type='status' AND stop.text='cancelled'
                     AND json_extract(stop.payload,'$.waitTakeoverWakeupId')=json_extract(e.payload,'$.id')
               )))
          AND NOT (e.type='status' AND e.text='cancelled'
              AND json_type(e.payload,'$.waitTakeoverWakeupId') IS 'text'
              AND (json_extract(e.payload,'$.waitTakeoverWakeupId') IS ?3 OR EXISTS (
-                 SELECT 1 FROM events w WHERE w.run_id=e.run_id AND w.id>e.id
+                 SELECT 1 FROM events w WHERE w.chat_id=e.chat_id AND w.id>e.id
                    AND w.type='chat.wakeup'
                    AND json_extract(w.payload,'$.id')=json_extract(e.payload,'$.waitTakeoverWakeupId')
              )))
@@ -877,7 +886,7 @@ fn turn(db: &Db<'_>, connection: &Connection, delivery: &Delivery) -> Result<Tur
             && reason.contains(" account with available usage."));
     let since: Option<i64> = if account_wait {
         db.0.query_row(
-            "SELECT created_at FROM events WHERE run_id=?1 AND id>?2 AND type='status' AND (text=?3 OR (?4 AND text LIKE 'Usage exhausted.%')) ORDER BY id DESC LIMIT 1",
+            "SELECT created_at FROM events WHERE chat_id=?1 AND id>?2 AND type='status' AND (text=?3 OR (?4 AND text LIKE 'Usage exhausted.%')) ORDER BY id DESC LIMIT 1",
             rusqlite::params![run_id, delivered, reason, reason.starts_with("Usage exhausted.")], |row| row.get(0),
         ).optional()?
     } else {
@@ -1006,15 +1015,15 @@ pub async fn reply(
             Turn::Done { delivered, end, run, status } => {
                 // A retried or resumed turn answers with its last attempt.
                 let answered: i64 = db.0.query_row(
-                    "SELECT COALESCE(MAX(id), ?2) FROM events WHERE run_id=?1 AND type IN ('retry.scheduled','chat.wakeup') AND id>?2 AND id<?3",
+                    "SELECT COALESCE(MAX(id), ?2) FROM events WHERE chat_id=?1 AND type IN ('retry.scheduled','chat.wakeup') AND id>?2 AND id<?3",
                     rusqlite::params![run, delivered, end], |row| row.get(0),
                 )?;
                 let final_text: Option<String> = db.0.query_row(
-                    "SELECT json_extract(payload,'$.item.text') FROM events WHERE run_id=?1 AND id>?2 AND id<?3 AND json_extract(payload,'$.item.type')='agent_message' ORDER BY id DESC LIMIT 1",
+                    "SELECT json_extract(payload,'$.item.text') FROM events WHERE chat_id=?1 AND id>?2 AND id<?3 AND json_extract(payload,'$.item.type')='agent_message' ORDER BY id DESC LIMIT 1",
                     rusqlite::params![run, answered, end], |row| row.get(0),
                 ).optional()?.flatten();
                 let mut statement = db.0.prepare(
-                    "SELECT payload FROM events WHERE run_id=?1 AND type='artifact' AND id>?2 AND id<?3 ORDER BY id LIMIT 10",
+                    "SELECT payload FROM events WHERE chat_id=?1 AND type='artifact' AND id>?2 AND id<?3 ORDER BY id LIMIT 10",
                 )?;
                 let files = statement
                     .query_map(rusqlite::params![run, delivered, end], |row| row.get::<_, String>(0))?
@@ -1056,7 +1065,7 @@ pub async fn progress(
                 _ => return Ok(None),
             };
             let latest: Option<String> = db.0.query_row(
-                "SELECT payload FROM events WHERE run_id=?1 AND id>?2 AND type IN ('item.started','item.completed') ORDER BY id DESC LIMIT 1",
+                "SELECT payload FROM events WHERE chat_id=?1 AND id>?2 AND type IN ('item.started','item.completed') ORDER BY id DESC LIMIT 1",
                 rusqlite::params![run, delivered], |row| row.get(0),
             ).optional()?;
             let item = latest.and_then(|payload| serde_json::from_str::<Value>(&payload).ok()).unwrap_or(Value::Null);
@@ -1105,7 +1114,7 @@ pub async fn questions(
                 let resumed_at = wakeup_event
                     .map(|id| {
                         db.0.prepare_cached(
-                            "SELECT created_at FROM events WHERE run_id=? AND id=?",
+                            "SELECT created_at FROM events WHERE chat_id=? AND id=?",
                         )?
                         .query_row(rusqlite::params![run, id], |row| row.get::<_, i64>(0))
                     })
@@ -1115,7 +1124,7 @@ pub async fn questions(
                     .into_iter()
                     .filter(|question| {
                         question.status == cairn_contracts::QuestionStatus::Pending
-                            && question.run_id == run
+                            && question.chat_id == run
                             && resumed_at.is_none_or(|at| {
                                 question.created_at.is_some_and(|created| created >= at)
                             })

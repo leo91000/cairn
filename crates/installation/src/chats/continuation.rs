@@ -45,7 +45,7 @@ fn takeover_for_turn(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Option<T
     let Some(takeover) = db.kv_as::<Takeover>(&takeover_key(chat_id))? else {
         return Ok(None);
     };
-    let current = Some(takeover.run_id.as_str()) == run["id"].as_str()
+    let current = Some(takeover.run_id.as_str()) == run["chatId"].as_str()
         && takeover.turn_id.as_deref() == run["chatExecution"]["messageId"].as_str();
     Ok(current.then_some(takeover))
 }
@@ -80,7 +80,7 @@ fn takeover_for_wait_input(
 ) -> Result<Option<Takeover>> {
     let accepted = db.kv_as::<Takeover>(&takeover_key(&chat.id))?;
     Ok(accepted.filter(|accepted| {
-        run["id"] == accepted.run_id
+        run["chatId"] == accepted.run_id
             && run["waitInputId"] == accepted.wakeup_id
             && run["chatExecution"]["messageId"] == accepted.wakeup_id
     }))
@@ -134,10 +134,7 @@ pub(crate) fn supersede_retired_wait(db: &Db<'_>, chat: &Conversation) -> Result
     if chat.wakeup.is_none() && !chat.environment_expired {
         return Ok(());
     }
-    let Some(run_id) = chat.run_id.as_deref() else {
-        return Ok(());
-    };
-    let Some(run) = db.run(run_id)? else {
+    let Some(run) = db.run(&chat.id)? else {
         return Ok(());
     };
     if run["environmentExpired"] != true {
@@ -161,7 +158,7 @@ pub(crate) fn supersede_retired_wait(db: &Db<'_>, chat: &Conversation) -> Result
             .collect();
         if !jobs.is_empty() {
             db.event(
-                run_id,
+                &chat.id,
                 &cairn_contracts::EventKind::Status,
                 RETIRED_JOB_EVENT,
                 Some(&json!({
@@ -177,7 +174,7 @@ pub(crate) fn supersede_retired_wait(db: &Db<'_>, chat: &Conversation) -> Result
 pub(crate) fn read_retired_receipts(
     db: &Db<'_>,
     run_id: &str,
-    event: &cairn_contracts::RunEvent,
+    event: &cairn_contracts::ChatEvent,
 ) -> Result<Option<Value>> {
     if event.kind != cairn_contracts::EventKind::Status || event.text != RETIRED_JOB_EVENT {
         return Ok(None);
@@ -302,46 +299,6 @@ fn fill_retired_job_outcomes(db: &Db<'_>, run: &Value, wakeup: &mut ChatWakeup) 
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum RetiredWaitRead {
-    Summary,
-    FullReceipt,
-}
-
-/// Apply current wait access on run reads, leaving the durable record intact.
-pub(crate) fn project_run_wait(db: &Db<'_>, run: &mut Value, read: RetiredWaitRead) -> Result<()> {
-    if !run["wakeup"].is_object()
-        || (run["wakeup"]["condition"].is_null() && run["environmentExpired"] != true)
-    {
-        return Ok(());
-    }
-    let run_id = crate::validation::text(run, "id");
-    let mut wakeup = serde_json::from_value(run["wakeup"].clone())?;
-    let full = if run["snapshot"]["agent"]["id"].is_string() {
-        None
-    } else {
-        db.run(run_id)?
-    };
-    let current = full.as_ref().unwrap_or(&*run);
-    if current["environmentExpired"] == true
-        && let Some(chat) = db.conversation_for_run(run_id)?
-        && retirement_blocks_wait(db, &chat, current)?
-    {
-        match read {
-            RetiredWaitRead::Summary => {
-                retired_outcomes(db, &chat.id, current, &mut wakeup);
-            }
-            RetiredWaitRead::FullReceipt => {
-                authorized_retired_outcomes(db, &chat.id, current, &mut wakeup);
-            }
-        }
-    } else {
-        super::wait_for::revalidate_wait_observations(db, current, &mut wakeup);
-    }
-    run["wakeup"] = serde_json::to_value(wakeup)?;
-    Ok(())
-}
-
 fn summarize_retired_outcome(observation: &mut WaitObservation) {
     if let Some(data) = observation.job_result.take() {
         let mut public = std::collections::BTreeMap::new();
@@ -401,8 +358,8 @@ pub(super) fn stopping_for_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -
 /// Links the terminal event to this wakeup, so a plugin can follow the continuation
 /// once it launches. If Stop or new input replaced the wait, it reports cancellation.
 pub(crate) fn stop_event_payload(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
-    let run_id = crate::validation::text(run, "id");
-    let Some(chat) = db.conversation_for_run(run_id)? else {
+    let chat_id = crate::validation::text(run, "chatId");
+    let Some(chat) = db.conversation(chat_id)? else {
         return Ok(None);
     };
     Ok(takeover_for_turn(db, &chat.id, run)?
@@ -410,23 +367,22 @@ pub(crate) fn stop_event_payload(db: &Db<'_>, run: &Value) -> Result<Option<Valu
 }
 
 /// Whether the scheduler dispatched the current turn as a wakeup.
-pub(crate) fn launched_wakeup(db: &Db<'_>, run_id: &str) -> Result<bool> {
+pub(crate) fn launched_wakeup(db: &Db<'_>, chat_id: &str) -> Result<bool> {
     Ok(db
         .0
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM runs r JOIN events e ON e.run_id=r.id
-         WHERE r.id=? AND e.type='chat.wakeup'
+            "SELECT EXISTS(SELECT 1 FROM conversation_executions r JOIN events e ON e.chat_id=r.chat_id
+         WHERE r.chat_id=? AND e.type='chat.wakeup'
          AND json_extract(e.payload,'$.id')=json_extract(r.boundary,'$.chatExecution.messageId'))",
         )?
-        .query_row([run_id], |row| row.get(0))?)
+        .query_row([chat_id], |row| row.get(0))?)
 }
 
 /// The turn that blocked an explicitly resumed wakeup has ended, and Cairn released it:
-/// no execution, recovery or cleanup still owns the run.
+/// no execution or recovery still owns the conversation.
 pub(crate) fn taken_over(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
     let ended = RunStatus::of(run).is_some_and(|status| !status.is_active())
-        && run["recoveryPending"] != true
-        && run["workspaceCleanedAt"].is_null();
+        && run["recoveryPending"] != true;
     Ok(ended && !chat.paused && takeover_pending(db, chat, run)?)
 }
 
@@ -451,7 +407,7 @@ pub(crate) fn request_takeover(
         })?;
     let takeover = Takeover {
         wakeup_id: wakeup.id.clone(),
-        run_id: crate::validation::text(run, "id").to_owned(),
+        run_id: crate::validation::text(run, "chatId").to_owned(),
         turn_id: wakeup.message_id.clone(),
         requested_at: time,
         observation: serde_json::to_value(&observation)?,
@@ -496,7 +452,7 @@ fn turn_activity(
     wakeup: &cairn_contracts::ChatWakeup,
 ) -> Result<TurnActivity> {
     use crate::worker::progress::{Phase, Progress};
-    let run_id = crate::validation::text(run, "id");
+    let run_id = crate::validation::text(run, "chatId");
     // The local checkpoint drops its process identity before finalization is
     // settled. Terminal evidence survives until the next attempt starts.
     let mut activity = TurnActivity {
@@ -508,7 +464,7 @@ fn turn_activity(
     // Include a turn's start marker, but never scan earlier attempts for progress.
     let boundary: Option<(i64, String, i64)> =
         db.0.prepare_cached(
-            "SELECT id,type,created_at FROM events WHERE run_id=? \
+            "SELECT id,type,created_at FROM events WHERE chat_id=? \
              AND (type IN ('turn.started','turn.completed','turn.failed') \
              OR (type='status' AND json_type(payload,'$.attempt')='true')) \
              ORDER BY id DESC LIMIT 1",
@@ -524,7 +480,7 @@ fn turn_activity(
     // A replacement may prepare the same message before installing its own
     // progress record. Do not inherit the retired attempt's clock or coverage.
     let progress: Option<String> =
-        db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
+        db.0.prepare_cached("SELECT state FROM conversation_progress WHERE chat_id=?")?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
     let progress = progress
@@ -635,7 +591,7 @@ pub(crate) fn resume_state(
     // as an ordinary Stop while the turn holds claimed input.
     let blocked = !activity.busy
         && time.saturating_sub(activity.at) >= activity.patience
-        && !crate::worker::jobs::has_pending_job(db, crate::validation::text(run, "id"), None)?
+        && !crate::worker::jobs::has_pending_job(db, crate::validation::text(run, "chatId"), None)?
         && !claimed_input(db, chat)?;
     Ok(Some(ChatWaitResume {
         wakeup_id: wakeup.id.clone(),
@@ -661,8 +617,10 @@ pub(crate) fn has_pending_input(db: &Db<'_>, chat: &Conversation) -> Result<bool
 /// Input the current turn must handle before waiting: steering, answers and
 /// messages being delivered. Queued follow-ups wait for the task, wakeup included.
 pub(crate) fn has_unhandled_input(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
-    let cutoff =
-        super::RunCheckpoint::retained_input_deadline_in(db, crate::validation::text(run, "id"))?;
+    let cutoff = super::RunCheckpoint::retained_input_deadline_in(
+        db,
+        crate::validation::text(run, "chatId"),
+    )?;
     for message in db.conversation_messages(&chat.id)? {
         if message.status == MessageStatus::Sending
             || (message.status == MessageStatus::Queued
@@ -684,7 +642,6 @@ pub(crate) fn resumable(chat: &Conversation, run: Option<&Value>) -> bool {
             run["status"] == RunStatus::Succeeded
                 && run["cancelRequestedAt"].is_null()
                 && run["recoveryPending"] != true
-                && run["workspaceCleanedAt"].is_null()
                 && run["chatExecution"]["messageId"].as_str()
                     == chat.wakeup.as_ref().and_then(|w| w.message_id.as_deref())
         })
@@ -781,10 +738,10 @@ fn wait_input(db: &Db<'_>, run: &Value) -> Result<Option<Value>> {
     }
     let payload: String =
         db.0.prepare_cached(
-            "SELECT payload FROM events WHERE run_id=? AND type='chat.wakeup'
+            "SELECT payload FROM events WHERE chat_id=? AND type='chat.wakeup'
              AND json_extract(payload,'$.id')=? ORDER BY id DESC LIMIT 1",
         )?
-        .query_row([crate::validation::text(run, "id"), wakeup_id], |row| {
+        .query_row([crate::validation::text(run, "chatId"), wakeup_id], |row| {
             row.get(0)
         })?;
     Ok(Some(serde_json::from_str(&payload)?))
@@ -873,7 +830,7 @@ pub(crate) fn restore_retiring_takeover(
     let Some(accepted) = takeover_for_wait_input(db, chat, run)? else {
         return Ok(());
     };
-    let run_id = crate::validation::text(run, "id");
+    let run_id = crate::validation::text(run, "chatId");
     let turn = run["chatExecution"]["messageId"].as_str();
     if crate::worker::checkpoint::RunCheckpoint::load_in(db, run_id)?
         .and_then(|checkpoint| checkpoint.launched_turn)
@@ -952,24 +909,24 @@ pub(super) fn prune_wait_checks(checks: &WaitChecks, chats: &[Conversation]) {
         .retain(|chat, check| pending.contains(&(chat.as_str(), check.wakeup_id.as_str())));
 }
 
-fn wait_cursor(db: &Db<'_>, run_id: &str) -> Result<(i64, i64)> {
+fn wait_cursor(db: &Db<'_>, chat_id: &str) -> Result<(i64, i64)> {
     Ok(db
         .0
         .prepare_cached(
-            "SELECT COALESCE((SELECT MAX(id) FROM events WHERE run_id=?1),0),
-                    COALESCE((SELECT marker_at FROM wait_turn_activity WHERE run_id=?1),0)",
+            "SELECT COALESCE((SELECT MAX(id) FROM events WHERE chat_id=?1),0),
+                    COALESCE((SELECT marker_at FROM wait_turn_activity WHERE chat_id=?1),0)",
         )?
-        .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?)))?)
+        .query_row([chat_id], |row| Ok((row.get(0)?, row.get(1)?)))?)
 }
 
-fn wait_events_since(db: &Db<'_>, run_id: &str, previous: i64) -> Result<bool> {
+fn wait_events_since(db: &Db<'_>, chat_id: &str, previous: i64) -> Result<bool> {
     Ok(db
         .0
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM events WHERE run_id=? AND id>? \
+            "SELECT EXISTS(SELECT 1 FROM events WHERE chat_id=? AND id>? \
              AND type NOT IN ('diagnostic','heartbeat','output','context.usage','engine.notice'))",
         )?
-        .query_row(rusqlite::params![run_id, previous], |row| row.get(0))?)
+        .query_row(rusqlite::params![chat_id, previous], |row| row.get(0))?)
 }
 
 fn announced(db: &Db<'_>, chat_id: &str) -> Result<Option<Announcement>> {
@@ -980,7 +937,7 @@ fn announced(db: &Db<'_>, chat_id: &str) -> Result<Option<Announcement>> {
 fn record_wait_readiness(db: &Db<'_>, chat_id: &str, wakeup_id: &str) -> Result<bool> {
     let time = crate::config::now();
     let mut chat = required(db.conversation(chat_id)?, "Chat not found")?;
-    let Some(run) = db.run(chat.run_id.as_deref().unwrap_or_default())? else {
+    let Some(run) = db.run(&chat.id)? else {
         return Ok(false);
     };
     let resume = resume_state(db, &chat, Some(&run), time)?;
@@ -1005,7 +962,7 @@ fn record_wait_readiness(db: &Db<'_>, chat_id: &str, wakeup_id: &str) -> Result<
     }) {
         return Ok(true);
     }
-    let run_id = crate::validation::text(&run, "id");
+    let run_id = crate::validation::text(&run, "chatId");
     let idle_ms = time.saturating_sub(resume.idle_since);
     db.event(
         run_id,
@@ -1047,7 +1004,7 @@ impl Service {
             return Ok(());
         };
         let (chat, run, checks) = (chat.clone(), run.clone(), self.wait_checks.clone());
-        let run_id = crate::validation::text(&run, "id").to_owned();
+        let run_id = crate::validation::text(&run, "chatId").to_owned();
         let held = suspended(&run);
         let time = crate::config::now();
         let evaluation = self
@@ -1188,8 +1145,8 @@ pub(super) fn supersede_wakeup(db: &Db<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn cancel_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
-    if let Some(chat) = db.conversation_for_run(run)? {
+pub(crate) fn cancel_for_run(db: &Db<'_>, chat_id: &str) -> Result<bool> {
+    if let Some(chat) = db.conversation(chat_id)? {
         let waiting = chat.wakeup.is_some();
         cancel(db, &chat.id)?;
         return Ok(waiting);

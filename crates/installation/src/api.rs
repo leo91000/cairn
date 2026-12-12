@@ -41,9 +41,6 @@ async fn dispatch_inner(s: &Arc<Service>, input: &Input) -> Result<Value> {
     if under(&input.path, "/api/mcps") {
         return crate::mcp_server::routes(s, input).await;
     }
-    if let Some(result) = crate::worker::routes(s, input).await {
-        return result;
-    }
     let segments = input
         .path
         .trim_start_matches("/api/")
@@ -234,54 +231,13 @@ async fn record_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Res
 
 async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result<Option<Value>> {
     let result = match route {
-        ("GET", ["runs"]) => {
-            let limit = input.number("limit", 40, 1, 100)?;
-            let offset = input.number("offset", 0, 0, i64::MAX)?;
-            let status = input.query.get("status").cloned();
-            let task = input.query.get("taskId").cloned();
-            s.store
-                .read_snapshot(move |db| {
-                    let mut runs =
-                        db.runs(status.as_deref(), task.as_deref(), limit, offset, false)?;
-                    for run in &mut runs {
-                        crate::chats::continuation::project_run_wait(
-                            db,
-                            run,
-                            crate::chats::continuation::RetiredWaitRead::Summary,
-                        )?;
-                    }
-                    Ok(runs.into())
-                })
-                .await?
-        }
-        ("GET", [kind @ ("chats" | "runs"), id, "history"]) => {
-            crate::live::history(s, kind, id, input).await?
-        }
-        ("POST", [kind @ ("chats" | "runs"), id, "activity"]) => {
-            crate::live::activity(s, kind, id, input).await?
-        }
+        ("GET", ["chats", id, "history"]) => crate::live::history(s, id, input).await?,
+        ("POST", ["chats", id, "activity"]) => crate::live::activity(s, id, input).await?,
         ("GET", ["chats", id, "opening"]) => crate::live::opening(s.clone(), id, input).await?,
-        ("POST", [kind @ ("chats" | "runs"), id, "event-content"]) => {
-            crate::live::event_content(s, kind, id, input).await?
+        ("POST", ["chats", id, "event-content"]) => {
+            crate::live::event_content(s, id, input).await?
         }
-        ("POST", [kind @ ("chats" | "runs"), id, "timeline-content"]) => {
-            crate::live::content(s, kind, id, input).await?
-        }
-        ("GET", ["runs", id]) => {
-            let id = (*id).to_owned();
-            s.store
-                .read(move |db| crate::error::required(db.public_run(&id)?, "Run not found"))
-                .await?
-        }
-        ("GET", ["runs", id, "events"]) => {
-            s.store.run(id).await?;
-            let after = input.number("after", 0, 0, i64::MAX)?;
-            let limit = input.number("limit", 100, 1, 500)?;
-            let id = (*id).to_owned();
-            s.store
-                .read(move |db| Ok(serde_json::to_value(db.event_page(&id, after, limit)?)?))
-                .await?
-        }
+        ("POST", ["chats", id, "timeline-content"]) => crate::live::content(s, id, input).await?,
         ("GET", [provider, catalog @ ("models" | "model-availability")]) => {
             let provider = crate::provider::Provider::parse(provider)?;
             let availability_only = if *catalog == "model-availability" {

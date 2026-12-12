@@ -536,7 +536,8 @@ class SettingsRevampTest {
                 compose.onNodeWithText("Membre").performScrollTo().assertIsDisplayed()
                 // Only the member's usable agent (Codex) is counted in the Agents summary.
                 compose.onNodeWithText("1 agent · Codex").performScrollTo().assertIsDisplayed()
-                compose.onNodeWithText("Activité").performScrollTo().assertIsDisplayed()
+                compose.onNodeWithText("Journal des exécutions").assertDoesNotExist()
+                compose.onNodeWithText("Activité").assertDoesNotExist()
                 compose.onNodeWithText("Installation").assertDoesNotExist()
                 compose.onNodeWithText("Intégrations et infrastructure").assertDoesNotExist()
 

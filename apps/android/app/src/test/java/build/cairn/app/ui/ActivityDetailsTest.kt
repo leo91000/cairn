@@ -21,15 +21,15 @@ import org.robolectric.annotation.Config
 class ActivityDetailsTest {
     @get:Rule val compose = createComposeRule()
 
-    private val runId = "7d0f3a2e-5b1c-4e8f-9a6d-2c4b8e1f0a35"
+    private val chatId = "7d0f3a2e-5b1c-4e8f-9a6d-2c4b8e1f0a35"
 
     private fun build(output: String?) =
-        RunEvent(
+        ChatEvent(
             id = 4,
             createdAt = 4000,
             type = "item.completed",
             text = "",
-            runId = runId,
+            chatId = chatId,
             payload =
                 buildJsonObject {
                     put(
@@ -49,16 +49,16 @@ class ActivityDetailsTest {
                 },
         )
 
-    private class Source(val read: suspend () -> RunEvent) : ActivitySource {
+    private class Source(val read: suspend () -> ChatEvent) : ActivitySource {
         val reads = AtomicInteger()
 
-        override suspend fun content(runId: String, eventId: Long): RunEvent {
+        override suspend fun content(chatId: String, eventId: Long): ChatEvent {
             reads.incrementAndGet()
             return read()
         }
 
         override suspend fun activity(
-            runId: String,
+            chatId: String,
             after: Long,
             before: Long,
             parentIds: List<String>?,
@@ -147,12 +147,12 @@ class ActivityDetailsTest {
     @Test
     fun aSummarizedChangeCountsItsLines() {
         val change =
-            RunEvent(
+            ChatEvent(
                 id = 5,
                 createdAt = 5000,
                 type = "item.completed",
                 text = "",
-                runId = runId,
+                chatId = chatId,
                 payload =
                     Json.parseToJsonElement(
                             """{"item":{"id":"edit","type":"file_change","status":"completed","detail_omitted":true,

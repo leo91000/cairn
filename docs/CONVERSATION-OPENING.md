@@ -9,7 +9,7 @@ never saved opens on an outline until the stream's first snapshot.
 Readers receive tool activity as short summaries; the details load when the reader
 opens them ([ADR-0097](adr/0097-summarized-activity-on-the-conversation-wire.md)).
 The rules live in `crates/installation/src/live/wire.rs` and apply to every
-conversation or run reader: stream batches, the opening window, older pages and
+conversation reader: stream batches, the opening window, older pages and
 opened activity.
 
 - **Calls.** An `item.*` event of tool activity loses its output, diffs, arguments
@@ -42,11 +42,11 @@ opened activity.
   batches skip do not count toward their event limits; at most four rows are read per
   counted event.
 
-`POST /api/{chats|runs}/{id}/activity` (`ReadRunActivityInput` →
-`RunActivityPage`) serves opened activity. It and the `event-content` and
+`POST /api/chats/{id}/activity` (`ReadChatActivityInput` →
+`ChatActivityPage`) serves opened activity. It and the `event-content` and
 `timeline-content` reads use their own per-account limit (1,200 per minute), so
 polling opened work never uses up the account's writes; public MCP and `cairn_installation` read
-the same pages with `read_run_activity`. `read_run_history` and `get_run` keep
+the same pages with `read_chat_activity`. `read_chat_history` and `get_chat` keep
 their complete events. A shared tool-heavy conversation in
 `live/read_tests.rs` fails when the opening window or an older page outgrows its
 byte budget.

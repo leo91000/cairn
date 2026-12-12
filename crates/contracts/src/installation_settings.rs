@@ -99,8 +99,8 @@ pub struct GetInstallationOverviewInput {}
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InstallationOverview {
-    /// Retained runs by status.
-    pub runs_by_status: std::collections::BTreeMap<String, u32>,
+    /// Retained conversations with execution state by status.
+    pub chats_by_status: std::collections::BTreeMap<String, u32>,
     pub agents: u32,
     pub projects: u32,
     pub hook_rules: u32,

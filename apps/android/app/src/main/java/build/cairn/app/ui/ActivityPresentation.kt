@@ -47,7 +47,7 @@ internal data class ActivityPresentation(
     /** Process output, shown as written rather than as prose. */
     val verbatim: Boolean = false,
     /** The event presented: its details load from it when they arrived summarized. */
-    val runId: String = "",
+    val chatId: String = "",
     val eventId: Long = 0,
     /** The call arrived as a summary: its output, diff, arguments or result load when opened. */
     val omitted: Boolean = false,
@@ -75,7 +75,7 @@ internal fun JsonElement?.asArray() = this as? JsonArray
 
 internal fun JsonElement?.plain(): String = (this as? JsonPrimitive)?.contentOrNull.orEmpty()
 
-internal fun RunEvent.activityData(): JsonObject? =
+internal fun ChatEvent.activityData(): JsonObject? =
     // Stderr can itself look like a protocol event; it is always process output.
     if (type == "diagnostic") null else payload?.let(::JsonObject)
 
@@ -278,7 +278,7 @@ internal fun foldedKinds(kinds: Map<String, Long>): String =
             "$count ${if (count == 1L) one else many}"
         }
 
-internal fun foldedRun(event: RunEvent): FoldedRun? {
+internal fun foldedRun(event: ChatEvent): FoldedRun? {
     if (event.type != FOLDED_ACTIVITY) return null
     val data = event.payload ?: return null
     fun long(key: String) = (data[key] as? JsonPrimitive)?.longOrNull
@@ -296,7 +296,7 @@ internal fun foldedRun(event: RunEvent): FoldedRun? {
     )
 }
 
-internal fun presentActivity(event: RunEvent): ActivityPresentation {
+internal fun presentActivity(event: ChatEvent): ActivityPresentation {
     val presentation =
         if (event.type == "diagnostic")
             presentEvent(event).copy(title = "Diagnostic de l’agent", verbatim = true)
@@ -307,7 +307,7 @@ internal fun presentActivity(event: RunEvent): ActivityPresentation {
             ?: presentation.folded?.startedAt
             ?: event.createdAt
     return presentation.copy(
-        runId = event.runId,
+        chatId = event.chatId,
         eventId = event.id,
         startedAt = startedAt,
         durationMs =
@@ -315,7 +315,7 @@ internal fun presentActivity(event: RunEvent): ActivityPresentation {
     )
 }
 
-private fun presentEvent(event: RunEvent): ActivityPresentation {
+private fun presentEvent(event: ChatEvent): ActivityPresentation {
     foldedRun(event)?.let { run ->
         return ActivityPresentation(
             ActivityKind.FOLDED,
