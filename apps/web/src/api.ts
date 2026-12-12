@@ -4,7 +4,7 @@ import type {
   Skill,
 } from '../../../packages/contracts/contracts'
 import type { McpView } from '../../../packages/contracts/mcp'
-import { reactive, watch } from 'vue'
+import { reactive, ref, watch } from 'vue'
 import { getInstallationOverview } from '../../../packages/contracts/generated/getInstallationOverview'
 import { listAgents } from '../../../packages/contracts/generated/listAgents'
 import { listMcps } from '../../../packages/contracts/generated/listMcps'
@@ -110,6 +110,7 @@ function connectionScope() {
   return JSON.stringify([state.installationId, state.accountId, state.csrf])
 }
 
+const recovered = ref(0)
 const recoveries = new Map<string, {
   scope: string
   controller: AbortController
@@ -215,8 +216,12 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
   recoveries.set(probe, attempt)
   // Mutations are never replayed; reload lists to reconcile an uncertain result.
   void promise.then(async () => {
-    if (!signal.aborted && attempt.reconcile && connectionScope() === scope && state.authenticated && !state.signingOut)
+    if (signal.aborted || connectionScope() !== scope || !state.authenticated || state.signingOut)
+      return
+    if (attempt.reconcile)
       await refresh()
+    else
+      recovered.value++
   }).catch((error) => {
     if (!signal.aborted && connectionScope() === scope && state.authenticated && !state.signingOut)
       state.error = (error as Error).message
@@ -497,26 +502,69 @@ export function ownerPage(path: string) {
   return ['/plugins', '/mcps', '/connections', '/nodes', '/authorize'].includes(path) || path.startsWith('/plugins/') || path.startsWith('/mcps/') || path.startsWith('/agents/')
 }
 
-export async function refreshSkills() {
-  const scope = connectionScope()
-  const skills = await listSkills(api, {})
-  if (connectionScope() === scope && state.authenticated && !state.signingOut)
-    state.skills = skills
+type ListStatus = { phase: 'loading' | 'ready' } | { phase: 'error', message: string }
+
+const workspaceGeneration = ref(0)
+let workspaceRequest = 0
+
+// Each list can succeed independently. A later failed request must not discard
+// an earlier success, but an older response must never undo a newer success.
+function workspaceList<T>(read: () => Promise<T>, apply: (items: T) => void) {
+  const status = ref<ListStatus>({ phase: 'loading' })
+  let started = 0
+  let applied = 0
+  let pending: Promise<void> | undefined
+
+  async function load(request: number) {
+    status.value = { phase: 'loading' }
+    try {
+      const items = await read()
+      if (request > applied && state.authenticated && !state.signingOut) {
+        apply(items)
+        applied = request
+        status.value = { phase: 'ready' }
+      }
+    }
+    catch (error) {
+      if (request === started)
+        status.value = { phase: 'error', message: (error as Error).message }
+      throw error
+    }
+    finally {
+      if (request === started)
+        pending = undefined
+    }
+  }
+
+  function refresh() {
+    pending = load(++started)
+    return pending
+  }
+
+  return {
+    status,
+    refresh,
+    join: () => pending ?? refresh(),
+    fence() {
+      applied = ++started
+      pending = undefined
+    },
+  }
 }
 
-let mcpRefresh = 0
-let appliedMcpRefresh = 0
+const agents = workspaceList(() => listAgents(api, {}), output => state.agents = output.agents)
+const projects = workspaceList(() => listProjects(api, {}), output => state.projects = output.projects)
+const skills = workspaceList(() => listSkills(api, {}), items => state.skills = items)
+const usableAgents = workspaceList(() => listUsableAgents(api, {}), output => state.usableAgents = output.agentIds)
+export const refreshAgentList = agents.refresh
+export const refreshSkills = skills.refresh
+
 let mcpHistory: {
   scope: string
   listed: Set<string>
   removed: Map<string, number>
   version: number
 } | undefined
-
-watch(() => state.authenticated && !state.signingOut, (active) => {
-  if (!active)
-    mcpHistory = undefined
-}, { flush: 'sync' })
 
 function mcpListHistory() {
   const scope = connectionScope()
@@ -532,6 +580,27 @@ function mcpListHistory() {
   return mcpHistory
 }
 
+async function readMcps() {
+  return state.installationRole === 'owner' ? (await listMcps(api, {})).mcps : []
+}
+
+const mcps = workspaceList(readMcps, (items) => {
+  const history = mcpListHistory()
+  if (state.installationRole === 'owner') {
+    // Only a list can establish that a previous create was visible on the server.
+    const currentIds = new Set(items.map(item => item.id))
+    for (const id of history.listed) {
+      if (!currentIds.has(id))
+        history.removed.set(id, ++history.version)
+    }
+
+    history.listed = currentIds
+  }
+
+  state.mcps = items
+})
+export const refreshMcps = mcps.refresh
+
 export function captureMcpRemovals() {
   const history = mcpListHistory()
   const started = history.version
@@ -539,7 +608,7 @@ export function captureMcpRemovals() {
 }
 
 export function fenceMcpRefresh() {
-  appliedMcpRefresh = ++mcpRefresh
+  mcps.fence()
 }
 
 export function forgetDeletedMcp(id: string) {
@@ -571,99 +640,103 @@ export function rememberMcpView(view: McpView, { allowInsert = false } = {}): Mc
   return view
 }
 
-export async function refreshMcps() {
-  const request = ++mcpRefresh
-  const scope = connectionScope()
-  const owner = state.installationRole === 'owner'
-  const mcps = owner ? (await listMcps(api, {})).mcps : []
-  if (request > appliedMcpRefresh && connectionScope() === scope && state.authenticated
-    && !state.signingOut && owner === (state.installationRole === 'owner')) {
-    appliedMcpRefresh = request
-    const history = mcpListHistory()
-    if (owner) {
-      // Only a list can establish that a previous create was visible on the server.
-      const currentIds = new Set(mcps.map(item => item.id))
-      for (const id of history.listed) {
-        if (!currentIds.has(id))
-          history.removed.set(id, ++history.version)
-      }
-
-      history.listed = currentIds
-    }
-
-    state.mcps = mcps
-  }
+const resources = {
+  agents,
+  projects,
+  skills,
+  mcps,
 }
+const lists = Object.values(resources)
 
-let agentRefresh = 0
-let appliedAgentRefresh = 0
+export const listStatus = reactive({
+  agents: agents.status,
+  projects: projects.status,
+  skills: skills.status,
+  mcps: mcps.status,
+})
 
-function applyAgentList(scope: string, request: number, agents: Agent[]) {
-  if (request <= appliedAgentRefresh || connectionScope() !== scope || !state.authenticated || state.signingOut)
+// A tab can miss a whole outage while asleep. Recheck a cached empty
+// list on entry, without duplicating a workspace read already in flight.
+export function checkResourceList(kind: keyof typeof resources) {
+  if (state.installationOnline === false || !state.authenticated || state.signingOut)
     return
-  appliedAgentRefresh = request
-  state.agents = agents
+  if (kind === 'mcps' || !state[kind].length || listStatus[kind].phase === 'error')
+    void resources[kind].join().catch(() => {})
 }
 
-export async function refreshAgentList() {
-  const scope = connectionScope()
-  const request = ++agentRefresh
-  const { agents } = await listAgents(api, {})
-  applyAgentList(scope, request, agents)
-}
-
-export async function refresh() {
-  const scope = connectionScope()
-  const agentRequest = ++agentRefresh
-  let lists: [Agent[], Project[], Skill[], void, string[] | null]
-  try {
-    const owner = state.installationRole === 'owner'
-    lists = await Promise.all([
-      listAgents(api, {}).then(output => output.agents),
-      listProjects(api, {}).then(output => output.projects),
-      listSkills(api, {}),
-      refreshMcps(),
-      owner ? Promise.resolve(null) : listUsableAgents(api, {}).then(output => output.agentIds),
-    ])
-  }
-  catch (error) {
-    if (connectionScope() === scope)
-      state.workspaceLoaded = false
-    throw error
+// Invalidate synchronously, including when a session leaves and returns to
+// the same scope before Vue renders the next frame.
+watch([connectionScope, () => state.authenticated, () => state.signingOut, () => state.installationRole], () => {
+  workspaceGeneration.value++
+  workspaceRequest++
+  mcpHistory = undefined
+  for (const list of [...lists, usableAgents]) {
+    list.fence()
+    list.status.value = { phase: 'loading' }
   }
 
-  if (connectionScope() !== scope || !state.authenticated || state.signingOut)
-    return
-  const [agents, projects, skills, _mcps, usableAgents] = lists
-  applyAgentList(scope, agentRequest, agents)
-  Object.assign(state, {
-    projects,
-    skills,
-    usableAgents,
-    workspaceLoaded: true,
-  })
-}
-
-let usableRefresh: Promise<void> | null = null
+  state.workspaceLoaded = false
+  state.usableAgents = null
+  state.agents = []
+  state.projects = []
+  state.skills = []
+  state.mcps = []
+}, { flush: 'sync' })
 
 /** A member's usable agents change whenever the owner gives or removes access (ADR-0075). */
 export function refreshUsableAgents() {
   if (state.installationRole !== 'member' || !state.authenticated || state.signingOut)
     return Promise.resolve()
-  usableRefresh ??= (async () => {
-    const scope = connectionScope()
-    try {
-      const output = await listUsableAgents(api, {})
-      if (connectionScope() === scope && state.authenticated && !state.signingOut)
-        state.usableAgents = output.agentIds
-    }
-    // The last known list stays; the server still decides.
-    catch {}
-    finally {
-      usableRefresh = null
-    }
-  })()
-  return usableRefresh
+  // The last known list stays; the server still decides.
+  return usableAgents.join().catch(() => {})
+}
+
+async function loadWorkspace(recover: boolean) {
+  const request = ++workspaceRequest
+  const visibleLists = state.installationRole === 'member' ? [...lists, usableAgents] : lists
+  const reads = visibleLists.map(list => recover ? list.join() : list.refresh())
+
+  try {
+    await Promise.all(reads)
+    if (request === workspaceRequest && state.authenticated && !state.signingOut)
+      state.workspaceLoaded = true
+  }
+  catch (error) {
+    if (request === workspaceRequest)
+      state.workspaceLoaded = false
+    if (recover)
+      await Promise.allSettled(reads)
+    throw error
+  }
+}
+
+export function refresh() {
+  return loadWorkspace(false)
+}
+
+export function useWorkspaceRefresh() {
+  const active = () => state.authenticated && !state.signingOut && !state.redirecting && !documentLifetime.value.signal.aborted
+  let recovery: Promise<void> | undefined
+
+  watch([workspaceGeneration, documentLifetime, () => state.redirecting, () => state.installationOnline], () => {
+    if (!active() || state.installationOnline === false)
+      return
+    recovery = undefined
+    void refresh().catch(() => {})
+  }, { immediate: true })
+
+  // GETs already waiting on this probe retry themselves. Join them and
+  // refresh the other lists once, even if a single endpoint stays down.
+  watch(recovered, () => {
+    if (!active() || recovery)
+      return
+    const pending = loadWorkspace(true).catch(() => {})
+    recovery = pending
+    void pending.then(() => {
+      if (recovery === pending)
+        recovery = undefined
+    })
+  })
 }
 
 export function date(value: number | null | undefined) {

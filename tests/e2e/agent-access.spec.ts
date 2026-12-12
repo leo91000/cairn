@@ -21,6 +21,36 @@ import { withSettledRoutes } from './route-lifecycle'
 
 const MAIN_AGENT_ID = '00000000-0000-4000-8000-000000000001'
 
+isolatedWorkspaceTest('agents distinguish a lost connection and a failed load from an empty list', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Existing agent' })
+  await useRelayForHttpMocks(page)
+  let offline = true
+  let failing = true
+  await page.route('**/api/agents', (route) => {
+    if (offline)
+      return route.fulfill({ status: 503, json: { error: 'Installation unavailable' } })
+    if (failing)
+      return route.fulfill({ status: 500, json: { error: 'Agents unavailable' } })
+    return route.continue()
+  })
+
+  await page.goto(workspacePath('/agents'))
+  await authenticateWorkspace(page)
+  await expect(page.getByText('Connection lost · reconnecting…')).toBeVisible()
+  const empty = page.getByText('Meet your first agent')
+  await expect(empty).toHaveCount(0)
+  await expect(page.getByText('Loading agents…')).toBeVisible()
+
+  offline = false
+  const failure = page.getByRole('alert').filter({ hasText: 'Agents unavailable' })
+  await expect(failure).toBeVisible()
+  await expect(empty).toHaveCount(0)
+  failing = false
+  await failure.getByRole('button', { name: 'Try again' }).click()
+  await expect(page.getByRole('link', { name: agent.name, exact: true })).toBeVisible()
+  await expect(failure).toHaveCount(0)
+})
+
 isolatedWorkspaceTest('New conversation returns focus to an unsaved Agent field or opens the composer', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })
   await page.goto(workspacePath('/agents/new?section=identity'))

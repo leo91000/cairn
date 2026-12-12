@@ -4,9 +4,9 @@ import type { ConnectionHealth } from '../mcp-tools'
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
+  listStatus,
   notify,
   refreshAgentList,
-  refreshMcps,
   relative,
   state,
 } from '../api'
@@ -15,6 +15,7 @@ import Empty from '../components/Empty.vue'
 import Icon from '../components/Icon.vue'
 import McpAddDialog from '../components/McpAddDialog.vue'
 import McpMark from '../components/McpMark.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import UiSegments from '../components/UiSegments.vue'
@@ -55,7 +56,6 @@ const stillOnPage = useCurrentMcpPage()
 const query = ref('')
 const filter = ref<Filter>('all')
 const error = ref('')
-const loading = ref(false)
 const adding = ref(false)
 const busy = ref<Record<string, 'test' | 'connect'>>({})
 
@@ -103,21 +103,7 @@ const sections = computed(() => [
   { key: 'off', title: 'Off', items: visible.value.filter(item => !item.enabled) },
 ].filter(section => section.items.length && (filter.value === 'all' || filter.value === section.key)))
 
-async function load() {
-  loading.value = true
-  try {
-    await refreshMcps()
-  }
-  catch (e) {
-    error.value = (e as Error).message
-  }
-  finally {
-    loading.value = false
-  }
-}
-
 onMounted(() => {
-  void load()
   void refreshAgentList().catch(e => error.value = (e as Error).message)
   const message = oauthMessages[String(route.query.oauth ?? '')]
   if (message)
@@ -181,6 +167,7 @@ function openFixSettings(item: McpView) {
     {{ error }}
   </UiAlert>
 
+  <ResourceListStatus kind="mcps" />
   <template v-if="state.mcps.length">
     <div class="mb-4 flex flex-wrap items-center gap-2.5">
       <label class="search-field flex h-9 w-75 flex-row max-w-full items-center gap-2 rounded-lg border border-line bg-raised px-3 text-subtle phone:w-full">
@@ -352,11 +339,11 @@ function openFixSettings(item: McpView) {
     </div>
     <Empty v-else title="No matching connections" />
   </template>
-  <Empty v-else :title="loading ? 'Loading connections…' : 'Connect your tools'">
-    <p v-if="!loading">
+  <Empty v-else-if="listStatus.mcps.phase === 'ready'" title="Connect your tools">
+    <p>
       Paste a server URL, a command or an mcpServers configuration. Then choose which agents can use it.
     </p>
-    <UiButton v-if="!loading" variant="primary" @click="adding = true">
+    <UiButton variant="primary" @click="adding = true">
       <Icon :name="Plus" :size="16" />Add your first MCP
     </UiButton>
   </Empty>

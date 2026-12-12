@@ -26,6 +26,7 @@ import { accessSummary } from '../agent-access'
 import { canUseAgent } from '../agent-use'
 import {
   api,
+  listStatus,
   notify,
   refresh,
   state,
@@ -36,6 +37,7 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import PluginProjectPicker from '../components/PluginProjectPicker.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
@@ -329,6 +331,7 @@ async function remove() {
   <UiAlert v-if="error && !open">
     {{ error }}
   </UiAlert>
+  <ResourceListStatus :kind="props.kind" />
   <div v-if="items.length" class="@container">
     <div class="resource-grid grid" :class="isAgent ? 'grid-cols-2 gap-4 @max-[680px]:grid-cols-1' : 'grid-cols-1 border-t border-line'">
       <article
@@ -413,7 +416,7 @@ async function remove() {
     </div>
   </div>
   <Empty
-    v-else
+    v-else-if="listStatus[props.kind].phase === 'ready'"
     :title="isAgent ? 'Meet your first agent' : 'Where should the work happen?'"
     :description="
       isAgent

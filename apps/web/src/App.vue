@@ -25,10 +25,10 @@ import { useAgentPortraits } from './agent-avatars'
 import {
   notify,
   ownerPage,
-  refresh,
   refreshUsableAgents,
   signOut,
   state,
+  useWorkspaceRefresh,
 } from './api'
 import {
   clearStoredWorkspacePath,
@@ -837,7 +837,9 @@ function visible() {
     void refreshUsableAgents()
 }
 
-onMounted(async () => {
+useWorkspaceRefresh()
+
+onMounted(() => {
   phoneQuery.addEventListener('change', onPhone)
   document.addEventListener('keydown', key)
   document.addEventListener('pointerdown', trackConversationPointer, true)
@@ -845,15 +847,6 @@ onMounted(async () => {
   document.addEventListener('pointerdown', recordConfigurationScrollAnchor, true)
   document.addEventListener('visibilitychange', visible)
   usableTimer = window.setInterval(visible, USABLE_REFRESH_MS)
-
-  try {
-    if (state.authenticated)
-      await refresh()
-  }
-  catch (e) {
-    state.error = (e as Error).message
-    state.ready = true
-  }
 })
 onBeforeUnmount(() => {
   layoutFocus.stop()
