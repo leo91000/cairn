@@ -111,10 +111,13 @@ function prepareImages(container: HTMLElement, failedPreviews: Set<string>, reso
       }
     }
 
-    image.src = src
-    if (url.origin === window.location.origin || !['https:', 'http:'].includes(url.protocol) || url.username || url.password)
+    if (url.origin === window.location.origin || !['https:', 'http:'].includes(url.protocol) || url.username || url.password) {
+      image.src = src
       continue
-    image.addEventListener('error', () => {
+    }
+
+    const fallback = () => {
+      failedPreviews.add(url.href)
       const label = image.alt || 'Open image'
       if (image.closest('a')) {
         image.replaceWith(label)
@@ -127,6 +130,14 @@ function prepareImages(container: HTMLElement, failedPreviews: Set<string>, reso
       link.rel = 'noopener noreferrer'
       link.textContent = label
       image.replaceWith(link)
-    }, { once: true })
+    }
+
+    if (failedPreviews.has(url.href)) {
+      fallback()
+      continue
+    }
+
+    image.addEventListener('error', fallback, { once: true })
+    image.src = src
   }
 }
