@@ -121,6 +121,56 @@ for (const scenario of ['owner', 'member', 'provisional-session', 'provisional-q
   })
 }
 
+for (const delayed of ['projects', 'agents']) {
+  isolatedWorkspaceTest(`a member keeps the linked project when agent access arrives before the ${delayed}`, async ({ page, browser, workspace }) => {
+    await page.goto(workspacePath('/chats'))
+    await signIn(page)
+    const agent = workspace.service.agent({ name: 'Research agent' })
+    const project = workspace.service.store.projects()[0]!
+    const context = await browser.newContext()
+    const member = await context.newPage()
+    const release = Promise.withResolvers<void>()
+    try {
+      await inviteDraftMember(page, member, workspace, agent.id, `draft-member-${crypto.randomUUID()}@example.test`)
+      await useRelayForHttpMocks(member)
+      await member.route(`**/api/${delayed}`, async (route) => {
+        await release.promise
+        if (delayed === 'agents')
+          return route.fulfill({ status: 500, json: { error: 'Agents unavailable' } })
+        await route.continue()
+      }, { times: 1 })
+
+      const permissions = member.waitForResponse('**/api/usable-agents')
+      const otherList = member.waitForResponse(delayed === 'projects' ? '**/api/agents' : '**/api/projects')
+      await member.goto(new URL(workspacePath(`/chats?project=${project.id}`), workspace.url).href)
+      await (await permissions).finished()
+      await (await otherList).finished()
+      await member.getByRole('textbox', { name: 'Message', exact: true }).fill('Scoped draft')
+      await expect(member.getByRole('radio', { name: agent.name, exact: true })).toHaveCount(0)
+      const send = member.getByRole('button', { name: 'Send', exact: true })
+      await expect(send).toBeDisabled()
+      release.resolve()
+      if (delayed === 'agents') {
+        const failure = member.getByRole('alert').filter({ hasText: 'Agents unavailable' })
+        await expect(failure).toBeVisible()
+        await expect(send).toBeDisabled()
+        await failure.getByRole('button', { name: 'Try again' }).click()
+        await expect(failure).toHaveCount(0)
+      }
+
+      await expect(member.getByRole('radio', { name: agent.name, exact: true })).toBeChecked()
+      await expect(member.getByRole('radio', { name: project.name, exact: true })).toBeChecked()
+      await expect(member.getByRole('textbox', { name: 'Message', exact: true })).toHaveValue('Scoped draft')
+      await expect(send).toBeEnabled()
+    }
+    finally {
+      release.resolve()
+      await member.unrouteAll({ behavior: 'wait' })
+      await context.close()
+    }
+  })
+}
+
 test('a long Account email reflows inside the phone and narrow desktop panes', async ({ page, workspace }) => {
   const { email } = workspace.emailProof()
   expect(email).toMatch(/^browser_[a-f0-9]{32}@example\.test$/)

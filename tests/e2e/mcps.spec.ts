@@ -20,6 +20,24 @@ function connectionState(page: Page) {
 
 test.describe.configure({ mode: 'parallel' })
 
+test('retrying the list clears both connection and agent load failures', async ({ page }) => {
+  await useRelayForHttpMocks(page)
+  let down = true
+  await page.route(/\/api\/(agents|mcps)$/, route => down
+    ? route.fulfill({ status: 500, json: { error: 'List unavailable' } })
+    : route.continue())
+
+  await page.goto(workspacePath('/mcps'))
+  await authenticateWorkspace(page)
+  const failure = page.getByRole('alert').filter({ hasText: 'List unavailable' })
+  const retry = failure.getByRole('button', { name: 'Try again' })
+  await expect(retry).toBeVisible()
+  down = false
+  await retry.click()
+  await expect(page.getByText('Connect your tools', { exact: true })).toBeVisible()
+  await expect(failure).toHaveCount(0)
+})
+
 test('New conversation returns focus to an unsaved MCP field or opens the composer', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 920, height: 844 })
   const connection = await workspace.api('/api/mcps', 'POST', {

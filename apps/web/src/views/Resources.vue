@@ -23,9 +23,10 @@ import { importProject } from '../../../../packages/contracts/generated/importPr
 import { listPluginPackages } from '../../../../packages/contracts/generated/listPluginPackages'
 import { replaceProject } from '../../../../packages/contracts/generated/replaceProject'
 import { accessSummary } from '../agent-access'
-import { canUseAgent } from '../agent-use'
 import {
   api,
+  canStartChatAs,
+  listStatus,
   notify,
   refresh,
   state,
@@ -36,6 +37,7 @@ import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
 import NewConversationLink from '../components/NewConversationLink.vue'
 import PluginProjectPicker from '../components/PluginProjectPicker.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import VirtualSelect from '../components/VirtualSelect.vue'
@@ -329,6 +331,7 @@ async function remove() {
   <UiAlert v-if="error && !open">
     {{ error }}
   </UiAlert>
+  <ResourceListStatus :kind="props.kind" />
   <div v-if="items.length" class="@container">
     <div class="resource-grid grid" :class="isAgent ? 'grid-cols-2 gap-4 @max-[680px]:grid-cols-1' : 'grid-cols-1 border-t border-line'">
       <article
@@ -376,7 +379,7 @@ async function remove() {
           </div>
         </div>
         <div class="flex items-center justify-between gap-4" :class="isAgent ? 'col-span-2 border-t border-line/60 pt-3' : 'col-start-3 row-start-1 @max-[540px]:col-start-2 @max-[540px]:row-start-2'">
-          <NewConversationLink v-if="!isAgent || canUseAgent(state.usableAgents, item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
+          <NewConversationLink v-if="!isAgent || canStartChatAs(item.id)" :query="{ [isAgent ? 'agent' : 'project']: item.id }" class="inline-flex min-h-8 items-center gap-2 rounded-lg text-xs font-medium text-accent hover:underline focus-visible:outline-2 focus-visible:outline-accent @max-[540px]:min-h-11">
             <Icon :name="MessageCircle" :size="15" />Start chat
           </NewConversationLink>
           <div v-if="state.installationRole === 'owner'" class="flex items-center gap-1">
@@ -413,7 +416,7 @@ async function remove() {
     </div>
   </div>
   <Empty
-    v-else
+    v-else-if="listStatus[props.kind].phase === 'ready'"
     :title="isAgent ? 'Meet your first agent' : 'Where should the work happen?'"
     :description="
       isAgent

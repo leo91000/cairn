@@ -4,13 +4,21 @@ import type {
   Skill,
 } from '../../../packages/contracts/contracts'
 import type { McpView } from '../../../packages/contracts/mcp'
-import { reactive, watch } from 'vue'
+import {
+  computed,
+  onScopeDispose,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import { getInstallationOverview } from '../../../packages/contracts/generated/getInstallationOverview'
 import { listAgents } from '../../../packages/contracts/generated/listAgents'
 import { listMcps } from '../../../packages/contracts/generated/listMcps'
 import { listProjects } from '../../../packages/contracts/generated/listProjects'
 import { listSkills } from '../../../packages/contracts/generated/listSkills'
 import { listUsableAgents } from '../../../packages/contracts/generated/listUsableAgents'
+import { canUseAgent } from './agent-use'
 import { beaconAccountFetch } from './beacon-account-fetch'
 import {
   beaconOrigin,
@@ -110,12 +118,29 @@ function connectionScope() {
   return JSON.stringify([state.installationId, state.accountId, state.csrf])
 }
 
-const recoveries = new Map<string, {
+const workspaceGeneration = ref(0)
+const recovered = shallowRef<Promise<void>>()
+
+interface Recovery {
   scope: string
   controller: AbortController
   promise: Promise<void>
   reconcile: boolean
-}>()
+  firstFailure: boolean
+  announced: boolean
+}
+
+const recoveries = new Map<string, Recovery>()
+
+// Announce the first successful probe and the one that actually restores
+// the read. A permanently unavailable endpoint must not reload every list
+// on every retry, or prevent another read from reporting a new recovery.
+function announceRecovery(attempt: Recovery) {
+  if (attempt.reconcile || attempt.announced)
+    return
+  attempt.announced = true
+  recovered.value = attempt.promise
+}
 
 watch(() => [connectionScope(), state.authenticated, state.signingOut, documentLifetime.value.signal.aborted], () => {
   for (const [probe, recovery] of recoveries) {
@@ -175,11 +200,16 @@ function connectionProbe(account: boolean): [string, (signal: AbortSignal) => Pr
   return [apiUrl('/overview'), signal => getInstallationOverview((path, options) => requestOnce(apiUrl(path), { ...options, signal }), {})]
 }
 
-function recoverConnection(scope: string, reconcile: boolean, [probe, request]: ReturnType<typeof connectionProbe>) {
+function recoverConnection(
+  scope: string,
+  [probe, request]: ReturnType<typeof connectionProbe>,
+  { reconcile, firstFailure }: Pick<Recovery, 'reconcile' | 'firstFailure'>,
+) {
   const recovery = recoveries.get(probe)
   if (recovery?.scope === scope) {
     recovery.reconcile ||= reconcile
-    return recovery.promise
+    recovery.firstFailure ||= firstFailure
+    return recovery
   }
 
   const controller = new AbortController()
@@ -211,17 +241,23 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
     controller,
     promise,
     reconcile,
+    firstFailure,
+    announced: false,
   }
   recoveries.set(probe, attempt)
   // Mutations are never replayed; reload lists to reconcile an uncertain result.
   void promise.then(async () => {
-    if (!signal.aborted && attempt.reconcile && connectionScope() === scope && state.authenticated && !state.signingOut)
+    if (signal.aborted || connectionScope() !== scope || !state.authenticated || state.signingOut)
+      return
+    if (attempt.reconcile)
       await refresh()
+    else if (attempt.firstFailure)
+      announceRecovery(attempt)
   }).catch((error) => {
     if (!signal.aborted && connectionScope() === scope && state.authenticated && !state.signingOut)
       state.error = (error as Error).message
   })
-  return promise
+  return attempt
 }
 
 export function redirect(url: string) {
@@ -284,6 +320,7 @@ async function requestOnce<T = any>(
   options: RequestInit = {},
   measurement = clientPerformance.capture(),
 ): Promise<T> {
+  const generation = workspaceGeneration.value
   let response: Response
   let text: string
   try {
@@ -313,7 +350,8 @@ async function requestOnce<T = any>(
   }
 
   if (!response.ok) {
-    if (response.status === 401)
+    // A reply from the previous session cannot sign out a renewed one.
+    if (response.status === 401 && generation === workspaceGeneration.value)
       authenticationFailed()
     // A refused change may come from access the owner just removed: show what remains.
     const method = (options.method || 'GET').toUpperCase()
@@ -329,13 +367,18 @@ async function requestOnce<T = any>(
   return data
 }
 
-async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false): Promise<T> {
+interface ListRead {
+  current: () => boolean
+  retryAfter?: Promise<void>
+}
+
+async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false, list?: ListRead): Promise<T> {
   options = { ...options, signal: documentSignal(options.signal) }
   const measurement = clientPerformance.capture()
   const method = (options.method || 'GET').toUpperCase()
   const finish = clientPerformance.begin(method === 'GET' || method === 'HEAD' ? 'API_READ' : 'API_WRITE', measurement)
   try {
-    const result = await recoverableRequest<T>(url, options, account, measurement)
+    const result = await recoverableRequest<T>(url, options, account, measurement, list)
     options.signal?.throwIfAborted()
     finish?.('ok')
     return result
@@ -346,14 +389,26 @@ async function requestApi<T = any>(url: string, options: RequestInit = {}, accou
   }
 }
 
-async function recoverableRequest<T = any>(url: string, options: RequestInit, account: boolean, measurement: ReturnType<typeof clientPerformance.capture>): Promise<T> {
+async function recoverableRequest<T = any>(
+  url: string,
+  options: RequestInit,
+  account: boolean,
+  measurement: ReturnType<typeof clientPerformance.capture>,
+  list?: ListRead,
+): Promise<T> {
   const scope = connectionScope()
+  const generation = workspaceGeneration.value
+  const current = () => generation === workspaceGeneration.value && (!list || list.current())
+  let retry: Recovery | undefined
   while (true) {
     try {
-      return await requestOnce<T>(url, options, measurement)
+      const result = await requestOnce<T>(url, options, measurement)
+      if (retry && current())
+        announceRecovery(retry)
+      return result
     }
     catch (error) {
-      const active = !!state.installationId && connectionScope() === scope && state.authenticated && !state.signingOut
+      const active = !!state.installationId && current() && state.authenticated && !state.signingOut
       if (!(error instanceof ConnectionError))
         throw error
       if (!active)
@@ -361,17 +416,23 @@ async function recoverableRequest<T = any>(url: string, options: RequestInit, ac
 
       const method = (options.method || 'GET').toUpperCase()
       const mutation = method !== 'GET' && method !== 'HEAD'
-      const pending = recoverConnection(scope, mutation && !account, connectionProbe(account))
+      const pending = recoverConnection(scope, connectionProbe(account), {
+        reconcile: mutation && !account,
+        firstFailure: !mutation && !retry,
+      })
       if (mutation) {
         notify('Connection unavailable. Please try again.')
         throw new ApiError('', 0)
       }
 
-      await awaitRecovery(pending, options.signal)
+      if (list)
+        list.retryAfter = pending.promise
+      await awaitRecovery(pending.promise, options.signal)
       if (options.signal?.aborted)
         throw options.signal.reason
-      if (connectionScope() !== scope || !state.authenticated || state.signingOut)
+      if (!current() || !state.authenticated || state.signingOut)
         throw new ApiError('', 0)
+      retry = pending
     }
   }
 }
@@ -497,26 +558,92 @@ export function ownerPage(path: string) {
   return ['/plugins', '/mcps', '/connections', '/nodes', '/authorize'].includes(path) || path.startsWith('/plugins/') || path.startsWith('/mcps/') || path.startsWith('/agents/')
 }
 
-export async function refreshSkills() {
-  const scope = connectionScope()
-  const skills = await listSkills(api, {})
-  if (connectionScope() === scope && state.authenticated && !state.signingOut)
-    state.skills = skills
+type ListStatus = { phase: 'loading' | 'ready' } | { phase: 'error', message: string }
+
+let workspaceRequest = 0
+
+// Each list can succeed independently. A later failed request must not discard
+// an earlier success, but an older response must never undo a newer success.
+function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: T) => void) {
+  const status = ref<ListStatus>({ phase: 'loading' })
+  let started = 0
+  let applied = 0
+  let pending: Promise<void> | undefined
+  let latest: { read: ListRead, result: Promise<void> } | undefined
+
+  async function load(request: number, list: ListRead) {
+    const generation = workspaceGeneration.value
+    const get: typeof api = (path, options) => requestApi(apiUrl(path), options, false, list)
+
+    status.value = { phase: 'loading' }
+    try {
+      const items = await read(get)
+      if (request > applied && state.authenticated && !state.signingOut) {
+        apply(items)
+        applied = request
+        if (request === started)
+          status.value = { phase: 'ready' }
+      }
+    }
+    catch (error) {
+      // A save can be awaiting this read when reconnection replaces it.
+      // Report the replacement's outcome without retrying the obsolete GET.
+      if (!list.current() && latest && generation === workspaceGeneration.value)
+        return latest.result
+      if (list.current())
+        status.value = { phase: 'error', message: (error as Error).message }
+      throw error
+    }
+    finally {
+      if (request === started)
+        pending = undefined
+    }
+  }
+
+  function refresh() {
+    const request = ++started
+    const read: ListRead = { current: () => request === started }
+    pending = load(request, read)
+    latest = { read, result: pending }
+    return pending
+  }
+
+  return {
+    status,
+    refresh,
+    join: () => pending ?? refresh(),
+    recover(probe: Promise<void>) {
+      if (latest?.read.retryAfter === probe) {
+        if (pending)
+          return pending
+        if (status.value.phase === 'ready')
+          return Promise.resolve()
+      }
+
+      return refresh()
+    },
+    fence() {
+      applied = ++started
+      pending = undefined
+      latest = undefined
+    },
+  }
 }
 
-let mcpRefresh = 0
-let appliedMcpRefresh = 0
+const agents = workspaceList(get => listAgents(get, {}), output => state.agents = output.agents)
+const projects = workspaceList(get => listProjects(get, {}), output => state.projects = output.projects)
+const skills = workspaceList(get => listSkills(get, {}), items => state.skills = items)
+const usableAgents = workspaceList(get => listUsableAgents(get, {}), output => state.usableAgents = output.agentIds)
+export const usableAgentStatus = usableAgents.status
+export const refreshAgentList = agents.refresh
+export const refreshSkills = skills.refresh
+
 let mcpHistory: {
   scope: string
   listed: Set<string>
   removed: Map<string, number>
   version: number
 } | undefined
-
-watch(() => state.authenticated && !state.signingOut, (active) => {
-  if (!active)
-    mcpHistory = undefined
-}, { flush: 'sync' })
 
 function mcpListHistory() {
   const scope = connectionScope()
@@ -532,6 +659,27 @@ function mcpListHistory() {
   return mcpHistory
 }
 
+async function readMcps(get: typeof api) {
+  return state.installationRole === 'owner' ? (await listMcps(get, {})).mcps : []
+}
+
+const mcps = workspaceList(readMcps, (items) => {
+  const history = mcpListHistory()
+  if (state.installationRole === 'owner') {
+    // Only a list can establish that a previous create was visible on the server.
+    const currentIds = new Set(items.map(item => item.id))
+    for (const id of history.listed) {
+      if (!currentIds.has(id))
+        history.removed.set(id, ++history.version)
+    }
+
+    history.listed = currentIds
+  }
+
+  state.mcps = items
+})
+export const refreshMcps = mcps.refresh
+
 export function captureMcpRemovals() {
   const history = mcpListHistory()
   const started = history.version
@@ -539,7 +687,7 @@ export function captureMcpRemovals() {
 }
 
 export function fenceMcpRefresh() {
-  appliedMcpRefresh = ++mcpRefresh
+  mcps.fence()
 }
 
 export function forgetDeletedMcp(id: string) {
@@ -571,99 +719,130 @@ export function rememberMcpView(view: McpView, { allowInsert = false } = {}): Mc
   return view
 }
 
-export async function refreshMcps() {
-  const request = ++mcpRefresh
-  const scope = connectionScope()
-  const owner = state.installationRole === 'owner'
-  const mcps = owner ? (await listMcps(api, {})).mcps : []
-  if (request > appliedMcpRefresh && connectionScope() === scope && state.authenticated
-    && !state.signingOut && owner === (state.installationRole === 'owner')) {
-    appliedMcpRefresh = request
-    const history = mcpListHistory()
-    if (owner) {
-      // Only a list can establish that a previous create was visible on the server.
-      const currentIds = new Set(mcps.map(item => item.id))
-      for (const id of history.listed) {
-        if (!currentIds.has(id))
-          history.removed.set(id, ++history.version)
-      }
-
-      history.listed = currentIds
-    }
-
-    state.mcps = mcps
-  }
+const resources = {
+  agents,
+  projects,
+  skills,
+  mcps,
 }
+const lists = Object.values(resources)
 
-let agentRefresh = 0
-let appliedAgentRefresh = 0
-
-function applyAgentList(scope: string, request: number, agents: Agent[]) {
-  if (request <= appliedAgentRefresh || connectionScope() !== scope || !state.authenticated || state.signingOut)
-    return
-  appliedAgentRefresh = request
-  state.agents = agents
-}
-
-export async function refreshAgentList() {
-  const scope = connectionScope()
-  const request = ++agentRefresh
-  const { agents } = await listAgents(api, {})
-  applyAgentList(scope, request, agents)
-}
-
-export async function refresh() {
-  const scope = connectionScope()
-  const agentRequest = ++agentRefresh
-  let lists: [Agent[], Project[], Skill[], void, string[] | null]
-  try {
-    const owner = state.installationRole === 'owner'
-    lists = await Promise.all([
-      listAgents(api, {}).then(output => output.agents),
-      listProjects(api, {}).then(output => output.projects),
-      listSkills(api, {}),
-      refreshMcps(),
-      owner ? Promise.resolve(null) : listUsableAgents(api, {}).then(output => output.agentIds),
-    ])
-  }
-  catch (error) {
-    if (connectionScope() === scope)
-      state.workspaceLoaded = false
-    throw error
-  }
-
-  if (connectionScope() !== scope || !state.authenticated || state.signingOut)
-    return
-  const [agents, projects, skills, _mcps, usableAgents] = lists
-  applyAgentList(scope, agentRequest, agents)
-  Object.assign(state, {
-    projects,
-    skills,
-    usableAgents,
-    workspaceLoaded: true,
+function resourceStatus(kind: keyof typeof resources) {
+  return computed<ListStatus>(() => {
+    const status = resources[kind].status.value
+    if (state.installationOnline === false && !state[kind].length && status.phase === 'ready')
+      return { phase: 'loading' }
+    return status
   })
 }
 
-let usableRefresh: Promise<void> | null = null
+export const listStatus = reactive({
+  agents: resourceStatus('agents'),
+  projects: resourceStatus('projects'),
+  skills: resourceStatus('skills'),
+  mcps: resourceStatus('mcps'),
+})
+
+// A tab can miss a whole outage while asleep. Recheck a cached empty
+// list on entry, without duplicating a workspace read already in flight.
+export function checkResourceList(kind: keyof typeof resources) {
+  if (state.installationOnline === false || !state.authenticated || state.signingOut)
+    return
+  if (kind === 'mcps' || !state[kind].length || listStatus[kind].phase === 'error')
+    void resources[kind].join().catch(() => {})
+}
+
+// Invalidate synchronously, including when a session leaves and returns to
+// the same scope before Vue renders the next frame.
+watch([connectionScope, () => state.authenticated, () => state.signingOut, () => state.installationRole], () => {
+  workspaceGeneration.value++
+  workspaceRequest++
+  mcpHistory = undefined
+  for (const list of [...lists, usableAgents]) {
+    list.fence()
+    list.status.value = { phase: 'loading' }
+  }
+
+  state.workspaceLoaded = false
+}, { flush: 'sync' })
+
+// Renewing the same session keeps open editors and the last usable rows
+// intact. Never retain them across accounts, installations or role changes.
+watch([() => state.accountId, () => state.installationId, () => state.installationRole, () => state.authenticated], () => {
+  state.usableAgents = null
+  state.agents = []
+  state.projects = []
+  state.skills = []
+  state.mcps = []
+}, { flush: 'sync' })
+
+// The agent list can arrive before a member's permissions.
+export function canStartChatAs(agentId: string) {
+  return state.installationRole === 'owner' || (state.usableAgents !== null && canUseAgent(state.usableAgents, agentId))
+}
 
 /** A member's usable agents change whenever the owner gives or removes access (ADR-0075). */
 export function refreshUsableAgents() {
   if (state.installationRole !== 'member' || !state.authenticated || state.signingOut)
     return Promise.resolve()
-  usableRefresh ??= (async () => {
-    const scope = connectionScope()
-    try {
-      const output = await listUsableAgents(api, {})
-      if (connectionScope() === scope && state.authenticated && !state.signingOut)
-        state.usableAgents = output.agentIds
+  // The last known list stays; the server still decides.
+  return usableAgents.join().catch(() => {})
+}
+
+async function loadWorkspace(probe?: Promise<void>) {
+  const request = ++workspaceRequest
+  const visibleLists = state.installationRole === 'member' ? [...lists, usableAgents] : lists
+  const reads = visibleLists.map(list => probe ? list.recover(probe) : list.refresh())
+
+  try {
+    await Promise.all(reads)
+    if (request === workspaceRequest && state.authenticated && !state.signingOut)
+      state.workspaceLoaded = true
+  }
+  catch (error) {
+    if (request === workspaceRequest)
+      state.workspaceLoaded = false
+    throw error
+  }
+}
+
+export function refresh() {
+  return loadWorkspace()
+}
+
+export function useWorkspaceRefresh() {
+  const active = () => state.authenticated && !state.signingOut && !state.redirecting && !documentLifetime.value.signal.aborted
+
+  function reload() {
+    if (active() && state.installationOnline !== false)
+      void refresh().catch(() => {})
+  }
+
+  // The browser can miss a transition or misjudge reachability. Invalidate
+  // cached empty results on disconnect, but let each fresh read settle.
+  function offline() {
+    for (const kind of Object.keys(resources) as (keyof typeof resources)[]) {
+      const { status } = resources[kind]
+      if (!state[kind].length && status.value.phase === 'ready')
+        status.value = { phase: 'error', message: 'Connection unavailable.' }
     }
-    // The last known list stays; the server still decides.
-    catch {}
-    finally {
-      usableRefresh = null
-    }
-  })()
-  return usableRefresh
+  }
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('offline', offline)
+    window.addEventListener('online', reload)
+    onScopeDispose(() => {
+      window.removeEventListener('offline', offline)
+      window.removeEventListener('online', reload)
+    })
+  }
+
+  watch([workspaceGeneration, documentLifetime, () => state.redirecting, () => state.installationOnline], reload, { immediate: true })
+
+  watch(recovered, (probe) => {
+    if (probe && active())
+      void loadWorkspace(probe).catch(() => {})
+  })
 }
 
 export function date(value: number | null | undefined) {

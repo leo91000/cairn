@@ -46,6 +46,7 @@ import {
   api,
   ApiError,
   apiUpload,
+  listStatus,
   refreshSkills,
   state,
 } from '../api'
@@ -102,6 +103,7 @@ import NodeExecution from '../components/NodeExecution.vue'
 import PlanBar from '../components/PlanBar.vue'
 import QueueStrip from '../components/QueueStrip.vue'
 import RecoveryNotice from '../components/RecoveryNotice.vue'
+import ResourceListStatus from '../components/ResourceListStatus.vue'
 import SideQuestionButton from '../components/SideQuestionButton.vue'
 import SkillTextarea from '../components/SkillTextarea.vue'
 import SubagentBar from '../components/SubagentBar.vue'
@@ -417,10 +419,20 @@ const busy = ref(false)
 const submitting = ref(false)
 const editing = ref<string | null>(null)
 
+// Keep the provisional draft key until choosing an agent can also validate
+// the linked project. An incomplete list says nothing about project access.
+const draftAccess = computed(() => {
+  if (!state.agents.length && state.usableAgents?.length)
+    return null
+  if (draftProject.value && !state.projects.length && listStatus.projects.phase === 'loading')
+    return null
+  return state.usableAgents
+})
+
 // A link may name an agent the member cannot use: start on one they can.
 function requestedAgent() {
   const requested = draftAgent.value
-  return requested && canUseAgent(state.usableAgents, requested) ? requested : defaultAgent(state.usableAgents, state.agents)
+  return requested && canUseAgent(draftAccess.value, requested) ? requested : defaultAgent(draftAccess.value, state.agents)
 }
 
 const agentId = ref(requestedAgent())
@@ -623,7 +635,9 @@ const phoneDescription = computed(() => [
   heading.value?.provider ? `Latest harness: ${providers[heading.value.provider].label}` : '',
   connectionDescription.value,
 ].filter(Boolean).join(' · '))
-const agents = computed(() => state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id)))
+const agents = computed(() => state.installationRole === 'member' && draftAccess.value === null
+  ? []
+  : state.agents.filter(agent => canUseAgent(draftAccess.value, agent.id)))
 const currentProvider = computed(() => detail.value?.execution?.snapshot?.agent.provider || selectedAgent.value?.provider || 'codex')
 const savedAssistant = computed(() => {
   const message = editing.value && detail.value?.messages.find(message => message.id === editing.value)
@@ -658,7 +672,16 @@ const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
 const planRequested = computed(() => planning.value)
 const planBlocked = computed(() => planRequested.value && (!planAllowed.value || !planAvailable.value))
 const planUnavailableMessage = computed(() => planEnabled.value ? 'Plan requires Codex, Claude Code or Antigravity. Choose a compatible agent, or turn Plan off to send an ordinary request.' : 'Plan is disabled for this installation. Enable it in installation settings, or turn Plan off to send an ordinary request.')
-const canSend = computed(() => !readOnly.value && !noAgent.value && !planBlocked.value && !inactive.value && (!route.params.id || (detail.value?.id === route.params.id || detail.value?.slug === route.params.id)) && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
+// A member can edit a provisional draft before the destination is known.
+const targetReady = computed(() => {
+  if (route.params.id)
+    return detail.value?.id === route.params.id || detail.value?.slug === route.params.id
+  if (state.installationRole === 'owner')
+    return !!agentId.value
+  return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
+})
+const canSend = computed(() => targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
+  && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => planRequested.value && !detail.value?.execution?.chatExecution?.plan)
 // The running turn keeps its coding agent, model, reasoning and speed: a message changing them
@@ -705,7 +728,7 @@ let createdChat: Chat | undefined
 let draftKey = ''
 let restoringDraft = false
 let draftEdited = false
-let waitingForDraftAgent = state.usableAgents === null
+let waitingForDraftAgent = draftAccess.value === null
 
 function slugDraftKey() {
   const slug = resolvedChatSlug.value
@@ -722,11 +745,19 @@ function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
     persistDraft(key, text, String(plan))
 }
 
+function validateProject() {
+  const allowed = selectedAgent.value?.access.projects
+  const restricted = allowed && !allowed.includes(projectId.value)
+  const missing = listStatus.projects.phase === 'ready' && !projects.value.some(project => project.value === projectId.value)
+  if (restricted || missing)
+    projectId.value = ''
+}
+
 function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boolean, previousKey?: string } = {}) {
   restoringDraft = true
   try {
-    if (previousKey && !projects.value.some(project => project.value === projectId.value))
-      projectId.value = ''
+    if (previousKey)
+      validateProject()
 
     draftKey = workspaceDraftKey(draftScope, selectedChatId.value, agentId.value, projectId.value)
     if (previousKey)
@@ -754,7 +785,7 @@ function loadDraft({ keepPlanning = false, previousKey }: { keepPlanning?: boole
 // On a path-based installation, access can finish loading while Account settings is open.
 const linkedAgent = typeof route.query.agent === 'string' ? route.query.agent : ''
 const requestedMain = !linkedAgent || linkedAgent === MAIN_AGENT_ID
-const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(state.usableAgents, MAIN_AGENT_ID)
+const provisionalMainKey = !route.params.id && requestedMain && agentId.value && !canUseAgent(draftAccess.value, MAIN_AGENT_ID)
   ? workspaceDraftKey(draftScope, undefined, MAIN_AGENT_ID, projectId.value)
   : undefined
 loadDraft({ previousKey: provisionalMainKey })
@@ -767,7 +798,7 @@ const stopDraftCleanup = onDraftCleanup((matches) => {
   }
 })
 onBeforeUnmount(stopDraftCleanup)
-watch([() => state.usableAgents, agents], ([usable]) => {
+watch([draftAccess, agents], ([usable]) => {
   if (route.params.id || usable === null)
     return
 
@@ -798,10 +829,7 @@ watch([draft, planning], () => {
     saveDraft()
   }
 }, { flush: 'sync' })
-watch(agentId, () => {
-  if (!projects.value.some(project => project.value === projectId.value))
-    projectId.value = ''
-}, { flush: 'sync' })
+watch(agentId, validateProject, { flush: 'sync' })
 // A list-only batch reuses the previous chat. Reapplying it would undo a title
 // already saved here while its new conversation snapshot is still in flight.
 watch(() => live.snapshot.value?.chat, (chat) => {
@@ -895,7 +923,7 @@ function newConversation(text = '', { focus = true } = {}) {
   planning.value = false
   resumeReasoningIntent.value = { kind: 'untouched' }
   speed.value = ''
-  agentId.value = defaultAgent(state.usableAgents, state.agents)
+  agentId.value = defaultAgent(draftAccess.value, state.agents)
   projectId.value = ''
   createdChat = undefined
   submission = undefined
@@ -1975,6 +2003,11 @@ function key(event: KeyboardEvent) {
               <h2 class="mb-7 text-[30px] font-semibold tracking-tight phone:text-2xl">
                 What are we building?
               </h2>
+              <ResourceListStatus
+                v-if="!route.params.id && !targetReady && !noAgent"
+                kind="agents"
+                errors-only
+              />
               <div v-if="!route.params.id && agents.length" class="mb-6 grid w-full gap-4 text-left">
                 <fieldset :disabled="busy" class="min-w-0">
                   <legend class="mb-2 text-xs font-semibold text-muted">

@@ -11,8 +11,8 @@ import {
   watch,
 } from 'vue'
 import { MAIN_AGENT_ID } from '../../../../packages/contracts/constants'
-import { canUseAgent, defaultAgent } from '../agent-use'
-import { state } from '../api'
+import { defaultAgent } from '../agent-use'
+import { canStartChatAs, state } from '../api'
 import { chatList } from '../chat-list'
 import { paletteRunsHighlightedCommand } from '../command-palette-keys'
 import {
@@ -181,7 +181,7 @@ const commands = computed<Command[]>(() => {
   }
 
   // Members start conversations only with the agents they may use.
-  for (const agent of state.agents.filter(agent => canUseAgent(state.usableAgents, agent.id))) {
+  for (const agent of state.agents.filter(agent => canStartChatAs(agent.id))) {
     items.push({
       id: `agent-${agent.id}`,
       group: 'Agents',

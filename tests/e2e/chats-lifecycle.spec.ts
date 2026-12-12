@@ -199,6 +199,27 @@ test('starting a conversation from the command palette focuses its composer', as
   await expect(picker).toHaveCount(0)
 })
 
+test('changing agents while projects load clears a project outside the new agent’s access', async ({ page, workspace }) => {
+  const agent = workspace.service.agent({ name: 'Restricted fixture agent', access: { projects: [], skills: null, mcps: null } })
+  const project = workspace.service.store.projects()[0]!
+  await useRelayForHttpMocks(page)
+  const release = Promise.withResolvers<void>()
+  await page.route('**/api/projects', async (route) => {
+    await release.promise
+    await route.continue()
+  })
+
+  try {
+    await page.goto(workspacePath(`/chats?project=${project.id}`))
+    await authenticateWorkspace(page)
+    await page.getByRole('radio', { name: agent.name, exact: true }).check()
+    await expect(page.getByRole('radio', { name: 'All authorized projects', exact: true })).toBeChecked()
+  }
+  finally {
+    release.resolve()
+  }
+})
+
 test('explicit conversation links and agent commands focus the composer', async ({ page, workspace }) => {
   const agent = workspace.service.agent({ name: 'Focus fixture agent', access: { projects: [], skills: null, mcps: null } })
   await page.setViewportSize({ width: 1440, height: 900 })
