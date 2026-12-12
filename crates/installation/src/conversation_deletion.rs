@@ -26,7 +26,7 @@ fn forget_deleted_disk(db: &Db<'_>, run: &str, node: &str, disk: &str) -> Result
     // the broken retirement still named its old run.
     db.0.execute(
         "DELETE FROM records WHERE kind='node-volumes' AND id=?1
-         AND (?2=?3 OR json_extract(data,'$.legacyRunId')=?3)",
+         AND coalesce(json_extract(data,'$.legacyRunId'),?2)=?3",
         [&format!("{run}:{node}"), run, disk],
     )?;
     Ok(())

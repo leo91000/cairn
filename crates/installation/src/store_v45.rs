@@ -57,6 +57,9 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         let Some(chat_id) = chat_id else {
             continue;
         };
+        if *latest && run_id != chat_id {
+            rekey_chat_requests(db, run_id, chat_id)?;
+        }
         let old_prefix = format!("/api/runs/{run_id}/artifacts/");
         let new_prefix = format!("/api/chats/{chat_id}/artifacts/");
         db.0.execute(
@@ -397,10 +400,35 @@ pub(crate) fn repair(db: &Db<'_>) -> Result<()> {
                            WHERE live.chat_id=json_extract(r.data,'$.runId'))
          GROUP BY old",
     )?;
-    let mappings = query
+    let mut mappings = query
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<RunMap>>()?;
 
+    // A previous retirement can have completed while an interrupted
+    // whole-disk purge still blocks the node. Its receipt independently
+    // identifies the old disk, even after the execution has disappeared.
+    for release in db.list("native-capacity-purge-releases")? {
+        let Some(old) = release["runId"].as_str() else {
+            continue;
+        };
+        if mappings.contains_key(old) || db.has_run(old)? {
+            continue;
+        }
+        let orphan = Retirement {
+            id: id(),
+            run_id: old.to_owned(),
+            expired_at: now(),
+            ..Default::default()
+        };
+        db.put("environment-retirements", &serde_json::to_value(orphan)?)?;
+        mappings.insert(old.to_owned(), old.to_owned());
+    }
+
+    for (old, chat) in &mappings {
+        if old != chat {
+            rekey_chat_requests(db, old, chat)?;
+        }
+    }
     repair_targets(db, &mappings)?;
     rekey(db, &mappings)
 }
@@ -480,6 +508,18 @@ fn fill_missing_flags(data: &mut Value) {
             data[field] = json!(false);
         }
     }
+}
+
+// These requests already have chat-scoped keys. The embedded run still
+// has to match the execution that survived, including during v45 repair.
+fn rekey_chat_requests(db: &Db<'_>, old: &str, chat: &str) -> Result<()> {
+    db.0.execute(
+        "UPDATE kv SET data=json_set(data,'$.runId',?2)
+         WHERE key IN ('wait-takeover:' || ?2, 'chat-title-pending:' || ?2)
+           AND json_extract(data,'$.runId')=?1",
+        params![old, chat],
+    )?;
+    Ok(())
 }
 
 fn rekey(db: &Db<'_>, mappings: &RunMap) -> Result<()> {

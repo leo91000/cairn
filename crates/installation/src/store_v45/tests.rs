@@ -55,8 +55,35 @@ fn legacy_database(config: &crate::config::Config) -> Connection {
             }),
         )
         .unwrap();
+    for prefix in ["wait-takeover:", "chat-title-pending:"] {
+        Db(&db)
+            .set(
+                &format!("{prefix}{ACTIVE}"),
+                &json!({
+                    "runId":ACTIVE_RUN, "revision":"original", "observation":{"ready":true},
+                }),
+                None,
+            )
+            .unwrap();
+    }
     db.execute_batch("COMMIT").unwrap();
     db
+}
+
+async fn check_chat_requests(store: &crate::store::Store) {
+    for prefix in ["wait-takeover:", "chat-title-pending:"] {
+        let request = store
+            .kv(&format!("{prefix}{ACTIVE}"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            request,
+            json!({
+                "runId":ACTIVE, "revision":"original", "observation":{"ready":true},
+            })
+        );
+    }
 }
 
 fn controller() -> axum::Router {
@@ -96,6 +123,12 @@ async fn migrated_environments_detach_clean_up_and_admit_again() {
              VALUES (?1,0,256,1,1)", [ATTEMPT],
         ).unwrap();
         db.execute(
+            "INSERT INTO background_jobs(request_id,run_id,attempt_id,job_id,payload_hash,outcome)
+             VALUES ('request',?1,?2,?3,'payload',NULL)",
+            params![ACTIVE_RUN, ATTEMPT, id()],
+        )
+        .unwrap();
+        db.execute(
             "INSERT INTO run_checkpoints VALUES (?1,?2)",
             params![
                 ACTIVE_RUN,
@@ -110,6 +143,7 @@ async fn migrated_environments_detach_clean_up_and_admit_again() {
     let (origin, server) = crate::common::serve_locally(controller()).await;
     config.public_url = origin;
     let service = Service::new(config).await.unwrap();
+    check_chat_requests(&service.store).await;
     service
         .store
         .read(|db| {
@@ -117,6 +151,11 @@ async fn migrated_environments_detach_clean_up_and_admit_again() {
             assert!(environment_expiration::admission_blocked(db, RETAINED)?);
             assert_eq!(db.run(ACTIVE)?.unwrap()["status"], "cancelled");
             assert_eq!(db.attempt(ATTEMPT)?.unwrap().run_id, ACTIVE);
+            assert!(crate::worker::jobs::has_pending_job(
+                db,
+                ACTIVE,
+                Some(ATTEMPT)
+            )?);
             assert_eq!(
                 db.get("node-volumes", &format!("{RETAINED}:{NODE}"))?
                     .unwrap()["runId"],
@@ -128,6 +167,15 @@ async fn migrated_environments_detach_clean_up_and_admit_again() {
         .unwrap();
 
     service.detach_retired_environments().await.unwrap();
+    service.store.read(|db| {
+        assert!(!crate::worker::jobs::has_pending_job(db, ACTIVE, None)?);
+        let state: String = db.0.query_row(
+            "SELECT json_extract(outcome,'$.state') FROM background_jobs WHERE request_id='request'",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(state, "unknown");
+        Ok(())
+    }).await.unwrap();
     assert!(
         service
             .store
@@ -232,6 +280,7 @@ async fn already_migrated_retirements_are_repaired_once_before_workers_start() {
         conn.execute_batch("COMMIT").unwrap();
     }
     let store = crate::store::Store::open(&config.data_dir).unwrap();
+    check_chat_requests(&store).await;
     let repaired = store.list("environment-retirements").await.unwrap();
     let active: Retirement = store
         .get_as("environment-retirements", &active_id)
@@ -356,7 +405,7 @@ async fn capacity_records_follow_conversations_without_crediting_a_new_disk() {
 
 #[tokio::test]
 async fn orphan_cleanup_does_not_require_a_surviving_execution() {
-    for version in [44, 45] {
+    for (version, purge_only) in [(44, false), (45, false), (45, true)] {
         let root = tempfile::tempdir().unwrap();
         let mut config = crate::common::config(root.path());
         {
@@ -382,7 +431,10 @@ async fn orphan_cleanup_does_not_require_a_surviving_execution() {
                     }),
                 )
                 .unwrap();
-            if version == 45 {
+            if purge_only {
+                conn.execute("DELETE FROM records WHERE kind='node-volumes'", [])
+                    .unwrap();
+            } else if version == 45 {
                 Db(&conn)
                     .put(
                         "environment-retirements",
@@ -392,6 +444,8 @@ async fn orphan_cleanup_does_not_require_a_surviving_execution() {
                         }),
                     )
                     .unwrap();
+            }
+            if version == 45 {
                 conn.execute_batch(include_str!("../schema_v45.sql"))
                     .unwrap();
             }
@@ -622,4 +676,32 @@ async fn separate_deletions_keep_their_own_acknowledgements_and_new_preparation(
         );
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn replacement_expiration_never_claims_a_legacy_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    drop(legacy_database(&config));
+    let service = Service::new(config).await.unwrap();
+    service.detach_retired_environments().await.unwrap();
+    service
+        .store
+        .transaction(|db| {
+            db.update_run_boundary(RETAINED, &json!({"environmentExpired": false}))?;
+            let expiration =
+                environment_expiration::Expiration::new(EnvironmentExpirationCause::Inactivity);
+            environment_expiration::request_in(db, RETAINED, &expiration, false)?;
+            let current = db.run(RETAINED)?.unwrap();
+            let latest = current["environmentRetirementId"].as_str().unwrap();
+            let retirement: Retirement = db.get_as("environment-retirements", latest)?.unwrap();
+            assert!(retirement.nodes.is_empty());
+            assert_eq!(
+                environment_expiration::retiring_nodes(db, RETAINED)?,
+                [NODE]
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
 }

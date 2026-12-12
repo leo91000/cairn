@@ -1180,6 +1180,7 @@ fn detach_environment_in(
         .into_iter()
         .filter(|volume| {
             volume["runId"] == run_id
+                && volume["legacyRunId"].is_null()
                 && (volume["materialized"] == true || volume["stagingCleanup"] == true)
         })
         .map(|volume| text(&volume, "nodeId").to_owned())
@@ -1725,6 +1726,25 @@ impl Service {
                     .put(RETIREMENTS, serde_json::to_value(&retirement)?)
                     .await?;
             }
+        }
+        if retirement.legacy_run_id.is_some() {
+            // v45 replaced the checkpoint before restart recovery could
+            // settle held jobs. Only the captured attempts are fenced here.
+            let run = retirement.run_id.clone();
+            let attempts = retirement.plan_ids();
+            self.store
+                .transaction(move |db| {
+                    for attempt in attempts {
+                        crate::worker::jobs::unknown(
+                            db,
+                            &run,
+                            &attempt,
+                            "The retired environment stopped before job completion was confirmed.",
+                        )?;
+                    }
+                    Ok(())
+                })
+                .await?;
         }
         if !retirement.local {
             let run = retirement.run_id.clone();
