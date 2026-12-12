@@ -3932,3 +3932,115 @@ async fn agent_save_during_resume_acknowledgement_only_reauthorizes_the_relay() 
     assert_eq!(submissions.load(Ordering::SeqCst), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn agent_save_during_oauth_rotation_does_not_repeat_the_exchange() {
+    check_rotated_credential(false).await;
+    check_rotated_credential(true).await;
+}
+
+async fn check_rotated_credential(replace_before_retry: bool) {
+    use crate::{
+        agent_fixture::AgentFixture,
+        plugins::{connections, management, oauth, registry},
+    };
+    use axum::{Json, Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let package = registry::active(&service, "gmail").await.unwrap();
+    let mut connection = connections::Connection::draft(
+        &crate::config::id(),
+        "gmail",
+        json!({ "clientId": "fixture" }),
+        Vec::new(),
+    );
+    connection.enabled = true;
+    connection.name = "Fixture".into();
+    connection.revision = crate::config::id();
+    let saved = connection.clone();
+    service
+        .store
+        .transaction(move |db| db.save_plugin_instance(&saved))
+        .await
+        .unwrap();
+    let key = connections::credential_key(&connection.id);
+    let expired = json!({
+        "token": "expired",
+        "oauth": {
+            "tokenUrl": "https://oauth2.googleapis.com/token",
+            "clientId": "fixture",
+            "refreshToken": "first-use-only",
+            "expiresAt": 0,
+        },
+    });
+    service.vault.set(&key, &expired).await.unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let saving = service.clone();
+    let (origin, server) = crate::common::serve_locally(Router::new().route(
+        "/token",
+        post(move || async move {
+            if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Json(json!({ "error": "invalid_grant" }));
+            }
+            saving
+                .agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
+                .await
+                .unwrap();
+            Json(json!({
+                "token_type": "Bearer",
+                "access_token": "fixture-access",
+                "refresh_token": "replacement",
+                "expires_in": 3600,
+            }))
+        }),
+    ))
+    .await;
+    service.plugins.route_http_to(Some(origin));
+    let authority = async || {
+        management::Authority::host_fetch(
+            Authority::for_run(&service, &run).await.unwrap(),
+            connection.clone(),
+            &package,
+        )
+    };
+    let stale = authority().await;
+    let error = oauth::access_token_managed(&service, &connection, Some(&stale))
+        .await
+        .unwrap_err();
+    assert!(error.stale_agent_revision, "{error}");
+    assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+
+    // A caller with only stale proof may neither consume nor publish the rotation.
+    let error = oauth::access_token_managed(&service, &connection, Some(&stale))
+        .await
+        .unwrap_err();
+    assert!(error.stale_agent_revision);
+    assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+
+    if replace_before_retry {
+        // Even a new sign-in with identical metadata owns a different vault entry.
+        service.vault.set(&key, &expired).await.unwrap();
+        let current = authority().await;
+        let error = oauth::access_token_managed(&service, &connection, Some(&current))
+            .await
+            .unwrap_err();
+        assert!(error.is_unauthorized());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+        server.abort();
+        return;
+    }
+
+    let current = authority().await;
+    let token = oauth::access_token_managed(&service, &connection, Some(&current))
+        .await
+        .unwrap();
+    assert!(token.as_deref() == Some("fixture-access"));
+    let saved = service.vault.get(&key).await.unwrap().unwrap();
+    assert!(saved["oauth"]["refreshToken"] == "replacement");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    server.abort();
+}
