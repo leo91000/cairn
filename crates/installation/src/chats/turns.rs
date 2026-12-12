@@ -269,11 +269,8 @@ fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
     }
     // A previous ambiguous launch of this same input rules out automatic
     // retry, but a person can still resume the held queue a second time.
-    saved.launched_before == Some(false)
-        && (saved.native_initial_turn.is_some() || saved.native_codex_turn.is_some())
+    saved.native_start_turn().is_some()
         && saved.launched_turn.as_deref() == turn
-        && !saved.completed()
-        && !saved.provider_failed()
         && saved.output_error().is_none()
         // Explicit queue resume still waits for retirement and repeats the
         // physical fence. A failed flush continues to prevent automatic retry.

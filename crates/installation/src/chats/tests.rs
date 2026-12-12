@@ -2332,7 +2332,12 @@ async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
 async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interruption() {
     use crate::worker::progress::Progress;
 
-    for (withdraw_first, failed_flush) in [(false, false), (true, false), (false, true)] {
+    for (withdraw_first, failed_flush, prior_startup_retry) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store
@@ -2368,6 +2373,13 @@ async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interrupt
                     "nativeCodexTurn": "controller-turn",
                     "prepared": { "backend": "native", "isolated": true, "workspace": "preserved" },
                 }))?;
+                if prior_startup_retry {
+                    // A provider startup timeout left no session. Its replacement
+                    // then stalled before input, with the old claim preserved.
+                    saved.launched_before = Some(true);
+                    saved.launched_turn_before = Some("first".into());
+                    assert!(saved.initial_native_input().is_none());
+                }
                 if failed_flush {
                     saved.finalization_failure_attempt = Some("attempt".into());
                     saved.terminal_code = Some(Some(crate::runner::CONTROLLER_FAILED));

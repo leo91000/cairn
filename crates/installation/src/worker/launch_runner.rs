@@ -1067,7 +1067,8 @@ impl Execution<'_> {
                     if !self.retained && recovery_deadline.is_none() && !wait_at_start {
                         c.record_launch(launched_turn.clone());
                         if workspace.prepared["backend"] == "native"
-                            && !attempt.previously_launched
+                            && (!attempt.previously_launched
+                                || c.launched_turn_before == launched_turn)
                             && launched_turn.as_deref().is_some_and(|id| !id.is_empty())
                         {
                             c.native_initial_turn = controller_turn.cloned();

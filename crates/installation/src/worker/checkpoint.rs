@@ -858,11 +858,22 @@ impl RunCheckpoint {
             && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
     }
 
+    /// Refusing the current attempt cannot undo an older delivery claim.
     pub(crate) fn initial_native_input(&self) -> Option<&str> {
+        if self.launched_before != Some(false) || self.launched_turn_before.is_some() {
+            return None;
+        }
+        self.native_start_turn()
+    }
+
+    /// The current native start may follow an earlier provider startup
+    /// retry for the same message. Manual queue resume retains that uncertainty.
+    pub(crate) fn native_start_turn(&self) -> Option<&str> {
+        let repeated =
+            self.launched_turn.is_some() && self.launched_turn_before == self.launched_turn;
         if self.prepared()?["backend"] != "native"
-            || self.launched_before != Some(false)
+            || (self.launched_before != Some(false) && !repeated)
             || !self.launched()
-            || self.launched_turn_before.is_some()
             || self.turn_pending == Some(true)
             || self.held_environment.is_some()
             || self.native_resume.is_some()

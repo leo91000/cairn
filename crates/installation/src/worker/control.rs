@@ -753,7 +753,7 @@ fn resume_paths(run: &Value, state: &RunState, checkpoint: Option<&RunCheckpoint
         && state.resume_available
         && checkpoint.is_some_and(|c| {
             c.prepared().is_some()
-                && (state.session_id.is_some() || c.initial_native_input().is_none())
+                && (state.session_id.is_some() || c.native_start_turn().is_none())
         });
     ResumePaths {
         before_launch,
