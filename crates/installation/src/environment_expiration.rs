@@ -777,6 +777,32 @@ impl Retirement {
         self.legacy_run_id.as_deref().unwrap_or(&self.run_id)
     }
 
+    // v45 replaced the checkpoint before restart recovery could settle
+    // held jobs. Only the captured attempts are fenced here.
+    fn settle_legacy_jobs(&self, db: &Db<'_>) -> Result<()> {
+        for attempt in self.plan_ids() {
+            // A superseded v45 boundary may no longer name this receipt.
+            // Jobs still record the exact attempt owner.
+            let owner: Option<String> = if self.physical_id() == self.run_id {
+                db.0.query_row(
+                    "SELECT CASE WHEN count(DISTINCT chat_id)=1 THEN max(chat_id) END
+                     FROM background_jobs WHERE attempt_id=?1",
+                    [&attempt],
+                    |row| row.get(0),
+                )?
+            } else {
+                None
+            };
+            crate::worker::jobs::unknown(
+                db,
+                owner.as_deref().unwrap_or(&self.run_id),
+                &attempt,
+                "The retired environment stopped before job completion was confirmed.",
+            )?;
+        }
+        Ok(())
+    }
+
     fn plan_ids(&self) -> Vec<String> {
         let mut ids = self
             .attempt
@@ -1718,49 +1744,13 @@ impl Service {
                 )
                 .await?;
             }
-            retirement.fenced = true;
-            if retirement.local {
-                // A partially repaired receipt can lack the fence alone.
-                // Keep its confirmed namespace detachment intact.
-                self.store
-                    .put(RETIREMENTS, serde_json::to_value(&retirement)?)
-                    .await?;
-            }
         }
-        if retirement.legacy_run_id.is_some() {
-            // v45 replaced the checkpoint before restart recovery could
-            // settle held jobs. Only the captured attempts are fenced here.
-            let run = retirement.run_id.clone();
-            let orphan = retirement.physical_id() == run;
-            let attempts = retirement.plan_ids();
-            self.store
-                .transaction(move |db| {
-                    for attempt in attempts {
-                        // A superseded v45 boundary may no longer name this
-                        // receipt. Jobs still record the exact attempt owner.
-                        let owner: Option<String> = if orphan {
-                            db.0.query_row(
-                                "SELECT CASE WHEN count(DISTINCT chat_id)=1 THEN max(chat_id) END
-                                 FROM background_jobs WHERE attempt_id=?1",
-                                [&attempt],
-                                |row| row.get(0),
-                            )?
-                        } else {
-                            None
-                        };
-                        crate::worker::jobs::unknown(
-                            db,
-                            owner.as_deref().unwrap_or(&run),
-                            &attempt,
-                            "The retired environment stopped before job completion was confirmed.",
-                        )?;
-                    }
-                    Ok(())
-                })
-                .await?;
-        }
+
+        let run = retirement.run_id.clone();
         if !retirement.local {
-            let run = retirement.run_id.clone();
+            // Preserve a completed fence across a failed directory rename.
+            // Admission still waits for the local flag.
+            retirement.fenced = true;
             if let Some(old) = &retirement.legacy_run_id {
                 // There must never be a replacement namespace under the old UUID.
                 crate::conversation_deletion::retired::detach_namespaces(self, old, &retirement.id)
@@ -1768,30 +1758,39 @@ impl Service {
             } else {
                 crate::conversation_deletion::retired::detach(self, &run, &retirement.id).await?;
             }
-            let mut detached = retirement.clone();
-            *retirement = self
-                .store
-                .transaction(move |db| {
-                    // A broken v45 retirement did not gate admission under the
-                    // chat ID. Never reset a replacement's account or storage.
-                    if detached.legacy_run_id.is_none()
-                        || db.run(&run)?.is_some_and(|current| {
-                            current["environmentExpired"] == true
-                                && current["environmentRetirementId"] == detached.id
-                        })
-                    {
-                        db.remove_account_lease(&run)?;
-                        db.update_run_boundary(&run, &json!({ "storage": null }))?;
-                    }
-                    detached.local = true;
-                    db.put(RETIREMENTS, &serde_json::to_value(&detached)?)?;
-                    Ok(detached)
-                })
-                .await?;
-            // This commit opens admission, independently of physical cleanup.
-            self.worker.notify();
-            self.worker.notify_retirement();
         }
+
+        // A partially repaired receipt can lack the fence alone. Publish the
+        // last flag and job outcomes together, including on retry.
+        let mut detached = retirement.clone();
+        *retirement = self
+            .store
+            .transaction(move |db| {
+                if detached.legacy_run_id.is_some() {
+                    detached.settle_legacy_jobs(db)?;
+                }
+
+                // A broken v45 retirement did not gate admission under the
+                // chat ID. Never reset a replacement's account or storage.
+                let owns_current = detached.legacy_run_id.is_none()
+                    || db.run(&run)?.is_some_and(|current| {
+                        current["environmentExpired"] == true
+                            && current["environmentRetirementId"] == detached.id
+                    });
+                if !detached.local && owns_current {
+                    db.remove_account_lease(&run)?;
+                    db.update_run_boundary(&run, &json!({ "storage": null }))?;
+                }
+                detached.local = true;
+                detached.fenced = true;
+                db.put(RETIREMENTS, &serde_json::to_value(&detached)?)?;
+                Ok(detached)
+            })
+            .await?;
+
+        // This commit opens admission, independently of physical cleanup.
+        self.worker.notify();
+        self.worker.notify_retirement();
         Ok(())
     }
 

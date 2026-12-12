@@ -708,6 +708,7 @@ async fn replacement_expiration_never_claims_a_legacy_disk() {
 
 #[tokio::test]
 async fn superseded_v45_pointer_settles_only_the_captured_attempts_jobs() {
+    let receipt = id();
     let root = tempfile::tempdir().unwrap();
     let config = crate::common::config(root.path());
     {
@@ -716,7 +717,7 @@ async fn superseded_v45_pointer_settles_only_the_captured_attempts_jobs() {
             .put(
                 "environment-retirements",
                 &json!({
-                    "id": id(), "runId": ACTIVE_RUN, "expiredAt": 1, "nodes": [],
+                    "id": receipt, "runId": ACTIVE_RUN, "expiredAt": 1, "nodes": [], "local": true,
                     "isolated": false, "workspaces": [], "projects": [],
                     "managerPlans": [ATTEMPT],
                 }),
@@ -731,8 +732,49 @@ async fn superseded_v45_pointer_settles_only_the_captured_attempts_jobs() {
         conn.execute_batch(include_str!("../schema_v45.sql"))
             .unwrap();
     }
+    let service = Service::new(config.clone()).await.unwrap();
+    service
+        .store
+        .transaction(|db| {
+            db.0.execute_batch(
+                "CREATE TRIGGER interrupt_settlement BEFORE UPDATE ON background_jobs
+             BEGIN SELECT RAISE(FAIL,'interrupted job settlement'); END;",
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.retire_environments().await.unwrap();
+    service
+        .store
+        .transaction(move |db| {
+            let mut pending = db.get("environment-retirements", &receipt)?.unwrap();
+            assert_eq!(pending["local"], true);
+            assert_eq!(pending["fenced"], false);
+            assert!(crate::worker::jobs::has_pending_job(
+                db,
+                ACTIVE,
+                Some(ATTEMPT)
+            )?);
+            db.0.execute_batch("DROP TRIGGER interrupt_settlement")?;
+            pending["retryAfter"] = Value::Null;
+            db.put("environment-retirements", &pending)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    drop(service);
+
     let service = Service::new(config).await.unwrap();
     service.retire_environments().await.unwrap();
+    assert!(
+        service
+            .store
+            .list("environment-retirements")
+            .await
+            .unwrap()
+            .is_empty()
+    );
     service
         .store
         .read(|db| {
