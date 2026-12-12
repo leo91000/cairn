@@ -500,7 +500,7 @@ impl Execution {
             exit_code(result, lease_expired.load(Ordering::SeqCst))
         };
         let outcome = if finalization_failed {
-            serde_json::json!({ "StatusCode": code, "FinalizationFailed": true }).to_string()
+            super::flush_failure(code, unstopped).to_string()
         } else if let Some(reason) = unstopped {
             serde_json::json!({
                 "StatusCode": code,

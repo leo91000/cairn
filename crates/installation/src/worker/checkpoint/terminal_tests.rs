@@ -85,6 +85,50 @@ async fn native_cleanup_cause_survives_checkpoint_roundtrip_without_claiming_phy
 }
 
 #[tokio::test]
+async fn flush_failure_keeps_the_process_event_and_blocks_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            for backend in ["native", "firecracker"] {
+                db.add_run_fixture(&json!({
+                    "id": backend,
+                    "taskId": backend,
+                    "status": "running",
+                }))?;
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt",
+                    "prepared": { "backend": backend, "isolated": true },
+                    "completed": true,
+                }))?;
+                let reason = crate::runner::TerminalReason::UnstoppedProcess(113);
+                let record =
+                    crate::runner::flush_failure(crate::runner::CONTROLLER_FAILED, Some(reason));
+                let result = crate::runner::fence_failure(&record).unwrap();
+                assert!(result.finalization_failed && !result.physical_finalized);
+                saved.record_controller_result(db, backend, "attempt", Some(result))?;
+                assert!(
+                    saved
+                        .finalization_error()
+                        .unwrap()
+                        .contains("filesystem could not be flushed")
+                );
+                assert!(db.events_fixture(backend, 0, 100)?.iter().any(|event| {
+                    event["type"] == "runner.failed"
+                        && event["payload"]["error"]["message"]
+                            .as_str()
+                            .is_some_and(|message| {
+                                message.contains("UID 113") && message.contains("Stop the service")
+                            })
+                }));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn retired_native_fence_keeps_the_process_diagnostic_after_pending_wait() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path()).unwrap();

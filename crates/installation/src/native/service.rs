@@ -315,7 +315,7 @@ fn exit_record(
     terminal_reason: Option<crate::runner::TerminalReason>,
 ) -> String {
     if finalization_failed {
-        return json!({ "StatusCode": code, "FinalizationFailed": true }).to_string();
+        return crate::runner::flush_failure(code, terminal_reason).to_string();
     }
     // This function is called for a healthy final write only after the
     // workload, mount ownership and suspension accounting have drained.

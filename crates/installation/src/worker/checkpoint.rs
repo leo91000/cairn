@@ -1569,11 +1569,11 @@ impl RunCheckpoint {
         }
         if let Some(result) = result
             && result.code != 0
-            && !result.finalization_failed
             && result.native_cleanup.is_none()
             && let Some(reason) = result.terminal_reason
             && (matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_))
                 || (result.code == crate::runner::CONTROLLER_FAILED
+                    && !result.finalization_failed
                     && result.physical_finalized
                     && self
                         .prepared()
@@ -1628,7 +1628,7 @@ impl RunCheckpoint {
             // A confirmed process failure supersedes a generic relay error.
             // Keep the provider's own failure authoritative.
             if !self.provider_failed()
-                && !self.native_cleanup_failure()
+                && self.finalization_failure_attempt.as_deref() != Some(attempt)
                 && (self.last_error().is_empty()
                     || matches!(reason, crate::runner::TerminalReason::UnstoppedProcess(_)))
             {

@@ -985,7 +985,7 @@ fn terminal_result(value: &Value, attempt: &str) -> Result<ControllerResult> {
                 code == super::CONTROLLER_FAILED && physical_finalized
             }
             TerminalReason::NativeWorkspaceBusy => false,
-            TerminalReason::UnstoppedProcess(_) => code != 0 && !finalization_failed,
+            TerminalReason::UnstoppedProcess(_) => code != 0,
         });
     Ok(ControllerResult {
         native_cleanup: None,

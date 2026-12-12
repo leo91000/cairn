@@ -20,7 +20,9 @@ requires a complete inventory, reaping through `ECHILD` and an empty leaf.
 
 Without usable delegation or for a child outside that leaf, the subreaper
 signals only direct children, verifying parentage and start time around
-`pidfd_open`. VM and native administrator helpers may use the workload's existing
+`pidfd_open`. If procfs hides both start-time samples, a non-consuming
+`waitid(P_PIDFD)` must also confirm the pinned process is still a child.
+A change of visibility or identity requires a fresh inventory. VM and native administrator helpers may use the workload's existing
 passwordless sudo permission to send SIGKILL through that same pidfd. Protected
 native execution never requests sudo. No command can request wider authority.
 An unconfirmed stop still requires the outer fence. The controller can carry

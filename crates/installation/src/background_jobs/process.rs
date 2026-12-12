@@ -153,6 +153,12 @@ impl Process {
     }
 
     fn exit_is_waitable(&self) -> bool {
+        self.child_exit_state() == Some(true)
+    }
+
+    /// A successful non-consuming wait proves this pidfd is our child,
+    /// including when it is still running and no exit status is available.
+    fn child_exit_state(&self) -> Option<bool> {
         let mut status: libc::siginfo_t = unsafe { std::mem::zeroed() };
         // A readable pidfd alone is insufficient: a tracer can hold a zombie's
         // exit status. Check that we can reap it without consuming that status.
@@ -164,7 +170,7 @@ impl Process {
                 libc::WEXITED | libc::WNOHANG | libc::WNOWAIT | libc::__WALL,
             )
         };
-        result == 0 && unsafe { status.si_pid() > 0 }
+        (result == 0).then(|| unsafe { status.si_pid() > 0 })
     }
 }
 
@@ -838,10 +844,21 @@ fn drain(fd: RawFd, tail: &mut Tail, scan: &mut DiskErrorScan) -> io::Result<()>
     Ok(())
 }
 
-fn identity(pid: u32) -> io::Result<u64> {
+fn identity(pid: u32) -> io::Result<Option<u64>> {
     // Linux may truncate comm in the middle of a UTF-8 character.
     // It may also contain parentheses. Only the numeric suffix is text.
-    let stat = fs::read(format!("/proc/{pid}/stat"))?;
+    let stat = match fs::read(format!("/proc/{pid}/stat")) {
+        Ok(stat) => stat,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     let end = stat
         .iter()
         .rposition(|byte| *byte == b')')
@@ -851,6 +868,7 @@ fn identity(pid: u32) -> io::Result<u64> {
         .split_ascii_whitespace()
         .nth(19)
         .and_then(|value| value.parse().ok())
+        .map(Some)
         .ok_or_else(|| io::Error::other("Missing process start time"))
 }
 
@@ -875,21 +893,7 @@ fn collect_owned(root: u32, known: &mut HashMap<u32, Process>) -> io::Result<()>
             if known.len() >= MAX_PROCESSES {
                 return Err(io::Error::other("Job process inventory exceeded its limit"));
             }
-            let before = match identity(pid) {
-                Ok(before) => before,
-                // hidepid can make a privileged child invisible even though
-                // waitpid still accounts for it. Keep the group kill path
-                // available without granting any authority over this PID.
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            let before = identity(pid)?;
             let process = match Process::open(pid) {
                 Ok(process) => process,
                 Err(error)
@@ -900,9 +904,11 @@ fn collect_owned(root: u32, known: &mut HashMap<u32, Process>) -> io::Result<()>
                 }
                 Err(error) => return Err(error),
             };
-            // Re-read the ownership edge and start time around pidfd_open. Direct
-            // children cannot have their PID recycled until this helper reaps.
-            if identity(pid).ok() != Some(before)
+            // Check start time and parentage across pidfd_open. If hidepid
+            // conceals both samples, require the kernel to verify the pinned
+            // child directly. Only this helper can reap it and allow PID reuse.
+            if identity(pid)? != before
+                || (before.is_none() && process.child_exit_state().is_none())
                 || !fs::read_to_string(&path)?
                     .split_whitespace()
                     .any(|value| value == child)
@@ -1002,6 +1008,19 @@ mod tests {
         let result = receipt(child, control);
         assert!(result.timed_out);
         assert_eq!(result.signal, Some(libc::SIGKILL));
+    }
+
+    #[test]
+    fn child_status_cannot_authorize_an_unrelated_pidfd() {
+        let own = Process::open(std::process::id()).unwrap();
+        assert_eq!(own.child_exit_state(), None);
+        let mut child = Command::new("/bin/sleep").arg("3").spawn().unwrap();
+        let process = Process::open(child.id()).unwrap();
+        let status = process.child_exit_state();
+        process.signal(libc::SIGKILL).unwrap();
+        child.wait().unwrap();
+        assert_eq!(status, Some(false));
+        assert_eq!(process.child_exit_state(), None);
     }
 
     #[test]
