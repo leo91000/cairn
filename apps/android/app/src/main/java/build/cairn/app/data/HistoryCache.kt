@@ -28,8 +28,9 @@ data class ReadingPosition(
     val firstEvent: Long? = null,
 )
 
-// Schema 3 captures conversation deletion and expiration in their current shapes.
-private const val SAVED_HISTORY_SHAPE = 3
+// Schema 4 holds calls as summaries, with folded runs and each subagent's latest step only; the
+// copies saved before it hold whole events and are dropped.
+internal const val SAVED_HISTORY_SHAPE = 4
 
 @Serializable
 data class CachedHistory(

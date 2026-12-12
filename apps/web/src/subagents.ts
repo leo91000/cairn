@@ -3,6 +3,7 @@ import type { ChatView } from '../../../packages/contracts/chats'
 import type { ActivityArtifact, ActivityEntry, ActivitySubagent } from './activity'
 import { teamEntries } from './activity'
 import { identityColor, liveElapsed } from './signal'
+import { loadedSteps } from './subagent-steps'
 
 export type SubagentState = ActivitySubagent['state']
 
@@ -90,7 +91,10 @@ export function subagentSummary(agent: ActivityArtifact, active: boolean, chats?
     return delegatedSummary(chats?.get(subagent.delegation.chatId))
   const state = subagentState(agent, active)
   if (state === 'running') {
-    const latest = subagent.steps.findLast(step => step.kind !== 'notice')
+    // The conversation delivers each subagent's latest step; steps read since may be newer.
+    const latest = [subagent.latestStep, ...loadedSteps(agent)?.steps.slice(-1) ?? []]
+      .filter(step => !!step && step.kind !== 'notice')
+      .sort((a, b) => b!.time - a!.time)[0]
     const step = latest && [latest.title, latest.command || latest.subtitle].filter(Boolean).join(' · ')
     return subagent.activity || step || 'Starting…'
   }
@@ -121,7 +125,10 @@ export function subagentDetails(subagent: ActivitySubagent) {
   ].filter(Boolean).join(' · ')
 }
 
-/** Teams include nested delegations so every visible subagent can open its own panel. */
+/**
+ * Teams include nested delegations so every visible subagent can open its own panel. A
+ * subagent's own subagents are among its steps, known once a reader opened it.
+ */
 export function subagentTeams(entries: { kind: string }[]): ActivityArtifact[][] {
   const teams: ActivityArtifact[][] = []
   for (const entry of entries) {
@@ -130,7 +137,7 @@ export function subagentTeams(entries: { kind: string }[]): ActivityArtifact[][]
     const agents = (entry as Extract<ActivityEntry, { kind: 'team' }>).agents
     teams.push(agents)
     for (const agent of agents) {
-      const steps = teamEntries([{ kind: 'group', id: agent.id, artifacts: agent.subagent?.steps ?? [] }])
+      const steps = teamEntries([{ kind: 'group', id: agent.id, artifacts: loadedSteps(agent)?.steps ?? [] }])
       teams.push(...subagentTeams(steps))
     }
   }

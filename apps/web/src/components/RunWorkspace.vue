@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import {
+  computed,
+  provide,
+  ref,
+  watch,
+} from 'vue'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { cancelRun } from '../../../../packages/contracts/generated/cancelRun'
 
 import { cleanupRun } from '../../../../packages/contracts/generated/cleanupRun'
+import { activityPathKey, expandFoldedKey } from '../activity-details'
 import { canUseAgent } from '../agent-use'
 import {
   api,
@@ -51,6 +57,9 @@ const props = withDefaults(defineProps<{
   back: () => ({ to: '/runs', label: 'Back to runs' }),
 })
 const live = useLiveRun(() => `/runs/${props.runId}/stream`)
+// Calls, folded runs and subagent steps open from the run's own history.
+provide(activityPathKey, () => `/runs/${props.runId}/stream`)
+provide(expandFoldedKey, live.expandFolded)
 const {
   events,
   timeline,

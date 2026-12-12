@@ -589,29 +589,16 @@
         },
         {
           "createdAt": 1793314623557,
-          "id": 10,
-          "payload": {
-            "item": {
-              "command": "cargo build",
-              "id": "cmd_1",
-              "status": "in_progress",
-              "type": "command_execution"
-            },
-            "type": "item.started"
-          },
-          "runId": "00000000-0000-4000-8000-0000000000a1",
-          "text": "",
-          "type": "item.started"
-        },
-        {
-          "createdAt": 1793314623557,
           "id": 11,
           "payload": {
             "item": {
-              "aggregated_output": "{\"type\":\"turn.failed\"}",
               "command": "cargo build",
+              "detail_omitted": true,
               "exit_code": 0,
               "id": "cmd_1",
+              "output_bytes": 22,
+              "output_tail": "{\"type\":\"turn.failed\"}",
+              "started_at": 1793314623557,
               "status": "completed",
               "type": "command_execution"
             },
@@ -1456,31 +1443,17 @@
           "type": "item.completed"
         },
         {
-          "createdAt": 2,
-          "id": 51,
-          "payload": {
-            "item": {
-              "aggregated_output": "",
-              "command": "rg -n 'sibling-(count|index)' src tests",
-              "id": "command-1",
-              "status": "in_progress",
-              "type": "command_execution"
-            },
-            "type": "item.started"
-          },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
-          "text": "",
-          "type": "item.started"
-        },
-        {
           "createdAt": 3,
           "id": 52,
           "payload": {
             "item": {
-              "aggregated_output": "src/values/functions.ts:48: sibling-count: { arguments: 0 }\nsrc/values/functions.ts:49: sibling-index: { arguments: 0 }",
               "command": "rg -n 'sibling-(count|index)' src tests",
+              "detail_omitted": true,
               "exit_code": 0,
               "id": "command-1",
+              "output_bytes": 119,
+              "output_tail": "src/values/functions.ts:49: sibling-index: { arguments: 0 }",
+              "started_at": 2,
               "status": "completed",
               "type": "command_execution"
             },
@@ -1510,11 +1483,13 @@
           "id": 54,
           "payload": {
             "item": {
-              "aggregated_output": "import type { FunctionDefinition } from './types'\n\nexport const siblingFunctions: FunctionDefinition[] = [\n  { name: 'sibling-count', arguments: 0 },\n  { name: 'sibling-index', arguments: 0 },\n]\n",
               "command": "/bin/zsh -lc 'sed -n \"1,80p\" src/values/functions.ts'",
               "cwd": "/workspaces/sheetom",
+              "detail_omitted": true,
               "exit_code": 0,
               "id": "read-typescript",
+              "output_bytes": 195,
+              "output_tail": "]",
               "status": "completed",
               "type": "command_execution"
             },
@@ -1529,11 +1504,13 @@
           "id": 55,
           "payload": {
             "item": {
-              "aggregated_output": "---\nname: css-baseline-release\ndescription: Keep CSS authoring support current.\n---\n\n# CSS Baseline update and release\n\nCompare the current **Baseline feature data** with the authoring support matrix.\n\n## Verification\n\n- Run the compatibility probes.\n- Add focused regression coverage.\n- Wait for every required check before releasing.\n\n```sh\npnpm check\npnpm test\n```\n",
               "command": "cat .agents/skills/css-baseline-release/SKILL.md",
               "cwd": "/workspaces/sheetom",
+              "detail_omitted": true,
               "exit_code": 0,
               "id": "read-skill",
+              "output_bytes": 368,
+              "output_tail": "```",
               "status": "completed",
               "type": "command_execution"
             },
@@ -1548,11 +1525,13 @@
           "id": 56,
           "payload": {
             "item": {
-              "aggregated_output": "compatibility/css-feature-target.json\ncompatibility/css-authoring-coverage.json\ncompatibility/css-authoring-probes.json",
               "command": "rg --files compatibility",
               "cwd": "/workspaces/sheetom",
+              "detail_omitted": true,
               "exit_code": 0,
               "id": "browse-files",
+              "output_bytes": 119,
+              "output_tail": "compatibility/css-authoring-probes.json",
               "status": "completed",
               "type": "command_execution"
             },
@@ -1567,11 +1546,13 @@
           "id": 57,
           "payload": {
             "item": {
-              "aggregated_output": "No test files found matching missing.test.ts",
               "command": "pnpm test -- missing.test.ts",
               "cwd": "/workspaces/sheetom",
+              "detail_omitted": true,
               "exit_code": 1,
               "id": "failed-command",
+              "output_bytes": 44,
+              "output_tail": "No test files found matching missing.test.ts",
               "status": "completed",
               "type": "command_execution"
             },
@@ -1588,15 +1569,17 @@
             "item": {
               "changes": [
                 {
-                  "diff": "@@ -12,2 +12,5 @@\n describe('sibling functions', () => {\n+  it('round trips sibling-count()', () => {\n+    expect(roundTrip('sibling-count()')).toBe('sibling-count()')\n+  })\n })",
+                  "added": 3,
                   "kind": "update",
-                  "path": "tests/css/sibling-functions.test.ts"
+                  "path": "tests/css/sibling-functions.test.ts",
+                  "removed": 0
                 },
                 {
                   "kind": "add",
                   "path": ".changeset/quiet-leaves.md"
                 }
               ],
+              "detail_omitted": true,
               "id": "files-1",
               "status": "completed",
               "type": "file_change"
@@ -1608,31 +1591,17 @@
           "type": "item.completed"
         },
         {
-          "createdAt": 11,
-          "id": 60,
-          "payload": {
-            "item": {
-              "aggregated_output": "",
-              "command": "pnpm test -- sibling-functions && pnpm typecheck",
-              "id": "command-2",
-              "status": "in_progress",
-              "type": "command_execution"
-            },
-            "type": "item.started"
-          },
-          "runId": "00000000-0000-4000-8000-0000000000a4",
-          "text": "",
-          "type": "item.started"
-        },
-        {
           "createdAt": 12,
           "id": 61,
           "payload": {
             "item": {
-              "aggregated_output": "✓ tests/css/sibling-functions.test.ts (8 tests)\n\nTest Files  1 passed (1)\n     Tests  8 passed (8)\n  Duration  412ms\n\nTypeScript: no errors found.",
               "command": "pnpm test -- sibling-functions && pnpm typecheck",
+              "detail_omitted": true,
               "exit_code": 0,
               "id": "command-2",
+              "output_bytes": 148,
+              "output_tail": "TypeScript: no errors found.",
+              "started_at": 11,
               "status": "completed",
               "type": "command_execution"
             },
@@ -1647,20 +1616,8 @@
           "id": 62,
           "payload": {
             "item": {
-              "arguments": {
-                "owner": "example",
-                "pull_number": 42,
-                "repo": "css-workspace"
-              },
+              "detail_omitted": true,
               "id": "tool-1",
-              "result": {
-                "content": [
-                  {
-                    "text": "Pull request #42 is ready for review. All required checks passed.",
-                    "type": "text"
-                  }
-                ]
-              },
               "server": "github",
               "status": "completed",
               "tool": "get_pull_request",

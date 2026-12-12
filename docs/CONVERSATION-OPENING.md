@@ -4,6 +4,53 @@ Opening from the Fil shows only the selected conversation. A saved copy opens
 immediately, saying it is updating when the Fil shows it is outdated; a conversation
 never saved opens on an outline until the stream's first snapshot.
 
+## Summarized activity
+
+Readers receive tool activity as short summaries; the details load when the reader
+opens them ([ADR-0097](adr/0097-summarized-activity-on-the-conversation-wire.md)).
+The rules live in `crates/installation/src/live/wire.rs` and apply to every
+conversation or run reader: stream batches, the opening window, older pages and
+opened activity.
+
+- **Calls.** An `item.*` event of tool activity loses its output, diffs, arguments
+  and results; long prompts, reports, reasoning and other fields become previews.
+  A command keeps the last line it wrote (`output_tail`) and its output size
+  (`output_bytes`). The item says `detail_omitted` when anything was left out.
+  Replies, the agent's own plan, its proposals and compactions arrive whole.
+  Opening a call reads its event whole through the chunked `event-content`
+  operation; while an opened call runs, each newer snapshot is read again.
+- **Snapshots.** A page carries each call's latest snapshot only, with `started_at`
+  from the snapshot it replaced, so durations stay exact.
+- **Subagents.** A subagent's steps (`item.parent_id`) stay out of its parent's
+  history: a page or live batch carries only each subagent's latest step and latest
+  message, for its live summary. Opening the subagent reads its steps through
+  `activity` with its item IDs; the reader polls every 2 seconds while it is open and
+  running, every 10 seconds after a failed read, and shows the failure under the steps
+  already read. A failed read of an opened call shows beside the details already shown.
+- **Folded runs.** The opening window and older pages replace each run of at least
+  three finished calls that the turn's end or the person's next message follows with one `activity.folded` event
+  (`from`, `first`, `to`, `count`, `startedAt`, `kinds`) at the run's last event; `from`
+  is the first snapshot of its calls and `first` its first finished call. Expanding it
+  reads `activity` from `from` to `to` inclusive (`after: from - 1`, `before: to + 1`,
+  `finishedFrom: first`), which returns the run's own calls with their start times; the
+  reader splices them into its history and saves them. A call that finished without its
+  start in the page started in an older page and is never folded, so that page's start
+  completes. Live batches
+  never fold. A file change keeps the lines it adds and removes (`added`, `removed`).
+- **Opening window.** It reaches back up to five of the person's messages or 300
+  summarized events, within the uncompressed SSE budget. Subagent steps that pages and
+  batches skip do not count toward their event limits; at most four rows are read per
+  counted event.
+
+`POST /api/{chats|runs}/{id}/activity` (`ReadRunActivityInput` →
+`RunActivityPage`) serves opened activity. It and the `event-content` and
+`timeline-content` reads use their own per-account limit (1,200 per minute), so
+polling opened work never uses up the account's writes; public MCP and `cairn_installation` read
+the same pages with `read_run_activity`. `read_run_history` and `get_run` keep
+their complete events. A shared tool-heavy conversation in
+`live/read_tests.rs` fails when the opening window or an older page outgrows its
+byte budget.
+
 ## Reader and stream behavior
 
 ### Installation
@@ -38,8 +85,9 @@ never saved opens on an outline until the stream's first snapshot.
   serialized once and reused for bulk gzip probes; probes at least double their
   decoded input, and at most two proportional cuts precede a single-event
   fallback for highly uneven rows. Pages can therefore leave budget unused.
-  HTTP still compresses the final response separately. Live SSE initial/replay windows and forward
-  batches keep their existing 100-event and raw-byte limits. Public MCP and agent-tool responses retain
+  HTTP still compresses the final response separately. The opening window counts 300
+  summarized events and five user messages; replay windows and forward batches keep their
+  100-event limit, not counting the subagent steps they skip; all keep their raw-byte limits. Public MCP and agent-tool responses retain
   their bounded previews and chunked full-content reads.
 - Relay requests preserve compression negotiation and encoding headers. Web and
   Android direct channels request gzip and decode it explicitly, with the same
@@ -77,6 +125,16 @@ never saved opens on an outline until the stream's first snapshot.
 - Opening fills the view and one screen above it; the three-screen buffer of older pages
   loads once the browser is idle. « Loading history… » appears only for a reader waiting at
   the start.
+- Resting the pointer or the focus on a Fil row for 150 ms reads the conversation ahead
+  when it has no saved copy: `GET /api/chats/{id}/opening` returns the batches the
+  stream would send first and its cursor. The reader saves them as the conversation's copy,
+  so opening paints at once and the stream resumes from that cursor. A saved copy, even an
+  outdated one, is kept: it resumes from its own cursor with its loaded pages and position.
+  One read runs at a time; none runs offline. Opening the conversation stops its read ahead;
+  on Android, pressing or swiping to a conversation waits only for a read ahead under way.
+- Conversation entries other than the last few use `content-visibility: auto` with an
+  intrinsic size the browser remembers, so off-screen entries skip layout and paint.
+  Collapsed calls, folded runs and unopened subagents render no details.
 - The Fil follows the list on the conversation's stream on the conversation page and on the
   list stream elsewhere, instead of polling every 30 seconds; the Fil page has no stream of
   its own. A conversation that fails terminally releases list delivery to the shell,
@@ -95,7 +153,9 @@ never saved opens on an outline until the stream's first snapshot.
 ### Android
 
 The selected conversation shows its saved copy at once, with the same rule as the web: an
-outdated copy says « Actualisation… » at once, a current one only after a second. Pager
+outdated copy says « Actualisation… » at once, a current one only after a second. Pressing a
+conversation row, and the pager's neighbours, read a conversation without a saved copy ahead
+through `opening`, as hovering a Fil row does on the web. Pager
 previews recheck their freshness whenever selected, including pages retained after a
 previous visit. A conversation never saved opens on the same outline as the web.
 See [web parity](../apps/android/docs/WEB-PARITY.md).
@@ -105,7 +165,7 @@ See [web parity](../apps/android/docs/WEB-PARITY.md).
 Streams accept `list=1` to include the conversation list; they always send list
 changes and a chat without its duplicated run. The web and Android apps
 use the current stream protocol and installation API. The browser stores saved
-conversations in `cairn-history-v4`. Images may carry dimensions. An image without
+conversations in `cairn-history-v5`. Images may carry dimensions. An image without
 dimensions sizes itself when loaded.
 
 ## History cache
@@ -117,8 +177,9 @@ is updating under the freshness rule above. Resumption uses the validated cursor
 when a saved snapshot exists. Revalidation preserves the earliest loaded page;
 a history reset replaces that boundary.
 
-The schema 42 release discards previous local history copies and reading
-positions. Reopening while online rebuilds the saved history for offline use.
+Summarized activity discards previous local history copies, which hold complete
+events, and their reading positions (web `cairn-history-v5`, Android snapshot
+format 4). Reopening while online rebuilds the saved history for offline use.
 The web removes the previous database on first use and when clearing the cache.
 After a rollback, the previous web client can recreate its own database. Android
 rejects snapshots with the previous format when it reads them.
@@ -174,5 +235,6 @@ while scanning for recovered connection notices. User turn boundaries still clea
 pending notices; agent messages still count as recovery. Timeline folding, wire
 IDs, display keys, lazy rendering and native Markdown layout remain unchanged.
 
-The web renders the whole loaded history. Full-document Markdown parsing remains
+The web keeps the whole loaded history in the document; entries out of view skip
+layout and paint through `content-visibility`. Full-document Markdown parsing remains
 linear in answer size; a giant native paragraph requires whole-paragraph layout.

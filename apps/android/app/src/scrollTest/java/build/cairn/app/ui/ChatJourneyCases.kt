@@ -188,6 +188,29 @@ abstract class ChatJourneyCases {
                         java.util.concurrent.TimeUnit.SECONDS,
                     )
             }
+            val summarizedCommand =
+                RunEvent(
+                    id = 12,
+                    createdAt = 1789315190200,
+                    type = "item.completed",
+                    text = "",
+                    payload =
+                        kotlinx.serialization.json.JsonObject(
+                            mapOf(
+                                "item" to
+                                    buildJsonObject {
+                                        put("id", "command-1")
+                                        put("type", "command_execution")
+                                        put("command", "git status --short")
+                                        put("status", "completed")
+                                        put("output_tail", "Workspace clean")
+                                        put("output_bytes", 15)
+                                        put("started_at", 1789315190100)
+                                        put("detail_omitted", true)
+                                    }
+                            )
+                        ),
+                )
             server.dispatcher =
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
@@ -325,32 +348,16 @@ abstract class ChatJourneyCases {
                                                 type = "turn.started",
                                                 text = "",
                                             ),
-                                            RunEvent(
-                                                id = 11,
-                                                createdAt = 1789315190100,
-                                                type = "item.started",
-                                                text = "",
-                                                payload =
-                                                    kotlinx.serialization.json.JsonObject(
-                                                        mapOf(
-                                                            "item" to
-                                                                buildJsonObject {
-                                                                    put("id", "command-1")
-                                                                    put("type", "command_execution")
-                                                                    put(
-                                                                        "command",
-                                                                        "git status --short",
-                                                                    )
-                                                                    put("status", "in_progress")
-                                                                }
-                                                        )
-                                                    ),
-                                            ),
-                                            RunEvent(
-                                                id = 12,
-                                                createdAt = 1789315190200,
-                                                type = "item.completed",
-                                                text = "",
+                                            // The call arrives summarized, as its latest
+                                            // snapshot: its output loads when it is opened.
+                                            summarizedCommand,
+                                            event.copy(id = 13),
+                                        ),
+                                    )
+                                "/api/installations/fixture/api/chats/$chatId/event-content" -> {
+                                    val full =
+                                        wireJson.encodeToString(
+                                            summarizedCommand.copy(
                                                 payload =
                                                     kotlinx.serialization.json.JsonObject(
                                                         mapOf(
@@ -369,11 +376,24 @@ abstract class ChatJourneyCases {
                                                                     )
                                                                 }
                                                         )
-                                                    ),
-                                            ),
-                                            event.copy(id = 13),
-                                        ),
+                                                    )
+                                            )
+                                        )
+                                    wireJson.encodeToString(
+                                        build.cairn.contracts.RunContentOutput(
+                                            data = full,
+                                            encoding = "utf-8",
+                                            eventId = summarizedCommand.id,
+                                            format = "json",
+                                            nextOffset = null,
+                                            offset = 0,
+                                            runId = summarizedCommand.runId,
+                                            sha256 = "a".repeat(64),
+                                            totalBytes =
+                                                full.toByteArray(Charsets.UTF_8).size.toLong(),
+                                        )
                                     )
+                                }
                                 "/api/installations/fixture/api/chats/$chatId/messages" ->
                                     wireJson.encodeToString(
                                         ChatMessage(id = "00000000-0000-4000-8000-000000000089")
@@ -616,7 +636,10 @@ abstract class ChatJourneyCases {
             compose.onNodeWithText("État du dépôt Git").assertExists()
             compose.onNodeWithText("État du dépôt Git").performClick()
             compose.onNodeWithTag("agent-step-sheet").assertExists()
-            compose.onNodeWithText("Workspace clean").assertExists()
+            // Its output is read when the step opens.
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Workspace clean").fetchSemanticsNodes().isNotEmpty()
+            }
             screenshot("chat-tools-dark")
             compose.onNodeWithContentDescription("Fermer").performClick()
             compose.waitUntil(10000) {

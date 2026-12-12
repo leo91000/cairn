@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 43;
+pub(crate) const DATABASE_VERSION: i64 = 44;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -141,6 +141,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at
 CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(run_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
 CREATE INDEX IF NOT EXISTS events_user_input ON events(run_id,id) WHERE type='chat.user';
 CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';")?;
+                tx.execute_batch(include_str!("schema_v44.sql"))?;
                 tx.execute_batch(crate::runs::SCHEMA)?;
                 tx.execute_batch(crate::worker::progress::SCHEMA)?;
                 tx.execute_batch(crate::accounts::sql::SCHEMA)?;
@@ -174,7 +175,7 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
                 tx.execute_batch(include_str!("schema_v43.sql"))?;
-            } else if matches!(version, 39..=42) {
+            } else if matches!(version, 39..=43) {
                 if version == 39 {
                     tx.execute_batch(include_str!("schema_v40.sql"))?;
                 }
@@ -184,8 +185,11 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 if version <= 41 {
                     tx.execute_batch(include_str!("schema_v42.sql"))?;
                 }
-                tx.execute_batch(include_str!("schema_v43.sql"))?;
-                crate::chats::wait_activity::backfill(&Db(&tx))?;
+                if version <= 42 {
+                    tx.execute_batch(include_str!("schema_v43.sql"))?;
+                    crate::chats::wait_activity::backfill(&Db(&tx))?;
+                }
+                tx.execute_batch(include_str!("schema_v44.sql"))?;
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     return Err(Error::bad(
                         "Installation database upgrade failed its foreign key check.",
@@ -994,13 +998,117 @@ impl Db<'_> {
             )?;
             return Db(&tx).event_batch(run, after, limit, max_bytes);
         }
-        let sql = "SELECT id,run_id,created_at,type,text,payload,NULL FROM events WHERE run_id=? \
+        let sql = "SELECT id,run_id,created_at,type,text,payload,NULL,NULL,NULL FROM events WHERE run_id=? \
             AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
         let rows = stmt.query_map(params![run, after, limit], event_row)?;
-        let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false)?.0;
+        let mut events =
+            within_budget(rows, limit, EventBudget::Raw(max_bytes), false, Reader::RAW)?.0;
         crate::waits::revalidate_wait_events(self, run, &mut events)?;
         Ok(events)
+    }
+
+    /// A conversation reader's next live page, with calls summarized. Subagent steps
+    /// read here do not count toward the limit; the page keeps each one's latest.
+    pub fn ui_event_batch(
+        &self,
+        run: &str,
+        after: i64,
+        limit: i64,
+        max_bytes: usize,
+    ) -> Result<Vec<Event>> {
+        let sql = "SELECT id,run_id,created_at,type,text,payload,NULL,json_extract(payload,'$.item.parent_id'),json_extract(payload,'$.item.type') \
+            FROM events WHERE run_id=? AND id>? ORDER BY id LIMIT ?";
+        let mut stmt = self.0.prepare_cached(sql)?;
+        let rows = stmt.query_map(params![run, after, limit * READ_FACTOR], event_row)?;
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
+        let mut events = within_budget(rows, limit, EventBudget::Raw(max_bytes), false, reader)?.0;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
+        Ok(events)
+    }
+
+    /// Activity a reader opens: the steps of subagents, or the agent's own events
+    /// strictly between two IDs, summarized and in order. Returns the last event
+    /// read, which may be a skipped one, and whether more remain.
+    pub fn activity_events(
+        &self,
+        run: &str,
+        after: i64,
+        before: i64,
+        parents: &[String],
+    ) -> Result<(Vec<Event>, i64, bool)> {
+        let mut parents: Vec<&str> = parents.iter().map(String::as_str).collect();
+        parents.sort_unstable();
+        parents.dedup();
+        let sql = activity_sql(parents.len());
+        let mut stmt = self.0.prepare_cached(&sql)?;
+        let mut values: Vec<&dyn rusqlite::ToSql> = vec![&run, &after, &before];
+        let limit = ACTIVITY_EVENTS + 1;
+        values.push(&limit);
+        for parent in &parents {
+            values.push(parent);
+        }
+        let mut last = after;
+        let mut rows = stmt
+            .query_map(values.as_slice(), event_row)?
+            .inspect(|row| {
+                if let Ok(row) = row {
+                    last = row.0;
+                }
+            });
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
+        let (events, trimmed) = within_budget(
+            &mut rows,
+            ACTIVITY_EVENTS,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            false,
+            reader,
+        )?;
+        let next = rows.next().transpose()?;
+        drop(rows);
+        let more = trimmed || next.is_some();
+        // The cursor continues after the last delivered event.
+        let last = if more {
+            events.last().map_or(after, |event| event.id)
+        } else {
+            last.max(after)
+        };
+        let mut events = events;
+        crate::waits::revalidate_wait_events(self, run, &mut events)?;
+        Ok((events, last, more))
+    }
+
+    /// When each of the agent's own calls first appeared in the turn of `first`, up to
+    /// `upto`: an opened folded run, whose pages may split a call's snapshots. Item IDs are
+    /// unique within a turn.
+    pub fn call_starts(
+        &self,
+        run: &str,
+        first: i64,
+        upto: i64,
+    ) -> Result<std::collections::HashMap<String, i64>> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT json_extract(payload,'$.item.id'),MIN(created_at) FROM events
+             WHERE run_id=?1 AND id<=?3 AND type IN ('item.started','item.updated')
+               AND id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.run_id=?1 AND t.id<?2
+                 AND (t.type IN ('turn.started','turn.completed','turn.failed')
+                   OR (t.type='status' AND json_type(t.payload,'$.attempt')='true'))),0)
+               AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
+               AND json_extract(payload,'$.item.id') IS NOT NULL
+             GROUP BY 1",
+        )?;
+        let starts = stmt
+            .query_map(params![run, first, upto], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(starts)
     }
 
     pub fn events_before(&self, run: &str, before: i64) -> Result<(Vec<Event>, bool)> {
@@ -1011,28 +1119,82 @@ impl Db<'_> {
     /// text snapshots a later snapshot of the same message replaced within its turn.
     /// Also reports whether earlier such events remain above `after`.
     pub fn events_between(&self, run: &str, after: i64, before: i64) -> Result<(Vec<Event>, bool)> {
-        self.history_events(
+        let window = self.history_events(
             run,
             after,
             before,
             HISTORY_PAGE_EVENTS,
             EventBudget::Gzip(HISTORY_PAGE_BYTES),
+            Reader::RAW,
+        )?;
+        Ok((window.events, window.more))
+    }
+
+    /// A conversation reader's older page, with calls summarized.
+    pub fn ui_events_before(&self, run: &str, before: i64) -> Result<SummarizedWindow> {
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
+        self.history_events(
+            run,
+            0,
+            before,
+            HISTORY_PAGE_EVENTS,
+            EventBudget::Gzip(HISTORY_PAGE_BYTES),
+            reader,
         )
     }
 
-    /// SSE is intentionally uncompressed; preserve its small initial/replay window.
+    /// SSE is intentionally uncompressed; preserve its small replay window.
     pub fn live_events_between(
         &self,
         run: &str,
         after: i64,
         before: i64,
-    ) -> Result<(Vec<Event>, bool)> {
+    ) -> Result<SummarizedWindow> {
+        let reader = Reader {
+            summarize: true,
+            user_turns: None,
+        };
         self.history_events(
             run,
             after,
             before,
             100,
             EventBudget::Raw(HISTORY_PAGE_BYTES),
+            reader,
+        )
+    }
+
+    /// The opening window before summarized activity: the newest 100 events whole.
+    #[cfg(test)]
+    pub(crate) fn raw_live_window(&self, run: &str) -> Result<(Vec<Event>, bool)> {
+        let window = self.history_events(
+            run,
+            0,
+            i64::MAX,
+            100,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            Reader::RAW,
+        )?;
+        Ok((window.events, window.more))
+    }
+
+    /// The window a conversation opens on: its latest user turns, within the
+    /// uncompressed SSE budget. Summarized calls let it reach further back.
+    pub fn live_window(&self, run: &str) -> Result<SummarizedWindow> {
+        let reader = Reader {
+            summarize: true,
+            user_turns: Some(OPENING_USER_TURNS),
+        };
+        self.history_events(
+            run,
+            0,
+            i64::MAX,
+            OPENING_EVENTS,
+            EventBudget::Raw(HISTORY_PAGE_BYTES),
+            reader,
         )
     }
 
@@ -1043,13 +1205,14 @@ impl Db<'_> {
         before: i64,
         limit: i64,
         budget: EventBudget,
-    ) -> Result<(Vec<Event>, bool)> {
+        reader: Reader,
+    ) -> Result<SummarizedWindow> {
         if self.0.is_autocommit() {
             let tx = rusqlite::Transaction::new_unchecked(
                 self.0,
                 rusqlite::TransactionBehavior::Deferred,
             )?;
-            return Db(&tx).history_events(run, after, before, limit, budget);
+            return Db(&tx).history_events(run, after, before, limit, budget, reader);
         }
         let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
 CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
@@ -1058,7 +1221,8 @@ CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
   AND a.id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0)
   AND json_extract(a.payload,'$.item.type')='agent_message'
   AND json_extract(a.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
-) ELSE NULL END FROM events e
+) ELSE NULL END,CASE WHEN ? THEN json_extract(e.payload,'$.item.parent_id') END,
+CASE WHEN ? THEN json_extract(e.payload,'$.item.type') END FROM events e
 WHERE e.run_id=? AND e.id>? AND e.id<? AND (
  json_extract(e.payload,'$.item.type') IS NOT 'agent_message'
  OR COALESCE(json_extract(e.payload,'$.item.id'),'')=''
@@ -1069,12 +1233,48 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
    AND n.id>e.id AND n.id<COALESCE((SELECT t.id FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>e.id ORDER BY t.id LIMIT 1),9223372036854775807)
  )) ORDER BY e.id DESC LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
-        let mut rows = stmt.query_map(params![run, after, before, limit + 1], event_row)?;
-        let (mut events, trimmed) = within_budget(&mut rows, limit, budget, true)?;
-        let more = trimmed || rows.next().transpose()?.is_some();
+        let rows_limit = if reader.summarize {
+            limit * READ_FACTOR
+        } else {
+            limit
+        };
+        let mut rows = stmt.query_map(
+            params![
+                reader.summarize,
+                reader.summarize,
+                run,
+                after,
+                before,
+                rows_limit + 1
+            ],
+            event_row,
+        )?;
+        let mut read = 0_i64;
+        let mut oldest = before;
+        let mut counted = (&mut rows).take(rows_limit as usize).inspect(|row| {
+            read += 1;
+            if let Ok(row) = row {
+                oldest = row.0;
+            }
+        });
+        let (mut events, trimmed) = within_budget(&mut counted, limit, budget, true, reader)?;
+        drop(counted);
+        // A page cut to its budget continues at its oldest delivered event; only skipped
+        // subagent steps let the boundary go below it.
+        if trimmed {
+            oldest = events.last().map_or(before, |event| event.id);
+        }
+        // Rows of skipped subagent steps may exhaust the read before the page fills.
+        let more = trimmed
+            || (reader.summarize && read >= rows_limit)
+            || rows.next().transpose()?.is_some();
         events.reverse();
         crate::waits::revalidate_wait_events(self, run, &mut events)?;
-        Ok((events, more))
+        Ok(SummarizedWindow {
+            events,
+            more,
+            oldest,
+        })
     }
 
     pub fn has_run(&self, id: &str) -> Result<bool> {
@@ -1099,6 +1299,69 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
     }
 }
 
+/// A backwards page and where its read stopped. Skipped subagent steps leave
+/// `oldest` below the page's first event: the next page continues from there.
+pub struct SummarizedWindow {
+    pub events: Vec<Event>,
+    pub more: bool,
+    /// The oldest row read, or the upper bound when none was.
+    pub oldest: i64,
+}
+
+/// The read of opened activity. A subagent's steps are found one parent at a time by the
+/// `events_steps` index, which SQLite does not use for an `IN` over the parents and might not
+/// choose with table statistics; only their IDs are merged, so a page reads no more rows than
+/// it returns.
+pub(crate) fn activity_sql(parents: usize) -> String {
+    const COLUMNS: &str = "id,run_id,created_at,type,text,payload,NULL,NULL,NULL";
+    if parents == 0 {
+        return format!(
+            "SELECT {COLUMNS} FROM events WHERE run_id=?1 AND id>?2 AND id<?3
+               AND COALESCE(json_extract(payload,'$.item.parent_id'),'')=''
+             ORDER BY id LIMIT ?4"
+        );
+    }
+    let branches: Vec<String> = (0..parents)
+        .map(|index| {
+            format!(
+                "SELECT * FROM (SELECT id FROM events INDEXED BY events_steps WHERE run_id=?1
+                   AND json_extract(payload,'$.item.parent_id')=?{} AND id>?2 AND id<?3
+                 ORDER BY id LIMIT ?4)",
+                index + 5
+            )
+        })
+        .collect();
+    format!(
+        "SELECT {COLUMNS} FROM events WHERE id IN ({} ORDER BY 1 LIMIT ?4) ORDER BY id",
+        branches.join(" UNION ALL ")
+    )
+}
+
+/// How a reader receives events. A conversation reader gets calls summarized and,
+/// reading backwards, only the latest step of each subagent.
+#[derive(Clone, Copy)]
+struct Reader {
+    summarize: bool,
+    /// Stop after this many of the person's messages, reading backwards.
+    user_turns: Option<usize>,
+}
+
+impl Reader {
+    const RAW: Self = Self {
+        summarize: false,
+        user_turns: None,
+    };
+}
+
+/// Skipped subagent steps do not count toward a summarized page's limit; at most
+/// this many rows per counted event are read.
+const READ_FACTOR: i64 = 4;
+/// The window a conversation opens on.
+const OPENING_EVENTS: i64 = 300;
+const OPENING_USER_TURNS: usize = 5;
+/// A page of activity a reader opens.
+const ACTIVITY_EVENTS: i64 = 500;
+
 /// Gzip-budgeted history windows, with a separate decoded memory ceiling.
 const HISTORY_PAGE_EVENTS: i64 = 1000;
 const HISTORY_PAGE_BYTES: usize = 256 * 1024;
@@ -1112,6 +1375,8 @@ type EventRow = (
     String,
     Option<String>,
     Option<i64>,
+    Option<String>,
+    Option<String>,
 );
 
 #[derive(Clone, Copy)]
@@ -1129,6 +1394,8 @@ fn event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         r.get(4)?,
         r.get(5)?,
         r.get(6)?,
+        r.get(7)?,
+        r.get(8)?,
     ))
 }
 
@@ -1141,7 +1408,12 @@ fn within_budget(
     limit: i64,
     budget: EventBudget,
     backwards: bool,
+    reader: Reader,
 ) -> Result<(Vec<Event>, bool)> {
+    // Subagents whose latest step or message a backwards page already holds.
+    let mut steps = std::collections::HashSet::new();
+    let mut counted = 0_i64;
+    let mut user_turns = 0_usize;
     let mut events = Vec::new();
     let (max_bytes, compressed) = match budget {
         EventBudget::Raw(bytes) => (bytes, false),
@@ -1153,11 +1425,18 @@ fn within_budget(
     let mut next_bytes = max_bytes.saturating_mul(2);
     let mut compressed_bytes = None;
     for row in rows {
-        let (id, run, created, kind, text, payload, display_id) = row?;
-        if !compressed {
-            bytes += text.len() + payload.as_ref().map_or(0, String::len) + 256;
+        let (id, run, created, kind, text, payload, display_id, parent, item_type) = row?;
+        let step = parent.filter(|parent| !parent.is_empty());
+        if let Some(parent) = &step
+            && backwards
+            && reader.summarize
+        {
+            let message = item_type.as_deref() == Some("subagent_message");
+            if !steps.insert((parent.clone(), message)) {
+                continue;
+            }
         }
-        let event = Event {
+        let mut event = Event {
             id,
             run_id: run,
             created_at: created,
@@ -1169,6 +1448,12 @@ fn within_budget(
                 .map(serde_json::value::RawValue::from_string)
                 .transpose()?,
         };
+        if reader.summarize {
+            crate::live::wire::summarize(&mut event);
+        }
+        if !compressed {
+            bytes += event.text.len() + event.payload.as_ref().map_or(0, |p| p.get().len()) + 256;
+        }
         if compressed {
             let json = serde_json::to_vec(&event)?;
             let encoded_bytes = json.len() + usize::from(!events.is_empty());
@@ -1179,9 +1464,21 @@ fn within_budget(
             bytes += encoded_bytes;
             encoded.push(json);
         }
+        let user = event.kind == EventKind::ChatUser;
         events.push(event);
         compressed_bytes = None;
-        if events.len() >= limit as usize || !compressed && bytes >= max_bytes {
+        if step.is_none() || !reader.summarize {
+            counted += 1;
+        }
+        if user {
+            user_turns += 1;
+        }
+        if counted >= limit
+            || !compressed && bytes >= max_bytes
+            || reader
+                .user_turns
+                .is_some_and(|turns| backwards && user_turns >= turns)
+        {
             break;
         }
         if compressed && bytes >= next_bytes {
@@ -1642,5 +1939,85 @@ mod schema_tests {
             reading.await.unwrap().unwrap(),
             (Some(json!(true)), Some(json!(false)))
         );
+    }
+}
+
+#[cfg(test)]
+mod activity_plan_tests {
+    use super::*;
+
+    /// Opened subagent steps are found by the index rather than by scanning the run.
+    #[test]
+    fn subagent_steps_are_read_by_their_index() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Store::open(root.path()).unwrap());
+        let db = Connection::open(root.path().join("manager.db")).unwrap();
+        for parents in 1..=3 {
+            let plan: Vec<String> = db
+                .prepare(&format!("EXPLAIN QUERY PLAN {}", activity_sql(parents)))
+                .unwrap()
+                .query_map(
+                    rusqlite::params_from_iter(
+                        ["run", "0", "9", "100"]
+                            .into_iter()
+                            .chain(std::iter::repeat_n("agent", parents)),
+                    ),
+                    |row| row.get::<_, String>(3),
+                )
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            // Each parent's IDs come from the index; rows are then read by ID only.
+            let steps = plan
+                .iter()
+                .filter(|step| step.contains("events_steps"))
+                .count();
+            assert_eq!(steps, parents, "{plan:?}");
+            assert!(
+                plan.iter()
+                    .filter(|step| step.contains("SCAN") || step.contains("SEARCH"))
+                    .all(|step| step.contains("events_steps")
+                        || step.contains("INTEGER PRIMARY KEY")
+                        || !step.contains("events")),
+                "{plan:?}"
+            );
+        }
+    }
+
+    /// Steps of several parents come back merged in event order, page after page.
+    #[test]
+    fn steps_of_several_parents_page_in_event_order() {
+        let root = tempfile::tempdir().unwrap();
+        drop(Store::open(root.path()).unwrap());
+        let db = Connection::open(root.path().join("manager.db")).unwrap();
+        let state =
+            serde_json::from_value(json!({"id": "run", "taskId": "chat", "status": "running"}))
+                .unwrap();
+        Db(&db).admit_run(&state, None, &json!({})).unwrap();
+        for step in 0..1_200 {
+            let parent = ["a", "b", "other"][step % 3];
+            let event = json!({"type": "item.completed", "item": {
+                "id": format!("s{step}"), "parent_id": parent, "type": "command_execution",
+            }});
+            Db(&db)
+                .event("run", &EventKind::ItemCompleted, "", Some(&event))
+                .unwrap();
+        }
+        let parents = ["b".to_owned(), "a".to_owned(), "a".to_owned()];
+        let mut after = 0;
+        let mut read = Vec::new();
+        loop {
+            let (events, next, more) = Db(&db)
+                .activity_events("run", after, i64::MAX, &parents)
+                .unwrap();
+            read.extend(events.iter().map(|event| event.id));
+            if !more {
+                break;
+            }
+            assert!(next > after);
+            after = next;
+        }
+        assert_eq!(read.len(), 800);
+        assert!(read.windows(2).all(|pair| pair[0] < pair[1]));
     }
 }

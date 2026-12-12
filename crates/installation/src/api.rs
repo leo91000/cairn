@@ -257,6 +257,10 @@ async fn run_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Result
         ("GET", [kind @ ("chats" | "runs"), id, "history"]) => {
             crate::live::history(s, kind, id, input).await?
         }
+        ("POST", [kind @ ("chats" | "runs"), id, "activity"]) => {
+            crate::live::activity(s, kind, id, input).await?
+        }
+        ("GET", ["chats", id, "opening"]) => crate::live::opening(s.clone(), id, input).await?,
         ("POST", [kind @ ("chats" | "runs"), id, "event-content"]) => {
             crate::live::event_content(s, kind, id, input).await?
         }

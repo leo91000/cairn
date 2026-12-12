@@ -58,9 +58,10 @@ work and update separately through their existing host supervisor.
 
 ## Data-preserving upgrades
 
-New installations create schema 43. An existing database on schema 39, 40, 41
-or 42 upgrades to schema 43 in a single transaction. The upgrade retains
-conversations, existing rule versions and delivered question text. Before
+New installations create schema 44. An existing database on schema 39, 40, 41,
+42 or 43 upgrades to schema 44 in a single transaction. Schema 44 only adds the
+index that reads a subagent's steps apart from its parent's history. The upgrade
+retains conversations, existing rule versions and delivered question text. Before
 updating, stop the manager and keep a consistent database/WAL backup together
 with its installation identity, configuration, data roots and node state.
 Restore that backup with the manager of its schema version to roll back.
@@ -109,9 +110,9 @@ remain necessary; historical production shapes also need this private check.
    This operation writes the supplied copy. It requires an existing `manager.db`
    and opens the Store without configuration loading, Service, Vault or credential
    refresh. It does not start a manager or verify application readiness.
-4. Require the source's `versionBefore` (39, 40, 41 or 42), `versionAfter: 43`,
+4. Require the source's `versionBefore` (39, 40, 41, 42 or 43), `versionAfter: 44`,
    `quickCheck: "ok"` and `foreignKeyCheck: "ok"`. Reopen the copy to confirm
-   schema 43 and verify the untouched source checksum. Retain only aggregate
+   schema 44 and verify the untouched source checksum. Retain only aggregate
    verdicts and source and artifact identities in public evidence. Keep database
    contents, credentials and private paths out of published logs.
    A failure blocks the tag: preserve the private copies and repair the migration.

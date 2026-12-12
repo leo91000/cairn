@@ -521,6 +521,10 @@ fn main() {
             "method": "GET", "path": "/runs/{runId}/history", "query": ["before", "history"],
         },
         {
+            "name": "readRunActivity", "input": "ReadRunActivityInput", "output": "RunActivityPage",
+            "method": "POST", "path": "/runs/{runId}/activity",
+        },
+        {
             "name": "cancelRun", "input": "RunInput", "output": "CancelRunOutput",
             "method": "POST", "path": "/runs/{runId}/cancel",
         },
@@ -556,6 +560,8 @@ fn main() {
     export::<RunHistoryWindowOutput>(root, &mut generator, Contract::Serialize);
     export::<ReadRunHistoryInput>(root, &mut generator, Contract::Deserialize);
     export::<HistoryPage>(root, &mut generator, Contract::Deserialize);
+    export::<ReadRunActivityInput>(root, &mut generator, Contract::Deserialize);
+    export::<RunActivityPage>(root, &mut generator, Contract::Deserialize);
     export::<TimelineEntry>(root, &mut generator, Contract::Serialize);
     export::<LargeTimelineReference>(root, &mut generator, Contract::Serialize);
     export::<ReadLargeTimelineInput>(root, &mut generator, Contract::Deserialize);
