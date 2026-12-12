@@ -306,8 +306,9 @@ async function runInstallationSubdomainJourney(
       await page.route(`${current}/api/installations`, route => route.fulfill({ json: [{ ...installation, slug: 'leo' }] }))
       await page.context().clearCookies({ name: 'cairn_session' })
       await save.click()
+      // The outgoing installation page can render the sign-in form before navigation commits.
+      await expect(page).toHaveURL(url => url.origin === origin)
       await expect(page.getByLabel('Email address')).toBeVisible()
-      expect(new URL(page.url()).origin).toBe(origin)
       return
     }
 
