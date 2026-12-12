@@ -1274,6 +1274,32 @@ async fn transient_push_failures_retry_after_reconnection_and_expired_devices_ar
 }
 
 #[tokio::test]
+async fn fixture_drains_push_transactions_before_dropping_the_schema() {
+    let app = Fixture::with_push(std::sync::Arc::new(PushMailbox::default())).await;
+    let push_pool = app.push_pool.clone();
+
+    // Pause delivery between the installation lock and the device access check.
+    // DROP SCHEMA takes installation_members before installations in this schema.
+    let mut delivery = push_pool.begin().await.unwrap();
+    query("SELECT owner_id FROM installations FOR SHARE")
+        .execute(&mut *delivery)
+        .await
+        .unwrap();
+
+    tokio::join!(app.close(), async {
+        tokio::time::timeout(Duration::from_secs(10), push_pool.close_event())
+            .await
+            .expect("teardown must close the push pool before dropping the schema");
+
+        query("SELECT 1 FROM notification_devices, installation_members LIMIT 0")
+            .execute(&mut *delivery)
+            .await
+            .unwrap();
+        delivery.commit().await.unwrap();
+    });
+}
+
+#[tokio::test]
 async fn a_failing_device_does_not_starve_newer_events_on_healthy_devices() {
     let mail = std::sync::Arc::new(PushMailbox {
         send_delay: std::time::Duration::from_millis(5),
