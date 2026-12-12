@@ -492,21 +492,20 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             && chat["cancelledByDeletion"] != true
             && held
         {
-            let expected = expected.clone();
-            let event = event.clone();
-            let origin = origin.clone();
-            let resumed = run_id.to_owned();
-            let authorize = move |db: &crate::store::Db<'_>| {
-                admit(db, &expected, &event)?;
-                crate::native::policy::authorize_run_in(db, &resumed, &origin)
-            };
             if resume_queue {
-                // The normal submit transaction below unpauses the live queue.
-                // Keep the same grant check without replaying a frozen input.
-                s.store.transaction(move |db| authorize(db)).await?;
+                // Commit the author's grant only with the unpause and message below.
                 native_queue = Some(run_id.to_owned());
             } else {
-                s.worker.resume_authorized(s, run_id, authorize).await?;
+                let expected = expected.clone();
+                let event = event.clone();
+                let origin = origin.clone();
+                let resumed = run_id.to_owned();
+                s.worker
+                    .resume_authorized(s, run_id, move |db| {
+                        admit(db, &expected, &event)?;
+                        crate::native::policy::authorize_run_in(db, &resumed, &origin)
+                    })
+                    .await?;
             }
         }
     }

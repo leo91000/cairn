@@ -2761,7 +2761,22 @@ async fn public_question_partial_answers_require_the_starters_authority() {
 #[tokio::test]
 async fn plugin_followup_resumes_the_queue_after_a_native_first_message_refusal() {
     for settled in [false, true] {
-        let (_root, s, connection) = fixture().await;
+        let (_root, s, mut connection) = fixture().await;
+        connection.user_ids.push("301".into());
+        connection.native_authority = Some(connections::NativeAuthority {
+            native_principals: vec!["owner-account".into()],
+            native_authority_nodes: Vec::new(),
+            native_provenance_unknown: false,
+            native_parent_run_id: None,
+            native_parent_access: None,
+            native_plugin_grants: None,
+            plugin_owner_account_id: "owner-account".into(),
+        });
+        let saved = connection.clone();
+        s.store
+            .transaction(move |db| db.save_plugin_instance(&saved))
+            .await
+            .unwrap();
         let event = plugin_message(&connection, "530");
         let args = json!({ "text": "first", "thread": "530", "shared": true });
         let receipt = work::submit(&s, &context(&connection, &event), &args)
@@ -2808,15 +2823,55 @@ async fn plugin_followup_resumes_the_queue_after_a_native_first_message_refusal(
             );
         }
 
-        let follow = plugin_message(&connection, "531");
-        let next = work::submit(
-            &s,
-            &context(&connection, &follow),
-            &json!({ "text": "second", "thread": "530", "shared": true }),
-        )
-        .await
-        .unwrap();
+        // A second author in this shared thread must not gain a durable
+        // place in the grant if the follow-up transaction fails.
+        let before = s.conversation_boundary(chat_id).await.unwrap();
+        let original = s.store.run(run).await.unwrap();
+        assert_eq!(original["nativePluginGrants"].as_array().unwrap().len(), 1);
+        s.store
+            .transaction(|db| {
+                db.0.execute_batch(
+                    "CREATE TRIGGER refuse_followup BEFORE INSERT ON chat_messages
+                 BEGIN SELECT RAISE(ABORT, 'fixture follow-up refused'); END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut follow = plugin_message(&connection, "531");
+        follow["authorId"] = "301".into();
+        follow["payload"]["author"]["id"] = "301".into();
+        let follow_args = json!({ "text": "second", "thread": "530", "shared": true });
+        assert!(
+            work::submit(&s, &context(&connection, &follow), &follow_args)
+                .await
+                .is_err()
+        );
+        let after = s.conversation_boundary(chat_id).await.unwrap();
+        assert_eq!(after["paused"], before["paused"]);
+        assert_eq!(after["nativePluginGrants"], before["nativePluginGrants"]);
+        assert_eq!(
+            s.store.run(run).await.unwrap()["nativePluginGrants"],
+            original["nativePluginGrants"]
+        );
+        s.store
+            .transaction(|db| {
+                db.0.execute_batch("DROP TRIGGER refuse_followup")?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let next = work::submit(&s, &context(&connection, &follow), &follow_args)
+            .await
+            .unwrap();
         assert_eq!(next["chatId"], chat_id);
+        assert_eq!(
+            s.store.run(run).await.unwrap()["nativePluginGrants"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
