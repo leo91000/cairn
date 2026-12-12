@@ -804,6 +804,22 @@ impl RunCheckpoint {
         Ok(())
     }
 
+    /// The native supervisor has not been sent its start command. Keep
+    /// previous launch evidence intact, including a prior use of this input.
+    pub(super) fn defer_native_admission(&mut self) {
+        self.turn_pending = Some(true);
+        self.start_rejected = Some(true);
+        self.restore_rejected_manual_antigravity_resume();
+    }
+
+    pub(super) fn native_admission_deferred(&self) -> bool {
+        self.turn_pending == Some(true)
+            && self.start_rejected == Some(true)
+            && self
+                .prepared()
+                .is_some_and(|plan| plan["backend"] == "native")
+    }
+
     pub(super) fn native_turn_paused(&self) -> bool {
         self.paused_native_turn.as_ref().is_some_and(|receipt| {
             self.runner_id() == Some(receipt.attempt_id.as_str())

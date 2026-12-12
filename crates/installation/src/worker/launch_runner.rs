@@ -47,8 +47,8 @@ async fn pause_native_turn(
 }
 
 /// The supervisor is still waiting for its start command. A placement
-/// retired during remote preparation proves this replacement is unsent.
-pub(super) fn replacement_ready(
+/// retired during remote preparation proves this attempt is unsent.
+pub(super) fn native_admission_ready(
     db: &crate::store::Db<'_>,
     run_id: &str,
     saved: &mut RunCheckpoint,
@@ -67,12 +67,31 @@ pub(super) fn replacement_ready(
         .node_boundary(&placement.node_id)?
         .is_some_and(|node| !node["maintenance"].is_null());
     if placement.released || draining {
-        saved.turn_pending = Some(true);
-        saved.start_rejected = Some(true);
-        saved.restore_rejected_manual_antigravity_resume();
+        saved.defer_native_admission();
         return Ok(false);
     }
     Ok(true)
+}
+
+/// A drain can arrive after the placement transaction committed but
+/// before the supervisor was given permission to submit the input.
+pub(super) async fn start_after_admission(
+    service: &Service,
+    cancel: &CancellationToken,
+    native: Option<&NativeTurn>,
+    child: &mut Supervised,
+    prompt: String,
+) -> Result<()> {
+    let mut maintenance = native.map(|turn| turn.maintenance.clone());
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
+        () = super::super::held::wait_for_pause(service, maintenance.as_mut()) => {
+            Err(Error::coded(409, super::super::held::PAUSE_DURING_ADMISSION,
+                "Execution stopped before launch."))
+        }
+        result = child.start(prompt) => result,
+    }
 }
 
 async fn native_ingress_refused(mut response: reqwest::Response) -> bool {
@@ -204,9 +223,14 @@ impl Execution<'_> {
                     remaining(None),
                     super::super::held::resume_clock(self.s, self.run, &held.attempt),
                 );
+                let mut maintenance = launch.native.as_ref().map(|turn| turn.maintenance.clone());
                 tokio::select! {
+                    biased;
                     () = self.cancel.cancelled() => return Err(Error::conflict("Execution stopped before launch.")),
-                    () = self.s.shutdown.cancelled() => return Err(Error::conflict("Execution stopped before launch.")),
+                    () = super::super::held::wait_for_pause(self.s, maintenance.as_mut()) => {
+                        return Err(Error::coded(409, super::super::held::PAUSE_DURING_ADMISSION,
+                            "Execution stopped before launch."));
+                    }
                     sampled = sample => Some(sampled.map_err(|_| {
                         Error::conflict("The native continuation deadline elapsed.")
                     })??),
@@ -776,7 +800,7 @@ impl Execution<'_> {
             Ok(runner_url)
         };
         let runner_url = self
-            .guard_replacement_preparation(launch.native.as_ref(), Box::pin(preparation))
+            .guard_native_preparation(launch.native.as_ref(), Box::pin(preparation))
             .await?;
         timing.next("placement_commit");
         let publication = workspace.authorization.clone();
@@ -996,7 +1020,7 @@ impl Execution<'_> {
     /// The published placement owns cleanup, but its supervisor cannot start
     /// until the plan and the remote workspace are both ready. Observe the
     /// drain here before maintenance falls back to deleting the transfer.
-    pub(super) async fn guard_replacement_preparation<T>(
+    pub(super) async fn guard_native_preparation<T>(
         &self,
         native: Option<&NativeTurn>,
         preparation: impl std::future::Future<Output = Result<T>>,
@@ -1004,16 +1028,6 @@ impl Execution<'_> {
         let Some(native) = native else {
             return preparation.await;
         };
-        let replacement = self
-            .checkpoint
-            .read(|saved| {
-                saved.preparing_paused_native_input(self.run)
-                    || matches!(saved.native_resume, Some(NativeResume::Preparing { .. }))
-            })
-            .await;
-        if !replacement {
-            return preparation.await;
-        }
         let mut maintenance = native.maintenance.clone();
         tokio::select! {
             biased;
@@ -1021,8 +1035,7 @@ impl Execution<'_> {
             () = super::super::held::wait_for_pause(self.s, Some(&mut maintenance)) => {
                 self.checkpoint.update(|saved| {
                     if saved.runner_id() == Some(native.runner.as_str()) {
-                        saved.turn_pending = Some(true);
-                        saved.start_rejected = Some(true);
+                        saved.defer_native_admission();
                     }
                 }).await?;
                 Err(Error::coded(
@@ -1246,7 +1259,10 @@ impl Execution<'_> {
         });
         let run_id = self.id.clone();
         let launched_at = now();
-        let wait_at_start = !self.retained && launch.wait_input.is_some();
+        // Retained native launches have already submitted their request.
+        // Every other native launch is still unsent until the start command.
+        let native_at_start = !self.retained && (native.is_some() || replacement);
+        let claim_at_start = native_at_start || (!self.retained && launch.wait_input.is_some());
         self.checkpoint
             .update_and_publish(
                 |c| {
@@ -1262,7 +1278,7 @@ impl Execution<'_> {
                     c.turn_pending = None;
                     c.recovery_deadline_ms = None;
                     c.codex_close_lease_until = None;
-                    if !self.retained && !replacement && !wait_at_start {
+                    if !self.retained && !claim_at_start {
                         c.record_launch(launched_turn.clone());
                     }
                     c.start_rejected = Some(false);
@@ -1313,14 +1329,18 @@ impl Execution<'_> {
         let drain_pause = observe_retained_native && !self.cancel.is_cancelled();
         if self.stopping() && !drain_stop && !drain_pause {
             child.stop().await;
-            if !replacement && !wait_at_start {
+            if native_at_start {
+                self.checkpoint
+                    .update(RunCheckpoint::defer_native_admission)
+                    .await?;
+            } else if !claim_at_start {
                 self.record_unstarted_relay(attempt).await?;
             }
             return Err(Error::conflict("Execution stopped before launch."));
         }
         if let Err(error) = workspace.authorization.recheck().await {
             child.stop().await;
-            if !replacement && !wait_at_start {
+            if !claim_at_start {
                 self.record_unstarted_relay(attempt).await?;
             }
             return Err(error);
@@ -1361,10 +1381,7 @@ impl Execution<'_> {
                     return Err(Error::conflict("Antigravity Resume authorization changed."));
                 }
             }
-            if paid_retry && !self.retained {
-                self.mark_paid_retry_started().await?;
-            }
-            if replacement || wait_at_start {
+            if claim_at_start {
                 let id = self.id.clone();
                 let revision = self.admission_revision.clone();
                 let authorization = workspace.authorization.clone();
@@ -1394,13 +1411,15 @@ impl Execution<'_> {
                                 "Recovered native continuation is no longer available for launch.",
                             ));
                         }
-                        if replacement {
+                        if native_at_start {
                             let runner = runner
                                 .as_deref()
                                 .ok_or_else(|| Error::conflict("Missing native runner."))?;
-                            if !replacement_ready(db, &id, saved, runner)? {
+                            if !native_admission_ready(db, &id, saved, runner)? {
                                 return Ok(false);
                             }
+                        }
+                        if replacement {
                             saved.record_native_dispatch(launched_turn, turn, recovery_deadline);
                         } else {
                             // The supervisor was idle up to this commit. Retirement
@@ -1417,19 +1436,20 @@ impl Execution<'_> {
                         "Node maintenance interrupted native admission.",
                     ));
                 }
-                start_claimed = wait_at_start || replacement;
+                start_claimed = true;
+            }
+            if paid_retry && !self.retained {
+                self.mark_paid_retry_started().await?;
             }
             if start_claimed {
-                let mut maintenance = native.as_ref().map(|turn| turn.maintenance.clone());
-                return tokio::select! {
-                    biased;
-                    () = self.cancel.cancelled() => Err(Error::conflict("Execution stopped before launch.")),
-                    () = super::super::held::wait_for_pause(self.s, maintenance.as_mut()) => {
-                        Err(Error::coded(409, super::super::held::PAUSE_DURING_ADMISSION,
-                            "Execution stopped before launch."))
-                    }
-                    result = child.start(launch.prompt) => result,
-                };
+                return start_after_admission(
+                    self.s,
+                    self.cancel,
+                    native.as_ref(),
+                    &mut child,
+                    launch.prompt,
+                )
+                .await;
             }
             child.start(launch.prompt).await
         };
@@ -1444,11 +1464,14 @@ impl Execution<'_> {
                     .update(|saved| {
                         saved.launched = Some(attempt.previously_launched);
                         saved.launched_turn = saved.launched_turn_before.take();
+                        if native_at_start {
+                            saved.defer_native_admission();
+                            if paid_retry {
+                                saved.antigravity_paid_turn = None;
+                            }
+                        }
                         if replacement {
                             saved.restore_paused_native_preparation();
-                            saved.start_rejected = Some(true);
-                            saved.turn_pending = Some(true);
-                            saved.restore_rejected_manual_antigravity_resume();
                             saved.native_resume = recovery_deadline
                                 .map(|deadline| NativeResume::Preparing { deadline });
                             saved.native_recovery_turn = None;

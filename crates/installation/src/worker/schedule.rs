@@ -820,6 +820,7 @@ fn controller_budget_exhausted(
 ) -> bool {
     if !saved.managed()
         || saved.preparing_paused_native_input(boundary)
+        || saved.native_admission_deferred()
         || saved.terminal_code() == Some(0)
         || provider_recovery_authorized(saved, state)
     {

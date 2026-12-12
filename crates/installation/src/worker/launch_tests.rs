@@ -485,7 +485,6 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let revoked = Arc::new(AtomicBool::new(false));
         let requests = Arc::new(AtomicUsize::new(0));
         // The controller can be on a machine whose boot clock differs from this one.
-        let release_clock = CancellationToken::new();
         let node_boot_ms = 25_000u64;
         let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
         let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
@@ -494,14 +493,12 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 "/runs/{attempt}/resume-clock",
                 get({
                     let requested = requested.clone();
-                    let release = release_clock.clone();
                     move || {
                         let requested = requested.clone();
-                        let release = release.clone();
                         async move {
                             if before_dispatch {
                                 requested.cancel();
-                                release.cancelled().await;
+                                std::future::pending::<()>().await;
                             }
                             Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
                         }
@@ -829,7 +826,6 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             };
             if maintenance {
                 let _pause = service.worker.pause_native_turn(&runner).await.unwrap();
-                release_clock.cancel();
             } else if planned {
                 service.shutdown.cancel();
             } else {
@@ -2786,6 +2782,32 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
 }
 
 #[tokio::test]
+async fn planned_native_drain_after_admission_prevents_the_supervisor_start_command() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, _) = preparation_fixture(root.path()).await;
+    let native = NativeTurn::register(&service, "attempt").await;
+    let _pause = service.worker.pause_native_turn("attempt").await.unwrap();
+    // The fixture's control socket is closed. A write would return an IO
+    // error instead of the planned pause, losing the unsent disposition.
+    let mut child = Supervised::exited_fixture();
+    let error = start_after_admission(
+        &service,
+        &CancellationToken::new(),
+        Some(&native),
+        &mut child,
+        String::new(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.code.as_deref(),
+        Some(crate::worker::held::PAUSE_DURING_ADMISSION)
+    );
+    child.child.wait().await.unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
     use crate::{attempt_fixture::DbAttemptFixture, node_fixture::DbNodeFixture};
     let root = tempfile::tempdir().unwrap();
@@ -2820,7 +2842,7 @@ async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
             saved.progress = Some(crate::worker::progress::Progress::launched(
                 "candidate".into(), Some(runner.clone()), None, Some("original".into()), now(),
             ));
-            assert_eq!(replacement_ready(db, &run, &mut saved, &runner)?, ready);
+            assert_eq!(native_admission_ready(db, &run, &mut saved, &runner)?, ready);
             assert_eq!(saved.native_resume, preparing);
             assert_eq!(saved.native_resume_quota_required, Some(true));
             assert_eq!(saved.turn_pending == Some(true), !ready);
@@ -2832,7 +2854,7 @@ async fn planned_native_replacement_rechecks_the_placement_before_dispatch() {
 }
 
 #[tokio::test]
-async fn planned_native_replacement_staging_stops_on_maintenance_cancel_or_deadline() {
+async fn planned_native_staging_stops_on_maintenance_cancel_or_deadline() {
     use axum::{Router, routing::post};
     use tokio::sync::Notify;
 
@@ -2851,11 +2873,12 @@ async fn planned_native_replacement_staging_stops_on_maintenance_cancel_or_deadl
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    for (stop, maintenance, retained) in [
-        (true, false, true),
-        (false, false, true),
-        (false, true, true),
-        (false, true, false),
+    for (stop, maintenance, retained, fresh) in [
+        (true, false, true, false),
+        (false, false, true, false),
+        (false, true, true, false),
+        (false, true, false, false),
+        (false, true, false, true),
     ] {
         let root = tempfile::tempdir().unwrap();
         let (service, run) = preparation_fixture(root.path()).await;
@@ -2877,9 +2900,9 @@ async fn planned_native_replacement_staging_stops_on_maintenance_cancel_or_deadl
         });
         let saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
-            "runnerId": "attempt", "launchedTurn": "input", "remainingMs": 60_000,
+            "runnerId": "attempt", "launchedTurn": (!fresh).then_some("input"), "remainingMs": 60_000,
             "controllerRecoveries": MAX_CONTROLLER_RECOVERIES,
-            "pausedNativeInput": { "messageId": "input", "awaitingDispatch": true },
+            "pausedNativeInput": (!fresh).then(|| json!({ "messageId": "input", "awaitingDispatch": true })),
             "nativeResume": preparing,
         }))
         .unwrap();
@@ -2906,7 +2929,7 @@ async fn planned_native_replacement_staging_stops_on_maintenance_cancel_or_deadl
             turn: String::new(),
             output_probe: None,
         };
-        let preparation = execution.guard_replacement_preparation(
+        let preparation = execution.guard_native_preparation(
             Some(&native),
             execution.prepare_remote(&url, "attempt", "remote", &authorization),
         );
@@ -2939,6 +2962,9 @@ async fn planned_native_replacement_staging_stops_on_maintenance_cancel_or_deadl
                 .transaction(move |db| {
                     let saved = RunCheckpoint::load_in(db, &id)?.unwrap();
                     assert_eq!(saved.native_resume, preparing);
+                    assert_eq!(saved.launched_turn.as_deref(), (!fresh).then_some("input"));
+                    assert_eq!(saved.start_rejected, Some(true));
+                    assert_eq!(saved.turn_pending, Some(true));
                     assert_eq!(saved.controller_recoveries(), MAX_CONTROLLER_RECOVERIES);
                     assert_eq!(
                         db.run_state(&id)?.unwrap().status,

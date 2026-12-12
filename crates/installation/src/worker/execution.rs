@@ -614,7 +614,7 @@ async fn record_failure_for_revision(
             let paused = saved.native_turn_paused() || (paused_before_dispatch
                 && saved.turn_pending == Some(true)
                 && (matches!(saved.native_resume, Some(super::checkpoint::NativeResume::Preparing { .. }))
-                    || (saved.start_rejected == Some(true) && saved.resumes_paused_native_input(&run.boundary))));
+                    || saved.native_admission_deferred()));
             let status = if cancelled {
                 RunStatus::Cancelled
             } else if expired {
@@ -650,6 +650,10 @@ async fn record_failure_for_revision(
                 saved.settled = Some(Some(Settled::failure(status, message)));
             }
             let mut patch = failure_changes(status, needs_fence, message);
+            if status == RunStatus::Queued && saved.native_admission_deferred() {
+                // A planned stop before dispatch cannot spend a paid retry.
+                patch.retry = saved.restore_capacity_rejection(&run.state).map(Some);
+            }
             if replay_refused {
                 patch.resume_available = Some(false);
             }
