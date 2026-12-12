@@ -1192,3 +1192,44 @@ async fn v45_manager_seed_repair_preserves_a_real_offline_disk() {
             .exists()
     );
 }
+
+#[tokio::test]
+async fn v44_fixed_backend_seed_before_placement_has_no_synthetic_local_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let config = crate::common::config(root.path());
+    {
+        let conn = legacy_database(&config);
+        Db(&conn)
+            .remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
+            .unwrap();
+        conn.execute(
+            "INSERT INTO run_checkpoints VALUES (?1,?2)",
+            params![
+                ACTIVE_RUN,
+                json!({
+                    "prepared": { "backend": "firecracker", "isolated": true },
+                })
+                .to_string()
+            ],
+        )
+        .unwrap();
+    }
+    let service = Service::new(config).await.unwrap();
+    service.retire_environments().await.unwrap();
+    assert!(
+        service
+            .store
+            .list("environment-retirements")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !service
+            .config
+            .data_dir
+            .join("runs")
+            .join(ACTIVE_RUN)
+            .exists()
+    );
+}

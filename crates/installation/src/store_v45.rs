@@ -202,11 +202,15 @@ pub(crate) fn prepare(db: &Db<'_>) -> Result<()> {
         let isolated =
             environment["isolated"] == true || checkpoint["prepared"]["isolated"] == true;
         let checkpoint_node = checkpoint["nodeId"].as_str().map(str::to_owned);
-        // An isolated seed prepared by the manager has no local controller
-        // disk yet. Keep every explicit placement and volume target.
-        let manager_only = checkpoint["prepared"]["preparedBeforePlacement"] == true
-            && checkpoint["runnerId"].is_null()
-            && checkpoint["process"].is_null();
+        // A fixed backend can persist an isolated seed before reserving
+        // its first node, without the automatic placement marker.
+        let manager_only = checkpoint["runnerId"].is_null()
+            && checkpoint["process"].is_null()
+            && (checkpoint["prepared"]["preparedBeforePlacement"] == true
+                || (checkpoint["prepared"].is_object()
+                    && checkpoint["launched"] != true
+                    && manager_plans.is_empty()
+                    && !local_disk_evidence(db, run_id)?));
         let attempt_node = checkpoint_node
             .clone()
             .or_else(|| placement_node_id.clone())
@@ -637,18 +641,21 @@ fn synthetic_local_target(db: &Db<'_>, entry: &Retirement, chat: &str) -> Result
     {
         return Ok(false);
     }
-    let old = &entry.run_id;
-    let has_owner =
-        db.0.prepare_cached(
-            "SELECT 1 FROM nodes WHERE id=?1
-         UNION ALL SELECT 1 FROM placements WHERE node_id=?1 AND chat_id IN (?2,?3)
+    let placed =
+        db.0.prepare_cached("SELECT 1 FROM placements WHERE node_id=?1 AND chat_id IN (?2,?3)")?
+            .exists(params![local, entry.run_id, chat])?;
+    Ok(!placed && !local_disk_evidence(db, &entry.run_id)?)
+}
+
+fn local_disk_evidence(db: &Db<'_>, old: &str) -> Result<bool> {
+    let mut query = db.0.prepare_cached(
+        "SELECT 1 FROM nodes WHERE id=?1
          UNION ALL SELECT 1 FROM records WHERE kind='node-volumes'
              AND json_extract(data,'$.runId')=?2 AND json_extract(data,'$.nodeId')=?1
          UNION ALL SELECT 1 FROM records WHERE kind='native-capacity-disk-deletions'
              AND id GLOB 'native-capacity-disk-deletions:' || ?1 || ':' || ?2 || ':*'",
-        )?
-        .exists(params![local, old, chat])?;
-    Ok(!has_owner)
+    )?;
+    Ok(query.exists(params![crate::nodes::LOCAL_NODE_ID, old])?)
 }
 
 fn fill_missing_flags(data: &mut Value) {
