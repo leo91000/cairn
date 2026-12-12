@@ -246,6 +246,45 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
     )
 }
 
+/// Old controllers may have stopped before delivery without writing a
+/// refusal. Keep that input held. On explicit queue resume, select the live
+/// message (including edits) instead of replaying a frozen, sessionless turn.
+fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
+    let turn = run["chatExecution"]["messageId"].as_str();
+    if run["sessionId"].is_string()
+        || !matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Cancelled)
+        )
+        || run["recoveryPending"] == true
+        || !saved.native_execution(run)
+        || turn.is_none()
+        || saved.wait_launch_claimed(run)
+        || saved.native_replay_refused()
+    {
+        return false;
+    }
+    if !saved.launched() {
+        return saved.start_rejected == Some(true);
+    }
+    // A previous ambiguous launch of this same input rules out automatic
+    // retry, but a person can still resume the held queue a second time.
+    saved.launched_before == Some(false)
+        && (saved.native_initial_turn.is_some() || saved.native_codex_turn.is_some())
+        && saved.launched_turn.as_deref() == turn
+        && !saved.completed()
+        && !saved.provider_failed()
+        && saved.output_error().is_none()
+        && saved.finalization_error().is_none()
+        && saved.progress.as_ref().is_some_and(|progress| {
+            progress.complete
+                && progress.advanced_at.is_none()
+                && progress.runner_id.is_some()
+                && progress.runner_id.as_deref() == saved.runner_id()
+                && progress.turn_id.as_deref() == turn
+        })
+}
+
 /// Whether resuming the conversation should leave its stopped turn alone: the turn's
 /// message went back to its author, or it is no longer waiting and a message written since
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
@@ -259,6 +298,8 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
         return Ok(true);
     }
     if turn_returned(db, run_id)?
+        || RunCheckpoint::load_in(db, run_id)?
+            .is_some_and(|saved| interrupted_native_start(run, &saved))
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::native_replay_refused_in(db, run_id)?
         || RunCheckpoint::wait_launch_claimed_in(db, run)?
@@ -610,7 +651,9 @@ pub(super) fn continue_run(
                 previous != execution.message_id
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
+    let uncertain_start = checkpoint.launched() && interrupted_native_start(run, &checkpoint);
     let restart_requested = expired
+        || uncertain_start
         || fresh_environment_without_session
         || unfinished_handoff
         || new_input_without_antigravity_session;
@@ -619,7 +662,12 @@ pub(super) fn continue_run(
         if !expired && (run["sessionId"].is_string() || new_input_without_antigravity_session) {
             checkpoint.workspace_initialized = Some(true);
         }
-        execution.context = Some(handoff_context(db, run_id)?);
+        let history = handoff_context(db, run_id)?;
+        execution.context = Some(if uncertain_start && history.is_empty() {
+            "The previous attempt ended before delivery could be confirmed. Check the workspace and verify external effects before repeating any action.".into()
+        } else {
+            history
+        });
         checkpoint.launched = Some(false);
         // The same turn relaunched with another coding agent keeps its earlier launch: the
         // first agent may already have its message.
@@ -704,6 +752,7 @@ pub(super) fn continue_run(
         .map(|deadline| crate::worker::checkpoint::NativeResume::Preparing { deadline });
     checkpoint.native_resume_quota_required =
         (checkpoint.native_resume.is_some() && wakeup_id.is_some()).then_some(true);
+    checkpoint.native_initial_turn = None;
     checkpoint.native_recovery_turn = None;
     checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;

@@ -3201,3 +3201,128 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn native_initial_stop_and_run_timeout_restore_unsent_input_without_retry() {
+    use crate::background_jobs::protocol::NativeRecoveryRefusal;
+
+    for stopped in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let (service, mut run) = preparation_fixture(root.path()).await;
+        let id = text(&run, "id").to_owned();
+        let owner = id.clone();
+        let saved = service
+            .store
+            .transaction(move |db| {
+                db.update_run_boundary(
+                    &owner,
+                    &json!({
+                        "chatExecution": { "messageId": "first", "recovery": true },
+                    }),
+                )?;
+                if stopped {
+                    db.change_run(
+                        &owner,
+                        crate::runs::RunChanges {
+                            cancel_requested_at: Some(Some(now())),
+                            ..Default::default()
+                        },
+                    )?;
+                }
+                let saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt",
+                    "launched": true,
+                    "launchedBefore": false,
+                    "launchedTurn": "first",
+                    "nativeInitialTurn": "turn",
+                    "antigravityControllerTurn": stopped.then_some("turn"),
+                    "remainingMs": null,
+                    "prepared": { "backend": "native", "isolated": true },
+                }))?;
+                saved.store_in(db, &owner)?;
+                Ok(saved)
+            })
+            .await
+            .unwrap();
+        let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved.clone());
+        let cancel = CancellationToken::new();
+        if stopped {
+            cancel.cancel();
+        }
+        let execution = Execution {
+            s: &service,
+            id: id.clone(),
+            admission_revision: run["environmentAdmissionRevision"].clone(),
+            run: &mut run,
+            account: &mut None,
+            preparation: None,
+            cancel: &cancel,
+            checkpoint: &checkpoint,
+            sensitive: &History::default(),
+            observation: None,
+            provider: if stopped {
+                Provider::Antigravity
+            } else {
+                Provider::Codex
+            },
+            directory: root.path().into(),
+            attempt_id: String::new(),
+            reservation: None,
+            retained: false,
+            turn: "turn".into(),
+            output_probe: None,
+        };
+        let workspace = Workspace {
+            prepared: json!({ "backend": "native" }),
+            state_home: root.path().into(),
+            env: Environment::new(),
+            mcp: json!({}),
+            authorization: crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::default(),
+                &RunCredentials::default(),
+            ),
+        };
+        let exit = Exit {
+            timed_out: !stopped,
+            code: Some(143),
+            ..Default::default()
+        };
+        execution
+            .finish(&workspace, &exit, &saved, false)
+            .await
+            .unwrap();
+        service
+            .store
+            .transaction(move |db| {
+                let mut saved = RunCheckpoint::load_in(db, &id)?.unwrap();
+                let receipt = NativeRecoveryRefusal {
+                    attempt_id: "attempt".into(),
+                    turn_id: "turn".into(),
+                    message: "Unsent".into(),
+                    capacity: false,
+                };
+                assert!(saved.settle_native_recovery_refusal_in(db, &id, &receipt)?);
+                assert!(!saved.launched());
+                assert!(!saved.antigravity_replay_refused(Some("first")));
+                let state = db.run_state(&id)?.unwrap();
+                assert_eq!(
+                    state.status,
+                    if stopped {
+                        RunStatus::Cancelled
+                    } else {
+                        RunStatus::Failed
+                    }
+                );
+                assert!(state.retry.is_none());
+                saved.store_in(db, &id)?;
+                let resumed =
+                    super::super::control::requeue(db, &id, Some("first"), None, None, None)?;
+                assert_eq!(resumed["status"], "queued");
+                assert_eq!(resumed["chatExecution"]["recovery"], false);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}

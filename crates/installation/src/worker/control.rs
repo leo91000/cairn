@@ -643,6 +643,7 @@ fn request_turn_stop(db: &Db<'_>, id: &str, is_active: bool, stop: Stop) -> Resu
         && checkpoint.as_ref().is_some_and(|saved| {
             ((stop == Stop::Takeover || claimed_wait)
                 && (saved.runner_id().is_some() || saved.process().is_some()))
+                || saved.initial_native_input().is_some()
                 || (saved.managed() && saved.antigravity_controller_turn.is_some())
         });
     if recover_unowned_execution {
@@ -934,6 +935,7 @@ pub(crate) fn requeue(
         checkpoint.provider_failed = None;
         checkpoint.native_resume = None;
         checkpoint.native_resume_quota_required = None;
+        checkpoint.native_initial_turn = None;
         checkpoint.native_recovery_turn = None;
         checkpoint.antigravity_manual_resume = if resumable
             && state.session_id.is_some()

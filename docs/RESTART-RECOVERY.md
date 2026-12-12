@@ -18,6 +18,39 @@ Isolated executions use unique attempt IDs. The broker serializes start/stop req
 
 Prepared workspaces and private Codex homes remain under `/data/runs/<run-id>`. If shutdown interrupted workspace preparation, recovery creates a separate workspace generation instead of overwriting partially prepared files. Current agent access and saved paths are revalidated. A lost session or invalid workspace produces a visible failure rather than restarting the original prompt from scratch.
 
+## Native first-message recovery
+
+Starting the runner client can precede the agent by several minutes. The
+client initially allows 180 seconds for turn startup. On successive polls,
+an increase in distinct preparation phases or work completed by that attempt
+renews the 180-second interval, up to eight minutes total. If Linux
+pressure stall information shows at least 20% full I/O stalls or
+50% CPU contention over ten seconds, the initial allowance rises to five
+minutes. Sustained pressure alone cannot renew it. Missing pressure data
+keeps the normal allowance. Explicit recovery
+cutoffs, execution limits, cancellation and lease fencing remain in force.
+
+For the first native message the manager records both the message ID and
+the controller turn ID. It asks the controller to seal that turn when fencing
+the attempt. Only an authenticated refusal for the matching attempt and turn
+can undo the relay launch claim. A missing session or lost response alone
+cannot authorize replay. The same check applies after manager restart.
+If the receipt service is temporarily unavailable the manager makes up to
+three reads. Older Codex checkpoints with an exact controller turn can use
+an existing receipt. Without proof the original delivery remains uncertain.
+For a first native launch with no session and no observed agent progress,
+the original message stays held. Explicitly resuming the queue starts a new
+session in the same workspace using the current queued message, respecting
+edits and withdrawals. Check for possible prior effects before resuming.
+
+After fencing a startup interruption, an unsent first message can retry on the same run and workspace
+without a saved provider session. The usual [retry budget](adr/0063-bounded-agent-error-recovery.md)
+allows five retries with delays of 5, 10, 20, 40 and 80 seconds plus jitter,
+within ten minutes of the first failure. Stop and failed finalization prevent
+automatic replay. On exhaustion, [unsent-message handling](adr/0091-failed-turns-return-unsent-messages.md)
+returns ordinary messages to their authors. A new message continues on the
+existing run. Held input can resume from the queue without a provider session.
+
 ## Persistence and limits
 
 Keep the existing `/data`, `/home/node` and project volumes, plus the broker’s `runner-state:/runner-state` volume from `compose.yaml`. The broker keeps read-only access to `/data`; only its stop-marker volume needs write access. Add this mount when upgrading an existing Coolify Compose service. Back up the database, vault key, run directories and project files together. Session history and workspaces can contain sensitive project material; protect backups accordingly. This is single-manager recovery for the existing Linux deployment, not shared-volume active/active orchestration.

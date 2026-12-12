@@ -4030,3 +4030,15 @@ async fn controller_enforces_all_configured_slots_before_preparing_an_attempt() 
     controller.active.lock().await.remove(&existing);
     assert_ne!(controller.start(&attempt).await.unwrap_err().status, 503);
 }
+
+#[test]
+fn build_parallelism_respects_the_grant_and_shared_node_capacity() {
+    let budget = json!({ "limits": { "cpu": 32 }, "slots": 8 });
+    let plan = |cpu| json!({ "resources": { "cpu": cpu } });
+    assert_eq!(build_jobs(&plan(32), &budget), 4);
+    assert_eq!(build_jobs(&plan(2), &budget), 2);
+    assert_eq!(
+        build_jobs(&plan(2), &json!({ "limits": { "cpu": 2 }, "slots": 8 })),
+        1
+    );
+}

@@ -121,9 +121,16 @@ pub async fn initialize(state: &Path, run: &str, plan: &Value, budget: u64) -> R
         run,
         plan,
         budget,
+        None,
         std::sync::Arc::new(std::sync::Mutex::new(|_| Ok(()))),
     )
     .await
+}
+
+pub(super) struct SeedOwner<'a> {
+    pub identity: &'a super::identity::Identity,
+    pub trace: &'a super::bootstrap::Trace,
+    pub stop: &'a CancellationToken,
 }
 
 pub(super) async fn initialize_admitted<F>(
@@ -131,6 +138,7 @@ pub(super) async fn initialize_admitted<F>(
     run: &str,
     plan: &Value,
     budget: u64,
+    owner: Option<SeedOwner<'_>>,
     admit: std::sync::Arc<std::sync::Mutex<F>>,
 ) -> Result<()>
 where
@@ -148,9 +156,10 @@ where
         if staged.exists() {
             tokio::fs::remove_dir_all(&staged).await?;
         }
-        {
-            admit.lock().map_err(Error::internal)?(5120)?;
-            private_dir(&staged).await?;
+        admit.lock().map_err(Error::internal)?(5120)?;
+        private_dir(&staged).await?;
+        let workspace_target = data.join("workspaces");
+        let prepared = async {
             let seed = crate::microvm::plan::Plan::new(plan.clone());
             let source = seed
                 .imports()
@@ -173,22 +182,51 @@ where
                 )
                 .await?;
             }
-        }
-        for name in ["home", "workspaces", "output"] {
-            let target = data.join(name);
-            if staged.join(name).exists() {
-                if target.exists() {
-                    tokio::fs::remove_dir_all(&target).await?;
-                }
-                tokio::fs::rename(staged.join(name), &target).await?;
-            } else {
-                admit.lock().map_err(Error::internal)?(5120)?;
-                private_dir(&target).await?;
+            if let Some(owner) = owner {
+                owner.trace.phase(super::bootstrap::Phase::SeedOwnership);
+                super::identity::assign_seed(
+                    &staged.join("workspaces"),
+                    owner.identity,
+                    owner.trace,
+                    owner.stop,
+                )?;
+                owner
+                    .trace
+                    .phase(super::bootstrap::Phase::FilesystemInitialize);
             }
+            for name in ["home", "output"] {
+                admit.lock().map_err(Error::internal)?(5120)?;
+                private_dir(&data.join(name)).await?;
+            }
+            if workspace_target.try_exists()? {
+                tokio::fs::remove_dir_all(&workspace_target).await?;
+            }
+            tokio::fs::rename(staged.join("workspaces"), &workspace_target).await?;
+            Ok::<_, Error>(())
         }
-        workspace::sync_directories(&data).await?;
-        admit.lock().map_err(Error::internal)?(5120)?;
-        atomic_write(&data.join(".cairn-seed-complete"), run.as_bytes()).await?;
+        .await;
+        if let Err(error) = prepared {
+            // Admission counts retained quota before it can enter this
+            // function again. Release only this unpublished seed now.
+            tokio::fs::remove_dir_all(&staged).await?;
+            return Err(error);
+        }
+        let marker = data.join(".cairn-seed-complete");
+        let publication = async {
+            workspace::sync_directories(&data).await?;
+            admit.lock().map_err(Error::internal)?(5120)?;
+            atomic_write(&marker, run.as_bytes()).await
+        }
+        .await;
+        if let Err(error) = publication {
+            // A parent sync may fail after the marker became visible. Never
+            // remove its workspace in that case, or when visibility is unknown.
+            if !marker.try_exists()? {
+                tokio::fs::remove_dir_all(&workspace_target).await?;
+                tokio::fs::remove_dir_all(&staged).await?;
+            }
+            return Err(error);
+        }
         sync(&data).await?;
         tokio::fs::remove_dir_all(staged).await?;
     }

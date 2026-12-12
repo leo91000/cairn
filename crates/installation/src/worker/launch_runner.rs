@@ -1066,6 +1066,12 @@ impl Execution<'_> {
                     c.codex_close_lease_until = None;
                     if !self.retained && recovery_deadline.is_none() && !wait_at_start {
                         c.record_launch(launched_turn.clone());
+                        if workspace.prepared["backend"] == "native"
+                            && !attempt.previously_launched
+                            && launched_turn.as_deref().is_some_and(|id| !id.is_empty())
+                        {
+                            c.native_initial_turn = controller_turn.cloned();
+                        }
                     }
                     c.start_rejected = Some(false);
                     c.native_preparation_refused_at = None;

@@ -116,6 +116,13 @@ impl Drop for PendingDiskRetirement<'_> {
     }
 }
 
+fn build_jobs(plan: &Value, budget: &Value) -> u64 {
+    let allocated = plan["resources"]["cpu"].as_u64().unwrap_or(1);
+    let pool = budget["limits"]["cpu"].as_u64().unwrap_or(1);
+    let slots = budget["slots"].as_u64().unwrap_or(1).max(1);
+    allocated.min(pool / slots).max(1)
+}
+
 fn disk_admission_deadline(plan: &Value, wait: Duration) -> (tokio::time::Instant, bool) {
     let execution_wait = plan["expires"].as_i64().map(|until| {
         let remaining = until.saturating_sub(crate::config::now()).max(0) as u64;
@@ -1134,6 +1141,14 @@ impl Controller {
             };
             let environment = controller.environments.lock().await.remove(&id);
             if let Some(environment) = environment {
+                // Seal under the same mutex as dispatch. Even a submitted
+                // systemd unit may never have connected to request its input.
+                if plan["nativeRecoveryBeforeBootMs"].is_null()
+                    && let Some(turn) = plan["turnId"].as_str()
+                    && environment.seal_native_admission(Some(turn)).await
+                {
+                    let _ = controller.record_native_no_start(&id, turn).await;
+                }
                 let message = result.as_ref().err().map_or_else(
                     || "Execution environment stopped.".to_owned(),
                     |error| error.message.clone(),
@@ -1739,6 +1754,7 @@ impl Controller {
         ready_usage: Option<(u64, std::time::Instant)>,
     ) -> Result<Vec<super::home::Binding>> {
         let controller = self.clone();
+        trace.phase(Phase::FileAdmission);
         let ingress = mounted.ingress.clone().lock_owned().await;
         let reserved = reservation.bytes;
         let allocation = Arc::new(reservation);
@@ -1761,11 +1777,17 @@ impl Controller {
                 admission.with_reservation(&allocation, true)?,
             ));
             let copied = check.clone();
+            let seed_stop = stop.clone();
+            let allocations = trace.clone();
             let admit = std::sync::Arc::new(std::sync::Mutex::new(move |bytes| {
                 if stop.is_cancelled() {
                     return Err(Error::unavailable("Native preparation stopped."));
                 }
-                copied.lock().map_err(Error::internal)?.admit(bytes)
+                copied.lock().map_err(Error::internal)?.admit(bytes)?;
+                if bytes > 0 {
+                    allocations.add(bootstrap::Counter::SeedAllocations, 1);
+                }
+                Ok(())
             }));
             trace.phase(Phase::FilesystemInitialize);
             super::directory::initialize_admitted(
@@ -1775,6 +1797,11 @@ impl Controller {
                 controller
                     .disk_budget(&plan)
                     .min(growth.saturating_add(reserved)),
+                Some(directory::SeedOwner {
+                    identity: &storage_identity,
+                    trace: &trace,
+                    stop: &seed_stop,
+                }),
                 admit,
             )
             .await?;
@@ -1892,6 +1919,7 @@ impl Controller {
             return Ok(143);
         }
         let mut identity = identity?;
+        trace.phase(Phase::IdentityMapping);
         if administrator {
             identity.host_engine = Some((self.identity.uid, self.identity.gid));
         }
@@ -2000,6 +2028,7 @@ impl Controller {
             atomic_write(&wrapper, super::docker::administrator::WRAPPER.as_bytes()).await?;
             tokio::fs::set_permissions(wrapper, std::fs::Permissions::from_mode(0o755)).await?;
         }
+        trace.phase(Phase::BaseRelease);
         {
             let _pool =
                 disk::observed_lock(&self.state, "native_storage_release_base", text(plan, "id"))
@@ -2136,6 +2165,8 @@ impl Controller {
         let startup_pool = workspace::data_root(&self.state).join(".cairn-provider-capacity");
         super::quota::prepare_startup_pool_view(&startup_pool)?;
         plan["nativeStartupGuard"] = true.into();
+        let jobs = build_jobs(&plan, &*self.budget.lock().await);
+        plan["nativeBuildJobs"] = jobs.into();
         let plan_file = container.with_extension("plan.json");
         let encoded_plan = serde_json::to_vec(&plan)?;
         trace.phase(Phase::PoolAccounting);

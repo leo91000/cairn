@@ -160,6 +160,9 @@ pub struct RunCheckpoint {
     /// Automatic wakeups require fresh project headroom before they dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_resume_quota_required: Option<bool>,
+    /// First native input. The wire turn is distinct from the conversation message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_initial_turn: Option<String>,
     /// Exact controller turn whose authenticated receipt may settle native dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_recovery_turn: Option<String>,
@@ -770,6 +773,7 @@ impl RunCheckpoint {
     }
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        self.native_initial_turn = None;
         self.launched_before = Some(self.launched());
         self.terminal_disk_failure_in_budget = None;
         self.native_resume = None;
@@ -854,12 +858,116 @@ impl RunCheckpoint {
             && matches!(self.native_resume, Some(NativeResume::Preparing { .. }))
     }
 
+    pub(crate) fn initial_native_input(&self) -> Option<&str> {
+        if self.prepared()?["backend"] != "native"
+            || self.launched_before != Some(false)
+            || !self.launched()
+            || self.launched_turn_before.is_some()
+            || self.turn_pending == Some(true)
+            || self.held_environment.is_some()
+            || self.native_resume.is_some()
+            || self.completed()
+            || self.provider_failed()
+        {
+            return None;
+        }
+        // Older first-launch Codex checkpoints already kept the controller
+        // turn for quota handling. They still require the same sealed receipt.
+        self.native_initial_turn
+            .as_deref()
+            .or(self.native_codex_turn.as_deref())
+    }
+
+    fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str) -> Result<bool> {
+        let Some(record) = db.run_record(id)? else {
+            return Ok(false);
+        };
+        let run = &record.state;
+        let mut execution = record.boundary["chatExecution"].clone();
+        if run.session_id.is_some()
+            || !(run.recovery_pending || run.status.is_resumable())
+            || self.launched_turn.is_none()
+            || self.launched_turn.as_deref() != execution["messageId"].as_str()
+            || self.wait_launch_claimed(&record.boundary)
+        {
+            return Ok(false);
+        }
+
+        // The controller sealed dispatch for this exact input. Undo only the
+        // relay claim so even Stop or exhaustion can return it under ADR-0091.
+        let lost_start = self.pending_native_start_error.take().is_some();
+        let interrupted =
+            (lost_start || self.settled().is_none()) && self.terminal_code().is_none();
+        let restored_stop = self.resolve_unobserved_antigravity_stop();
+        self.native_initial_turn = None;
+        self.launched = Some(false);
+        self.launched_turn = None;
+        self.start_rejected = Some(true);
+        if restored_stop && run.status == RunStatus::Cancelled {
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    summary: Some("Run stopped before the agent received your message.".into()),
+                    error: Some(None),
+                    ..Default::default()
+                },
+            )?;
+        }
+        execution["recovery"] = false.into();
+        db.update_run_boundary(id, &serde_json::json!({ "chatExecution": execution }))?;
+
+        // A no-send proof alone says nothing about whether retry can help.
+        // Only a transient loss of the relay while awaiting startup qualifies.
+        // A completed refusal, Stop or time-limit outcome stays terminal.
+        if !interrupted && self.settled().is_none() && run.status == RunStatus::Queued {
+            let failure = Settled::failure(
+                RunStatus::Failed,
+                "Native preparation failed before delivery. Your message and workspace were preserved.",
+            );
+            self.settled = Some(Some(failure));
+        }
+        if !interrupted
+            || run.status != RunStatus::Queued
+            || run.cancel_requested_at.is_some()
+            || self.finalization_error().is_some()
+            || self.output_error().is_some()
+            || matches!(self.remaining_ms, Some(Some(i64::MIN..=0)))
+            || self
+                .recovery_deadline_ms
+                .is_some_and(|deadline| now() >= deadline)
+        {
+            return Ok(true);
+        }
+
+        let cause = crate::run_retry::Cause {
+            kind: crate::run_retry::FailureKind::Connection,
+            message: "Native startup was interrupted before the agent received your message."
+                .into(),
+            startup: true,
+        };
+        self.retry_cause = Some(Some(cause.clone()));
+        if super::retry::schedule_in(db, id, self, run, &record.boundary, cause)? {
+            self.settled = Some(None);
+        } else {
+            self.settled = Some(Some(Settled::failure(
+                RunStatus::Failed,
+                "Native preparation stopped before delivery. Automatic retries are exhausted. Your message and workspace were preserved.",
+            )));
+        }
+        Ok(true)
+    }
+
     pub(super) fn settle_native_recovery_refusal_in(
         &mut self,
         db: &Db<'_>,
         run_id: &str,
         refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
     ) -> Result<bool> {
+        if self.runner_id() == Some(&refusal.attempt_id)
+            && self.initial_native_input() == Some(&refusal.turn_id)
+        {
+            return self.settle_initial_refusal(db, run_id);
+        }
         let had_unobserved_stop = self.antigravity_unobserved_stop_for.is_some();
         let input = self.launched_turn.clone();
         if !self.record_native_recovery_refusal(refusal) {
@@ -1721,6 +1829,7 @@ impl RunCheckpoint {
         self.closing_held_generation = None;
         self.provider_failure_attempt = None;
         self.codex_quota = None;
+        self.native_initial_turn = None;
         self.native_codex_turn = None;
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();

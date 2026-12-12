@@ -2327,3 +2327,114 @@ async fn a_turn_stopped_to_resume_its_wait_holds_nothing_to_replay() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn native_initial_queue_resume_uses_current_input_after_a_legacy_interruption() {
+    use crate::worker::progress::Progress;
+
+    for withdraw_first in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(move |db| {
+                let run = db.add_run_fixture(&json!({
+                    "id": "run",
+                    "taskId": "chat",
+                    "createdAt": 0,
+                    "startedAt": 100,
+                    "status": "failed",
+                    "finishedAt": 900,
+                    "chatExecution": {
+                        "messageId": "first",
+                        "text": "Original",
+                        "attachments": [],
+                        "recovery": true,
+                    },
+                    "snapshot": { "agent": { "provider": "codex" } },
+                }))?;
+                db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "runId": "run",
+                    "agentId": crate::config::MAIN_AGENT_ID,
+                }))?;
+                let mut saved = RunCheckpoint::from_value(json!({
+                    "runnerId": "attempt",
+                    "launched": true,
+                    "launchedBefore": false,
+                    "launchedTurn": "first",
+                    "nativeCodexTurn": "controller-turn",
+                    "prepared": { "backend": "native", "isolated": true, "workspace": "preserved" },
+                }))?;
+                saved.progress = Some(Progress::launched(
+                    "execution".into(),
+                    Some("attempt".into()),
+                    None,
+                    Some("first".into()),
+                    100,
+                ));
+                saved.store_in(db, "run")?;
+                db.put_message(&json!({
+                    "id": "first",
+                    "chatId": "chat",
+                    "text": "Original",
+                    "status": "sending",
+                    "createdAt": 50,
+                }))?;
+                settle_turn(db, "chat", &run)?;
+                assert!(conversation(db, "chat")?.paused);
+                assert!(skips_replay(db, "chat", &run)?);
+                let mut first = find_message(db, "chat", "first")?.unwrap();
+                assert_eq!(first.status, MessageStatus::Queued);
+                if withdraw_first {
+                    super::withdraw(db, "chat", &first)?;
+                } else {
+                    first.text = "Edited".into();
+                    db.save_message(&first)?;
+                }
+                db.put_message(&json!({
+                    "id": "second",
+                    "chatId": "chat",
+                    "text": "Second",
+                    "status": "queued",
+                    "createdAt": 1000,
+                }))?;
+                pause_in(db, "chat", false)?;
+                let message = next_queued(db, "chat")?.unwrap();
+                launch_turn(db, "chat", Some(run.clone()), message, run)?;
+                let next = db.run("run")?.unwrap();
+                assert_eq!(next["status"], "queued");
+                assert_eq!(
+                    next["chatExecution"]["text"],
+                    if withdraw_first { "Second" } else { "Edited" }
+                );
+                assert_eq!(next["recoveryPending"], true);
+                assert!(
+                    next["chatExecution"]["context"]
+                        .as_str()
+                        .unwrap()
+                        .contains("verify external effects")
+                );
+                let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+                assert!(!saved.launched());
+                assert_eq!(saved.prepared().unwrap()["workspace"], "preserved");
+                if !withdraw_first {
+                    let mut saved = saved;
+                    saved.launched_before = Some(false);
+                    saved.launched = Some(true);
+                    saved.launched_turn_before = saved.launched_turn.clone();
+                    saved.native_initial_turn = Some("second-attempt-turn".into());
+                    saved.turn_pending = None;
+                    saved.store_in(db, "run")?;
+                    let mut failed = next;
+                    failed["status"] = "failed".into();
+                    failed["recoveryPending"] = false.into();
+                    assert!(saved.initial_native_input().is_none());
+                    assert!(skips_replay(db, "chat", &failed)?);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}

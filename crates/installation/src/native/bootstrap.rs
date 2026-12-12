@@ -32,6 +32,10 @@ pub(super) enum Phase {
     WorkspaceOwnership,
     Mount,
     IdentityProvision,
+    IdentityMapping,
+    FileAdmission,
+    SeedOwnership,
+    BaseRelease,
     FilesystemInitialize,
     TemporaryPrepare,
     IdentityReconcile,
@@ -43,13 +47,17 @@ pub(super) enum Phase {
 }
 
 impl Phase {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 18] = [
         Self::AdmissionWait,
         Self::Plan,
         Self::StorageAdmission,
         Self::WorkspaceOwnership,
         Self::Mount,
         Self::IdentityProvision,
+        Self::IdentityMapping,
+        Self::FileAdmission,
+        Self::SeedOwnership,
+        Self::BaseRelease,
         Self::FilesystemInitialize,
         Self::TemporaryPrepare,
         Self::IdentityReconcile,
@@ -64,6 +72,8 @@ impl Phase {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Counter {
+    SeedAllocations,
+    SeedEntries,
     MarkerMatch,
     NewTransition,
     ReplayTransition,
@@ -79,7 +89,9 @@ pub(super) enum Counter {
 }
 
 impl Counter {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
+        Self::SeedAllocations,
+        Self::SeedEntries,
         Self::MarkerMatch,
         Self::NewTransition,
         Self::ReplayTransition,
@@ -614,6 +626,53 @@ impl Registry {
         Some(observation.snapshot())
     }
 
+    /// Only distinct milestones or completed work count. Polls, elapsed
+    /// time, repeated lock attempts and node-wide usage scans never count.
+    pub(super) fn preparation_progress(&self, id: &str) -> Option<u64> {
+        let observation = self
+            .history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reports
+            .get(id)
+            .cloned()?;
+        let (phase, elapsed, milestones) = {
+            let state = observation
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.status != Status::Preparing {
+                return None;
+            }
+            (
+                state.phase,
+                millis(state.started.elapsed()),
+                state.exported_phases.count_ones(),
+            )
+        };
+        let count =
+            |counter: Counter| observation.counters[counter as usize].load(Ordering::Relaxed);
+        let allocations = count(Counter::SeedAllocations);
+        let seed = count(Counter::SeedEntries);
+        let seen = count(Counter::EntriesSeen);
+        let synced = count(Counter::SyncfsCompleted);
+        let applied = count(Counter::EntriesApplied);
+        let attempt = observation.attempt.clone();
+        crate::performance::try_record_detached(move |_| {
+            tracing::info!(
+                target: "cairn_performance",
+                operation = "native_preparation_wait", attempt, ?phase, elapsed_ms = elapsed,
+                seed_allocations = allocations, seed_entries = seed, entries_seen = seen, entries_applied = applied,
+                syncfs_completed = synced, "Waiting for native workload preparation"
+            );
+        });
+        Some(
+            [allocations, seed, seen, synced, applied]
+                .into_iter()
+                .fold(u64::from(milestones), u64::saturating_add),
+        )
+    }
+
     pub(super) fn health(&self) -> serde_json::Value {
         let Ok(history) = self.history.try_lock() else {
             return serde_json::json!({ "available": false });
@@ -695,6 +754,24 @@ fn journal_sink(snapshot: &Snapshot) -> bool {
         snapshot,
         std::path::Path::new("/run/systemd/journal/socket"),
     )
+}
+
+fn pressure_average(report: &str, category: &str) -> Option<f32> {
+    let line = report
+        .lines()
+        .find(|line| line.split_whitespace().next() == Some(category))?;
+    line.split_whitespace()
+        .find_map(|field| field.strip_prefix("avg10=")?.parse().ok())
+}
+
+pub(super) fn under_pressure() -> bool {
+    let elevated = |path, category, threshold| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|report| pressure_average(&report, category))
+            .is_some_and(|percent| percent >= threshold)
+    };
+    elevated("/proc/pressure/io", "full", 20.0) || elevated("/proc/pressure/cpu", "some", 50.0)
 }
 
 #[cfg(test)]
@@ -1025,5 +1102,33 @@ mod tests {
                 "measurements": measurements,
             })
         );
+    }
+
+    #[test]
+    fn preparation_progress_ignores_repeated_waits_and_stops_at_submission() {
+        let registry = Registry::new("fixture-runtime".into(), None);
+        let id = crate::config::id();
+        let scope = registry.begin(&id);
+        let trace = scope.trace();
+        trace.phase(Phase::StorageAdmission);
+        trace.phase(Phase::Mount);
+        let baseline = registry.preparation_progress(&id).unwrap();
+        trace.phase(Phase::StorageAdmission);
+        trace.phase(Phase::Mount);
+        assert_eq!(registry.preparation_progress(&id), Some(baseline));
+        trace.add(Counter::SeedAllocations, 1);
+        assert_eq!(registry.preparation_progress(&id), Some(baseline + 1));
+        trace.phase(Phase::IdentityReconcile);
+        trace.add(Counter::EntriesApplied, 32);
+        assert_eq!(registry.preparation_progress(&id), Some(baseline + 34));
+        scope.submitted();
+        assert_eq!(registry.preparation_progress(&id), None);
+    }
+
+    #[test]
+    fn pressure_uses_the_recent_average_for_the_selected_category() {
+        let io = "some avg10=91.23 avg60=2.3\nfull avg10=59.10 avg60=1.2";
+        assert_eq!(pressure_average(io, "full"), Some(59.10));
+        assert_eq!(pressure_average("some total=0", "some"), None);
     }
 }
