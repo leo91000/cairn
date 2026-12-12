@@ -391,17 +391,56 @@ pub(crate) fn release_unpublished(db: &Db<'_>) -> Result<()> {
         let mut released = std::collections::HashSet::new();
         let mut candidates = std::collections::HashSet::new();
         for held in &entry.attempts {
-            if entry.attempt.as_ref() == Some(&held.id) {
+            let Some(attempt) = db.attempt(&held.id)? else {
+                continue;
+            };
+            if attempt.disk_materialized || attempt.lease_required {
                 continue;
             }
-            if let Some(attempt) = db.attempt(&held.id)?
-                && !attempt.disk_materialized
-                && !attempt.lease_required
-            {
-                crate::nodes::placement::release_legacy_reservation(db, &held.id, &old)?;
-                released.insert(held.id.clone());
-                candidates.insert(held.node_id.clone());
+
+            // resolve_backend can bind runnerId before publication. Only
+            // automatic admission or a stage reservation can prove that
+            // such a claim was provisional after the checkpoint was reset.
+            let key = format!("{}:{}", entry.run_id, held.node_id);
+            let volume = db
+                .get("node-volumes", &key)?
+                .filter(|value| value["legacyRunId"] == old);
+            let automatic = volume
+                .as_ref()
+                .filter(|value| value["automaticAdmissionAttempt"] == held.id);
+            let provisional =
+                automatic.is_some() || crate::nodes::disk_capacity::has_stage(db, &held.id)?;
+            if entry.attempt.as_ref() == Some(&held.id) {
+                if !provisional || entry.process.is_some() {
+                    continue;
+                }
+                entry.attempt = None;
+                entry.attempt_node = None;
             }
+
+            // Match release_before_publication without decoding or overwriting
+            // fields of older snapshots, or changing a replacement environment.
+            if let Some(volume) = automatic
+                && let Some(current) = db.run(&entry.run_id)?
+                && current["environmentExpired"] == true
+                && current["environmentRetirementId"] == entry.id
+                && current["environmentAdmissionRevision"] == volume["automaticAdmissionRevision"]
+                && current["nodeId"].is_null()
+                && current["executionBackend"].is_string()
+                && current["snapshot"]["agent"]["access"]["backend"] == current["executionBackend"]
+            {
+                db.0.execute(
+                    "UPDATE conversation_snapshots SET snapshot=json_set(snapshot,'$.agent.access.backend','auto')
+                     WHERE chat_id=?1", [&entry.run_id],
+                )?;
+                db.0.execute(
+                    "UPDATE conversation_executions SET placement_execution_backend=NULL WHERE chat_id=?1",
+                    [&entry.run_id],
+                )?;
+            }
+            crate::nodes::placement::release_legacy_reservation(db, &held.id, &old)?;
+            released.insert(held.id.clone());
+            candidates.insert(held.node_id.clone());
         }
         if released.is_empty() {
             continue;

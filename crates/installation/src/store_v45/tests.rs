@@ -1020,3 +1020,101 @@ async fn orphan_disk_acknowledgement_protects_a_plan_across_chat_cleanup_and_pur
     assert!(!plan.exists());
     server.abort();
 }
+
+#[tokio::test]
+async fn provisional_first_admission_only_restores_a_matching_automatic_backend() {
+    for (version, claimed, changed) in [
+        (44, false, false),
+        (44, true, false),
+        (45, true, false),
+        (45, true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::common::config(root.path());
+        let local = crate::nodes::LOCAL_NODE_ID;
+        {
+            let conn = legacy_database(&config);
+            let db = Db(&conn);
+            db.remove("node-volumes", &format!("{RETAINED_RUN}:{NODE}"))
+                .unwrap();
+            let receipt = id();
+            conn.execute(
+                "UPDATE runs SET placement_execution_backend='native',
+                 snapshot=json_set(snapshot,'$.agent.access.backend','native'),
+                 boundary=json_object('environmentAdmissionRevision',?2) WHERE id=?1",
+                params![ACTIVE_RUN, if changed { "new" } else { "original" }],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO placements(id,run_id,node_id,cpu,memory_mi_b,disk_mi_b,runtime_id,created_at)
+                 VALUES (?1,?2,?3,1,128,256,'local',1)",
+                params![ATTEMPT, ACTIVE_RUN, local],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
+                 VALUES (?1,0,256,0,0)", [ATTEMPT],
+            ).unwrap();
+            db.put(
+                "node-volumes",
+                &json!({
+                    "id": format!("{ACTIVE_RUN}:{local}"),
+                    "nodeId": local,
+                    "runId": ACTIVE_RUN,
+                    "materialized": false,
+                    "diskMiB": 256,
+                    "automaticAdmissionAttempt": ATTEMPT,
+                    "automaticAdmissionRevision": "original",
+                }),
+            )
+            .unwrap();
+            if version == 45 {
+                conn.execute(
+                    "UPDATE runs SET status='cancelled', boundary=json_set(boundary,
+                     '$.environmentExpired',json('true'),'$.environmentRetirementId',?2) WHERE id=?1",
+                    params![ACTIVE_RUN, receipt],
+                ).unwrap();
+                db.put(
+                    "environment-retirements",
+                    &json!({
+                        "id": receipt, "runId": ACTIVE_RUN, "expiredAt": 1, "nodes": [local],
+                        "isolated": true, "workspaces": [], "projects": [],
+                        "attempt": ATTEMPT, "attemptNode": local,
+                        "attempts": [{"id": ATTEMPT, "nodeId": local}],
+                    }),
+                )
+                .unwrap();
+                conn.execute_batch(include_str!("../schema_v45.sql"))
+                    .unwrap();
+            } else if claimed {
+                conn.execute(
+                    "INSERT INTO run_checkpoints VALUES (?1,?2)",
+                    params![
+                        ACTIVE_RUN,
+                        json!({
+                            "runnerId": ATTEMPT, "nodeId": local,
+                            "prepared": {"isolated":true, "backend":"native"},
+                        })
+                        .to_string(),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let service = Service::new(config).await.unwrap();
+        service.retire_environments().await.unwrap();
+        service
+            .store
+            .read(move |db| {
+                assert!(db.attempt(ATTEMPT)?.unwrap().released);
+                assert!(!environment_expiration::admission_blocked(db, ACTIVE)?);
+                assert!(environment_expiration::retiring_nodes(db, ACTIVE)?.is_empty());
+                let run = db.run(ACTIVE)?.unwrap();
+                assert_eq!(run["executionBackend"].is_null(), !changed);
+                let backend = if changed { "native" } else { "auto" };
+                assert_eq!(run["snapshot"]["agent"]["access"]["backend"], backend);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
