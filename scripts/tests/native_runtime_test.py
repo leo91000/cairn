@@ -128,8 +128,56 @@ def completed_local_disk(api, manager, run):
     return result
 
 
+def wait_for_pool_pause(pool, stream, api, run, timeout):
+    # The controller samples the pool once a second. Live Docker daemons can
+    # release more than the remaining margin between allocation and that sample.
+    reserve = 1024**2
+    margin = 512 * 1024
+
+    def available():
+        space = os.statvfs(pool)
+        return space.f_bavail * space.f_frsize
+
+    free = available()
+    assert free > reserve, 'Expected free space before applying fixture pressure.'
+    fills = errors = 0
+    paused = disk_wait = False
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if free > reserve:
+            # Append to the owned extent. Reallocating offset zero may do nothing.
+            fd = stream.fileno()
+            os.posix_fallocate(fd, os.fstat(fd).st_size, free - margin)
+            fills += 1
+            free = available()
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if free <= reserve:
+            try:
+                status = api('/disks/' + run + '/storage-status', timeout=min(remaining, 2))
+            except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException):
+                errors += 1
+            else:
+                paused = status['paused'] is True
+                disk_wait = status.get('waitingFor') == 'disk-space'
+                if paused and disk_wait:
+                    free = available()
+                    if free <= reserve and time.monotonic() < deadline:
+                        print(f'Native disk pause confirmed: freeBytes={free}, fills={fills}, '
+                              f'statusErrors={errors}', flush=True)
+                        return
+
+        time.sleep(0.1)
+        free = available()
+
+    raise AssertionError(f'Timed out waiting for physical disk pause: freeBytes={free}, '
+                         f'fills={fills}, statusErrors={errors}, paused={paused}, diskWait={disk_wait}')
+
+
 @contextmanager
-def fixture_pool_pressure(state, api):
+def fixture_pool_pressure(state, api, run, *, timeout=60):
     pool = state / 'native-data'
     assert pool.is_mount(), 'Physical pressure requires the disposable loop-mounted fixture.'
     space = os.statvfs(pool)
@@ -137,22 +185,20 @@ def fixture_pool_pressure(state, api):
     budget = api('/health', method='GET')['budget']
     # Exercise the physical pause independently of the configured-budget stop.
     limits = dict(budget['limits'], diskMiB=max(budget['limits']['diskMiB'], 16 * 1024))
-    api('/node-budget', dict(budget, limits=limits))
     pressure = pool / '.fixture-pool-pressure'
     created = False
     try:
+        api('/node-budget', dict(budget, limits=limits))
         with pressure.open('xb') as stream:
             created = True
-            available = os.statvfs(pool).f_bavail * space.f_frsize
-            assert available > 1024**2
-            os.posix_fallocate(stream.fileno(), 0, available - 512 * 1024)
-        observed = os.statvfs(pool)
-        assert observed.f_bavail * observed.f_frsize <= 1024**2
+            wait_for_pool_pause(pool, stream, api, run, timeout)
         yield
     finally:
-        if created:
-            pressure.unlink()
-        api('/node-budget', budget)
+        try:
+            if created:
+                pressure.unlink()
+        finally:
+            api('/node-budget', budget)
 
 
 @contextmanager
@@ -1425,9 +1471,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
             descendant = managed(run) / 'descendant'
             size = descendant.stat().st_size
             eventually(lambda: descendant.stat().st_size > size)
-            with fixture_pool_pressure(state, api):
-                eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
-                eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True)
+            with fixture_pool_pressure(state, api, run, timeout=25):
                 size = descendant.stat().st_size
                 time.sleep(0.5)
                 assert descendant.stat().st_size == size, 'Storage pause left a descendant running.'
@@ -1445,9 +1489,7 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                     stop_errors.append(error)
                 finally:
                     stop_finished.set()
-            with fixture_pool_pressure(state, api):
-                eventually(lambda: api('/disks/' + run + '/storage-status')['waitingFor'] == 'disk-space', timeout=25)
-                eventually(lambda: api('/disks/' + run + '/storage-status')['paused'] is True, timeout=25)
+            with fixture_pool_pressure(state, api, run, timeout=25):
                 threading.Thread(target=stop_protected_workload, daemon=True).start()
                 # Fence before the fixture releases blocks for the durable checkpoint.
                 eventually(lambda: workload_stopped(resumed), timeout=25)
@@ -1733,11 +1775,11 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 parallel_container = json.loads((managed(docker_other) / 'administrator-docker.json').read_text())
                 writes = managed(docker_run) / 'docker-writes'
                 eventually(lambda: writes.exists() and writes.stat().st_size > 0)
-                with fixture_pool_pressure(state, api):
-                    eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is True)
+                with fixture_pool_pressure(state, api, docker_run):
                     size = writes.stat().st_size
                     time.sleep(0.3)
                     assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
+                eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is False)
                 eventually(lambda: writes.stat().st_size > size)
                 administrator_store = state / 'native-data' / docker_run / 'data/docker-administrator'
                 for digit in ['d', 'e']:

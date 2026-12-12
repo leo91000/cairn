@@ -292,6 +292,128 @@ class ControllerResultTest(unittest.TestCase):
                     self.read(content)
 
 
+class FixturePoolPressureTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.state = Path(temporary.name)
+        self.pool = self.state / 'native-data'
+        self.pool.mkdir()
+        self.pressure = self.pool / '.fixture-pool-pressure'
+        self.budget = dict(limits=dict(diskMiB=8192), slots=2)
+        self.budgets = []
+        self.free = 4 * 1024**2
+        self.ticks = 0
+        self.paused = False
+        self.allocations = []
+        self.enterContext(patch.object(Path, 'is_mount', return_value=True))
+        self.enterContext(patch.object(runtime.os, 'statvfs', self.space))
+        self.enterContext(patch.object(runtime.os, 'posix_fallocate', self.allocate, create=True))
+        self.enterContext(patch.object(runtime.time, 'monotonic', lambda: self.ticks / 10))
+        self.enterContext(patch.object(runtime.time, 'sleep', self.sleep))
+
+    def space(self, pool):
+        self.assertEqual(pool, self.pool)
+        return types.SimpleNamespace(f_blocks=2048, f_frsize=4096, f_bavail=self.free // 4096)
+
+    def allocate(self, fd, offset, length):
+        self.assertEqual(offset, self.pressure.stat().st_size)
+        self.assertGreater(length, 0)
+        self.allocations.append(length)
+        runtime.os.ftruncate(fd, offset + length)
+        self.free -= length
+
+    def sleep(self, seconds):
+        self.assertEqual(seconds, 0.1)
+        self.ticks += 1
+        # The daemons release blocks after entry, before the next monitor sample.
+        if self.ticks in (2, 6):
+            self.free += 1024**2
+        if self.ticks % 10 == 0:
+            self.paused = self.free <= 1024**2
+
+    def api(self, path, body=None, **options):
+        if path == '/health':
+            return dict(budget=self.budget)
+        if path == '/node-budget':
+            self.budgets.append(body)
+            return
+        self.assertEqual(path, '/disks/docker/storage-status')
+        return dict(paused=self.paused, waitingFor='disk-space' if self.paused else None)
+
+    def assert_released(self):
+        self.assertFalse(self.pressure.exists())
+        self.assertEqual(self.budgets, [dict(limits=dict(diskMiB=16384), slots=2), self.budget])
+
+    def test_refills_released_blocks_until_the_monitor_confirms_disk_pause(self):
+        with runtime.fixture_pool_pressure(self.state, self.api, 'docker'):
+            self.assertTrue(self.paused)
+            self.assertEqual(self.ticks, 10)
+            self.assertEqual(self.allocations, [3584 * 1024, 1024**2, 1024**2])
+            self.assertEqual(self.free, 512 * 1024)
+        self.assert_released()
+
+    def test_does_not_accept_a_pause_if_pressure_lifted_during_the_status_read(self):
+        def stale_status(path, *args, **options):
+            result = self.api(path, *args, **options)
+            if path.endswith('/storage-status') and self.paused:
+                self.free += 1024**2
+            return result
+
+        with self.assertRaisesRegex(AssertionError, 'paused=True, diskWait=True'):
+            with runtime.fixture_pool_pressure(self.state, stale_status, 'docker', timeout=2):
+                self.fail('Accepted a stale pause after pressure lifted.')
+        self.assert_released()
+
+    def test_pressure_alone_or_pause_for_another_reason_cannot_qualify(self):
+        def wrong_status(path, *args, **options):
+            if path.endswith('/storage-status'):
+                if self.ticks % 2:
+                    return dict(paused=True, waitingFor='storage-observation')
+                return dict(paused=False, waitingFor='disk-space')
+            return self.api(path, *args, **options)
+
+        with self.assertRaisesRegex(AssertionError, 'freeBytes=524288, fills=3, statusErrors=0'):
+            with runtime.fixture_pool_pressure(self.state, wrong_status, 'docker'):
+                self.fail('Accepted a pause without confirmed disk pressure.')
+        self.assertEqual(self.ticks, 600)
+        self.assert_released()
+
+    def test_status_errors_are_bounded_and_do_not_leak_the_response(self):
+        def offline(path, *args, **options):
+            if path.endswith('/storage-status'):
+                self.assertGreater(options['timeout'], 0)
+                self.assertLessEqual(options['timeout'], 1 - self.ticks / 10)
+                raise OSError('private response')
+            return self.api(path, *args, **options)
+
+        with self.assertRaisesRegex(AssertionError, 'statusErrors=10') as failure:
+            with runtime.fixture_pool_pressure(self.state, offline, 'docker', timeout=1):
+                self.fail('Accepted missing status.')
+        self.assertNotIn('private response', str(failure.exception))
+        self.assert_released()
+
+    def test_refill_failure_propagates_and_releases_the_pressure_file_and_budget(self):
+        def fail_refill(fd, offset, length):
+            if offset:
+                raise OSError('allocation failed')
+            self.allocate(fd, offset, length)
+
+        with patch.object(runtime.os, 'posix_fallocate', fail_refill):
+            with self.assertRaisesRegex(OSError, 'allocation failed'):
+                with runtime.fixture_pool_pressure(self.state, self.api, 'docker'):
+                    self.fail('Accepted failed allocation.')
+        self.assert_released()
+
+    def test_does_not_remove_an_existing_pressure_file(self):
+        self.pressure.write_bytes(b'preserve')
+        with self.assertRaises(FileExistsError):
+            with runtime.fixture_pool_pressure(self.state, self.api, 'docker'):
+                self.fail('Reused another pressure file.')
+        self.assertEqual(self.pressure.read_bytes(), b'preserve')
+        self.assertEqual(self.budgets[-1], self.budget)
+
+
 class RunningLocalStorageTest(unittest.TestCase):
     def test_waits_for_the_same_unpaused_snapshot_after_local_write_pressure(self):
         ready = dict(paused=False, published=dict(local=True, generation=2))
