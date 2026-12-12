@@ -936,12 +936,67 @@ fn require_current_proposal(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Delivery {
+    AsRequested,
+    PreferSteer,
+}
+
+/// Decide in the insertion transaction. A fallback must stay queued even if
+/// the provider starts accepting steering before the next worker tick.
+fn can_steer_now(db: &Db<'_>, chat: &Conversation, message: &Message) -> Result<bool> {
+    let Some(run) = db.run(&chat.id)? else {
+        return Ok(false);
+    };
+    if chat.paused
+        || run["status"] != RunStatus::Running
+        || !run["cancelRequestedAt"].is_null()
+        || run["providerTurnTerminal"] == true
+        || run["sideQuestionsCompacting"] == true
+        || is_compaction(&run)
+        || crate::environment_expiration::pending(db, &chat.id)?
+        || db
+            .engine_switch(&chat.id)?
+            .is_some_and(|switch| switch.pending)
+    {
+        return Ok(false);
+    }
+
+    // All four current adapters consume the steering inbox. Side question
+    // support is independent (in particular, OpenCode can steer).
+    let supports_steering = matches!(
+        Provider::of_run(&run),
+        Ok(Provider::Codex | Provider::Claude | Provider::Opencode | Provider::Antigravity)
+    );
+    Ok(supports_steering
+        && can_join_current_turn(db, &run)?
+        && !never_received(db, &run)?
+        && !RunCheckpoint::held_steering_blocked_in(
+            db,
+            &chat.id,
+            crate::waits::execution_id(&run).as_str(),
+            now(),
+        )?
+        && steering_fits_turn(db, message, &run)?)
+}
+
 pub(crate) fn send(
+    db: &Db<'_>,
+    chat_id: &str,
+    values: Value,
+    answer: Option<(Question, Value)>,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    send_with_delivery(db, chat_id, values, answer, origin, Delivery::AsRequested)
+}
+
+pub(crate) fn send_with_delivery(
     db: &Db<'_>,
     chat_id: &str,
     mut values: Value,
     answer: Option<(Question, Value)>,
     origin: &crate::native::policy::Origin,
+    delivery: Delivery,
 ) -> Result<Value> {
     let mut chat = conversation(db, chat_id)?;
     authorize_conversation(db, &mut chat, origin)?;
@@ -980,6 +1035,12 @@ pub(crate) fn send(
     // Questionnaire answers continue an accepted plan turn even if the feature was disabled.
     if values.plan && answer.is_none() {
         crate::chat_plan_settings::require_enabled(db)?;
+    }
+    if delivery == Delivery::PreferSteer {
+        values.mode = MessageMode::Steer;
+        if !can_steer_now(db, &chat, &values)? {
+            values.mode = MessageMode::Queue;
+        }
     }
     validate_speed(db, &chat, &values)?;
     validate_steer(db, &chat, &values)?;

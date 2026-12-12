@@ -567,7 +567,7 @@ fn build_operations() -> Vec<Value> {
     operations.extend(
         crate::capabilities::CHAT_OPERATIONS
             .iter()
-            .map(crate::capabilities::conversations::ChatOperation::descriptor),
+            .map(crate::capabilities::conversations::ChatOperation::mcp_descriptor),
     );
     operations.extend(
         crate::capabilities::PROJECT_OPERATIONS
