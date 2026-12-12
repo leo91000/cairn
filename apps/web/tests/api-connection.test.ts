@@ -594,3 +594,48 @@ it('keeps the open MCP visible during session renewal even when reloading fails'
   expect(client.listStatus.mcps.phase).toBe('error')
   expect(client.state.mcps).toEqual(mcps)
 })
+
+it('refreshes after a successful probe even when the original read was cancelled', async () => {
+  let available = false
+  request.mockImplementation((url: string) => {
+    if (url.endsWith('/settings'))
+      return json({ error: 'Installation unavailable' }, 503)
+    if (url.endsWith('/agents') && available)
+      return json({ agents: [{ id: 'existing' }] })
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  const controller = new AbortController()
+  const pending = client.api('/settings', { signal: controller.signal })
+  const rejected = expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+  await vi.advanceTimersByTimeAsync(0)
+  controller.abort()
+  await rejected
+  available = true
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(client.state.agents).toEqual([{ id: 'existing' }])
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/settings'))).toHaveLength(1)
+})
+
+it('bounds retries when two lists are unavailable at different speeds', async () => {
+  let down = true
+  request.mockImplementation(async (url: string) => {
+    if (url.endsWith('/projects'))
+      await new Promise(resolve => setTimeout(resolve, 1500))
+    if (down && (url.endsWith('/projects') || url.endsWith('/agents')))
+      return json({ error: 'Installation unavailable' }, 503)
+    return successful(url)
+  })
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(10000)
+  const reads = (path: string) => request.mock.calls.filter(([url]) => url.endsWith(path)).length
+  expect(reads('/projects')).toBeLessThanOrEqual(7)
+  expect(reads('/agents')).toBe(11)
+  expect(reads('/skills')).toBeLessThanOrEqual(3)
+  down = false
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(client.state.workspaceLoaded).toBe(true)
+})

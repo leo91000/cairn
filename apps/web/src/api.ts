@@ -125,6 +125,7 @@ interface Recovery {
   controller: AbortController
   promise: Promise<void>
   reconcile: boolean
+  firstFailure: boolean
   announced: boolean
 }
 
@@ -198,10 +199,15 @@ function connectionProbe(account: boolean): [string, (signal: AbortSignal) => Pr
   return [apiUrl('/overview'), signal => getInstallationOverview((path, options) => requestOnce(apiUrl(path), { ...options, signal }), {})]
 }
 
-function recoverConnection(scope: string, reconcile: boolean, [probe, request]: ReturnType<typeof connectionProbe>) {
+function recoverConnection(
+  scope: string,
+  [probe, request]: ReturnType<typeof connectionProbe>,
+  { reconcile, firstFailure }: Pick<Recovery, 'reconcile' | 'firstFailure'>,
+) {
   const recovery = recoveries.get(probe)
   if (recovery?.scope === scope) {
     recovery.reconcile ||= reconcile
+    recovery.firstFailure ||= firstFailure
     return recovery
   }
 
@@ -234,6 +240,7 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
     controller,
     promise,
     reconcile,
+    firstFailure,
     announced: false,
   }
   recoveries.set(probe, attempt)
@@ -243,6 +250,8 @@ function recoverConnection(scope: string, reconcile: boolean, [probe, request]: 
       return
     if (attempt.reconcile)
       await refresh()
+    else if (attempt.firstFailure)
+      announceRecovery(attempt)
   }).catch((error) => {
     if (!signal.aborted && connectionScope() === scope && state.authenticated && !state.signingOut)
       state.error = (error as Error).message
@@ -357,15 +366,18 @@ async function requestOnce<T = any>(
   return data
 }
 
-type OnRecovery = (probe: Promise<void>) => void
+interface ListRead {
+  current: () => boolean
+  retryAfter?: Promise<void>
+}
 
-async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false, onRecovery?: OnRecovery): Promise<T> {
+async function requestApi<T = any>(url: string, options: RequestInit = {}, account = false, list?: ListRead): Promise<T> {
   options = { ...options, signal: documentSignal(options.signal) }
   const measurement = clientPerformance.capture()
   const method = (options.method || 'GET').toUpperCase()
   const finish = clientPerformance.begin(method === 'GET' || method === 'HEAD' ? 'API_READ' : 'API_WRITE', measurement)
   try {
-    const result = await recoverableRequest<T>(url, options, account, measurement, onRecovery)
+    const result = await recoverableRequest<T>(url, options, account, measurement, list)
     options.signal?.throwIfAborted()
     finish?.('ok')
     return result
@@ -381,20 +393,21 @@ async function recoverableRequest<T = any>(
   options: RequestInit,
   account: boolean,
   measurement: ReturnType<typeof clientPerformance.capture>,
-  onRecovery?: OnRecovery,
+  list?: ListRead,
 ): Promise<T> {
   const scope = connectionScope()
   const generation = workspaceGeneration.value
+  const current = () => generation === workspaceGeneration.value && (!list || list.current())
   let retry: Recovery | undefined
   while (true) {
     try {
       const result = await requestOnce<T>(url, options, measurement)
-      if (retry && generation === workspaceGeneration.value)
+      if (retry && current())
         announceRecovery(retry)
       return result
     }
     catch (error) {
-      const active = !!state.installationId && generation === workspaceGeneration.value && state.authenticated && !state.signingOut
+      const active = !!state.installationId && current() && state.authenticated && !state.signingOut
       if (!(error instanceof ConnectionError))
         throw error
       if (!active)
@@ -402,20 +415,22 @@ async function recoverableRequest<T = any>(
 
       const method = (options.method || 'GET').toUpperCase()
       const mutation = method !== 'GET' && method !== 'HEAD'
-      const pending = recoverConnection(scope, mutation && !account, connectionProbe(account))
+      const pending = recoverConnection(scope, connectionProbe(account), {
+        reconcile: mutation && !account,
+        firstFailure: !mutation && !retry,
+      })
       if (mutation) {
         notify('Connection unavailable. Please try again.')
         throw new ApiError('', 0)
       }
 
-      onRecovery?.(pending.promise)
+      if (list)
+        list.retryAfter = pending.promise
       await awaitRecovery(pending.promise, options.signal)
       if (options.signal?.aborted)
         throw options.signal.reason
-      if (generation !== workspaceGeneration.value || !state.authenticated || state.signingOut)
+      if (!current() || !state.authenticated || state.signingOut)
         throw new ApiError('', 0)
-      if (!retry)
-        announceRecovery(pending)
       retry = pending
     }
   }
@@ -553,14 +568,14 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
   let started = 0
   let applied = 0
   let pending: Promise<void> | undefined
-  let retryAfter: Promise<void> | undefined
+  let latest: ListRead | undefined
 
   async function load(request: number) {
-    retryAfter = undefined
-    const get: typeof api = (path, options) => requestApi(apiUrl(path), options, false, (probe) => {
-      if (request === started)
-        retryAfter = probe
-    })
+    // Older successes can still fill missing rows, but superseded reads
+    // must not enter another retry cycle.
+    const list: ListRead = { current: () => request === started }
+    latest = list
+    const get: typeof api = (path, options) => requestApi(apiUrl(path), options, false, list)
 
     status.value = { phase: 'loading' }
     try {
@@ -593,7 +608,7 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
     refresh,
     join: () => pending ?? refresh(),
     recover(probe: Promise<void>) {
-      if (retryAfter === probe) {
+      if (latest?.retryAfter === probe) {
         if (pending)
           return pending
         if (status.value.phase === 'ready')
@@ -605,7 +620,7 @@ function workspaceList<T>(read: (get: typeof api) => Promise<T>, apply: (items: 
     fence() {
       applied = ++started
       pending = undefined
-      retryAfter = undefined
+      latest = undefined
     },
   }
 }
