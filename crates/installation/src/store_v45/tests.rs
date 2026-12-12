@@ -1048,12 +1048,18 @@ async fn orphan_disk_acknowledgement_protects_a_plan_across_chat_cleanup_and_pur
 
 #[tokio::test]
 async fn provisional_first_admission_only_restores_a_matching_automatic_backend() {
-    for (version, claimed, changed) in [
-        (44, false, false),
-        (44, true, false),
-        (45, true, false),
-        (45, true, true),
+    for (version, claimed, automatic, changed, released) in [
+        (44, false, true, false, false),
+        (44, true, true, false, false),
+        (45, true, true, false, false),
+        (45, true, true, true, false),
+        (44, true, false, false, false),
+        (44, false, false, false, false),
+        (45, true, false, false, false),
+        (45, false, false, false, true),
     ] {
+        let backend = if automatic { "native" } else { "firecracker" };
+        let runner = claimed.then_some(ATTEMPT);
         let root = tempfile::tempdir().unwrap();
         let config = crate::common::config(root.path());
         let local = crate::nodes::LOCAL_NODE_ID;
@@ -1064,10 +1070,14 @@ async fn provisional_first_admission_only_restores_a_matching_automatic_backend(
                 .unwrap();
             let receipt = id();
             conn.execute(
-                "UPDATE runs SET placement_execution_backend='native',
-                 snapshot=json_set(snapshot,'$.agent.access.backend','native'),
+                "UPDATE runs SET placement_execution_backend=?3,
+                 snapshot=json_set(snapshot,'$.agent.access.backend',?3),
                  boundary=json_object('environmentAdmissionRevision',?2) WHERE id=?1",
-                params![ACTIVE_RUN, if changed { "new" } else { "original" }],
+                params![
+                    ACTIVE_RUN,
+                    if changed { "new" } else { "original" },
+                    backend
+                ],
             )
             .unwrap();
             conn.execute(
@@ -1079,19 +1089,18 @@ async fn provisional_first_admission_only_restores_a_matching_automatic_backend(
                 "INSERT INTO attempts(id,released,additional_disk_mi_b,disk_materialized,lease_required)
                  VALUES (?1,0,256,0,0)", [ATTEMPT],
             ).unwrap();
-            db.put(
-                "node-volumes",
-                &json!({
-                    "id": format!("{ACTIVE_RUN}:{local}"),
-                    "nodeId": local,
-                    "runId": ACTIVE_RUN,
-                    "materialized": false,
-                    "diskMiB": 256,
-                    "automaticAdmissionAttempt": ATTEMPT,
-                    "automaticAdmissionRevision": "original",
-                }),
-            )
-            .unwrap();
+            let mut volume = json!({
+                "id": format!("{ACTIVE_RUN}:{local}"),
+                "nodeId": local,
+                "runId": ACTIVE_RUN,
+                "materialized": false,
+                "diskMiB": 256,
+            });
+            if automatic {
+                volume["automaticAdmissionAttempt"] = json!(ATTEMPT);
+                volume["automaticAdmissionRevision"] = json!("original");
+            }
+            db.put("node-volumes", &volume).unwrap();
             if version == 45 {
                 conn.execute(
                     "UPDATE runs SET status='cancelled', boundary=json_set(boundary,
@@ -1103,21 +1112,25 @@ async fn provisional_first_admission_only_restores_a_matching_automatic_backend(
                     &json!({
                         "id": receipt, "runId": ACTIVE_RUN, "expiredAt": 1, "nodes": [local],
                         "isolated": true, "workspaces": [], "projects": [],
-                        "attempt": ATTEMPT, "attemptNode": local,
+                        "attempt": runner, "attemptNode": local,
                         "attempts": [{"id": ATTEMPT, "nodeId": local}],
                     }),
                 )
                 .unwrap();
                 conn.execute_batch(include_str!("../schema_v45.sql"))
                     .unwrap();
-            } else if claimed {
+                if released {
+                    conn.execute("UPDATE attempts SET released=1 WHERE id=?1", [ATTEMPT])
+                        .unwrap();
+                }
+            } else {
                 conn.execute(
                     "INSERT INTO run_checkpoints VALUES (?1,?2)",
                     params![
                         ACTIVE_RUN,
                         json!({
-                            "runnerId": ATTEMPT, "nodeId": local,
-                            "prepared": {"isolated":true, "backend":"native"},
+                            "runnerId": runner, "nodeId": claimed.then_some(local),
+                            "prepared": {"isolated":true, "backend":backend},
                         })
                         .to_string(),
                     ],
@@ -1134,8 +1147,10 @@ async fn provisional_first_admission_only_restores_a_matching_automatic_backend(
                 assert!(!environment_expiration::admission_blocked(db, ACTIVE)?);
                 assert!(environment_expiration::retiring_nodes(db, ACTIVE)?.is_empty());
                 let run = db.run(ACTIVE)?.unwrap();
-                assert_eq!(run["executionBackend"].is_null(), !changed);
-                let backend = if changed { "native" } else { "auto" };
+                assert!(db.list("node-volumes")?.is_empty());
+                let restore = automatic && !changed;
+                assert_eq!(run["executionBackend"].is_null(), restore);
+                let backend = if restore { "auto" } else { backend };
                 assert_eq!(run["snapshot"]["agent"]["access"]["backend"], backend);
                 Ok(())
             })

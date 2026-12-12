@@ -406,9 +406,9 @@ pub(crate) fn release_unpublished(db: &Db<'_>) -> Result<()> {
                 continue;
             }
 
-            // resolve_backend can bind runnerId before publication. Only
-            // automatic admission or a stage reservation can prove that
-            // such a claim was provisional after the checkpoint was reset.
+            // resolve_backend can bind runnerId before publication. A
+            // fixed-backend reservation may have only its unmaterialized
+            // volume, with no automatic selection or staging charge.
             let key = format!("{}:{}", entry.run_id, held.node_id);
             let volume = db
                 .get("node-volumes", &key)?
@@ -416,8 +416,11 @@ pub(crate) fn release_unpublished(db: &Db<'_>) -> Result<()> {
             let automatic = volume
                 .as_ref()
                 .filter(|value| value["automaticAdmissionAttempt"] == held.id);
-            let provisional =
-                automatic.is_some() || crate::nodes::disk_capacity::has_stage(db, &held.id)?;
+            let provisional = automatic.is_some()
+                || volume
+                    .as_ref()
+                    .is_some_and(|value| value["materialized"] == false)
+                || crate::nodes::disk_capacity::has_stage(db, &held.id)?;
             if entry.attempt.as_ref() == Some(&held.id) {
                 if !provisional || entry.process.is_some() {
                     continue;
@@ -456,18 +459,39 @@ pub(crate) fn release_unpublished(db: &Db<'_>) -> Result<()> {
         entry.attempts.retain(|held| !released.contains(&held.id));
         let purge = crate::environment_expiration::pending_purge_nodes(db, &entry.run_id)?;
         for node in candidates {
-            let volume = db.get("node-volumes", &format!("{}:{node}", entry.run_id))?;
-            let retained = volume.is_some_and(|value| {
-                value["legacyRunId"] == old
-                    && (value["materialized"] == true || value["stagingCleanup"] == true)
+            let key = format!("{}:{node}", entry.run_id);
+            let volume = db
+                .get("node-volumes", &key)?
+                .filter(|value| value["legacyRunId"] == old);
+            let retained = volume.as_ref().is_some_and(|value| {
+                value["materialized"] == true || value["stagingCleanup"] == true
             });
-            if !retained
-                && !purge.contains(&node)
-                && entry.attempt_node.as_ref() != Some(&node)
-                && !entry.attempts.iter().any(|held| held.node_id == node)
+            let deletion = format!(
+                "native-capacity-disk-deletions:{node}:{}:{}",
+                entry.run_id, entry.id
+            );
+            if retained
+                || purge.contains(&node)
+                || entry.attempts.iter().any(|held| held.node_id == node)
+                || db
+                    .get("native-capacity-disk-deletions", &deletion)?
+                    .is_some()
             {
-                entry.nodes.retain(|target| target != &node);
+                continue;
             }
+
+            // v45 startup could release the attempt under the new key
+            // before finding its volume under the old one.
+            if volume.is_some_and(|value| value["materialized"] == false) {
+                db.remove("node-volumes", &key)?;
+            }
+            if entry.attempt_node.as_ref() == Some(&node) {
+                if entry.attempt.is_some() || entry.process.is_some() {
+                    continue;
+                }
+                entry.attempt_node = None;
+            }
+            entry.nodes.retain(|target| target != &node);
         }
         db.put("environment-retirements", &serde_json::to_value(entry)?)?;
     }
