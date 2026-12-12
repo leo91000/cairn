@@ -19,8 +19,21 @@ import { sidebar, signOutFromMenu } from './navigation'
 
 // Readers receive calls summarized, so output no longer limits a page: these fixtures
 // exceed the 300-event opening window instead. The output still exercises summaries.
-function historyNoise(id: string) {
-  return Array.from({ length: 128 }, (_, index) => createHash('sha256').update(`${id}:${index}`).digest('hex')).join('')
+function historyCommand(id: string, command: string, text: string) {
+  const output = Array.from({ length: 128 }, (_, index) => createHash('sha256').update(`${id}:${index}`).digest('hex')).join('')
+  return {
+    type: 'item.completed',
+    text,
+    payload: {
+      item: {
+        id,
+        type: 'command_execution',
+        command,
+        exit_code: 0,
+        aggregated_output: output,
+      },
+    },
+  }
 }
 
 async function timelineRun(workspace: Workspace, title: string) {
@@ -190,25 +203,20 @@ for (const kind of ['chat', 'run'] as const) {
     const { chat, run } = await timelineRun(workspace, 'Folded history')
     const path = kind === 'chat' ? `/chats/${chat.id}` : `/runs/${run.id}`
 
-    for (let i = 0; i < 100; i++) {
+    // Seed each history in one transaction so fixture process startup stays out of the scroll test.
+    const messages = Array.from({ length: 100 }, (_, i) => {
       const text = `Buffered message ${i}: earlier conversation context.`
-      workspace.service.store.event(run.id, 'item.completed', text, { item: { id: `buffer-${i}`, type: 'agent_message', text } })
-    }
+      return { type: 'item.completed', text, payload: { item: { id: `buffer-${i}`, type: 'agent_message', text } } }
+    })
+    // Reads fold into bounded groups. A window of short rows still prefetches older pages.
+    const reads = Array.from({ length: 600 }, (_, i) => historyCommand(`fold-${i}`, 'cat README.md', 'Checked a file'))
+    const text = 'Latest short answer'
+    workspace.service.store.seedEvents(run.id, [
+      ...messages,
+      ...reads,
+      { type: 'item.completed', text, payload: { item: { id: 'latest-short', type: 'agent_message', text } } },
+    ])
 
-    // Reads fold into bounded groups; a window of short rows still prefetches older pages.
-    for (let i = 0; i < 600; i++) {
-      workspace.service.store.event(run.id, 'item.completed', 'Checked a file', {
-        item: {
-          id: `fold-${i}`,
-          type: 'command_execution',
-          command: 'cat README.md',
-          exit_code: 0,
-          aggregated_output: historyNoise(`fold-${i}`),
-        },
-      })
-    }
-
-    workspace.service.store.event(run.id, 'item.completed', 'Latest short answer', { item: { id: 'latest-short', type: 'agent_message', text: 'Latest short answer' } })
     const requests: string[] = []
     page.on('request', (request) => {
       if (request.url().includes('/history?'))
@@ -236,17 +244,8 @@ test('an older page preserves expanded newer tools and their open detail sheet',
   await useRelayForHttpMocks(page)
   const { run } = await timelineRun(workspace, 'Earlier timeline page')
   workspace.service.store.event(run.id, 'turn.started', '')
-  for (let i = 0; i < 420; i++) {
-    workspace.service.store.event(run.id, 'item.completed', '', {
-      item: {
-        id: `inspect-${i}`,
-        type: 'command_execution',
-        command: `echo inspect-${i}`,
-        exit_code: 0,
-        aggregated_output: historyNoise(`inspect-${i}`),
-      },
-    })
-  }
+  const commands = Array.from({ length: 420 }, (_, i) => historyCommand(`inspect-${i}`, `echo inspect-${i}`, ''))
+  workspace.service.store.seedEvents(run.id, commands)
 
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
@@ -290,17 +289,8 @@ test('automatic history pauses on errors and resumes only after retry', async ({
   await useRelayForHttpMocks(page)
   const { run } = await timelineRun(workspace, 'Retrying history')
   // More than the opening window and one older page, so a third request follows the retry.
-  for (let i = 0; i < 1400; i++) {
-    workspace.service.store.event(run.id, 'item.completed', 'Checked a file', {
-      item: {
-        id: `retry-${i}`,
-        type: 'command_execution',
-        command: 'cat README.md',
-        exit_code: 0,
-        aggregated_output: historyNoise(`retry-${i}`),
-      },
-    })
-  }
+  const reads = Array.from({ length: 1400 }, (_, i) => historyCommand(`retry-${i}`, 'cat README.md', 'Checked a file'))
+  workspace.service.store.seedEvents(run.id, reads)
 
   let requests = 0
   let fail = true
