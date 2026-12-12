@@ -676,7 +676,12 @@ impl RunCheckpoint {
     }
 
     /// A native continuation is marked Running before its provider relay is admitted.
-    pub(crate) fn held_steering_blocked_in(db: &Db<'_>, run_id: &str, at: i64) -> Result<bool> {
+    pub(crate) fn held_steering_blocked_in(
+        db: &Db<'_>,
+        run_id: &str,
+        message: Option<&str>,
+        at: i64,
+    ) -> Result<bool> {
         let blocked =
             db.0.prepare_cached(
                 "SELECT COALESCE(json_extract(state,'$.heldEnvironment.expiresAt') <= ?2 OR (
@@ -685,11 +690,17 @@ impl RunCheckpoint {
                 AND json_extract(state,'$.prepared.backend') = 'native'
             ) OR json_extract(state,'$.nativeResume.state') IN ('preparing','waiting_for_storage')
               OR (
+                json_extract(state,'$.pausedNativeInput.awaitingDispatch') = 1
+                AND json_extract(state,'$.pausedNativeInput.messageId') = ?3
+              )
+              OR (
                 json_extract(state,'$.nativeRecoveryTurn') IS NOT NULL
                 AND COALESCE(json_extract(state,'$.nativeSteeringReady'), 0) = 0
               ), 0) FROM run_checkpoints WHERE run_id=?1",
             )?
-            .query_row(rusqlite::params![run_id, at], |row| row.get::<_, bool>(0))
+            .query_row(rusqlite::params![run_id, at, message], |row| {
+                row.get::<_, bool>(0)
+            })
             .optional()?;
         Ok(blocked.unwrap_or(false))
     }
@@ -894,7 +905,7 @@ impl RunCheckpoint {
             .is_some_and(|input| run["chatExecution"]["messageId"] == input.message_id)
     }
 
-    pub(super) fn preparing_paused_native_input(&self, run: &Value) -> bool {
+    pub(crate) fn preparing_paused_native_input(&self, run: &Value) -> bool {
         self.resumes_paused_native_input(run)
             && self
                 .paused_native_input
@@ -938,7 +949,7 @@ impl RunCheckpoint {
         self.launched_turn = turn;
     }
 
-    pub(super) fn record_native_dispatch(
+    pub(crate) fn record_native_dispatch(
         &mut self,
         message: Option<String>,
         turn: String,

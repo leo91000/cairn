@@ -69,7 +69,8 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     let unchanged = current
         .as_ref()
         .is_some_and(|current| same_turn(expected, current));
-    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, now())? {
+    let message = crate::waits::execution_id(expected).as_str();
+    if !unchanged || RunCheckpoint::held_steering_blocked_in(db, id, message, now())? {
         return Ok(None);
     }
     // A stop to resume a wait keeps its delivery fence even if a pause or new
@@ -335,6 +336,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
         .is_some_and(|saved| saved.wait_launch_claimed(run));
     let preserve_queued = checkpoint.as_ref().is_some_and(|saved| {
         wait_uncertain
+            || saved.preparing_paused_native_input(run)
             || saved.native_resume_quota_required == Some(true)
             || (saved.native_steering_ready != Some(true)
                 && native_uncertain
