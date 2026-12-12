@@ -671,7 +671,16 @@ const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
 const planRequested = computed(() => planning.value)
 const planBlocked = computed(() => planRequested.value && (!planAllowed.value || !planAvailable.value))
 const planUnavailableMessage = computed(() => planEnabled.value ? 'Plan requires Codex, Claude Code or Antigravity. Choose a compatible agent, or turn Plan off to send an ordinary request.' : 'Plan is disabled for this installation. Enable it in installation settings, or turn Plan off to send an ordinary request.')
-const canSend = computed(() => !readOnly.value && !noAgent.value && !planBlocked.value && !inactive.value && (!route.params.id || (detail.value?.id === route.params.id || detail.value?.slug === route.params.id)) && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
+// A member can edit a provisional draft before the destination is known.
+const targetReady = computed(() => {
+  if (route.params.id)
+    return detail.value?.id === route.params.id || detail.value?.slug === route.params.id
+  if (state.installationRole === 'owner')
+    return !!agentId.value
+  return draftAccess.value !== null && canUseAgent(draftAccess.value, agentId.value)
+})
+const canSend = computed(() => targetReady.value && !readOnly.value && !noAgent.value && !planBlocked.value
+  && !inactive.value && !live.error.value && (!!draft.value.trim() || attachments.value.length > 0) && !attachmentsBlocked.value)
 // A plan request cannot join a turn that can already change files.
 const steerBlocked = computed(() => planRequested.value && !detail.value?.execution?.chatExecution?.plan)
 // The running turn keeps its coding agent, model, reasoning and speed: a message changing them
@@ -913,7 +922,7 @@ function newConversation(text = '', { focus = true } = {}) {
   planning.value = false
   resumeReasoningIntent.value = { kind: 'untouched' }
   speed.value = ''
-  agentId.value = defaultAgent(state.usableAgents, state.agents)
+  agentId.value = defaultAgent(draftAccess.value, state.agents)
   projectId.value = ''
   createdChat = undefined
   submission = undefined
