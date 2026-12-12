@@ -1684,6 +1684,13 @@ fn finish_recovery_in(
             db.change_run(id, cleanup_failure(error))?;
             return Ok(false);
         }
+        // A held wait can already have a generic interruption recorded when
+        // the outer fence delivers the specific process diagnostic.
+        if let Some(message) = checkpoint.supervision_error() {
+            crate::chats::continuation::cancel_for_run(db, id)?;
+            db.change_run(id, cleanup_failure(message))?;
+            return Ok(false);
+        }
         if let Some(message) = observed_control_failure
             && checkpoint.settled().is_none_or(|outcome| {
                 outcome.status == RunStatus::Succeeded

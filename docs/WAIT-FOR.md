@@ -7,8 +7,8 @@ travail autorisé avec un résultat précis.
 
 ## Conditions disponibles
 
-Cairn fournit les conditions temporelles `delay` et `at`, ainsi que `task_finished`
-et `job_finished` ;
+Cairn fournit les conditions temporelles `delay` et `at`, `job_finished` et
+`task_finished` ;
 les plugins accordés à l’agent ajoutent les leurs,
 de type `<plugin>_<nom>` (voir les [conditions de plugins](PLUGINS.md#conditions)).
 Le plugin GitHub livré en ajoute deux :
@@ -18,6 +18,9 @@ Le plugin GitHub livré en ajoute deux :
   plus 24 heures dans le futur. Une date passée renvoie un résultat immédiatement.
   Les fractions de seconde sont arrondies à la milliseconde supérieure pour ne
   jamais programmer une reprise avant la date demandée.
+- `job_finished` reprend la conversation quand une commande lancée avec
+  `start_job` et ses descendants sont arrêtés. Utilisez le `jobId` renvoyé
+  au démarrage. Un code de sortie non nul reste un résultat à vérifier.
 - `task_finished` : une conversation Cairn autorisée (une tâche déléguée par cette
   conversation avec `delegate_task`, ou une conversation d'un autre agent autorisé
   lorsque l'agent dispose de l'accès à l'installation) ne travaille plus : son tour
@@ -38,6 +41,21 @@ Le plugin GitHub livré en ajoute deux :
   Un échec ou une annulation réveille immédiatement ; la réussite exige que tous
   les checks requis soient satisfaits. Les checks facultatifs restent hors de
   cette condition.
+
+## Garder une commande active entre deux tours
+
+Une commande lancée dans le shell du tour s'arrête avec ce tour, même si elle
+utilise `sudo`, `setsid` ou `&`. Pour poursuivre une compilation pendant
+l'attente, lancez-la avec `start_job` puis enregistrez `wait_for` avec
+`job_finished`. Si la compilation dépend de PostgreSQL, démarrez le serveur
+dans ce même job et prévoyez son arrêt à la fin de la compilation.
+
+La fin du tour préserve les autres jobs et leur attente. Si Cairn ne peut
+pas confirmer l'arrêt d'un processus, il ferme l'environnement par sécurité.
+Les résultats encore incertains passent à `unknown`. Le diagnostic indique
+l'UID du processus ou, si le système masque son identité, celui du compte
+qui a lancé la commande. Repérez le service concerné et ajoutez son arrêt
+explicite avant la fin de la commande. Vérifiez les fichiers produits avant de relancer le travail.
 
 ## Attendre une durée ou une date
 

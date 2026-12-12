@@ -264,8 +264,10 @@ test('automatic history pauses on errors and resumes only after retry', async ({
   await useRelayForHttpMocks(page)
   const { chat } = await timelineChat(workspace, 'Retrying history')
   // More than the opening window and one older page, so a third request follows the retry.
-  for (let i = 0; i < 1400; i++) {
-    workspace.service.store.event(chat.id, 'item.completed', 'Checked a file', {
+  const events = Array.from({ length: 1400 }, (_, i) => ({
+    type: 'item.completed',
+    text: 'Checked a file',
+    payload: {
       item: {
         id: `retry-${i}`,
         type: 'command_execution',
@@ -273,8 +275,9 @@ test('automatic history pauses on errors and resumes only after retry', async ({
         exit_code: 0,
         aggregated_output: historyNoise(`retry-${i}`),
       },
-    })
-  }
+    },
+  }))
+  workspace.service.store.seedEvents(chat.id, events)
 
   let requests = 0
   let fail = true

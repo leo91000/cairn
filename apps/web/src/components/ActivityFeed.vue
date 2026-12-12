@@ -323,7 +323,11 @@ const cancelIdle = window.cancelIdleCallback ?? clearTimeout
 const settling = idle(() => settled.value = true, { timeout: 1000 })
 
 function setScroll(el: HTMLElement, top: number) {
-  el.scrollTop = top
+  // The pause timer can fire between frames or as the next scroll starts.
+  // Even writing the current position cancels a keyboard scroll in WebKit.
+  if (top !== el.scrollTop)
+    el.scrollTop = top
+
   assigned = el.scrollTop
   lastTop = assigned
 }

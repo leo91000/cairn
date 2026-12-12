@@ -349,8 +349,8 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
         ("DELETE", ["runs", id]) => {
             let turn = crate::background_jobs::controller::stop_turn_query(request.uri().query())?;
             broker.stop_turn(id, turn).await?;
-            // A confirmed flush failure belongs to this stop receipt. The
-            // manager can settle it even if the relay drops before another read.
+            // Keep flush and supervision failures on this stop receipt, even
+            // if the relay drops before another read.
             let exit = match tokio::fs::read_to_string(broker.state_file(id, "exit")).await {
                 Ok(exit) => serde_json::from_str::<Value>(&exit).ok(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -360,11 +360,8 @@ async fn run_route(broker: Broker, request: Request, segments: &[&str]) -> Resul
                 }
             };
             json_response(
-                exit.filter(|result| {
-                    result["StatusCode"] == super::CONTROLLER_FAILED
-                        && result["FinalizationFailed"] == true
-                })
-                .unwrap_or_else(|| json!({})),
+                exit.filter(|result| super::fence_failure(result).is_some())
+                    .unwrap_or_else(|| json!({})),
             )
         }
         ("GET", ["runs", id, "logs"]) => {
