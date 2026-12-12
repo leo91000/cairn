@@ -2773,6 +2773,14 @@ async fn plugin_followup_resumes_the_queue_after_a_native_first_message_refusal(
         let chat_id = text(&receipt, "chatId");
         let chat = s.conversation_boundary(chat_id).await.unwrap();
         let run = text(&chat, "runId");
+        let inbox = s.config.data_dir.join("runs").join(run).join("chat-input");
+        std::fs::create_dir_all(&inbox).unwrap();
+        let steering = json!([{
+            "id": "stale",
+            "inboxTurn": receipt["messageId"],
+            "text": "Returned steering",
+        }]);
+        std::fs::write(inbox.join("messages.json"), steering.to_string()).unwrap();
         s.store
             .save_checkpoint_boundary(
                 run,
@@ -2820,6 +2828,7 @@ async fn plugin_followup_resumes_the_queue_after_a_native_first_message_refusal(
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
+        assert_eq!(std::fs::read(inbox.join("messages.json")).unwrap(), b"[]");
         let resumed = s.store.run(run).await.unwrap();
         assert_eq!(resumed["status"], "queued");
         assert_eq!(resumed["chatExecution"]["messageId"], receipt["messageId"]);

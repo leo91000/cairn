@@ -228,9 +228,19 @@ impl Service {
                 self.chat_cancel_wait(&id).await?;
                 // Read first: an idle failed conversation needs no writer on each tick.
                 let (chat_id, ended) = (id.clone(), run.clone());
-                let settling = self
+                let paused = chat.paused;
+                let (settling, resumed_native) = self
                     .store
-                    .read(move |db| Ok(db.has_pending_messages(&chat_id)? && !settled(db, &ended)?))
+                    .read(move |db| {
+                        if !db.has_pending_messages(&chat_id)? {
+                            return Ok((false, false));
+                        }
+                        let settling = !settled(db, &ended)?;
+                        Ok((
+                            settling,
+                            !settling && !paused && resume_native_queue(db, &ended)?,
+                        ))
+                    })
                     .await?;
                 if settling {
                     // The next tick dispatches what remains, unless a pause holds it.
@@ -238,15 +248,17 @@ impl Service {
                     self.store
                         .transaction(move |db| settle_turn(db, &chat_id, &ended))
                         .await?;
-                    // No turn runs now: steering returned to its author must not wait in the
-                    // inbox for the next turn's process.
+                }
+                if settling || resumed_native {
+                    // Resume may have settled this turn before the tick. Clear
+                    // returned steering even when reusing the same message ID.
                     let directory = self
                         .config
                         .data_dir
                         .join("runs")
                         .join(text(run, "id"))
                         .join("chat-input");
-                    if tokio::fs::try_exists(&directory).await.unwrap_or(false) {
+                    if tokio::fs::try_exists(&directory).await? {
                         side_questions::publish_inbox(
                             &self.store,
                             text(run, "id"),
@@ -257,9 +269,8 @@ impl Service {
                         )
                         .await?;
                     }
-                    continue;
                 }
-                if chat.paused {
+                if settling || chat.paused {
                     continue;
                 }
             }
