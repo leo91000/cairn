@@ -14,7 +14,6 @@ data class ChatQuestion(
     val id: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val messageId: String? = null,
-    val runId: String,
     val source: String = "",
     val status: String,
 ) {

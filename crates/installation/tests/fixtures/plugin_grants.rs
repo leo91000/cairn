@@ -372,11 +372,11 @@ return {
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
-        let detail = s.chat_detail(&chat_id).await.unwrap();
-        let run = s.store.run(text(&detail, "runId")).await.unwrap();
+        let _detail = s.chat_detail(&chat_id).await.unwrap();
+        let run = s.store.run(&chat_id).await.unwrap();
         s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Running),
                     ..Default::default()
@@ -384,13 +384,13 @@ return {
             )
             .await
             .unwrap();
-        let run = s.store.run(text(&run, "id")).await.unwrap();
+        let run = s.store.run(&chat_id).await.unwrap();
         let config = s.mcps.run_configuration(&s, &run).await.unwrap();
         Self {
             _root: root,
             s,
             bearer: text(&config["env"], "CAIRN_MCP_RUN_TOKEN").into(),
-            run: text(&run, "id").into(),
+            run: text(&run, "chatId").into(),
             instance: text(&instance, "id").into(),
             http_origin: origin,
             posts,
@@ -581,7 +581,7 @@ pub(crate) async fn running_conversation(s: &Arc<Service>, chat: &str) -> String
         .await
         .unwrap();
     let detail = s.chat_detail(chat).await.unwrap();
-    let run_id = text(&detail["run"], "id");
+    let run_id = text(&detail["execution"], "chatId");
     s.store
         .change_run(
             run_id,

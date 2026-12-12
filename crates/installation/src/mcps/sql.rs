@@ -36,9 +36,9 @@ CREATE TABLE mcp_enabled_tools(server_id TEXT NOT NULL REFERENCES mcp_servers(id
 -- Third-party tool descriptors are opaque protocol documents, not Cairn decisions.
 CREATE TABLE mcp_discovery_cache(server_id TEXT PRIMARY KEY NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,tools TEXT NOT NULL CHECK(json_valid(tools) AND json_type(tools)='array'));
 CREATE TABLE mcp_credentials(server_id TEXT PRIMARY KEY NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,ciphertext BLOB NOT NULL CHECK(length(ciphertext)>=28)) WITHOUT ROWID;
-CREATE TABLE mcp_run_grants(digest TEXT PRIMARY KEY NOT NULL,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,message_id TEXT,workspace INTEGER NOT NULL CHECK(workspace IN (0,1)),installation INTEGER NOT NULL CHECK(installation IN (0,1)),expires_at INTEGER) WITHOUT ROWID;
-CREATE INDEX mcp_run_grants_run ON mcp_run_grants(run_id);
-CREATE TABLE mcp_grant_servers(digest TEXT NOT NULL REFERENCES mcp_run_grants(digest) ON DELETE CASCADE,server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,revision INTEGER NOT NULL CHECK(revision>=0),all_tools INTEGER NOT NULL CHECK(all_tools IN (0,1)),PRIMARY KEY(digest,server_id)) WITHOUT ROWID;
+CREATE TABLE mcp_chat_grants(digest TEXT PRIMARY KEY NOT NULL,chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,message_id TEXT,workspace INTEGER NOT NULL CHECK(workspace IN (0,1)),installation INTEGER NOT NULL CHECK(installation IN (0,1)),expires_at INTEGER) WITHOUT ROWID;
+CREATE INDEX mcp_chat_grants_chat ON mcp_chat_grants(chat_id);
+CREATE TABLE mcp_grant_servers(digest TEXT NOT NULL REFERENCES mcp_chat_grants(digest) ON DELETE CASCADE,server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,revision INTEGER NOT NULL CHECK(revision>=0),all_tools INTEGER NOT NULL CHECK(all_tools IN (0,1)),PRIMARY KEY(digest,server_id)) WITHOUT ROWID;
 CREATE TABLE mcp_grant_tools(digest TEXT NOT NULL,server_id TEXT NOT NULL,position INTEGER NOT NULL CHECK(position>=0),name TEXT NOT NULL,PRIMARY KEY(digest,server_id,position),FOREIGN KEY(digest,server_id) REFERENCES mcp_grant_servers(digest,server_id) ON DELETE CASCADE) WITHOUT ROWID;
 CREATE TABLE mcp_pending_oauth(digest TEXT PRIMARY KEY NOT NULL,server_id TEXT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,revision INTEGER NOT NULL CHECK(revision>=0),session TEXT NOT NULL,nonce TEXT NOT NULL,native INTEGER NOT NULL CHECK(native IN (0,1)),expires_at INTEGER NOT NULL,callback BLOB CHECK(callback IS NULL OR length(callback)>=28)) WITHOUT ROWID;
 CREATE INDEX mcp_pending_server_session ON mcp_pending_oauth(server_id,session);
@@ -265,7 +265,7 @@ impl Db<'_> {
             tx.commit()?;
             return Ok(result);
         }
-        let grant = self.0.prepare_cached("SELECT run_id,message_id,workspace,installation FROM mcp_run_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
+        let grant = self.0.prepare_cached("SELECT chat_id,message_id,workspace,installation FROM mcp_chat_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
             .query_row(params![digest, now()], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
@@ -327,9 +327,9 @@ impl Db<'_> {
         expires: Option<i64>,
     ) -> Result<()> {
         self.0
-            .execute("DELETE FROM mcp_run_grants WHERE digest=?", [digest])?;
+            .execute("DELETE FROM mcp_chat_grants WHERE digest=?", [digest])?;
         self.0
-            .prepare_cached("INSERT INTO mcp_run_grants VALUES(?,?,?,?,?,?)")?
+            .prepare_cached("INSERT INTO mcp_chat_grants VALUES(?,?,?,?,?,?)")?
             .execute(params![
                 digest,
                 grant.run_id,
@@ -364,7 +364,7 @@ impl Db<'_> {
 
     pub fn revoke_mcp_run(&self, id: &str) -> Result<()> {
         self.0
-            .prepare_cached("DELETE FROM mcp_run_grants WHERE run_id=?")?
+            .prepare_cached("DELETE FROM mcp_chat_grants WHERE chat_id=?")?
             .execute([id])?;
         Ok(())
     }

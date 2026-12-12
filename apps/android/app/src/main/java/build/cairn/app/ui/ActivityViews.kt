@@ -43,7 +43,7 @@ private fun ActivityKind.icon(): ImageVector =
 
 @Composable
 internal fun ActivityCard(
-    event: RunEvent,
+    event: ChatEvent,
     presentation: ActivityPresentation = presentActivity(event),
 ) {
     var expanded by rememberSaveable(event.id) { mutableStateOf(false) }
@@ -595,7 +595,7 @@ private fun ReturnedImage(part: JsonObject?) {
 private fun ResultLink(title: String, url: String) {
     val open = LocalArtifactLinks.current
     val context = LocalContext.current
-    val artifact = url.startsWith("/api/runs/") || url.contains("/artifacts/")
+    val artifact = url.startsWith("/api/chats/") || url.contains("/artifacts/")
     if (artifact)
         TextButton(
             onClick = {

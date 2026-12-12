@@ -666,8 +666,8 @@ it('restores focus to a visible counterpart when the editor layout hides the ori
   }
 })
 
-it('routes workspace chords to Rules, Runs, Settings and the visible Fil control', () => {
-  expect(['r', 'u', 's', 'a', 'f'].map(workspaceShortcutDestination)).toEqual(['/rules', '/runs', '/settings', '/settings', '/'])
+it('routes workspace chords to Rules, Settings and the visible Fil control', () => {
+  expect(['r', 'u', 's', 'a', 'f'].map(workspaceShortcutDestination)).toEqual(['/rules', undefined, '/settings', '/settings', '/'])
   expect(workspaceShortcutDestination('x')).toBeUndefined()
   const hidden = focusTarget(false)
   const filter = focusTarget()

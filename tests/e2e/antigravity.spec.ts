@@ -30,10 +30,10 @@ test.afterEach(async ({ workspace }) => {
 
     // Credentials can be ready while sign-in still owns the account for cleanup.
     return {
-      activeRunIds: createdAccounts.flatMap(account => account.activeRunIds),
+      activeChatIds: createdAccounts.flatMap(account => account.activeChatIds),
       signingIn: signIn?.state === 'pending' && removableAccountIds.includes(signIn.accountId),
     }
-  }, { timeout: 15000 }).toEqual({ activeRunIds: [], signingIn: false })
+  }, { timeout: 15000 }).toEqual({ activeChatIds: [], signingIn: false })
 
   for (const id of removableAccountIds)
     await workspace.api(`/api/accounts/${id}`, 'DELETE')
@@ -77,7 +77,7 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
     await expect.poll(async () => {
       const { accounts }: CodingAgentAccounts = await workspace.api('/api/accounts')
       return accounts.find(item => item.id === account.id)
-    }, { timeout: 30000 }).toMatchObject({ state: 'ready', activeRunIds: [] })
+    }, { timeout: 30000 }).toMatchObject({ state: 'ready', activeChatIds: [] })
   }
 
   await page.goto(workspacePath('/agents'))
@@ -110,10 +110,10 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   const slug = new URL(page.url()).pathname.split('/').at(-1)!
   await expect.poll(async () => {
-    const { run } = await workspace.api(`/api/chats/${slug}`)
-    if (run?.status === 'failed')
-      throw new Error(run.error)
-    return run?.status
+    const { execution } = await workspace.api(`/api/chats/${slug}`)
+    if (execution?.status === 'failed')
+      throw new Error(execution.error)
+    return execution?.status
   }, { timeout: 30000 }).toBe('succeeded')
   await expect(page.getByText(/I prepared a compact status panel\. You asked: "Prepare a compact workspace status panel\."/).last()).toBeVisible()
   for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
@@ -128,39 +128,39 @@ test('Antigravity connects a Gemini API key, selects a model and runs a conversa
   await waitForAccount()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Now add the project status.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.summary, { timeout: 30000 }).toContain('Now add the project status.')
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run.status, { timeout: 30000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${slug}`)).run.sessionId).toBe(previous.run.sessionId)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.summary, { timeout: 30000 }).toContain('Now add the project status.')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution.status, { timeout: 30000 }).toBe('succeeded')
+  expect((await workspace.api(`/api/chats/${slug}`)).execution.sessionId).toBe(previous.execution.sessionId)
 
   await waitForAccount()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('fixture:agy-capacity-once Verify delayed recovery.')
   const sentAt = Date.now()
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.retry?.cause.kind, { timeout: 30000 }).toBe('server')
-  expect((await workspace.api(`/api/chats/${slug}`)).run.retry.nextAttemptAt).toBeGreaterThanOrEqual(sentAt + 8_000)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.retry?.cause.kind, { timeout: 30000 }).toBe('server')
+  expect((await workspace.api(`/api/chats/${slug}`)).execution.retry.nextAttemptAt).toBeGreaterThanOrEqual(sentAt + 8_000)
   await expect(page.getByText(/Temporary error.*automatic retry/i).first()).toBeVisible()
   await expect.poll(async () => {
-    const { run } = await workspace.api(`/api/chats/${slug}`)
-    return [run?.status, run?.summary?.includes('Verify delayed recovery.')]
+    const { execution } = await workspace.api(`/api/chats/${slug}`)
+    return [execution?.status, execution?.summary?.includes('Verify delayed recovery.')]
   }, { timeout: 30000 }).toEqual(['succeeded', true])
-  expect((await workspace.api(`/api/chats/${slug}`)).run.sessionId).toBe(previous.run.sessionId)
+  expect((await workspace.api(`/api/chats/${slug}`)).execution.sessionId).toBe(previous.execution.sessionId)
 
   await waitForAccount()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('fixture:agy-unknown-429 Verify an ambiguous refusal.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.status, { timeout: 30000 }).toBe('failed')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.status, { timeout: 30000 }).toBe('failed')
   const refusal = page.getByRole('status', { name: 'Antigravity refused the request (429)' })
   await expect(refusal.getByRole('button', { name: 'Resume conversation' })).toBeVisible()
   await expect(page.getByRole('status', { name: 'Coding agent quota reached' })).toHaveCount(0)
   await expect(page.getByText('Waiting for quota', { exact: true })).toHaveCount(0)
-  expect((await workspace.api(`/api/chats/${slug}`)).run.retry?.nextAttemptAt ?? null).toBeNull()
+  expect((await workspace.api(`/api/chats/${slug}`)).execution.retry?.nextAttemptAt ?? null).toBeNull()
 
   await waitForAccount()
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('fixture:agy-slow=4000 fixture:agy-429 fixture:agy-quota-inline')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect.poll(async () => {
-    const { run } = await workspace.api(`/api/chats/${slug}`)
-    return { status: run?.status, reason: run?.accountWaitReason }
+    const { execution } = await workspace.api(`/api/chats/${slug}`)
+    return { status: execution?.status, reason: execution?.accountWaitReason }
   }, { timeout: 30000 }).toMatchObject({ status: 'running' })
   await workspace.api(`/api/chats/${previous.id}/messages`, 'POST', {
     id: randomUUID(),

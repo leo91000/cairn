@@ -2,6 +2,9 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
+    "chatId": {
+      "type": "string"
+    },
     "createdAt": {
       "default": 0,
       "format": "int64",
@@ -84,9 +87,6 @@
         "null"
       ]
     },
-    "runId": {
-      "type": "string"
-    },
     "size": {
       "default": 0,
       "format": "uint64",
@@ -127,7 +127,7 @@
   },
   "required": [
     "id",
-    "runId",
+    "chatId",
     "key"
   ],
   "title": "Deliverable",

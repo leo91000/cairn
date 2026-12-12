@@ -739,7 +739,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
                         .find(|p| &p["id"] == project_id)
                         .map(|p| p["origin"].clone());
                     let requester = db
-                        .conversation_for_run(text(&run, "id"))?
+                        .conversation(text(&run, "chatId"))?
                         .and_then(|chat| chat.requested_by);
                     let key = json!({
                         "agentId": run["snapshot"]["agent"]["id"],
@@ -777,7 +777,7 @@ pub async fn poll_once(s: &Service) -> Result<()> {
         .map(|group| async move {
             let (first, run, slot) = &group[0];
             let condition = condition_of(first.wakeup.as_ref().unwrap(), *slot).unwrap();
-            let observer = text(run, "id").to_owned();
+            let observer = text(run, "chatId").to_owned();
             let observed = observe_with(
                 s,
                 run,
@@ -892,7 +892,7 @@ fn record(
         let Some(run) = db.run(owner.run_id())? else {
             continue;
         };
-        if run["id"] != observed_run["id"]
+        if run["chatId"] != observed_run["chatId"]
             || run["snapshot"]["agent"] != observed_run["snapshot"]["agent"]
             || !unchanged(
                 owner.wakeup.as_ref(),
@@ -956,7 +956,7 @@ fn record(
         } else if let Some(result) = result {
             crate::waits::record_ready_event(
                 db,
-                text(&run, "id"),
+                text(&run, "chatId"),
                 &wakeup_id,
                 "Wait condition resolved",
                 serde_json::to_value(result)?,
@@ -1039,13 +1039,8 @@ mod tests {
                 db.save_plugin_version("fixture", "1", &"0".repeat(64))?;
                 db.save_plugin_instance(&instance)?;
                 db.save_agent(&profile)?;
-                let captured_run = json!({
-                    "id": "run", "taskId": "task", "status": "succeeded", "createdAt": now(),
-                    "snapshot": { "agent": source }, "chatExecution": { "messageId": "message" },
-                });
-                db.add_run_fixture(&captured_run)?;
                 let chat = db.save_conversation_boundary(&json!({
-                        "id": "chat", "agentId": "00000000-0000-4000-8000-000000000011", "runId": "run",
+                        "id": "chat", "agentId": "00000000-0000-4000-8000-000000000011",
                         "wakeup": {
                             "id":"fixture-wait", "messageId": "message", "wakeAt": now() + 60_000,
                             "reason":"Fixture", "seconds":60,"createdAt":now(),
@@ -1053,9 +1048,14 @@ mod tests {
                         },
                     }),
                 )?;
-                let current_run = { db.0.execute("UPDATE runs SET snapshot=json_set(snapshot, '$.agent', json(?)) WHERE id='run'", [target.to_string()])?; db.run("run")?.unwrap() };
+                let captured_run = json!({
+                    "chatId": "chat", "status": "succeeded", "createdAt": now(),
+                    "snapshot": { "agent": source }, "chatExecution": { "messageId": "message" },
+                });
+                db.add_run_fixture(&captured_run)?;
+                let current_run = { db.0.execute("UPDATE conversation_snapshots SET snapshot=json_set(snapshot, '$.agent', json(?)) WHERE chat_id='chat'", [target.to_string()])?; db.run("chat")?.unwrap() };
                 let stale_denial =
-                    crate::waits::access(db, &captured_run, &crate::waits::condition_wire(db.wakeup(true,"chat")?.unwrap().condition.as_ref().unwrap()))
+                    crate::waits::access(db, &captured_run, &crate::waits::condition_wire(db.wakeup("chat")?.unwrap().condition.as_ref().unwrap()))
                         .unwrap_err();
                 record(
                     db,
@@ -1066,10 +1066,10 @@ mod tests {
                         None,
                     )],
                     &Err(stale_denial),
-                    "run",
+                    "chat",
                 )?;
                 assert_eq!(db.conversation_boundary("chat")?.unwrap(), chat);
-                assert!(db.events_fixture("run", 0, 10)?.is_empty());
+                assert!(db.events_fixture("chat", 0, 10)?.is_empty());
 
                 let fresh = Ok(Observed {
                     result: Some(json!({ "state": "completed" })),
@@ -1086,13 +1086,13 @@ mod tests {
                         None,
                     )],
                     &fresh,
-                    "run",
+                    "chat",
                 )?;
                 assert_eq!(
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],
                     "completed"
                 );
-                assert_eq!(db.events_fixture("run", 0, 10)?.len(), 1);
+                assert_eq!(db.events_fixture("chat", 0, 10)?.len(), 1);
                 Ok(())
             })
             .await
@@ -1123,20 +1123,9 @@ mod tests {
                     }
                 }
                 db.save_agent(&profile)?;
-                let run = json!({
-                    "id": "run",
-                    "taskId": "task",
-                    "status": "succeeded",
-                    "createdAt": now(),
-                    "snapshot": { "agent": { "id": agent } },
-                    "chatExecution": { "messageId": "message" },
-                });
-                db.add_run_fixture(&run)?;
-                let run = db.run("run")?.unwrap();
                 db.save_conversation_boundary(&json!({
                     "id": "chat",
                     "agentId": agent,
-                    "runId": "run",
                     "wakeup": {
                         "id": "fixture-wait",
                         "messageId": "message",
@@ -1152,6 +1141,15 @@ mod tests {
                         },
                     },
                 }))?;
+                let run = json!({
+                    "chatId": "chat",
+                    "status": "succeeded",
+                    "createdAt": now(),
+                    "snapshot": { "agent": { "id": agent } },
+                    "chatExecution": { "messageId": "message" },
+                });
+                db.add_run_fixture(&run)?;
+                let run = db.run("chat")?.unwrap();
                 let instance = observed_instance.unwrap();
                 let scope = scope::Scope::Agent {
                     agent_id: agent.into(),
@@ -1183,7 +1181,7 @@ mod tests {
                         },
                         publication,
                     )),
-                    "run",
+                    "chat",
                 )?;
                 assert_eq!(
                     db.conversation_boundary("chat")?.unwrap()["wakeup"]["observation"]["state"],

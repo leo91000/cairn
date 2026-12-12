@@ -110,7 +110,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
   node.exclusiveReservation = {
     id: 'reservation',
     nodeId: node.id,
-    ownerRunId: randomUUID(),
+    ownerChatId: randomUUID(),
     reason: 'GPU benchmark',
     state: 'acquired',
     renewalPending: false,
@@ -118,7 +118,7 @@ test('shows disk accounting and keeps the storage draft revision through invento
     createdAt: Date.now(),
     expiresAt: null,
     waitUntil: Date.now(),
-    pausedRunIds: [],
+    pausedChatIds: [],
     minimumAvailableMemoryMiB: 0,
   }
   await page.route('**/api/nodes', route => route.fulfill({ json: [node] }))
@@ -356,7 +356,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await useRelayForHttpMocks(page)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Inspect the fixture' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const invitation = await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Recovery server' })
   const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
@@ -408,9 +408,9 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   })
   expect(destinationResponse.ok()).toBe(true)
   const destinationNode = await destinationResponse.json()
-  const agent = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === detail.run.snapshot.agent.id)
+  const agent = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === detail.execution.snapshot.agent.id)
   await workspace.api(`/api/agents/${agent.id}`, 'PUT', { ...agent, access: { ...agent.access, nodes: [node.nodeId, destinationNode.nodeId] } })
-  workspace.service.store.updateRun(detail.run.id, { nodeId: node.nodeId, resources: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 } } as any)
+  workspace.service.store.updateRun(chat.id, { nodeId: node.nodeId, resources: { cpu: 2, memoryMiB: 4096, diskMiB: 32768 } } as any)
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   // Routine local storage stays out of the header; the menu names the node.
@@ -435,16 +435,16 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await panel.getByRole('combobox', { name: 'Node', exact: true }).click()
   await panel.getByRole('option', { name: 'Recovery server', exact: true }).click()
   await save.click()
-  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${detail.run.id}`)).preferredNodeId).toBe(node.nodeId)
+  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).preferredNodeId).toBe(node.nodeId)
   await expect(save).toBeDisabled()
   await panel.getByRole('button', { name: 'Fix to a node' }).click()
   await save.click()
-  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${detail.run.id}`)).pinnedNodeId).toBe(node.nodeId)
+  await expect.poll(async () => (await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBe(node.nodeId)
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
   await expect(details).toBeFocused()
   // A legacy native file workspace is only saved once execution stops.
-  workspace.service.store.updateRun(detail.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     status: 'running',
     executionBackend: 'native',
     storage: { mode: 'native', localBytes: 191392768 },
@@ -453,14 +453,14 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await details.click()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   // A running native conversation synchronizes like a VM: its last sync stays visible.
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
+  workspace.service.store.updateRun(chat.id, { storage: { mode: 'native', localBytes: 191392768 } } as any)
   await heartbeat()
   await expect(nodeAction).toHaveAccessibleDescription(/Local disk/, { timeout: 15000 })
   await expect(chip).toHaveCount(0)
-  const nativePlacement = await workspace.api(`/api/nodes/placement/${detail.run.id}`)
+  const nativePlacement = await workspace.api(`/api/nodes/placement/${chat.id}`)
   let privilegeStatus = 'pending'
   const privilegeGeneration = randomUUID()
-  await page.route(`**/nodes/placement/${detail.run.id}`, route => route.fulfill({
+  await page.route(`**/nodes/placement/${chat.id}`, route => route.fulfill({
     json: {
       ...nativePlacement,
       nodes: nativePlacement.nodes.map((candidate: { id: string }) => candidate.id !== node.nodeId
@@ -487,9 +487,9 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(panel).toContainText('Last execution: Native protected')
   await page.keyboard.press('Escape')
   await expect(panel).toHaveCount(0)
-  await page.unroute(`**/nodes/placement/${detail.run.id}`)
-  workspace.service.store.updateRun(detail.run.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
-  workspace.service.store.updateRun(detail.run.id, {
+  await page.unroute(`**/nodes/placement/${chat.id}`)
+  workspace.service.store.updateRun(chat.id, { status: 'succeeded', sessionId: null, executionBackend: null } as any)
+  workspace.service.store.updateRun(chat.id, {
     storage: {
       mode: 'vm-image',
       localBytes: 191392768,
@@ -501,7 +501,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await nodeAction.click()
   await expect(panel).toContainText('Local VM disk image')
   await expect(panel).toContainText('182.5 MiB on this node')
-  workspace.service.store.updateRun(detail.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     storage: {
       mode: 'vm-image',
       localBytes: 191392768,
@@ -535,7 +535,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   // Opened from the chip, the panel keeps it until it closes; focus then falls back to ⋯ once it is gone.
   await chip.click()
   await expect(panel).toBeVisible()
-  workspace.service.store.updateRun(detail.run.id, {
+  workspace.service.store.updateRun(chat.id, {
     storage: {
       mode: 'vm-image',
       localBytes: 191392768,
@@ -585,7 +585,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await expect(move.getByRole('button', { name: 'Move now' })).toBeEnabled()
   await expect(move.getByRole('spinbutton')).toHaveCount(0)
   // Omission preserves existing tag constraints; an explicit [] would clear them.
-  const movePath = `**/nodes/placement/${detail.run.id}/move`
+  const movePath = `**/nodes/placement/${chat.id}/move`
   let expiredChoice = false
   await page.route(movePath, async (route) => {
     expect(route.request().postDataJSON()).not.toHaveProperty('requiredTags')
@@ -600,7 +600,7 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
   expiredChoice = true
-  workspace.service.store.updateRun(detail.run.id, { environmentExpired: true, environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
+  workspace.service.store.updateRun(chat.id, { environmentExpired: true, environmentExpiredAt: Date.now(), environmentExpirationCause: 'node-change' } as any)
   await heartbeat()
   await panel.getByRole('button', { name: 'Move…' }).click()
   await expect(move).toContainText('The previous environment expired')
@@ -608,13 +608,13 @@ test('conversation placement distinguishes a preference from a strict pin and sh
   await page.screenshot({ path: 'test-results/expired-node-choice.png' })
   await move.getByRole('button', { name: 'Move now' }).click()
   await expect(move).toHaveCount(0)
-  workspace.service.store.updateRun(detail.run.id, { environmentExpired: false } as any)
+  workspace.service.store.updateRun(chat.id, { environmentExpired: false } as any)
   await page.unroute(movePath)
   await page.screenshot({ path: 'test-results/execution-phone.png' })
   await page.mouse.click(5, 5)
   await expect(panel).toHaveCount(0)
   await expect(header).toBeFocused()
-  workspace.service.store.updateRun(detail.run.id, { storage: { mode: 'vm-image', waitingFor: 'storage-observation' } } as any)
+  workspace.service.store.updateRun(chat.id, { storage: { mode: 'vm-image', waitingFor: 'storage-observation' } } as any)
   await heartbeat()
   await expect(header).toContainText('Checking storage', { timeout: 15000 })
   await page.emulateMedia({ colorScheme: 'dark' })
@@ -859,8 +859,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Inspect the fixture' })
   // Only its placement matters here: earlier journeys may leave the main agent without a free node.
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.id, { timeout: 20000 }).toBeTruthy()
-  const detail = await workspace.api(`/api/chats/${chat.id}`)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.chatId, { timeout: 20000 }).toBeTruthy()
   const enroll = async (code: string, capabilities: Record<string, unknown>) => {
     const response = await page.request.post(`${workspace.installationUrl}/internal/nodes/enroll`, {
       data: {
@@ -886,7 +885,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   const vm = await enroll((await workspace.api('/api/nodes/enrollments', 'POST', { name: 'Workstation' })).code, { ...machine, kvm: true })
   const main = (await workspace.api('/api/agents')).find((agent: { id: string }) => agent.id === MAIN_AGENT_ID)
   await workspace.api(`/api/agents/${MAIN_AGENT_ID}`, 'PUT', { ...main, access: { ...main.access, nodes: [...main.access.nodes, vm] } })
-  await workspace.api(`/api/nodes/placement/${detail.run.id}`, 'PUT', { selection: { pinnedNodeId: vm, preferredNodeId: null } })
+  await workspace.api(`/api/nodes/placement/${chat.id}`, 'PUT', { selection: { pinnedNodeId: vm, preferredNodeId: null } })
 
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath('/nodes'))
@@ -947,7 +946,7 @@ test('switching a machine to native enrolls it again and retires the previous no
   const nodes = await workspace.api('/api/nodes')
   expect(nodes.find((node: { id: string }) => node.id === vm).revoked).toBe(true)
   expect(nodes.find((node: { id: string }) => node.id === native).capabilities.backend).toBe('native')
-  expect((await workspace.api(`/api/nodes/placement/${detail.run.id}`)).pinnedNodeId).toBeNull()
+  expect((await workspace.api(`/api/nodes/placement/${chat.id}`)).pinnedNodeId).toBeNull()
 })
 
 for (const { automatic, expired } of [{ automatic: false, expired: false }, { automatic: true, expired: false }, { automatic: false, expired: true }]) {
@@ -958,7 +957,7 @@ for (const { automatic, expired } of [{ automatic: false, expired: false }, { au
     const agent = workspace.service.agent({ name: 'Migration source', provider: 'codex' })
     const chat = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep this conversation' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 20000 }).toBe('succeeded')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 20000 }).toBe('succeeded')
     await page.route('**/nodes/placement/*', route => route.fulfill({ json: { nodes: [{ id: 'native-fixture', name: 'Desktop GPU', capabilities: { backend: 'native' } }], pinnedNodeId: null, preferredNodeId: null } }))
     let phase = 'ready'
     let requestBody: unknown

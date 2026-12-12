@@ -345,13 +345,13 @@ impl Db<'_> {
                 .prepare_cached(&format!("SELECT count(*) FROM {table}"))?
                 .query_row([], |row| row.get(0))?)
         };
-        let runs_by_status = self
+        let chats_by_status = self
             .0
-            .prepare_cached("SELECT status,count(*) FROM runs GROUP BY status")?
+            .prepare_cached("SELECT status,count(*) FROM conversation_executions GROUP BY status")?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(InstallationOverview {
-            runs_by_status,
+            chats_by_status,
             agents: count("agents")?,
             projects: count("projects")?,
             hook_rules: count("hook_rules")?,

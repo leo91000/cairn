@@ -74,7 +74,7 @@ pub(super) fn schedule_in(
     db: &Db<'_>,
     id: &str,
     current: &mut super::checkpoint::RunCheckpoint,
-    run: &cairn_contracts::RunState,
+    run: &cairn_contracts::ExecutionState,
     boundary: &serde_json::Value,
     cause: crate::run_retry::Cause,
 ) -> Result<bool> {

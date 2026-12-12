@@ -10,22 +10,6 @@
       "oneOf": [
         {
           "properties": {
-            "runId": {
-              "type": "string"
-            },
-            "type": {
-              "const": "run_finished",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "runId"
-          ],
-          "type": "object"
-        },
-        {
-          "properties": {
             "chatId": {
               "type": "string"
             },
@@ -223,12 +207,6 @@
         {
           "type": "null"
         }
-      ]
-    },
-    "runId": {
-      "type": [
-        "string",
-        "null"
       ]
     },
     "state": {

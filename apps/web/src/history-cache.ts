@@ -1,7 +1,7 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { LiveState, TimelineEntry } from '../../../packages/contracts/live'
-import { withChatRun } from './live-state'
+import { withChatExecution } from './live-state'
 
 export interface ReadingPosition { top: number, follow: boolean }
 export interface CachedHistory {
@@ -11,7 +11,7 @@ export interface CachedHistory {
   cursor: number
   history: string
   state: LiveState
-  events: RunEvent[]
+  events: ChatEvent[]
   /** Timeline cards; cards are interpreted by the server, never derived from events. */
   entries: TimelineEntry[]
   savedAt: number
@@ -52,7 +52,7 @@ function valid(value: CachedHistory): boolean {
   return value?.version === 2 && typeof value.history === 'string' && value.history.startsWith('v2:')
     && Number.isSafeInteger(value.cursor) && value.cursor >= 0 && Array.isArray(value.events) && Array.isArray(value.entries)
     && !!value.state && Array.isArray(value.state.artifacts)
-    && (value.state.run === null || typeof value.state.run?.id === 'string')
+    && (value.state.execution === null || typeof value.state.execution?.chatId === 'string')
     && (value.state.chat === null || (typeof value.state.chat?.id === 'string' && Array.isArray(value.state.chat.messages)))
     && (!value.position || (Number.isFinite(value.position.top) && value.position.top >= 0 && typeof value.position.follow === 'boolean'))
     && Number.isFinite(value.savedAt) && Date.now() - value.savedAt < TTL
@@ -64,13 +64,13 @@ function valid(value: CachedHistory): boolean {
 // conversations without the list or the chat's duplicated run, and the list apart.
 // Use a new database for incompatible snapshots so a rolled-back client can
 // still open its own database at version 1.
-const DATABASE = 'cairn-history-v4'
+const DATABASE = 'cairn-history-v5'
 let discardPreviousCache = true
 
 function db() {
   return new Promise<IDBDatabase>((resolve, reject) => {
     if (discardPreviousCache) {
-      indexedDB.deleteDatabase('cairn-history-v3')
+      indexedDB.deleteDatabase('cairn-history-v4')
       discardPreviousCache = false
     }
 
@@ -144,18 +144,18 @@ function parse(text: string | undefined) {
   if (!text || text.length * 2 > MAX_ENTRY)
     return undefined
   const value = JSON.parse(text) as CachedHistory
-  return valid(value) ? { ...value, state: withChatRun(value.state) } : undefined
+  return valid(value) ? { ...value, state: withChatExecution(value.state) } : undefined
 }
 
 /**
  * A conversation is saved without the list its stream may carry, which is saved once by
- * `writeChatList`, and without its chat's run, which is the state's own `run`.
+ * `writeChatList`, and without its chat's execution, which is the state's own `execution`.
  */
 function saved(value: CachedHistory): CachedHistory {
   const { chats: _chats, ...state } = value.state
   return {
     ...value,
-    state: { ...state, chat: state.chat && { ...state.chat, run: undefined as never } },
+    state: { ...state, chat: state.chat && { ...state.chat, execution: undefined as never } },
   }
 }
 
@@ -313,22 +313,6 @@ export function clearHistoryCache() {
       store.clear()
     })
   })
-}
-
-/**
- * Drops every saved run log of a session. A run does not name its conversation, so a deleted
- * conversation's earlier runs cannot be told apart; a run log opens from its stream again.
- */
-export function removeRunLogs(scope: string) {
-  const prefix = `${scope}:/runs/`
-  for (const key of [...memory.keys()]) {
-    if (key.startsWith(prefix))
-      memory.delete(key)
-  }
-
-  return enqueue(() => transaction<void>('readwrite', (store) => {
-    store.delete(IDBKeyRange.bound(prefix, `${prefix}\uFFFF`))
-  }))
 }
 
 export function recentHistory(value: CachedHistory): CachedHistory {

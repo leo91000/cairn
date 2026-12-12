@@ -145,7 +145,6 @@ export function focusWorkspaceReturn(document: Document, main: HTMLElement | und
 const workspaceShortcuts = new Map([
   ['f', '/'],
   ['r', '/rules'],
-  ['u', '/runs'],
   ['s', '/settings'],
   ['a', '/settings'],
 ])

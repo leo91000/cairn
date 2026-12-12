@@ -919,7 +919,7 @@ async fn private_cli_transfers_use_the_run_and_current_account_grant() {
     let run =
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Running),
                     boundary: Some(serde_json::json!({"isolated": true})),
@@ -928,7 +928,7 @@ async fn private_cli_transfers_use_the_run_and_current_account_grant() {
             )
             .await
             .unwrap();
-    let run = f.s.store.run(&run.id).await.unwrap();
+    let run = f.s.store.run(&run.chat_id).await.unwrap();
     let configuration = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
     let bearer = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
     let created = f.s.plugins.command(&f.s, bearer, &json!({ "plugin": "gmail", "file": { "method": "create", "instance": account.id, "name": "invoice.pdf" } })).await.unwrap()["value"].clone();
@@ -979,7 +979,7 @@ async fn installation_management_revocation_during_oauth_refresh_cannot_publish_
     let run =
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Running),
                     boundary: Some(serde_json::json!({"isolated": true})),
@@ -988,7 +988,7 @@ async fn installation_management_revocation_during_oauth_refresh_cannot_publish_
             )
             .await
             .unwrap();
-    let run = f.s.store.run(&run.id).await.unwrap();
+    let run = f.s.store.run(&run.chat_id).await.unwrap();
     let configuration = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
     let bearer = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
     let key = connections::credential_key(&account.id);
@@ -1047,7 +1047,7 @@ async fn manage(f: &Fixture, args: Value) -> Value {
     let run =
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Running),
                     boundary: Some(serde_json::json!({"isolated": true})),
@@ -1056,7 +1056,7 @@ async fn manage(f: &Fixture, args: Value) -> Value {
             )
             .await
             .unwrap();
-    let run = f.s.store.run(&run.id).await.unwrap();
+    let run = f.s.store.run(&run.chat_id).await.unwrap();
     let configuration = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
     let bearer = text(&configuration["env"], "CAIRN_MCP_RUN_TOKEN");
     let app = cairn_installation::http::router(f.s.clone()).await.unwrap();

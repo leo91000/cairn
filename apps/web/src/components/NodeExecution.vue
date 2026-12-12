@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { Run } from '../../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../../packages/contracts/contracts'
 import type { ExecutionNode } from '../../../../packages/contracts/nodes'
 import type { Placement } from '../placement'
 import {
@@ -35,7 +35,7 @@ import VirtualSelect from './VirtualSelect.vue'
 type Mode = 'automatic' | 'preferred' | 'fixed'
 
 const props = withDefaults(defineProps<{
-  run: Run
+  run: ConversationExecution
   /** `attention` shows the chip only while the node needs attention or is changing; routine sync stays in the menu. */
   variant?: 'chip' | 'attention'
   /** The visible control that takes focus when neither the opener nor the chip can. */
@@ -147,7 +147,7 @@ function applyPlacement(value: Placement) {
   loaded.value = true
 }
 
-watch(() => props.run.id, async (runId, _, onCleanup) => {
+watch(() => props.run.chatId, async (chatId, _, onCleanup) => {
   let cancelled = false
   onCleanup(() => {
     cancelled = true
@@ -158,7 +158,7 @@ watch(() => props.run.id, async (runId, _, onCleanup) => {
   open.value = false
   moving.value = false
   try {
-    const value = await loadPlacement(runId)
+    const value = await loadPlacement(chatId)
     if (cancelled)
       return
     applyPlacement(value)
@@ -170,7 +170,7 @@ watch(() => props.run.id, async (runId, _, onCleanup) => {
   }
 }, { immediate: true })
 
-watch([open, () => props.run.id, () => props.run.executionBackend], ([isOpen, runId, backend], _, onCleanup) => {
+watch([open, () => props.run.chatId, () => props.run.executionBackend], ([isOpen, chatId, backend], _, onCleanup) => {
   if (!isOpen || backend !== 'native')
     return
   let cancelled = false
@@ -183,7 +183,7 @@ watch([open, () => props.run.id, () => props.run.executionBackend], ([isOpen, ru
 
   async function refreshPrivileges() {
     try {
-      const value = await loadPlacement(runId)
+      const value = await loadPlacement(chatId)
       if (!cancelled) {
         // Refresh observation without overwriting an unsaved placement choice.
         nodes.value = value.nodes
@@ -216,7 +216,7 @@ async function request(operation: () => Promise<void>) {
 function savePreference() {
   const desired = { mode: mode.value, selection: selection.value }
   return request(async () => {
-    await configureConversationPlacement(api, { runId: props.run.id, selection: { pinnedNodeId: mode.value === 'fixed' ? selection.value : null, preferredNodeId: mode.value === 'preferred' ? selection.value : null } })
+    await configureConversationPlacement(api, { chatId: props.run.chatId, selection: { pinnedNodeId: mode.value === 'fixed' ? selection.value : null, preferredNodeId: mode.value === 'preferred' ? selection.value : null } })
     savedPlacement.value = desired
     saved.value = 'Preference saved. It applies the next time this conversation starts or recovers.'
   })
@@ -225,7 +225,7 @@ function savePreference() {
 function move() {
   return request(async () => {
     await moveConversationToNode(api, {
-      runId: props.run.id,
+      chatId: props.run.chatId,
       nodeId: destination.value,
       discardWorkingFiles: !props.run.environmentExpired,
     })
@@ -287,17 +287,17 @@ async function show(anchor?: HTMLElement) {
   panel.value?.showModal()
   panel.value?.focus()
   if (!changed.value && !busy.value) {
-    const runId = props.run.id
+    const chatId = props.run.chatId
     loaded.value = false
     try {
-      const value = await loadPlacement(runId)
-      if (props.run.id !== runId)
+      const value = await loadPlacement(chatId)
+      if (props.run.chatId !== chatId)
         return
       applyPlacement(value)
       error.value = ''
     }
     catch (e) {
-      if (props.run.id === runId)
+      if (props.run.chatId === chatId)
         error.value = e instanceof Error ? e.message : 'Unable to load placement'
     }
   }
@@ -412,7 +412,7 @@ onUnmounted(() => {
           </div>
         </section>
 
-        <BackendMigration :key="run.id" :run-id="run.id" @completed="loadPlacement(run.id).then(applyPlacement)" />
+        <BackendMigration :key="run.chatId" :chat-id="run.chatId" @completed="loadPlacement(run.chatId).then(applyPlacement)" />
         <section class="mt-3 border-t border-line pt-3">
           <div class="flex items-center justify-between gap-3">
             <h3 class="m-0! text-xs! font-semibold text-ink">
@@ -434,7 +434,7 @@ onUnmounted(() => {
             <p v-if="run.suspendedByExclusive.expiresAt">
               Reservation ends at {{ new Date(run.suspendedByExclusive.expiresAt).toLocaleTimeString() }}. Work resumes automatically after release when its other pauses are cleared.
             </p>
-            <RouterLink :to="`/runs/${run.suspendedByExclusive.ownerRunId}`">
+            <RouterLink :to="`/chats/${run.suspendedByExclusive.ownerChatId}`">
               View reservation owner
             </RouterLink>
           </div>

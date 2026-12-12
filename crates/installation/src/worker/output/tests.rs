@@ -1069,25 +1069,20 @@ impl Fixture {
         })
         .await
         .unwrap();
-        let mut chat = service
+        let chat = service
             .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
             .await
             .unwrap();
         let chat_id = text(&chat, "id").to_owned();
-        let id = crate::config::id();
-        chat["runId"] = id.clone().into();
+        let id = chat_id.clone();
         let record = json!({
-            "id": id,
-            "taskId": chat_id,
+            "chatId": chat_id,
             "status": "queued",
             "snapshot": { "task": { "id": chat_id, "prompt": "Fixture only" } },
         });
         service
             .store
-            .transaction(move |db| {
-                db.add_run_fixture(&record)?;
-                db.save_conversation_boundary(&chat)
-            })
+            .transaction(move |db| db.add_run_fixture(&record).map(|_| ()))
             .await
             .unwrap();
         let checkpoint = Checkpoint::new(

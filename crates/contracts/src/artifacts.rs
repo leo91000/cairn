@@ -5,7 +5,7 @@ use crate::*;
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Deliverable {
     pub id: String,
-    pub run_id: String,
+    pub chat_id: String,
     #[serde(default)]
     pub message_id: Option<String>,
     pub key: String,
@@ -68,8 +68,8 @@ pub struct Deliverable {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ListRunArtifactsInput {
-    pub run_id: RunId,
+pub struct ListChatArtifactsInput {
+    pub chat_id: ConversationId,
     #[serde(default)]
     #[ts(type = "number")]
     #[schemars(range(min = 0_u64, max = 9007199254740991_u64))]
@@ -85,7 +85,7 @@ fn artifact_page_limit() -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ListRunArtifactsOutput {
+pub struct ListChatArtifactsOutput {
     pub artifacts: Vec<Deliverable>,
     #[ts(type = "number | null")]
     pub next_offset: Option<u64>,
@@ -94,8 +94,8 @@ pub struct ListRunArtifactsOutput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadRunArtifactInput {
-    pub run_id: RunId,
+pub struct ReadChatArtifactInput {
+    pub chat_id: ConversationId,
     pub artifact_id: uuid::Uuid,
     #[serde(default)]
     #[ts(type = "number")]
@@ -105,7 +105,7 @@ pub struct ReadRunArtifactInput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadRunArtifactOutput {
+pub struct ReadChatArtifactOutput {
     pub file: Deliverable,
     pub encoding: String,
     #[ts(type = "number")]
@@ -119,8 +119,8 @@ pub struct ReadRunArtifactOutput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SetRunArtifactVisibilityInput {
-    pub run_id: RunId,
+pub struct SetChatArtifactVisibilityInput {
+    pub chat_id: ConversationId,
     pub artifact_id: uuid::Uuid,
     #[schemars(with = "String", regex(pattern = "^(private|public)$"))]
     pub visibility: ArtifactVisibility,
@@ -170,13 +170,13 @@ mod tests {
         ))
         .unwrap();
         for value in corpus["visibilityInputs"].as_array().unwrap() {
-            let decoded: SetRunArtifactVisibilityInput =
+            let decoded: SetChatArtifactVisibilityInput =
                 serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(decoded).unwrap(), *value);
         }
         for value in corpus["invalidVisibilityInputs"].as_array().unwrap() {
             assert!(
-                serde_json::from_value::<SetRunArtifactVisibilityInput>(value.clone()).is_err()
+                serde_json::from_value::<SetChatArtifactVisibilityInput>(value.clone()).is_err()
             );
         }
         let metadata: Deliverable = serde_json::from_value(corpus["metadata"].clone()).unwrap();

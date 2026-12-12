@@ -1,101 +1,5 @@
 [
   {
-    "name": "list_chat_artifacts",
-    "description": "List all published artifact versions in a conversation, with metadata, versions, groups and URLs. Paginated; files remain private unless explicitly shared.",
-    "scope": "read",
-    "destructive": false,
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "chatId": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "offset": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "maximum": 9007199254740991
-        },
-        "limit": {
-          "type": "integer",
-          "default": 50,
-          "minimum": 1,
-          "maximum": 100
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "chatId"
-      ]
-    }
-  },
-  {
-    "name": "read_chat_artifact",
-    "description": "Download the original bytes of a conversation artifact as bounded base64 chunks, including private files. Start at offset 0, decode each data chunk and append bytes until nextOffset is null. file.digest is the SHA-256 of the complete file.",
-    "scope": "read",
-    "destructive": false,
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "chatId": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "artifactId": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "offset": {
-          "type": "integer",
-          "default": 0,
-          "minimum": 0,
-          "maximum": 9007199254740991
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "chatId",
-        "artifactId"
-      ]
-    }
-  },
-  {
-    "name": "set_chat_artifact_visibility",
-    "description": "Enable or revoke a public link for one artifact version in any conversation. Only make files public when the user requests sharing. Returns visibility and publicUrl; revocation cannot remove downloaded copies.",
-    "scope": "manage",
-    "destructive": true,
-    "inputSchema": {
-      "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "type": "object",
-      "properties": {
-        "chatId": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "artifactId": {
-          "type": "string",
-          "format": "uuid"
-        },
-        "visibility": {
-          "type": "string",
-          "enum": [
-            "private",
-            "public"
-          ]
-        }
-      },
-      "additionalProperties": false,
-      "required": [
-        "chatId",
-        "artifactId",
-        "visibility"
-      ]
-    }
-  },
-  {
     "name": "list_chat_attachments",
     "description": "List files attached to a conversation, including files not yet sent. Paginated.",
     "scope": "read",
@@ -160,7 +64,7 @@
   },
   {
     "name": "get_chat_backend_migration",
-    "description": "Preview an explicit backend change without changing anything. Select chatId or runId. Reports authorized destinations, failure details and, while the working environment exists, the warning that the change discards its working files (history, attachments and artifacts are kept). pending is true while the change waits for the previous execution to stop. An expired environment has no working files to lose.",
+    "description": "Preview an explicit backend change for a conversation without changing anything. Reports authorized destinations, failure details and, while the working environment exists, the warning that the change discards its working files (history, attachments and artifacts are kept). pending is true while the change waits for the previous execution to stop. An expired environment has no working files to lose.",
     "scope": "read",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -169,31 +73,17 @@
         "chatId": {
           "type": "string",
           "format": "uuid"
-        },
-        "runId": {
-          "type": "string",
-          "format": "uuid"
         }
       },
-      "required": [],
-      "additionalProperties": false,
-      "oneOf": [
-        {
-          "required": [
-            "chatId"
-          ]
-        },
-        {
-          "required": [
-            "runId"
-          ]
-        }
-      ]
+      "required": [
+        "chatId"
+      ],
+      "additionalProperties": false
     }
   },
   {
     "name": "migrate_chat_backend",
-    "description": "Explicitly change a conversation or mission backend on an authorized node. Select chatId or runId and confirm. VM and native execution never share a node: with an existing working environment this is a node change, which also requires discardWorkingFiles: true. The environment expires: its working files, unpushed changes and installed tools are lost; the conversation history, attachments and artifacts are kept. The running turn stops; a chat waits for its next message (queued messages and scheduled waits start on the destination) and an active mission resumes there automatically. The first new environment waits for capacity on the destination while it stays authorized. Native provenance, administrator approvals and live management grants remain enforced. An expired environment selects its new backend without discardWorkingFiles; the next message creates an empty environment.",
+    "description": "Explicitly change a conversation backend on an authorized node. VM and native execution never share a node: with an existing working environment this is a node change, which also requires discardWorkingFiles: true. The environment expires: its working files, unpushed changes and installed tools are lost; the conversation history, attachments and artifacts are kept. The running turn stops; the conversation waits for its next message (queued messages and scheduled waits start on the destination). The first new environment waits for capacity on the destination while it stays authorized. Native provenance, administrator approvals and live management grants remain enforced. An expired environment selects its new backend without discardWorkingFiles; the next message creates an empty environment.",
     "scope": "manage",
     "destructive": true,
     "inputSchema": {
@@ -222,10 +112,6 @@
         "discardWorkingFiles": {
           "type": "boolean"
         },
-        "runId": {
-          "type": "string",
-          "format": "uuid"
-        },
         "requiredTags": {
           "type": [
             "array",
@@ -241,23 +127,12 @@
         }
       },
       "required": [
+        "chatId",
         "nodeId",
         "backend",
         "confirm"
       ],
-      "additionalProperties": false,
-      "oneOf": [
-        {
-          "required": [
-            "chatId"
-          ]
-        },
-        {
-          "required": [
-            "runId"
-          ]
-        }
-      ]
+      "additionalProperties": false
     }
   }
 ]

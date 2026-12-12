@@ -2,7 +2,7 @@ package build.cairn.app.data
 
 /** Older pages belong to one displayed history/epoch, independently of stream collection. */
 internal class OlderPages {
-    private var events = emptyList<RunEvent>()
+    private var events = emptyList<ChatEvent>()
     private var cards = emptyList<TimelineCard>()
     private var history: String? = null
     private var epoch = 0

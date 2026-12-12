@@ -12,7 +12,7 @@ vi.mock('../src/api', () => ({ api: vi.fn() }))
 
 const card: TimelineEntry = {
   id: 'message:1:é',
-  runId: 'run',
+  chatId: 'chat',
   position: 1,
   revision: 2,
   source: 2,
@@ -42,7 +42,7 @@ it('reassembles UTF-8 chunks before returning a full card', async () => {
   vi.mocked(api)
     .mockResolvedValueOnce({
       entryId: card.id,
-      runId: card.runId,
+      chatId: card.chatId,
       offset: 0,
       totalBytes: total,
       sha256: 'a'.repeat(64),
@@ -51,14 +51,14 @@ it('reassembles UTF-8 chunks before returning a full card', async () => {
     })
     .mockResolvedValueOnce({
       entryId: card.id,
-      runId: card.runId,
+      chatId: card.chatId,
       offset: next,
       totalBytes: total,
       sha256: 'a'.repeat(64),
       data: second,
       nextOffset: null,
     })
-  expect(await readLargeTimeline('/runs/run/stream', [preview])).toEqual([card])
+  expect(await readLargeTimeline('/chats/chat/stream', [preview])).toEqual([card])
   const body = JSON.parse(vi.mocked(api).mock.calls[1][1]!.body as string)
   expect(body.offset).toBe(next)
   expect(body.sha256).toBe('a'.repeat(64))
@@ -67,21 +67,21 @@ it('reassembles UTF-8 chunks before returning a full card', async () => {
 it('rejects an inconsistent chunk instead of accepting a partial card', async () => {
   vi.mocked(api).mockResolvedValueOnce({
     entryId: card.id,
-    runId: card.runId,
+    chatId: card.chatId,
     offset: 0,
     totalBytes: 10,
     sha256: 'a'.repeat(64),
     data: 'x',
     nextOffset: null,
   })
-  await expect(readLargeTimeline('/runs/run/stream', [preview])).rejects.toThrow('Invalid timeline content length')
+  await expect(readLargeTimeline('/chats/chat/stream', [preview])).rejects.toThrow('Invalid timeline content length')
 })
 
 it('hydrates a large proposal with its completed identity and parent before applying it', async () => {
   const { readLargeEvents } = await import('../src/large-timeline')
   const proposal = {
     id: 8,
-    runId: 'run',
+    chatId: 'chat',
     createdAt: 1,
     type: 'item.completed',
     text: '🦊 detailed plan',
@@ -95,7 +95,7 @@ it('hydrates a large proposal with its completed identity and parent before appl
   for (const [index, data] of parts.entries()) {
     vi.mocked(api).mockResolvedValueOnce({
       eventId: 8,
-      runId: 'run',
+      chatId: 'chat',
       offset: index ? next : 0,
       totalBytes: total,
       sha256: 'a'.repeat(64),
@@ -105,11 +105,11 @@ it('hydrates a large proposal with its completed identity and parent before appl
   }
 
   const preview = { ...proposal, text: '', payload: { _cairnEventContent: true } }
-  expect(await readLargeEvents('/runs/run/stream', [preview])).toEqual([proposal])
-  expect(vi.mocked(api).mock.calls[1][0]).toBe('/runs/run/event-content')
+  expect(await readLargeEvents('/chats/chat/stream', [preview])).toEqual([proposal])
+  expect(vi.mocked(api).mock.calls[1][0]).toBe('/chats/chat/event-content')
   expect(JSON.parse(vi.mocked(api).mock.calls[1][1]!.body as string)).toMatchObject({
     eventId: 8,
-    runId: 'run',
+    chatId: 'chat',
     offset: next,
     sha256: 'a'.repeat(64),
   })
@@ -119,7 +119,7 @@ it('rejects a changed proposal identity and incomplete chunks without advancing 
   const { readLargeEvents } = await import('../src/large-timeline')
   const preview = {
     id: 8,
-    runId: 'run',
+    chatId: 'chat',
     createdAt: 1,
     type: 'item.completed',
     text: '',
@@ -127,23 +127,23 @@ it('rejects a changed proposal identity and incomplete chunks without advancing 
   }
   vi.mocked(api).mockResolvedValueOnce({
     eventId: 9,
-    runId: 'run',
+    chatId: 'chat',
     offset: 0,
     totalBytes: 10,
     sha256: 'a'.repeat(64),
     data: 'x',
     nextOffset: null,
   })
-  await expect(readLargeEvents('/runs/run/stream', [preview])).rejects.toThrow('Event content changed')
+  await expect(readLargeEvents('/chats/chat/stream', [preview])).rejects.toThrow('Event content changed')
   expect(preview.payload._cairnEventContent).toBe(true)
   vi.mocked(api).mockResolvedValueOnce({
     eventId: 8,
-    runId: 'run',
+    chatId: 'chat',
     offset: 0,
     totalBytes: 10,
     sha256: 'a'.repeat(64),
     data: 'x',
     nextOffset: null,
   })
-  await expect(readLargeEvents('/runs/run/stream', [preview])).rejects.toThrow('Invalid event content length')
+  await expect(readLargeEvents('/chats/chat/stream', [preview])).rejects.toThrow('Invalid event content length')
 })

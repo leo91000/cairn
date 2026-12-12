@@ -54,14 +54,12 @@ CREATE TABLE IF NOT EXISTS conversation_entry_writers(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS conversation_entry_writers_chat ON conversation_entry_writers(chat_id);
 CREATE TABLE IF NOT EXISTS conversation_turn_entries(
- run_id TEXT NOT NULL,
+ chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  message_id TEXT NOT NULL,
  grant_digest TEXT,
  instruction_source TEXT NOT NULL CHECK(json_valid(instruction_source)),
- chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
- PRIMARY KEY(run_id,message_id)
+ PRIMARY KEY(chat_id,message_id)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS conversation_turn_entries_chat ON conversation_turn_entries(chat_id);
 CREATE TABLE IF NOT EXISTS conversation_skill_sources(
  chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
  scope TEXT NOT NULL,
@@ -410,8 +408,8 @@ fn record_followed(db: &Db<'_>, run: &str, entry: &str, chat: &str) -> Result<()
         )?;
     }
     db.0.prepare_cached(
-        "INSERT INTO conversation_turn_entries VALUES(?,?,NULL,?,?) ON CONFLICT(run_id,message_id) DO NOTHING",
-    )?.execute(params![run,entry,serde_json::to_string(&frozen)?,chat])?;
+        "INSERT INTO conversation_turn_entries(chat_id,message_id,grant_digest,instruction_source) VALUES(?,?,NULL,?) ON CONFLICT(chat_id,message_id) DO NOTHING",
+    )?.execute(params![chat,entry,serde_json::to_string(&frozen)?])?;
     for skill in stored["snapshot"]["skills"]
         .as_array()
         .into_iter()
@@ -450,7 +448,7 @@ pub(crate) async fn record_skill_read(
     s.store
         .transaction(move |db| {
             let run = crate::installation_mcp::authorize_in(db, &bearer)?;
-            let Some(chat) = db.conversation_for_run(text(&run, "id"))? else {
+            let Some(chat) = db.conversation(text(&run, "chatId"))? else {
                 return Ok(());
             };
             let history = skill_writes(db, &scope, &name, &root)?;
@@ -481,7 +479,7 @@ pub(crate) fn bind_launch(
         return Ok(());
     };
     db.0.prepare_cached(
-        "UPDATE conversation_turn_entries SET grant_digest=? WHERE run_id=? AND message_id=? AND grant_digest IS NULL",
+        "UPDATE conversation_turn_entries SET grant_digest=? WHERE chat_id=? AND message_id=? AND grant_digest IS NULL",
     )?
     .execute(params![grant, run, message])?;
     Ok(())
@@ -834,11 +832,11 @@ fn eligible_run(
     eligibility: &Eligibility,
 ) -> Result<Eligible> {
     // Delegated conversations never qualify.
-    let run_id = text(run, "id");
+    let chat_id = text(run, "chatId");
     let chat = db
-        .conversation_for_run(run_id)?
+        .conversation(chat_id)?
         .filter(|chat| chat.requested_by.is_none())
-        .ok_or_else(|| refused("This run is not a conversation."))?;
+        .ok_or_else(|| refused("This execution is not a conversation."))?;
 
     let created = db
         .0
@@ -896,9 +894,9 @@ fn eligible_run(
     let launched_by = run["chatExecution"]["messageId"].as_str().unwrap_or("");
     let bound: Option<Option<String>> =
         db.0.prepare_cached(
-            "SELECT grant_digest FROM conversation_turn_entries WHERE run_id=? AND message_id=?",
+            "SELECT grant_digest FROM conversation_turn_entries WHERE chat_id=? AND message_id=?",
         )?
-        .query_row(params![run_id, launched_by], |row| row.get(0))
+        .query_row(params![chat_id, launched_by], |row| row.get(0))
         .optional()?;
     let launched = bound.flatten().is_some_and(|bound| bound == grant)
         && run["chatExecution"]["operation"].is_null()
@@ -954,8 +952,11 @@ fn instructions_written_by(
         check_instruction_source(db, &source, &body, person, since, true)?;
     }
     let encoded: String = db.0.query_row(
-        "SELECT instruction_source FROM conversation_turn_entries WHERE run_id=? AND message_id=?",
-        params![text(run, "id"), text(&run["chatExecution"], "messageId")],
+        "SELECT instruction_source FROM conversation_turn_entries WHERE chat_id=? AND message_id=?",
+        params![
+            text(run, "chatId"),
+            text(&run["chatExecution"], "messageId")
+        ],
         |row| row.get(0),
     )?;
     let current: FrozenInstructionSet = serde_json::from_str(&encoded)?;
@@ -966,7 +967,7 @@ fn instructions_written_by(
         ));
     }
     let chat = required(
-        db.conversation_for_run(text(run, "id"))?,
+        db.conversation(text(run, "chatId"))?,
         "Conversation not found",
     )?;
     let tainted: bool = db.0.query_row(
@@ -1097,7 +1098,7 @@ fn skills_written_by(
         .cloned()
         .unwrap_or_default();
     let mut skills = skills;
-    if let Some(chat) = db.conversation_for_run(text(run, "id"))? {
+    if let Some(chat) = db.conversation(text(run, "chatId"))? {
         skills.extend(
             db.0.prepare_cached(
                 "SELECT scope,name,path,revision,writer_key FROM conversation_skill_sources WHERE chat_id=?",

@@ -16,8 +16,6 @@ import { showWholeFil } from './navigation'
 
 isolatedWorkspaceTest('workspace lists keep their content and actions inside the pane at 1100px', async ({ page, workspace }) => {
   await page.setViewportSize({ width: 1100, height: 844 })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Laptop layout run')
   await seedCodexAccount(workspace, 'Laptop account', limits())
   await workspace.api('/api/mcps', 'POST', {
     name: 'Laptop tools',
@@ -26,7 +24,7 @@ isolatedWorkspaceTest('workspace lists keep their content and actions inside the
     auth: 'none',
   })
 
-  await page.goto(workspacePath('/runs'))
+  await page.goto(workspacePath('/plugins'))
   await authenticateWorkspace(page)
   const main = page.getByRole('main')
   const assertFits = async () => {
@@ -34,15 +32,6 @@ isolatedWorkspaceTest('workspace lists keep their content and actions inside the
     await expectSingleScroll(page)
   }
 
-  const run = page.getByRole('row').filter({ hasText: 'Laptop layout run' })
-  const cells = run.getByRole('cell')
-  await expect(cells).toHaveCount(6)
-  for (const cell of await cells.all())
-    await expect(cell).toBeInViewport({ ratio: 1 })
-  await expect(run.getByRole('link', { name: 'View Laptop layout run' })).toBeInViewport({ ratio: 1 })
-  await assertFits()
-
-  await page.goto(workspacePath('/plugins'))
   const installed = page.getByRole('region', { name: 'Installed' })
   await expect(installed.getByText('Built-in').first()).toBeInViewport({ ratio: 1 })
   await expect(installed.getByText('Set up', { exact: true }).first()).toBeInViewport({ ratio: 1 })
@@ -126,7 +115,7 @@ test('reviews the open workspace layout and compact chat controls across themes 
   await page.keyboard.press('Escape')
   await page.getByRole('button', { name: 'Stop response' }).click()
 
-  for (const route of ['/rules', '/agents', '/projects', '/skills', '/runs', '/mcps', '/connections', '/settings']) {
+  for (const route of ['/rules', '/agents', '/projects', '/skills', '/mcps', '/connections', '/settings']) {
     await page.goto(workspacePath(route))
     await expect(page.locator('.page h1').first()).toBeVisible()
     for (const theme of ['dark', 'light'] as const) {
@@ -228,9 +217,11 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
   await page.emulateMedia({ reducedMotion: 'reduce' })
   // The server rate-limits each client; the previous journey spends this worker's budget.
   await workspace.restart()
-  // The latest completed run; earlier journeys in this worker also leave conversation runs.
-  const run = workspace.service.store.runs().filter(item => item.status === 'succeeded').sort((a, b) => b.createdAt - a.createdAt)[0]!
-  workspace.service.store.updateRun(run.id, {
+  // The latest completed conversation; earlier journeys in this worker also leave conversations.
+  const chat = (await workspace.api('/api/chats'))
+    .filter((item: { status: string }) => item.status === 'succeeded')
+    .sort((a: { createdAt: number }, b: { createdAt: number }) => b.createdAt - a.createdAt)[0]!
+  workspace.service.store.updateRun(chat.id, {
     status: 'succeeded',
     summary: 'Validated locally. Delivery is blocked by the missing GitHub workflow permission.',
     outcome: {
@@ -254,10 +245,10 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
   await expect(mode).toHaveValue('Local branch snapshot')
   await page.screenshot({ animations: 'disabled', path: testInfo.outputPath('project-source.png') })
   await page.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await page.goto(workspacePath(`/runs/${run.id}`))
-  await expect(page.getByText('Execution finished', { exact: true })).toBeVisible()
-  // The run header and the reply's outcome both say it; the header expands the evidence.
-  await page.locator('.run-title-meta').getByText('Blocked', { exact: true }).click()
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const outcome = page.getByRole('region', { name: 'Task outcome', exact: true })
+  await expect(outcome).toContainText('Blocked')
+  await outcome.getByRole('button', { name: 'View evidence', exact: true }).click()
   await expect(page.getByText('Push refused: missing workflow permission', { exact: true }).first()).toBeVisible()
   for (const colorScheme of ['dark', 'light'] as const) {
     await page.emulateMedia({ colorScheme })
@@ -268,5 +259,5 @@ test('reviews fresh project sources and explicit blocked outcomes', async ({ pag
 
   await page.goto(workspacePath('/'))
   await showWholeFil(page)
-  await expect(page.locator(`[data-fil-key="chat:${run.taskId}"]`)).toContainText('Blocked')
+  await expect(page.locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Blocked')
 })

@@ -6,12 +6,12 @@ export type { ConversationPlacement as Placement } from '../../../packages/contr
 
 // Desktop and phone chips share only the request in flight, never a stale result.
 const pending = new Map<string, Promise<Placement>>()
-export function loadPlacement(runId: string) {
-  let request = pending.get(runId)
+export function loadPlacement(chatId: string) {
+  let request = pending.get(chatId)
   if (!request) {
-    request = getConversationPlacement(api, { runId })
-    pending.set(runId, request)
-    request.finally(() => pending.delete(runId)).catch(() => {})
+    request = getConversationPlacement(api, { chatId })
+    pending.set(chatId, request)
+    request.finally(() => pending.delete(chatId)).catch(() => {})
   }
 
   return request

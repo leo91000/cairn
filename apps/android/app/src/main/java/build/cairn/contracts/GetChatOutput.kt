@@ -8,6 +8,8 @@ import kotlinx.serialization.Serializable
 data class GetChatOutput(
     val chat: Chat,
     val hasMore: Boolean,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val history: String? = null,
     val messages: List<ChatMessagePage>,
     val nextOffset: Long?,
 ) {

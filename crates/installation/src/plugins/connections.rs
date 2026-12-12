@@ -26,7 +26,7 @@ pub struct NativeAuthority {
     pub native_authority_nodes: Vec<String>,
     pub native_provenance_unknown: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub native_parent_run_id: Option<String>,
+    pub native_parent_chat_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_parent_access: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

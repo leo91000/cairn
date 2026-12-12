@@ -65,12 +65,10 @@ abstract class QueueStripCases {
                     title = "Refonte de la file",
                     agentName = "Agent principal",
                     status = "running",
-                    runId = "run",
-                    run =
-                        Run(
-                            id = "run",
+                    execution =
+                        ConversationExecution(
+                            chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             status = "running",
-                            taskId = "",
                         ),
                     messages = messages,
                     updatedAt = System.currentTimeMillis(),
@@ -85,19 +83,19 @@ abstract class QueueStripCases {
                 )
             val events =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = System.currentTimeMillis() - 60000,
                         type = "chat.user",
                         text = "Peux-tu revoir l’interface de la file d’attente ?",
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 2,
                         createdAt = System.currentTimeMillis() - 50000,
                         type = "turn.started",
                         text = "",
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 3,
                         createdAt = System.currentTimeMillis() - 40000,
                         type = "item.completed",
@@ -126,7 +124,7 @@ abstract class QueueStripCases {
                             calls += Triple(request.method!!, path, request.body.readUtf8())
                         fun stream(
                             state: LiveState,
-                            events: List<RunEvent> = emptyList(),
+                            events: List<ChatEvent> = emptyList(),
                         ): MockResponse {
                             val frame =
                                 "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events, state, true, false))}\n\n"
@@ -141,7 +139,10 @@ abstract class QueueStripCases {
                                 "/api/installations/fixture/api/chats/0788c8fb-8e0a-5fbf-a792-d3e259e21e5b/stream" ->
                                     return stream(LiveState(chat = neighbour))
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream" ->
-                                    return stream(LiveState(chat = chat, run = chat.run), events)
+                                    return stream(
+                                        LiveState(chat = chat, execution = chat.execution),
+                                        events,
+                                    )
                                 "/api/installations" -> beaconInstallationsFixture()
                                 "/api/account/session" -> beaconAccountFixture("fixture")
                                 "/api/installations/fixture/api/agents" ->
@@ -215,7 +216,6 @@ abstract class QueueStripCases {
                                 state,
                                 "6cc6efab-10af-54c7-a91b-dcff664166a1",
                                 openChat = {},
-                                openRun = {},
                             )
                     }
                 }

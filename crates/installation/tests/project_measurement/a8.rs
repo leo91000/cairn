@@ -286,7 +286,7 @@ impl StorageEntity for Continuation {
         let reader = Db(&tx);
         Self {
             id: id.into(),
-            wakeup: WakeupSample::Current(reader.wakeup(true, id).unwrap().unwrap()),
+            wakeup: WakeupSample::Current(reader.wakeup(id).unwrap().unwrap()),
             requester: reader.lineage(id).unwrap().unwrap(),
         }
     }
@@ -296,7 +296,7 @@ impl StorageEntity for Continuation {
             rusqlite::Transaction::new_unchecked(db.0, rusqlite::TransactionBehavior::Deferred)
                 .unwrap();
         let reader = Db(&tx);
-        let wakeups = reader.wakeups(true, None).unwrap();
+        let wakeups = reader.wakeups(None).unwrap();
         let lineage = reader.lineages().unwrap();
         assert_eq!(wakeups.len(), lineage.len());
         wakeups.len()
@@ -396,8 +396,8 @@ async fn a8_continuation_storage_layouts() {
         .map(|n| {
             let id = owner(n);
             let conditions = vec![
-                WaitCondition::RunFinished {
-                    run_id: format!("run-{n}"),
+                WaitCondition::TaskFinished {
+                    chat_id: format!("chat-{n}"),
                 },
                 WaitCondition::Plugin {
                     plugin_id: "github".into(),
@@ -437,7 +437,6 @@ async fn a8_continuation_storage_layouts() {
                 wakeup: WakeupSample::Prepared { current, previous },
                 requester: ConversationRequester {
                     chat_id: "requester".into(),
-                    run_id: "requester-run".into(),
                     request_id: Some(format!("request-{n}")),
                 },
             }

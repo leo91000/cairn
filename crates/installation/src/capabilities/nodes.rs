@@ -202,7 +202,7 @@ impl NodeOperation {
                 let placement_authorization = authorize.clone();
                 nodes::placement::configure_authorized(
                     s,
-                    &input.run_id.to_string(),
+                    &input.chat_id.to_string(),
                     None,
                     move |db| placement_authorization.authorize(db),
                 )
@@ -210,9 +210,9 @@ impl NodeOperation {
             }
             "configure_conversation_placement" => {
                 let input: ConfigurePlacementInput = decode(input)?;
-                let run = input.run_id.to_string();
-                let target = run.clone();
-                let native = crate::native::policy::run_authorization(&run);
+                let chat = input.chat_id.to_string();
+                let target = chat.clone();
+                let native = crate::native::policy::run_authorization(&chat);
                 nodes::placement::configure_authorized(
                     s,
                     &target,
@@ -227,7 +227,7 @@ impl NodeOperation {
             "move_to_node" => {
                 let input: MoveToNodeInput = decode(input)?;
                 input.validate().map_err(Error::bad)?;
-                let run = s.store.run(&input.run_id.to_string()).await?;
+                let run = s.store.run(&input.chat_id.to_string()).await?;
                 if run["environmentExpired"] != true {
                     crate::environment_expiration::require_discard(
                         input.discard_working_files,

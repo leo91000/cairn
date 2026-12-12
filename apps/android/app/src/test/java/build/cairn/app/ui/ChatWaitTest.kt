@@ -36,7 +36,7 @@ class ChatWaitTest {
         val pending = wakeup()
         val result = buildJsonObject {
             put("state", "completed")
-            put("type", "run_finished")
+            put("type", "task_finished")
         }
         val state =
             waitProgress(
@@ -168,7 +168,7 @@ class ChatWaitTest {
                     event("turn.started", buildJsonObject {}),
                     message("Je reprends après le résultat."),
                 )
-            fun shape(events: List<RunEvent>) =
+            fun shape(events: List<ChatEvent>) =
                 fixtureEntries(events, chat = true, pendingWakeup = scheduled).map {
                     if (it.wait != null) "wait" else if (it.message) "message" else "activity"
                 }
@@ -224,7 +224,7 @@ class ChatWaitTest {
 
     private fun event(type: String, payload: JsonObject, text: String = "") =
         (++id).let {
-            RunEvent(
+            ChatEvent(
                 id = it,
                 createdAt = it * 60_000,
                 type = type,
@@ -300,11 +300,11 @@ class ChatWaitTest {
                 """{"title":3,"details":"abc"}"""
             )
         }
-        val run = buildJsonObject {
-            put("type", "run_finished")
-            put("runId", "run")
+        val task = buildJsonObject {
+            put("type", "task_finished")
+            put("chatId", "chat")
         }
-        assertEquals(WaitKind.RUN, waitTarget(wakeup(run)).kind)
+        assertEquals(WaitKind.TASK, waitTarget(wakeup(task)).kind)
         assertTrue(waitTarget(wakeup()).short.startsWith("Reprise à "))
         // Seen only in a run's history, a wait reads as what was scheduled.
         assertTrue(recordedTitle(wakeup()).startsWith("Reprise programmée à "))
@@ -372,11 +372,11 @@ class ChatWaitTest {
             ),
         )
         assertEquals(
-            WaitOutcome(WaitTone.ERROR, "L’exécution a échoué", ""),
+            WaitOutcome(WaitTone.ERROR, "La tâche a échoué", ""),
             waitOutcome(
                 buildJsonObject {
                     put("state", "completed")
-                    put("type", "run_finished")
+                    put("type", "task_finished")
                     put("status", "failed")
                 }
             ),
@@ -437,11 +437,9 @@ class ChatWaitTest {
         assertTrue(state.pending)
         assertFalse(state.pausable)
         assertTrue(
-            build.cairn.app.data
-                .Run(
-                    id = "mission",
+            ConversationExecution(
+                    chatId = "mission",
                     status = "waiting",
-                    taskId = "",
                 )
                 .active
         )
@@ -562,7 +560,7 @@ class ChatWaitTest {
         // wait it replaced is placed before it.
         val ready = buildJsonObject {
             put("state", "completed")
-            put("type", "run_finished")
+            put("type", "task_finished")
             put("status", "succeeded")
             put("immediate", true)
         }
@@ -731,7 +729,7 @@ class ChatWaitTest {
                         "chat.wait_ready",
                         buildJsonObject {
                             put("state", "completed")
-                            put("type", "run_finished")
+                            put("type", "task_finished")
                             put("status", "succeeded")
                         },
                         IMMEDIATE_WAIT_RESULT,
@@ -750,14 +748,14 @@ class ChatWaitTest {
         val replaced =
             wakeup(
                 buildJsonObject {
-                    put("type", "run_finished")
-                    put("runId", "first")
+                    put("type", "task_finished")
+                    put("chatId", "first")
                 }
             )
         val immediate = buildJsonObject {
             put("immediate", true)
             put("state", "completed")
-            put("type", "run_finished")
+            put("type", "task_finished")
             put("status", "succeeded")
         }
         val entries =
@@ -836,11 +834,10 @@ class ChatWaitTest {
             Chat(
                 id = "chat",
                 status = "succeeded",
-                run =
-                    Run(
-                        id = "run",
+                execution =
+                    ConversationExecution(
+                        chatId = "chat",
                         status = "succeeded",
-                        taskId = "",
                     ),
                 wakeup = wakeup(),
             )
@@ -848,18 +845,18 @@ class ChatWaitTest {
         assertNull(
             liveWakeup(
                 waiting.copy(
-                    run =
-                        Run(
-                            id = "run",
+                    execution =
+                        ConversationExecution(
+                            chatId = "chat",
                             status = "failed",
-                            taskId = "",
                         )
                 )
             )
         )
         assertNull(liveWakeup(waiting.copy(lifecycle = "deleted")))
         // A turn stopped to resume its wait keeps it until the continuation starts.
-        val cancelled = waiting.copy(run = Run(id = "run", status = "cancelled", taskId = ""))
+        val cancelled =
+            waiting.copy(execution = ConversationExecution(chatId = "chat", status = "cancelled"))
         fun stopping(wakeupId: String) =
             build.cairn.contracts.ChatWaitResume(
                 idleSince = 0,
@@ -897,10 +894,9 @@ class ChatWaitTest {
             )
         assertEquals("cancelled", failed.first().wait?.ended)
         val done =
-            Run(
-                id = "run",
+            ConversationExecution(
+                chatId = "chat",
                 status = "succeeded",
-                taskId = "",
             )
         val answered =
             wakeup(checks, 9000)
@@ -911,10 +907,15 @@ class ChatWaitTest {
                     Chat(
                         id = "sooner",
                         status = "succeeded",
-                        run = done,
+                        execution = done,
                         wakeup = wakeup(wakeAt = 5000),
                     ),
-                    Chat(id = "answered", status = "succeeded", run = done, wakeup = answered),
+                    Chat(
+                        id = "answered",
+                        status = "succeeded",
+                        execution = done,
+                        wakeup = answered,
+                    ),
                 )
             )
         assertEquals(listOf("chat:answered", "chat:sooner"), feed.waiting.map { it.key })
@@ -978,8 +979,8 @@ class ChatWaitTest {
             ),
         )
         assertEquals(
-            "Autre exécution",
-            observedTarget(buildJsonObject { put("type", "run_finished") }),
+            "Tâche déléguée",
+            observedTarget(buildJsonObject { put("type", "task_finished") }),
         )
         assertEquals("", observedTarget(buildJsonObject { put("state", "timed_out") }))
         assertEquals("≤ 10 min", waitLeft(600_000, condition = true, resolved = false, now = 0))
@@ -999,10 +1000,9 @@ class ChatWaitTest {
     @Test
     fun `lists waiting conversations apart, soonest first, unless paused`() {
         val done =
-            Run(
-                id = "run",
+            ConversationExecution(
+                chatId = "chat",
                 status = "succeeded",
-                taskId = "",
             )
         val feed =
             buildFeed(
@@ -1010,7 +1010,7 @@ class ChatWaitTest {
                     Chat(
                         id = "later",
                         status = "succeeded",
-                        run = done,
+                        execution = done,
                         updatedAt = 3,
                         unread = true,
                         finishedAt = 1,
@@ -1019,14 +1019,14 @@ class ChatWaitTest {
                     Chat(
                         id = "sooner",
                         status = "succeeded",
-                        run = done,
+                        execution = done,
                         updatedAt = 2,
                         wakeup = wakeup(wakeAt = 5000),
                     ),
                     Chat(
                         id = "paused",
                         status = "succeeded",
-                        run = done,
+                        execution = done,
                         paused = true,
                         wakeup = wakeup(),
                     ),
@@ -1040,15 +1040,15 @@ class ChatWaitTest {
         assertEquals(listOf("chat:sooner", "chat:later", "chat:paused"), feed.keys())
     }
 
-    private val runId = "11111111-2222-4333-8444-555555555555"
-    private val runCondition = buildJsonObject {
-        put("type", "run_finished")
-        put("runId", runId)
+    private val delegatedChatId = "11111111-2222-4333-8444-555555555555"
+    private val taskCondition = buildJsonObject {
+        put("type", "task_finished")
+        put("chatId", delegatedChatId)
     }
-    private val failedRun = buildJsonObject {
+    private val failedTask = buildJsonObject {
         put("state", "completed")
-        put("type", "run_finished")
-        put("runId", runId)
+        put("type", "task_finished")
+        put("chatId", delegatedChatId)
         put("status", "failed")
     }
     private val passedChecks = buildJsonObject {
@@ -1066,7 +1066,7 @@ class ChatWaitTest {
         put("type", "group")
         put("mode", mode)
         putJsonArray("conditions") {
-            add(runCondition)
+            add(taskCondition)
             add(checks)
         }
     }
@@ -1094,7 +1094,7 @@ class ChatWaitTest {
         val pending =
             groupWakeup(
                 "all",
-                buildJsonObject { put("observation", failedRun) },
+                buildJsonObject { put("observation", failedTask) },
                 buildJsonObject {
                     put("display", display)
                     put("nextCheckAt", 30_000)
@@ -1119,7 +1119,7 @@ class ChatWaitTest {
             waitMembers(
                 groupWakeup(
                     "all",
-                    buildJsonObject { put("observation", failedRun) },
+                    buildJsonObject { put("observation", failedTask) },
                     buildJsonObject {
                         put("display", display)
                         put("nextCheckAt", 30_000)
@@ -1130,11 +1130,11 @@ class ChatWaitTest {
         assertEquals(
             listOf(
                 WaitMember(
-                    WaitKind.RUN,
-                    "Exécution Cairn",
+                    WaitKind.TASK,
+                    "Tâche déléguée",
                     listOf("11111111"),
-                    runId,
-                    WaitOutcome(WaitTone.ERROR, "L’exécution a échoué", ""),
+                    WaitOutcome(WaitTone.ERROR, "La tâche a échoué", ""),
+                    chatId = delegatedChatId,
                 ),
                 WaitMember(
                     WaitKind.CONDITION,
@@ -1149,9 +1149,9 @@ class ChatWaitTest {
         // Without its plugin's words, a condition reads as its type.
         assertEquals("Github pr checks", waitMembers(groupWakeup("all"))[1].title)
         // The final result names the conditions even without a wakeup.
-        val result = groupResult("completed", "all", failedRun, passedChecks)
+        val result = groupResult("completed", "all", failedTask, passedChecks)
         assertEquals(
-            listOf("L’exécution a échoué", "Required checks passed"),
+            listOf("La tâche a échoué", "Required checks passed"),
             waitMembers(null, result).map { it.outcome?.title },
         )
         assertEquals("2 résultats", observedTarget(result))
@@ -1161,7 +1161,7 @@ class ChatWaitTest {
     fun `a group sums up by its most serious result and never assumes missing ones`() {
         assertEquals(
             WaitOutcome(WaitTone.ERROR, "Les 2 résultats sont arrivés", "1 en échec · 1 réussis"),
-            waitOutcome(groupResult("completed", "all", failedRun, passedChecks)),
+            waitOutcome(groupResult("completed", "all", failedTask, passedChecks)),
         )
         assertEquals(
             WaitOutcome(WaitTone.OK, "Les 2 résultats sont arrivés", ""),

@@ -4,7 +4,6 @@ import addFormats from 'ajv-formats'
 import { describe, expect, it } from 'vitest'
 import expectedWire from '../../../packages/contracts/generated/qualification-wire.json'
 import schema from '../../../packages/contracts/generated/QualificationFixture.json'
-import { resumeRun, resumeRunId } from '../../../packages/contracts/generated/resume-run'
 import { resumeChat } from '../../../packages/contracts/generated/resumeChat'
 import corpus from '../../../tests/fixtures/resume-contracts.json'
 
@@ -25,7 +24,7 @@ describe('generated resume contracts', () => {
       if (decoded.result.kind === 'rejected')
         expect(decoded.result.response.error).toBe('Run already active')
       else
-        expect(decoded.result.runId).toBe(decoded.id)
+        expect(decoded.result.chatId).toBe(decoded.id)
     }
 
     for (const value of [...corpus.invalid, ...corpus.serverInvalid])
@@ -45,31 +44,15 @@ describe('generated resume contracts', () => {
     expect(validate(missingNullable)).toBe(false)
   })
 
-  it('uses the generated capability call without creating a run', async () => {
-    const calls: unknown[] = []
-    const request = async <T>(path: string, options: RequestInit): Promise<T> => {
-      calls.push([path, options])
-      return { runId: corpus.valid[0].id } as T
-    }
-
-    expect(resumeRunId).toBe('resume_run')
-    expect(await resumeRun(request, { runId: corpus.valid[0].id })).toEqual({ runId: corpus.valid[0].id })
-    expect(calls).toEqual([[
-      `/runs/${corpus.valid[0].id}/resume`,
-      { method: 'POST', body: JSON.stringify({ runId: corpus.valid[0].id }) },
-    ]])
-  })
-
   it('sends a guarded same-chat selection through the generated client', async () => {
     const calls: unknown[] = []
     const request = async <T>(path: string, options: RequestInit): Promise<T> => {
       calls.push([path, options])
-      return { id: corpus.valid[0].id } as T
+      return { chatId: corpus.valid[0].id } as T
     }
 
     const input = {
       chatId: corpus.valid[0].id,
-      runId: corpus.valid[0].id,
       turnId: 'turn-current',
       selection: {
         model: '',

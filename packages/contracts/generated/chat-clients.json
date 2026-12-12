@@ -133,8 +133,19 @@
     "input": "ResumeChatInput",
     "method": "POST",
     "name": "resumeChat",
-    "output": "Run",
+    "output": "ConversationExecution",
     "path": "/chats/{chatId}/resume"
+  },
+  {
+    "input": "ReadChatHistoryInput",
+    "method": "GET",
+    "name": "readChatHistory",
+    "output": "HistoryPage",
+    "path": "/chats/{chatId}/history",
+    "query": [
+      "before",
+      "history"
+    ]
   },
   {
     "input": "ResumeChatWaitInput",

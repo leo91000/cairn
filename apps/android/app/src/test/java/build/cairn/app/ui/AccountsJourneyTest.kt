@@ -46,7 +46,7 @@ class AccountsJourneyTest {
     }
 
     private val work =
-        """{"id":"$WORK_ACCOUNT_ID","revision":"$WORK_REVISION","provider":"codex","name":"Work","email":"work@example.test","plan":"plus","state":"ready","status":"next","stale":false,"remainingPercent":82.0,"activeRunIds":["run"],"maxConcurrentRuns":4,"usage":{"checkedAt":1,"windows":[{"id":"main:primary","label":"5-hour window","usedPercent":4,"durationMins":300,"resetsAt":1893499200},{"id":"main:secondary","label":"Weekly","usedPercent":18,"durationMins":10080,"resetsAt":1894017600}],"resets":{"available":3}}}"""
+        """{"id":"$WORK_ACCOUNT_ID","revision":"$WORK_REVISION","provider":"codex","name":"Work","email":"work@example.test","plan":"plus","state":"ready","status":"next","stale":false,"remainingPercent":82.0,"activeChatIds":["chat-1"],"maxConcurrentRuns":4,"usage":{"checkedAt":1,"windows":[{"id":"main:primary","label":"5-hour window","usedPercent":4,"durationMins":300,"resetsAt":1893499200},{"id":"main:secondary","label":"Weekly","usedPercent":18,"durationMins":10080,"resetsAt":1894017600}],"resets":{"available":3}}}"""
 
     /** A server whose accounts change with each request, recording what the app sends. */
     private class Accounts {
@@ -75,8 +75,8 @@ class AccountsJourneyTest {
                                     "/api/account/session" -> beaconAccountFixture("fixture")
                                     "/api/installations/fixture/api/accounts" ->
                                         """{"accounts":[${server.accounts.joinToString(",")}],"signIn":${server.signIn}}"""
-                                    "/api/installations/fixture/api/runs" ->
-                                        """[{"id":"run","status":"running","taskName":"Revue des dépendances","taskId":"fixture-task"}]"""
+                                    "/api/installations/fixture/api/chats" ->
+                                        """[{"id":"chat-1","status":"running","title":"Revue des dépendances","agentName":"Agent principal"}]"""
                                     "/api/installations/fixture/api/overview" -> "{}"
                                     "/api/installations/fixture/api/antigravity/models",
                                     "/api/installations/fixture/api/opencode/models",

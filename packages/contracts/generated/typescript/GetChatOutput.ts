@@ -5,6 +5,10 @@ import type { ChatMessagePage } from './ChatMessagePage'
 export interface GetChatOutput {
   chat: Chat
   messages: Array<ChatMessagePage>
+  /**
+   * Retained-history revision for read_chat_history windows when execution history exists.
+   */
+  history?: string
   nextOffset: number | null
   hasMore: boolean
 }

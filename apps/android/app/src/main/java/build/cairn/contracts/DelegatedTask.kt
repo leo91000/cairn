@@ -24,7 +24,6 @@ data class DelegatedTask(
     val provider: String?,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val report: String? = null,
-    val runId: String?,
     val status: String,
     val title: String,
 ) {

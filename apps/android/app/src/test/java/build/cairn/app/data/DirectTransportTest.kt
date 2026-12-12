@@ -106,7 +106,7 @@ class DirectTransportTest {
                 assertEquals("gzip", it.header("content-encoding"))
                 assertEquals("", it.body.string())
             }
-            assertEquals(expected, api.request("GET", "/runs/r/history?before=42&history=v1:r:1"))
+            assertEquals(expected, api.request("GET", "/chats/c/history?before=42&history=v1:c:1"))
             assertEquals("direct", api.transport.route.value)
             assertEquals(0, server.requestCount)
             api.closeStreams()
@@ -117,23 +117,23 @@ class DirectTransportTest {
     fun `private artifact files stream like the Rust stream_path contract`() {
         for (path in
             listOf(
-                "/api/runs/run/artifacts/file",
-                "/api/runs/run/artifacts/file?download=1",
-                "/api/runs/run/artifacts/file?download=1&metadata=0",
+                "/api/chats/chat/artifacts/file",
+                "/api/chats/chat/artifacts/file?download=1",
+                "/api/chats/chat/artifacts/file?download=1&metadata=0",
                 "/api/shared-artifacts/token",
-                "/api/runs/run/stream?after=0",
+                "/api/chats/chat/stream?after=0",
             )) assertTrue(path, DirectChannel.streamedRoute(path))
         for (path in
             listOf(
-                "/api/runs/run/artifacts/file?metadata=1",
-                "/api/runs/run/artifacts/file?download=1&metadata=1",
-                "/api/runs/run/artifacts/file?preview=1",
-                "/api/runs/run/artifacts/file?preview",
-                "/api/runs/run/artifacts",
-                "/api/runs/run/artifacts/",
-                "/api/runs/run/artifacts/file/visibility",
-                "/api/runs//artifacts/file",
-                "/api/chats/chat/artifacts/file",
+                "/api/chats/chat/artifacts/file?metadata=1",
+                "/api/chats/chat/artifacts/file?download=1&metadata=1",
+                "/api/chats/chat/artifacts/file?preview=1",
+                "/api/chats/chat/artifacts/file?preview",
+                "/api/chats/chat/artifacts",
+                "/api/chats/chat/artifacts/",
+                "/api/chats/chat/artifacts/file/visibility",
+                "/api/chats//artifacts/file",
+                "/api/runs/run/artifacts/file",
             )) assertFalse(path, DirectChannel.streamedRoute(path))
     }
 
@@ -141,9 +141,9 @@ class DirectTransportTest {
     fun `stream paths request identity so JSON errors remain readable`() = runTest {
         for (path in
             listOf(
-                "/runs/r/stream?history=invalid",
+                "/chats/c/stream?history=invalid",
                 "/shared-artifacts/a/file",
-                "/runs/r/artifacts/a?download=1",
+                "/chats/c/artifacts/a?download=1",
             )) {
             MockWebServer().use { server ->
                 server.start()
@@ -1183,7 +1183,7 @@ class DirectTransportTest {
                 DirectChannel({ _, _, _ -> throw IOException("acknowledgement lost") }, {})
             )
             val payload = body("offset" to "0")
-            assertEquals("{}", api.request("POST", "/runs/run/timeline-content", payload))
+            assertEquals("{}", api.request("POST", "/chats/chat/timeline-content", payload))
             assertEquals(payload.toString(), server.takeRequest().body.readUtf8())
             assertEquals("relay", api.transport.route.value)
         }
@@ -1199,12 +1199,12 @@ class DirectTransportTest {
                 DirectChannel({ _, _, _ -> throw IOException("acknowledgement lost") }, {})
             )
             val payload = buildJsonObject {
-                put("runId", "run")
+                put("chatId", "chat")
                 put("eventId", "event-1")
                 put("offset", 0)
                 put("sha256", JsonNull)
             }
-            assertEquals("{}", api.request("POST", "/runs/run/event-content", payload))
+            assertEquals("{}", api.request("POST", "/chats/chat/event-content", payload))
             assertEquals(payload.toString(), server.takeRequest().body.readUtf8())
             assertEquals("relay", api.transport.route.value)
         }
@@ -1286,7 +1286,7 @@ class DirectTransportTest {
                     val waitCard =
                         TimelineCard(
                             id = "notice:7",
-                            runId = "r1",
+                            chatId = "c1",
                             position = 7,
                             revision = 7,
                             source = 7,
@@ -1306,12 +1306,10 @@ class DirectTransportTest {
                                     )
                                 ),
                         )
-                    fun sse(cursor: Long, events: List<RunEvent>) =
-                        "event: batch\nid: $cursor\ndata: ${wireJson.encodeToString(LiveBatch(events, LiveState(run = Run(id = "r1",
-status = "running",
-taskId = "",)), false, false, history = "h1", entries = listOf(build.cairn.contracts.TimelineChange.A(waitCard)),))}\n\n"
+                    fun sse(cursor: Long, events: List<ChatEvent>) =
+                        "event: batch\nid: $cursor\ndata: ${wireJson.encodeToString(LiveBatch(events, LiveState(execution = ConversationExecution(chatId = "c1", status = "running")), false, false, history = "h1", entries = listOf(build.cairn.contracts.TimelineChange.A(waitCard))))}\n\n"
                     val first =
-                        RunEvent(
+                        ChatEvent(
                             id = 7,
                             createdAt = 7,
                             type = "turn.waiting",
@@ -1329,7 +1327,7 @@ taskId = "",)), false, false, history = "h1", entries = listOf(build.cairn.contr
                                 ),
                         )
                     val next =
-                        RunEvent(
+                        ChatEvent(
                             id = 8,
                             createdAt = 8,
                             type = "output",
@@ -1427,7 +1425,7 @@ taskId = "",)), false, false, history = "h1", entries = listOf(build.cairn.contr
                     api.transport.attach(channel)
                     val final =
                         withTimeout(10000) {
-                            api.live("/runs/r1/stream")
+                            api.live("/chats/c1/stream")
                                 .onEach {
                                     if (it.cursor == 7L && failure == "closed") channel.close()
                                 }
@@ -1440,7 +1438,7 @@ taskId = "",)), false, false, history = "h1", entries = listOf(build.cairn.contr
                         build.cairn.app.ui.backgroundWait(final.entries),
                     )
                     assertEquals(
-                        "/api/installations/test/api/runs/r1/stream?after=7&history=h1&window=1&recent=1",
+                        "/api/installations/test/api/chats/c1/stream?after=7&history=h1&window=1&recent=1",
                         server.takeRequest().path,
                     )
                     assertEquals("relay", api.transport.route.value)

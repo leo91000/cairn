@@ -18,18 +18,18 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
   await workspace.api('/api/chats')
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Check CI and finish the original task' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   const wakeup = {
     id: randomUUID(),
-    messageId: detail.run.chatExecution.messageId,
+    messageId: detail.execution.chatExecution.messageId,
     seconds: 420,
     reason: 'Wait for CI',
     createdAt: Date.now(),
     wakeAt: Date.now() + 420000,
   }
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
-  workspace.service.store.event(detail.run.id, 'chat.sleep', wakeup.reason, wakeup)
+  workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await workspace.restart()
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
@@ -64,16 +64,16 @@ isolatedWorkspaceTest('a durable scheduled wait stays out of Unread and resumes 
   await expect(card).toContainText(/Resumes at .+Wait for CI.*Paused/)
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup: { ...wakeup, wakeAt: Date.now() } })
   await expect(page.getByRole('button', { name: 'Resume', exact: true })).toBeVisible()
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.status).toBe('succeeded')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution.status).toBe('succeeded')
   await page.getByRole('button', { name: 'Resume', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.summary).toContain('Cairn resumed this conversation')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary).toContain('Cairn resumed this conversation')
   await expect(card).toContainText(/Scheduled time reached.*Wait for CI/)
   await expect(card.getByRole('button', { name: 'Pause wait' })).toHaveCount(0)
   await expect(waiting).toHaveCount(0)
   const resumed = await workspace.api(`/api/chats/${chat.id}`)
-  expect(resumed.run.id).toBe(detail.run.id)
-  expect(resumed.run.sessionId).toBe(detail.run.sessionId)
-  const userEvents = workspace.service.store.events(detail.run.id, 0, 100).filter(event => event.type === 'chat.user')
+  expect(resumed.execution.chatId).toBe(detail.execution.chatId)
+  expect(resumed.execution.sessionId).toBe(detail.execution.sessionId)
+  const userEvents = workspace.service.store.events(chat.id, 0, 100).filter(event => event.type === 'chat.user')
   expect(userEvents).toHaveLength(1)
   expect(userEvents[0].text).toBe('Check CI and finish the original task')
   expect(resumed.wakeup).toBeNull()
@@ -83,22 +83,22 @@ for (const lateStart of [false, true]) {
   test(`a scheduled wait card follows its turn and clamps a long reason (late start: ${lateStart})`, async ({ page, workspace }) => {
     const chat = await workspace.api('/api/chats', 'POST', {})
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Ship the batch and check CI' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     const reason = Array.from({ length: 12 }).fill('Check Quality and Android on the PR, fix failures, then continue the next batch.').join(' ')
     const wakeup = {
       id: randomUUID(),
-      messageId: detail.run.chatExecution.messageId,
+      messageId: detail.execution.chatExecution.messageId,
       seconds: 420,
       reason,
       createdAt: Date.now(),
       wakeAt: Date.now() + 420000,
     }
     workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
-    workspace.service.store.event(detail.run.id, 'chat.sleep', reason, wakeup)
+    workspace.service.store.event(chat.id, 'chat.sleep', reason, wakeup)
     if (lateStart)
-      workspace.service.store.event(detail.run.id, 'turn.started', '', {})
-    workspace.service.store.event(detail.run.id, 'item.completed', '', { item: { id: 'after-wait', type: 'agent_message', text: 'CI is running; I will resume to check it.' } })
+      workspace.service.store.event(chat.id, 'turn.started', '', {})
+    workspace.service.store.event(chat.id, 'item.completed', '', { item: { id: 'after-wait', type: 'agent_message', text: 'CI is running; I will resume to check it.' } })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
     const card = page.locator('.chat-wait')
@@ -119,13 +119,13 @@ for (const lateStart of [false, true]) {
 test('stopping a scheduled wait cancels its wakeup and pauses the conversation', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Wait for a remote review' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.put('chats', {
     ...workspace.service.store.get('chats', chat.id)!,
     wakeup: {
       id: randomUUID(),
-      messageId: detail.run.chatExecution.messageId,
+      messageId: detail.execution.chatExecution.messageId,
       seconds: 420,
       reason: 'Wait for review',
       createdAt: Date.now(),
@@ -147,8 +147,8 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   const chat = await workspace.api('/api/chats', 'POST', {})
   // A turn that scheduled its wait 11 minutes ago, whose deadline passed, and which never
   // reported its end nor any progress since.
-  const run = workspace.service.chatRun(chat.id, 'Run the suite in the background, then report')
-  workspace.service.store.updateRun(run.id, { status: 'running', finishedAt: null })
+  workspace.service.chatRun(chat.id, 'Run the suite in the background, then report')
+  workspace.service.store.updateRun(chat.id, { status: 'running', finishedAt: null })
   const wakeup = {
     id: randomUUID(),
     messageId: null,
@@ -158,7 +158,7 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
     wakeAt: Date.now() - 10 * 60_000,
   }
   workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
-  workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
+  workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('blocked')
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -173,19 +173,19 @@ test('a turn that never ends after its wait shows it blocks the resume and resum
   }
 
   await card.getByRole('button', { name: 'Stop it and resume', exact: true }).click()
-  // The same run continues with the wait's result once the turn has stopped.
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.chatExecution?.messageId, { timeout: 30000 }).toBe(wakeup.id)
+  // The same conversation continues with the wait's result once the turn has stopped.
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.chatExecution?.messageId, { timeout: 30000 }).toBe(wakeup.id)
   const resumed = await workspace.api(`/api/chats/${chat.id}`)
   expect(resumed.paused).toBe(false)
   expect(resumed.wakeup).toBeNull()
-  expect(resumed.run.id).toBe(run.id)
-  expect(resumed.run.chatExecution.text).toContain('Cairn stopped it on an explicit request')
+  expect(resumed.execution.chatId).toBe(chat.id)
+  expect(resumed.execution.chatExecution.text).toContain('Cairn stopped it on an explicit request')
   await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
 })
 
 test('a paused queue still shows its accepted wait resume', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
+  workspace.service.chatRun(chat.id, 'Finish the previous job')
   const messageId = randomUUID()
   const wakeup = {
     id: randomUUID(),
@@ -202,13 +202,13 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
   })
   workspace.service.store.set(`wait-takeover:${chat.id}`, {
     wakeupId: wakeup.id,
-    runId: run.id,
+    runId: chat.id,
     turnId: messageId,
     requestedAt: Date.now(),
     observation: { state: 'completed', type: 'time', wakeAt: wakeup.wakeAt },
   })
   // The scheduler must see the paused queue and acceptance as soon as the turn stops.
-  workspace.service.store.updateRun(run.id, {
+  workspace.service.store.updateRun(chat.id, {
     status: 'cancelled',
     finishedAt: Date.now(),
     chatExecution: {
@@ -218,7 +218,7 @@ test('a paused queue still shows its accepted wait resume', async ({ page, works
       recovery: false,
     },
   })
-  workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
+  workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('stopping')
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
@@ -233,12 +233,12 @@ test('a wait with a retired environment stays visible without a resume action', 
   const agent = workspace.service.store.get('agents', '00000000-0000-4000-8000-000000000001')!
   workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
-  const run = workspace.service.chatRun(chat.id, 'Finish the previous job')
+  workspace.service.chatRun(chat.id, 'Finish the previous job')
   const completedChat = await workspace.api('/api/chats', 'POST', {})
-  const completedRun = workspace.service.chatRun(completedChat.id, 'Completed work')
-  workspace.service.store.updateRun(completedRun.id, { status: 'succeeded', finishedAt: Date.now() - 11 * 60_000 })
+  workspace.service.chatRun(completedChat.id, 'Completed work')
+  workspace.service.store.updateRun(completedChat.id, { status: 'succeeded', finishedAt: Date.now() - 11 * 60_000 })
   const messageId = randomUUID()
-  workspace.service.store.updateRun(run.id, {
+  workspace.service.store.updateRun(chat.id, {
     status: 'cancelled',
     finishedAt: Date.now(),
     environmentExpired: true,
@@ -257,11 +257,11 @@ test('a wait with a retired environment stays visible without a resume action', 
     reason: 'Wait for the previous job',
     createdAt: Date.now() - 11 * 60_000,
     wakeAt: Date.now() - 10 * 60_000,
-    condition: { type: 'run_finished', runId: completedRun.id },
+    condition: { type: 'task_finished', chatId: completedChat.id },
     observation: {
       state: 'completed',
-      type: 'run_finished',
-      runId: completedRun.id,
+      type: 'task_finished',
+      chatId: completedChat.id,
       status: 'succeeded',
     },
   }
@@ -271,17 +271,17 @@ test('a wait with a retired environment stays visible without a resume action', 
     paused: true,
     environmentExpired: true,
   })
-  workspace.service.store.event(run.id, 'chat.sleep', wakeup.reason, wakeup)
+  workspace.service.store.event(chat.id, 'chat.sleep', wakeup.reason, wakeup)
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).waitResume?.state).toBe('environment_lost')
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const card = page.locator('.chat-wait')
   await expect(card).toContainText('The saved environment is unavailable')
-  await expect(card).toContainText('The run finished')
+  await expect(card).toContainText('The task finished')
   await expect(card.getByRole('button', { name: 'Stop it and resume' })).toHaveCount(0)
   const retained = await workspace.api(`/api/chats/${chat.id}`)
-  expect(retained.run.status).toBe('cancelled')
+  expect(retained.execution.status).toBe('cancelled')
   expect(retained.wakeup.id).toBe(wakeup.id)
 })
 
@@ -291,26 +291,25 @@ test('a durable condition wait follows a dependency across restart and queue pau
   workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after the dependency' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.set('deployment-lease', 'condition-wait-fixture', Date.now() + 120000)
   try {
     const dependency = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
     await workspace.api(`/api/chats/${dependency.id}/messages`, 'POST', { id: randomUUID(), text: 'Condition dependency' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${dependency.id}`)).run?.status).toBe('queued')
-    const target = (await workspace.api(`/api/chats/${dependency.id}`)).run
+    await expect.poll(async () => (await workspace.api(`/api/chats/${dependency.id}`)).execution?.status).toBe('queued')
     const wakeup = {
       id: randomUUID(),
-      messageId: detail.run.chatExecution.messageId,
+      messageId: detail.execution.chatExecution.messageId,
       reason: 'Join dependency',
       seconds: 420,
       createdAt: Date.now(),
       wakeAt: Date.now() + 420000,
-      condition: { type: 'run_finished' as const, runId: target.id },
+      condition: { type: 'task_finished' as const, chatId: dependency.id },
     }
     // A long generated title and a nearly full window crowd the row.
-    workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup, title: 'Wait for the dependency run to finish before reviewing the release candidate notes' })
-    workspace.service.store.updateRun(detail.run.id, {
+    workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup, title: 'Wait for the dependency task to finish before reviewing the release candidate notes' })
+    workspace.service.store.updateRun(chat.id, {
       contextUsage: {
         contextTokens: 238000,
         contextWindow: 258400,
@@ -321,7 +320,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
     await workspace.restart()
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
-    await expect(page.locator('.chat-wait')).toContainText(/Waiting for another run to finish.*Join dependency.*up to \d+ min/)
+    await expect(page.locator('.chat-wait')).toContainText(/Waiting for a delegated task to finish.*Join dependency.*up to \d+ min/)
     await expect(headerStatus(page, /^Awaiting result · up to \d+ min$/)).toBeVisible()
     // A countdown stays out of the live region, which would otherwise repeat it every minute.
     await expect(page.locator('.chat-header .sr-only[role="status"]')).toHaveText('')
@@ -342,7 +341,7 @@ test('a durable condition wait follows a dependency across restart and queue pau
     }
 
     await page.setViewportSize({ width: 1280, height: 720 })
-    await expect(filList(page).getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Another run')
+    await expect(filList(page).getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('Delegated task')
     await expect(page.locator('.agent-waiting')).toHaveCount(0)
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 844 })
@@ -352,14 +351,14 @@ test('a durable condition wait follows a dependency across restart and queue pau
     await page.getByRole('button', { name: 'Pause wait', exact: true }).click()
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).paused).toBe(true)
     workspace.service.store.delete('deployment-lease')
-    await expect.poll(async () => (await workspace.api(`/api/runs/${target.id}`)).status, { timeout: 15000 }).toBe('succeeded')
-    expect((await workspace.api(`/api/chats/${chat.id}`)).run.status).toBe('succeeded')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${dependency.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
+    expect((await workspace.api(`/api/chats/${chat.id}`)).execution.status).toBe('succeeded')
     await page.getByRole('button', { name: 'Resume', exact: true }).click()
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.summary).toContain('Cairn resumed this conversation')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary).toContain('Cairn resumed this conversation')
     const resumed = await workspace.api(`/api/chats/${chat.id}`)
-    expect(resumed.run.sessionId).toBe(detail.run.sessionId)
+    expect(resumed.execution.sessionId).toBe(detail.execution.sessionId)
     expect(resumed.wakeup).toBeNull()
-    expect(workspace.service.store.events(detail.run.id, 0, 100).filter(event => event.type === 'chat.user')).toHaveLength(1)
+    expect(workspace.service.store.events(chat.id, 0, 100).filter(event => event.type === 'chat.user')).toHaveLength(1)
   }
   finally {
     workspace.service.store.delete('deployment-lease')
@@ -372,23 +371,23 @@ test('a large grouped wait pages through every condition and resumes once all ar
   workspace.service.store.put('agents', { ...agent, access: { ...agent.access, installation: true } })
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Finish after all dependencies' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   workspace.service.store.set('deployment-lease', 'grouped-wait-fixture', Date.now() + 120000)
   try {
     const targets = await Promise.all(Array.from({ length: 23 }, (_, index) => `Grouped dependency ${index + 1}`).map(async (name) => {
       const dependency = await workspace.api('/api/chats', 'POST', { agentId: agent.id })
-      const target = workspace.service.chatRun(dependency.id, name)
-      workspace.service.store.updateRun(target.id, { status: 'queued', finishedAt: null })
-      return target
+      workspace.service.chatRun(dependency.id, name)
+      workspace.service.store.updateRun(dependency.id, { status: 'queued', finishedAt: null })
+      return dependency
     }))
     const first = targets[0]
     const last = targets.at(-1)!
     workspace.service.store.updateRun(first.id, { status: 'failed', finishedAt: Date.now() })
-    const conditions = targets.map(target => ({ type: 'run_finished' as const, runId: target.id }))
+    const conditions = targets.map(target => ({ type: 'task_finished' as const, chatId: target.id }))
     const wakeup = {
       id: randomUUID(),
-      messageId: detail.run.chatExecution.messageId,
+      messageId: detail.execution.chatExecution.messageId,
       reason: 'Join all dependencies',
       seconds: 420,
       createdAt: Date.now(),
@@ -397,18 +396,18 @@ test('a large grouped wait pages through every condition and resumes once all ar
       members: targets.map(() => ({})),
     }
     workspace.service.store.put('chats', { ...workspace.service.store.get('chats', chat.id)!, wakeup })
-    workspace.service.store.event(detail.run.id, 'chat.wait', wakeup.reason, wakeup)
+    workspace.service.store.event(chat.id, 'chat.wait', wakeup.reason, wakeup)
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
     const card = page.locator('.chat-wait')
     await expect(card).toContainText('Waiting for 23 results')
-    // The failure already counts as a result: Cairn records it while the other run is pending.
+    // The failure already counts as a result: Cairn records it while the other task is pending.
     await expect(card.getByTestId('wait-member')).toHaveCount(10)
-    await expect(card.getByTestId('wait-member').first()).toContainText('The run failed')
+    await expect(card.getByTestId('wait-member').first()).toContainText('The task failed')
     await expect(card.getByTestId('wait-member').last()).toContainText('Waiting for it to finish')
     await expect(card).toContainText('1/23')
     await expect(filList(page).getByRole('region', { name: 'Waiting', exact: true }).locator(`[data-fil-key="chat:${chat.id}"]`)).toContainText('1 of 23 results')
-    await expect(card.getByRole('link', { name: `Open run ${first.id.slice(0, 8)}` })).toHaveAttribute('href', new RegExp(`/runs/${first.id}$`))
+    await expect(card.getByRole('link', { name: `Open task ${first.id.slice(0, 8)}` })).toHaveAttribute('href', new RegExp(`/chats/${first.id}$`))
     await expect(card.getByRole('button', { name: 'Previous conditions' })).toBeDisabled()
     await card.getByRole('button', { name: 'Next conditions' }).click()
     await expect(card).toContainText('11–20 of 23')
@@ -416,7 +415,7 @@ test('a large grouped wait pages through every condition and resumes once all ar
     await expect(card.getByTestId('wait-member')).toHaveCount(3)
     await expect(card).toContainText('21–23 of 23')
     await expect(card.getByRole('button', { name: 'Next conditions' })).toBeDisabled()
-    await expect(card.getByRole('link', { name: `Open run ${last.id.slice(0, 8)}` })).toHaveAttribute('href', new RegExp(`/runs/${last.id}$`))
+    await expect(card.getByRole('link', { name: `Open task ${last.id.slice(0, 8)}` })).toHaveAttribute('href', new RegExp(`/chats/${last.id}$`))
     for (const width of [1280, 390]) {
       await page.setViewportSize({ width, height: 844 })
       await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1)
@@ -425,7 +424,7 @@ test('a large grouped wait pages through every condition and resumes once all ar
     for (const target of targets.slice(1))
       workspace.service.store.updateRun(target.id, { status: 'succeeded', finishedAt: Date.now() })
     workspace.service.store.delete('deployment-lease')
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.summary, { timeout: 30000 }).toContain('Cairn resumed this conversation')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.summary, { timeout: 30000 }).toContain('Cairn resumed this conversation')
     await expect(card).toContainText('All 23 results in')
     await expect(card).toContainText('1 failed · 22 succeeded')
   }
@@ -440,7 +439,7 @@ test('verbose tool calls keep their action steps with abbreviated details', asyn
     id: randomUUID(),
     text: 'fixture:verbose-tools',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
@@ -482,9 +481,8 @@ test('a delegated team row opens its child conversation directly', async ({ page
     id: randomUUID(),
     text: 'Review the send queue.',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${parent.id}`)).run?.status, { timeout: 15000 }).toBe('succeeded')
-  const detail = await workspace.api(`/api/chats/${parent.id}`)
-  workspace.service.store.event(detail.run.id, 'chat.delegated', '', {
+  await expect.poll(async () => (await workspace.api(`/api/chats/${parent.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
+  workspace.service.store.event(parent.id, 'chat.delegated', '', {
     chatId: child.id,
     title: 'Review on another coding agent',
     agentId: child.agentId,
@@ -511,7 +509,7 @@ test('subagents show as a team with their own steps and report', async ({ page, 
     id: randomUUID(),
     text: 'fixture:subagents',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await expect(page.getByText('Ready for the next step.', { exact: false }).last()).toBeVisible()
@@ -562,16 +560,15 @@ async function waitForWorkingSubagents(workspace: Workspace, chatId: string) {
     id: randomUUID(),
     text: 'fixture:subagents-working-team',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chatId}`)).run?.status, { timeout: 15000 }).toBe('running')
-  const run = (await workspace.api(`/api/chats/${chatId}`)).run
-  const spawned = () => workspace.service.store.events(run.id, 0, 100)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chatId}`)).execution?.status, { timeout: 15000 }).toBe('running')
+  const spawned = () => workspace.service.store.events(chatId, 0, 100)
     .filter(event => event.type === 'item.completed' && (event.payload?.item as Record<string, unknown> | undefined)?.type === 'subagent')
     .map(event => event.payload!.item as Record<string, unknown>)
   await expect.poll(() => spawned().length).toBe(2)
   // Mirror Claude's explicit background wait after its subagents have been launched.
   for (const agent of spawned())
-    workspace.service.store.event(run.id, 'item.updated', '', { type: 'item.updated', item: { ...agent, task_id: agent.id } })
-  workspace.service.store.event(run.id, 'turn.waiting', '', { type: 'turn.waiting', tasks: spawned().map(agent => ({ id: agent.id, description: agent.name })) })
+    workspace.service.store.event(chatId, 'item.updated', '', { type: 'item.updated', item: { ...agent, task_id: agent.id } })
+  workspace.service.store.event(chatId, 'turn.waiting', '', { type: 'turn.waiting', tasks: spawned().map(agent => ({ id: agent.id, description: agent.name })) })
 }
 
 // Holds the next queued submission so its row appears while a press is still down. The hold
@@ -683,7 +680,7 @@ test('working subagents stay in sight beside the composer and open as a drawer o
   finally {
     submission.resolve()
     await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).not.toBe('running')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).not.toBe('running')
   }
 })
 
@@ -770,14 +767,14 @@ test('a touch on working subagents opens them even when the queue moves the butt
   finally {
     submission.resolve()
     await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).not.toBe('running')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).not.toBe('running')
   }
 })
 
 test('the agent plan shows once where it was written, then each change where it happened', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:plan' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const plan = page.getByTestId('agent-plan')
@@ -816,7 +813,7 @@ test('the plan of the current request stays beside the composer while the agent 
   const chat = await workspace.api('/api/chats', 'POST', {})
   try {
     await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:plan-working' })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('running')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('running')
     await page.setViewportSize({ width: 1280, height: 844 })
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await authenticateWorkspace(page)
@@ -848,14 +845,14 @@ test('the plan of the current request stays beside the composer while the agent 
   }
   finally {
     await workspace.api(`/api/chats/${chat.id}/stop`, 'POST', {})
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).not.toBe('running')
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).not.toBe('running')
   }
 })
 
 test('early and nested subagents keep one row and their own steps', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:subagents-lifecycle' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 15000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 15000 }).toBe('succeeded')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const team = page.getByTestId('subagent-team').first()

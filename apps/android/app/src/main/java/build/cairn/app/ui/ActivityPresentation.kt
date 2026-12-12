@@ -48,7 +48,7 @@ internal fun JsonElement?.asArray() = this as? JsonArray
 
 internal fun JsonElement?.plain(): String = (this as? JsonPrimitive)?.contentOrNull.orEmpty()
 
-internal fun RunEvent.activityData(): JsonObject? =
+internal fun ChatEvent.activityData(): JsonObject? =
     // Stderr can itself look like a protocol event; it is always process output.
     if (type == "diagnostic") null else payload?.let(::JsonObject)
 
@@ -232,12 +232,12 @@ internal fun expectedOutcome(view: CommandView, code: Int?): String? {
     }
 }
 
-internal fun presentActivity(event: RunEvent): ActivityPresentation =
+internal fun presentActivity(event: ChatEvent): ActivityPresentation =
     if (event.type == "diagnostic")
         presentEvent(event).copy(title = "Diagnostic de l’agent", verbatim = true)
     else presentEvent(event)
 
-private fun presentEvent(event: RunEvent): ActivityPresentation {
+private fun presentEvent(event: ChatEvent): ActivityPresentation {
     val data = event.activityData()
     val item = data?.get("item").asObject()
     val type = item.string("type")

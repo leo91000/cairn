@@ -31,13 +31,6 @@ import org.junit.runner.RunWith
 /** Actual Android rendering with a local test-only API; never touches a user's server. */
 internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
     private val timestamp = System.currentTimeMillis()
-    private val task =
-        build.cairn.contracts.RunTaskSnapshot(
-            id = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
-            name = "Revue hebdomadaire du projet",
-            prompt = "Examiner les changements.",
-            agentId = MAIN_AGENT_ID,
-        )
     private val outcome =
         TaskOutcome(
             "completed",
@@ -49,17 +42,15 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
             timestamp,
             "message",
         )
-    private val run =
-        Run(
-            id = "run",
-            taskId = "85aac3c3-27f5-5b76-a34d-d59120d410eb",
+    private val chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1"
+    private val execution =
+        ConversationExecution(
+            chatId = chatId,
             status = "succeeded",
-            taskName = task.name,
             summary =
                 "## Revue terminée\n\nLes changements sont prêts. La navigation est plus claire et la conversation reste au centre de l’écran.",
             snapshot =
                 Snapshot(
-                    task = task,
                     agent =
                         Agent(
                             exclusiveNodes = emptyList(),
@@ -76,28 +67,28 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                             id = MAIN_AGENT_ID,
                             name = "Agent principal",
                         ),
+                    task = build.cairn.contracts.ConversationTaskSnapshot(id = chatId),
                 ),
             outcome = outcome,
         )
     private val chat =
         Chat(
-            id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
+            id = chatId,
             title = "Simplifier l’interface mobile",
             agentName = "Agent principal",
             projectName = "Cairn",
-            runId = "run",
-            run = run,
+            execution = execution,
             updatedAt = timestamp,
         )
     private val events =
         listOf(
-            RunEvent(
+            ChatEvent(
                 id = 1,
                 createdAt = timestamp - 60000,
                 type = "chat.user",
                 text = "Peux-tu simplifier cette interface et vérifier les détails ?",
             ),
-            RunEvent(
+            ChatEvent(
                 id = 2,
                 createdAt = timestamp,
                 type = "item.completed",
@@ -163,16 +154,12 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                         return stream(
                             LiveState(
                                 chat = chats.single { it.id == chatId },
-                                run = chat.run,
+                                execution = chat.execution,
                             )
                         )
                     }
-                    when (path) {
-                        "/api/installations/fixture/api/chats/stream" ->
-                            return stream(LiveState(chats = filChats))
-                        "/api/installations/fixture/api/runs/run/stream" ->
-                            return stream(LiveState(run = run))
-                    }
+                    if (path == "/api/installations/fixture/api/chats/stream")
+                        return stream(LiveState(chats = filChats))
                     val body =
                         when (path) {
                             "/api/installations" -> beaconInstallationsFixture()
@@ -202,8 +189,6 @@ internal class ParityDeviceCases(private val compose: ComposeContentTestRule) {
                                         )
                                     )
                                 )
-                            "/api/installations/fixture/api/runs" ->
-                                wireJson.encodeToString(listOf(run))
                             "/api/installations/fixture/api/schedule/preview" ->
                                 "{\"occurrences\":[${timestamp + 86400000},${timestamp + 8 * 86400000}]}"
                             "/api/installations/fixture/api/projects" ->

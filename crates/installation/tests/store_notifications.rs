@@ -34,18 +34,17 @@ async fn failed_paused_chats_without_wakeups_do_not_need_the_writer() {
         service
             .store
             .transaction(move |db| {
+                db.save_conversation_boundary(&json!({
+                    "id": "chat",
+                    "paused": true,
+                    "wakeup": null,
+                }))?;
                 db.add_run_fixture(&json!({
-                    "id": "run",
-                    "taskId": "chat",
+                    "chatId": "chat",
                     "status": status,
                     "createdAt": 0,
                 }))?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat",
-                    "runId": "run",
-                    "paused": true,
-                    "wakeup": null,
-                }))
+                Ok(())
             })
             .await
             .unwrap();
@@ -94,13 +93,13 @@ async fn an_idle_tick_does_not_lose_a_concurrently_committed_wakeup() {
     service
         .store
         .transaction(|db| {
+            db.save_conversation_boundary(&json!({ "id": "chat", "paused": true }))?;
             db.add_run_fixture(&json!({
-                "id": "run",
-                "taskId": "chat",
+                "chatId": "chat",
                 "status": "failed",
                 "createdAt": 0,
             }))?;
-            db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run", "paused": true }))
+            Ok(())
         })
         .await
         .unwrap();

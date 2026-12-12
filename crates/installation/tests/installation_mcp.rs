@@ -41,7 +41,7 @@ async fn active_run(s: &Service, agent: &Value) -> (Value, Value) {
         .unwrap();
     run["status"] = json!(RunStatus::Running);
     add_conversation_run_fixture(&s.store, &mut run).await;
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let configuration = s.mcps.run_configuration(s, &run).await.unwrap();
     (run, configuration)
 }
@@ -223,7 +223,7 @@ async fn public_call(s: &Arc<Service>, scopes: &[&str], name: &str, args: Value)
 
 async fn saved_run(s: &Service, agent: &Value) -> Value {
     let (run, _) = active_run(s, agent).await;
-    let id = text(&run, "id");
+    let id = text(&run, "chatId");
     common::set_checkpoint(
         &s.store,
         id,

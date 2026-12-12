@@ -39,11 +39,10 @@ async fn populate(service: &Service, count: usize) -> Value {
     let mut chats = Vec::new();
     for _ in 0..count {
         let chat = id();
-        let run = id();
         let artifact = id();
         let data = &service.config.data_dir;
         for directory in [
-            data.join("runs").join(&run),
+            data.join("runs").join(&chat),
             data.join("chat-attachments").join(&chat),
         ] {
             std::fs::create_dir_all(&directory).unwrap();
@@ -56,7 +55,6 @@ async fn populate(service: &Service, count: usize) -> Value {
         std::fs::write(data.join("artifacts").join(&artifact), vec![42; 4096]).unwrap();
         chats.push(json!({
             "id": chat,
-            "runId": run,
             "artifactId": artifact,
             "lifecycle": "deleted",
             "createdAt": 0,
@@ -70,17 +68,15 @@ async fn populate(service: &Service, count: usize) -> Value {
             for mut chat in chats {
                 let artifact = chat.as_object_mut().unwrap().remove("artifactId").unwrap();
                 let cid = chat["id"].as_str().unwrap();
-                let run = chat["runId"].as_str().unwrap();
+                db.save_conversation_boundary(&chat)?;
                 db.add_run_fixture(&json!({
-                    "id": run,
-                    "taskId": cid,
+                    "chatId": cid,
                     "status": "succeeded",
                     "createdAt": 0,
                 }))?;
-                db.save_conversation_boundary(&chat)?;
                 for event in 0..16 {
                     db.event(
-                        run,
+                        cid,
                         &EventKind::from_adapter("agent.message"),
                         &format!("{event}:{}", "x".repeat(1024)),
                         None,
@@ -96,11 +92,11 @@ async fn populate(service: &Service, count: usize) -> Value {
                     }))?;
                 }
                 db.insert_artifact(&common::deliverable(
-                    run,
+                    cid,
                     artifact.as_str().unwrap(),
                     &json!({}),
                 ))?;
-                db.save_checkpoint_boundary(run, &json!({ "completed": true }))?;
+                db.save_checkpoint_boundary(cid, &json!({ "completed": true }))?;
             }
             Ok(())
         })
@@ -109,7 +105,7 @@ async fn populate(service: &Service, count: usize) -> Value {
     service.store.read(|db| {
         let chats = db.conversations_boundary()?;
         let bytes = db.0.query_row(
-            "SELECT coalesce(sum(payload),0) FROM dbstat WHERE name IN ('conversations','chat_messages','message_attachments','runs','events','kv','run_checkpoints')",
+            "SELECT coalesce(sum(payload),0) FROM dbstat WHERE name IN ('conversations','chat_messages','message_attachments','conversation_executions','conversation_snapshots','events','kv','conversation_checkpoints')",
             [], |row| row.get::<_, i64>(0),
         )?;
         Ok(json!({
@@ -250,11 +246,11 @@ async fn trial(count: usize, chained: bool, repeat: usize) {
     let remaining = service.store.read(|db| {
         Ok(json!({
             "chats": db.conversations_boundary()?.len(),
-            "runs": db.0.query_row("SELECT count(*) FROM runs", [], |row| row.get::<_, i64>(0))?,
+            "runs": db.0.query_row("SELECT count(*) FROM conversation_executions", [], |row| row.get::<_, i64>(0))?,
             "events": db.0.query_row("SELECT count(*) FROM events", [], |row| row.get::<_, i64>(0))?,
             "messages": db.0.query_row("SELECT count(*) FROM chat_messages", [], |row| row.get::<_, i64>(0))?,
             "artifacts": db.artifacts(None)?.len(),
-            "checkpoints": db.0.query_row("SELECT count(*) FROM run_checkpoints", [], |row| row.get::<_, i64>(0))?,
+            "checkpoints": db.0.query_row("SELECT count(*) FROM conversation_checkpoints", [], |row| row.get::<_, i64>(0))?,
         }))
     }).await.unwrap();
     for (kind, value) in remaining.as_object().unwrap() {

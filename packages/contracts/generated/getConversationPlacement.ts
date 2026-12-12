@@ -3,5 +3,5 @@ import type { ConversationPlacement } from './typescript/ConversationPlacement'
 import type { GetPlacementInput } from './typescript/GetPlacementInput'
 
 export function getConversationPlacement(request: <T>(path: string, options: RequestInit) => Promise<T>, input: GetPlacementInput): Promise<ConversationPlacement> {
-  return request<ConversationPlacement>(`/nodes/placement/${encodeURIComponent(input.runId)}`, { method: 'GET' })
+  return request<ConversationPlacement>(`/nodes/placement/${encodeURIComponent(input.chatId)}`, { method: 'GET' })
 }

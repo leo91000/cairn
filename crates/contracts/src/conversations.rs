@@ -266,7 +266,6 @@ pub struct ChatRequester {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct ConversationRequester {
-    pub run_id: String,
     pub chat_id: String,
     #[serde(default)]
     pub request_id: Option<String>,
@@ -376,8 +375,6 @@ pub struct Chat {
     pub agent_id: String,
     #[serde(default)]
     pub project_id: Option<String>,
-    #[serde(default)]
-    pub run_id: Option<String>,
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
@@ -539,8 +536,8 @@ pub struct Chat {
     #[serde(default)]
     pub side_questions: Vec<ChatSideQuestion>,
     #[serde(default)]
-    #[ts(type = "import('../../contracts').Run | null")]
-    pub run: Option<Run>,
+    #[ts(type = "import('../../contracts').ConversationExecution | null")]
+    pub execution: Option<ConversationExecution>,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
 }
@@ -614,11 +611,14 @@ pub struct PlanApproval {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CancelChatOutput {
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResumeChatInput {
     pub chat_id: ConversationId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub run_id: Option<crate::RunId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 200))]
     #[ts(optional = nullable)]
@@ -848,6 +848,17 @@ pub struct GetChatInput {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ReadChatContentInput {
     pub chat_id: ConversationId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number | null")]
+    pub event_id: Option<i64>,
+    /// Read a complete interpreted timeline card instead of a raw event or chat document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 1024))]
+    pub entry_id: Option<String>,
+    /// Immutable card reference returned with a truncated timeline preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline_snapshot: Option<Box<crate::TimelineEntry>>,
     #[serde(default, deserialize_with = "wire_integer")]
     #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
     #[ts(type = "number")]
@@ -861,6 +872,11 @@ pub struct ReadChatContentInput {
 #[serde(rename_all = "camelCase")]
 pub struct ChatContentOutput {
     pub chat_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub event_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
     pub encoding: String,
     pub format: String,
     #[ts(type = "number")]
@@ -921,6 +937,10 @@ pub struct ChatMessagePreview {
 pub struct GetChatOutput {
     pub chat: Chat,
     pub messages: Vec<ChatMessagePage>,
+    /// Retained-history revision for read_chat_history windows when execution history exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub history: Option<String>,
     pub next_offset: Option<u32>,
     pub has_more: bool,
 }
@@ -988,8 +1008,6 @@ pub struct CodingAgentChoice {
 #[serde(rename_all = "camelCase")]
 pub struct CodingAgentOptions {
     #[serde(default)]
-    pub run_id: Option<String>,
-    #[serde(default)]
     pub turn_id: Option<String>,
     #[serde(default)]
     #[schemars(
@@ -1007,7 +1025,6 @@ pub struct CodingAgentOptions {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwitchChatCodingAgentInput {
     pub chat_id: ConversationId,
-    pub run_id: RunId,
     #[serde(deserialize_with = "uuid_string")]
     #[schemars(with = "uuid::Uuid")]
     pub request_id: String,

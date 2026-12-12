@@ -2,6 +2,10 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
+    "chatId": {
+      "format": "uuid",
+      "type": "string"
+    },
     "discardWorkingFiles": {
       "default": false,
       "description": "Confirms that the conversation's working files are lost by the node change.",
@@ -23,15 +27,10 @@
         "array",
         "null"
       ]
-    },
-    "runId": {
-      "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
-      "format": "uuid",
-      "type": "string"
     }
   },
   "required": [
-    "runId",
+    "chatId",
     "nodeId"
   ],
   "title": "MoveToNodeInput",

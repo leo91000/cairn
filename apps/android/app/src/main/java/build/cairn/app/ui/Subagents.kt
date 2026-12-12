@@ -1,7 +1,7 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.Chat
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -97,7 +97,7 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
     // Child builders for nested subagents, presentations for the subagent's own steps.
     val steps = linkedMapOf<String, Any>()
 
-    fun update(item: JsonObject?, event: RunEvent) {
+    fun update(item: JsonObject?, event: ChatEvent) {
         val running = state == SubagentState.RUNNING
         state =
             mapOf(
@@ -171,16 +171,16 @@ private class SubagentBuilder(val id: String, val startedAt: Long) {
 private val endedStatuses = listOf("succeeded", "failed", "cancelled", "interrupted")
 
 /** Fold subagent lifecycles, their steps and their messages, like the web activity feed. */
-internal fun subagentTimeline(events: List<RunEvent>): SubagentTimeline {
+internal fun subagentTimeline(events: List<ChatEvent>): SubagentTimeline {
     // Claude Code may report a subagent before its spawn; the spawn then replaces that early ID.
     val aliases = mutableMapOf<String, String>()
     for (event in events) {
         val item = event.item()
         if (item.string("type") == "subagent" && item.string("replaces_id").isNotBlank())
-            aliases["${event.runId}:${item.string("replaces_id")}"] = item.string("id")
+            aliases["${event.chatId}:${item.string("replaces_id")}"] = item.string("id")
     }
-    fun agentKey(event: RunEvent, id: String) =
-        "${event.runId}:${aliases["${event.runId}:$id"] ?: id}"
+    fun agentKey(event: ChatEvent, id: String) =
+        "${event.chatId}:${aliases["${event.chatId}:$id"] ?: id}"
 
     // By the agent's own item ID: a subagent's steps can arrive after the turn that started it.
     val builders = linkedMapOf<String, SubagentBuilder>()
@@ -194,7 +194,7 @@ internal fun subagentTimeline(events: List<RunEvent>): SubagentTimeline {
             event.type in listOf("turn.completed", "turn.failed") ||
                 (event.type == "status" && event.text in endedStatuses)
         if (ended)
-            for ((key, builder) in builders) if (key.startsWith("${event.runId}:"))
+            for ((key, builder) in builders) if (key.startsWith("${event.chatId}:"))
                 builder.stop(event.createdAt)
 
         // A delegated task works like a subagent, in a conversation of its own.

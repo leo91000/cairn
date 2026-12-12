@@ -52,13 +52,6 @@
         "null"
       ]
     },
-    "runId": {
-      "default": null,
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "switching": {
       "anyOf": [
         {

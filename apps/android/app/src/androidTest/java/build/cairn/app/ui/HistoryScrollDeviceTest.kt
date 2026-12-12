@@ -44,20 +44,20 @@ class HistoryScrollDeviceTest {
                     put("exit_code", 0)
                 }
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = id,
                         createdAt = id,
                         type = "item.started",
                         text = "",
                         payload = kotlinx.serialization.json.JsonObject(mapOf("item" to item)),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = id + 1,
                         createdAt = id + 1,
                         type = "diagnostic",
                         text = "heartbeat",
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = id + 2,
                         createdAt = id + 2,
                         type = "item.completed",
@@ -88,7 +88,7 @@ class HistoryScrollDeviceTest {
     private val turns = 60
     private val history = "v2:long:1"
 
-    private fun cards(page: List<RunEvent>): List<TimelineCard> = page.mapNotNull { event ->
+    private fun cards(page: List<ChatEvent>): List<TimelineCard> = page.mapNotNull { event ->
         val user = event.type == "chat.user"
         val reply = event.id % 10L == 0L
         if (!user && !reply) return@mapNotNull null
@@ -109,7 +109,7 @@ class HistoryScrollDeviceTest {
                 )
         TimelineCard(
             id = "message:${event.id}",
-            runId = event.runId,
+            chatId = event.chatId,
             position = event.id,
             revision = event.id,
             source = event.id,
@@ -121,7 +121,7 @@ class HistoryScrollDeviceTest {
         )
     }
 
-    private fun uiEvents(page: List<RunEvent>): List<RunEvent> =
+    private fun uiEvents(page: List<ChatEvent>): List<ChatEvent> =
         page
             .filterNot { it.id % 10L == 0L }
             .map { if (it.type == "chat.user") it.copy(timeline = true) else it }
@@ -131,16 +131,16 @@ class HistoryScrollDeviceTest {
         (1..turns).flatMap { turn ->
             val base = (turn - 1) * 10L
             listOf(
-                RunEvent(
+                ChatEvent(
                     id = base + 1,
                     createdAt = base + 1,
                     type = "chat.user",
                     text = "Question $turn : peux-tu vérifier l’étape $turn ?",
-                    runId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
+                    chatId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
                 )
             ) +
                 (1..8).map { step ->
-                    RunEvent(
+                    ChatEvent(
                         id = base + 1 + step,
                         createdAt = base + 1 + step,
                         type = "item.completed",
@@ -159,10 +159,10 @@ class HistoryScrollDeviceTest {
                                         }
                                 )
                             ),
-                        runId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
+                        chatId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
                     )
                 } +
-                RunEvent(
+                ChatEvent(
                     id = base + 10,
                     createdAt = base + 10,
                     type = "item.completed",
@@ -181,7 +181,7 @@ class HistoryScrollDeviceTest {
                                     }
                             )
                         ),
-                    runId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
+                    chatId = "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
                 )
         }
 
@@ -294,7 +294,6 @@ class HistoryScrollDeviceTest {
                                     workspace,
                                     "ec1fdad0-11d4-5c4c-9cbe-0e5f6fed7090",
                                     openChat = {},
-                                    openRun = {},
                                 )
                             }
                         }

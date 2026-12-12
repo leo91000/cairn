@@ -29,7 +29,6 @@ export interface Chat {
   title: string
   agentId: string
   projectId: string | null
-  runId: string | null
   paused: boolean
   lifecycle: ConversationLifecycle
   createdAt: number
@@ -112,6 +111,6 @@ export interface Chat {
    * Explanations asked beside the running reply, oldest first.
    */
   sideQuestions: Array<ChatSideQuestion>
-  run: import('../../contracts').Run | null
+  execution: import('../../contracts').ConversationExecution | null
   messages: Array<ChatMessage>
 }

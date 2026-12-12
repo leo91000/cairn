@@ -1,5 +1,5 @@
 import type { ChatWakeup, WaitObservation } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { AgentPlan, PlanChange, PlanProgress } from './agent-plan'
 import type { CompactionEntry } from './context-usage'
@@ -167,7 +167,7 @@ function pretty(value: unknown) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2) ?? ''
 }
 
-function activityPayload(event: RunEvent) {
+function activityPayload(event: ChatEvent) {
   return event.payload ?? {}
 }
 
@@ -205,9 +205,9 @@ const collaborationTitles: Record<string, string> = {
 }
 
 /** Approval identity is distinct from the row anchored for reading. */
-export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] = []): string | undefined {
-  let latest: RunEvent | undefined
-  let lastRequest: RunEvent | undefined
+export function proposedPlanApproval(events: ChatEvent[], cards: TimelineEntry[] = []): string | undefined {
+  let latest: ChatEvent | undefined
+  let lastRequest: ChatEvent | undefined
   for (const event of events) {
     if (event.type === 'chat.user' && (!lastRequest || event.id > lastRequest.id)) {
       lastRequest = event
@@ -240,7 +240,7 @@ export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] 
   if (!authoredRequest || (requestSource >= 0 && authoredRequest !== requestId))
     return undefined
 
-  return `${latest.runId}:${latest.id}`
+  return `${latest.chatId}:${latest.id}`
 }
 
 /**
@@ -248,7 +248,7 @@ export function proposedPlanApproval(events: RunEvent[], cards: TimelineEntry[] 
  * cards (messages, the run cycle, errors and retries) arrive interpreted by the server; they
  * take their place among the activity, and the events they present only mark boundaries.
  */
-export function activityEntries(events: RunEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = []): ActivityEntry[] {
+export function activityEntries(events: ChatEvent[], chat = false, groups = new ActivityGroups(), pendingWakeup?: ChatWakeup | null, cards: TimelineEntry[] = []): ActivityEntry[] {
   const entries: ActivityEntry[] = []
   const artifacts = new Map<string, ActivityArtifact>()
   const proposals = new Map<string, Extract<ActivityEntry, { kind: 'proposal' }>>()
@@ -260,10 +260,10 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
   for (const event of events) {
     const item = record(activityPayload(event).item)
     if (item.type === 'subagent' && text(item.replaces_id))
-      aliases.set(`${event.runId}:${text(item.replaces_id)}`, text(item.id))
+      aliases.set(`${event.chatId}:${text(item.replaces_id)}`, text(item.id))
   }
 
-  const agentKey = (event: RunEvent, id: string) => `${event.runId}:${aliases.get(`${event.runId}:${id}`) ?? id}`
+  const agentKey = (event: ChatEvent, id: string) => `${event.chatId}:${aliases.get(`${event.chatId}:${id}`) ?? id}`
   let turn = 0
   // The plan its updates change, until the agent finishes it or writes another one.
   let plan: Extract<ActivityEntry, { kind: 'plan' }> | undefined
@@ -340,7 +340,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const end = compactionEnd(event)
     if (end) {
       for (const [key, compaction] of compactions) {
-        if (compaction.state === 'running' && key.startsWith(`${event.runId}:`))
+        if (compaction.state === 'running' && key.startsWith(`${event.chatId}:`))
           compaction.state = end
       }
     }
@@ -358,7 +358,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       const agentName = text(data.agentName)
       const artifact: ActivityArtifact = {
         id,
-        sourceIds: [`${event.runId}:${event.id}`],
+        sourceIds: [`${event.chatId}:${event.id}`],
         time: event.createdAt,
         kind: 'subagent',
         title: text(data.title) || event.text || 'Delegated task',
@@ -511,7 +511,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const item = record(data.item)
     const type = text(item.type)
     if (type === 'context_compaction' && event.type.startsWith('item.')) {
-      const key = `${event.runId}:${text(item.id) || event.id}`
+      const key = `${event.chatId}:${text(item.id) || event.id}`
       const status = text(item.status)
       const count = (value: unknown) => typeof value === 'number' && value > 0 ? value : null
       const trigger = text(item.trigger)
@@ -547,7 +547,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const ended = ['turn.completed', 'turn.failed'].includes(event.type) || (event.type === 'status' && ['succeeded', 'failed', 'cancelled', 'interrupted'].includes(event.text))
     if (ended) {
       for (const [key, agent] of subagents) {
-        if (key.startsWith(`${event.runId}:`) && agent.subagent?.state === 'running') {
+        if (key.startsWith(`${event.chatId}:`) && agent.subagent?.state === 'running') {
           agent.subagent.state = 'stopped'
           agent.status = 'done'
           agent.statusLabel = 'Stopped'
@@ -605,7 +605,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       if (!plan || !continuesPlan(plan.plan.steps, steps)) {
         plan = {
           kind: 'plan',
-          id: `plan:${event.runId}:${event.id}`,
+          id: `plan:${event.chatId}:${event.id}`,
           plan: {
             steps,
             explanation,
@@ -627,7 +627,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
       if (change) {
         entries.push({
           kind: 'plan-update',
-          id: `plan-update:${event.runId}:${event.id}`,
+          id: `plan-update:${event.chatId}:${event.id}`,
           planId: plan.id,
           time: event.createdAt,
           change,
@@ -640,10 +640,10 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
 
     if (type === 'proposed_plan' && !text(item.parent_id)) {
       const content = text(item.text)
-      const sourceId = event.type === 'item.completed' ? `${event.runId}:${event.id}` : undefined
+      const sourceId = event.type === 'item.completed' ? `${event.chatId}:${event.id}` : undefined
       const requestId = text(item.request_id)
-      const turnItemKey = JSON.stringify([event.runId, turn, itemId])
-      const requestKey = requestId ? JSON.stringify([event.runId, 'request', itemId, requestId]) : undefined
+      const turnItemKey = JSON.stringify([event.chatId, turn, itemId])
+      const requestKey = requestId ? JSON.stringify([event.chatId, 'request', itemId, requestId]) : undefined
       let existing = requestKey ? proposals.get(requestKey) : undefined
       const sameTurn = proposalsByTurnItem.get(turnItemKey)
       const sameTurnRequestId = sameTurn ? proposalRequests.get(sameTurn) : undefined
@@ -684,7 +684,7 @@ export function activityEntries(events: RunEvent[], chat = false, groups = new A
     const running = !failed && (status === 'in_progress' || event.type.endsWith('.started')) && event.type.startsWith('item.')
     const artifact: ActivityArtifact = {
       id,
-      sourceIds: [`${event.runId}:${event.id}`],
+      sourceIds: [`${event.chatId}:${event.id}`],
       time: event.createdAt,
       kind: 'notice',
       title: 'Worker update',

@@ -207,7 +207,7 @@ impl Authority {
     }
 
     pub(crate) fn for_execution(run: &Value) -> Self {
-        let id = crate::validation::text(run, "id").to_owned();
+        let id = crate::validation::text(run, "chatId").to_owned();
         let execution = crate::waits::execution_id(run).clone();
         Self::default().with_guard(move |db| {
             let run = crate::error::required(db.run(&id)?, "Run not found")?;

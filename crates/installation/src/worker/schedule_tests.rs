@@ -110,15 +110,14 @@ async fn fixture_with_urls(
     })
     .await
     .unwrap();
-    let mut chat = service.chat_create(json!({})).await.unwrap();
+    let chat = service.chat_create(json!({})).await.unwrap();
     let chat_id = text(&chat, "id").to_owned();
-    let run_id = crate::config::id();
+    let run_id = chat_id.clone();
     service.store.transaction({
         let run_id = run_id.clone();
         move |db| {
             let run = json!({
-                "id": run_id,
-                "taskId": run_id,
+                "chatId": run_id,
                 "status": RunStatus::Queued,
                 "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
             });
@@ -126,12 +125,6 @@ async fn fixture_with_urls(
             Ok(())
         }
     }).await.unwrap();
-    chat["runId"] = run_id.clone().into();
-    service
-        .store
-        .save_conversation_boundary(chat)
-        .await
-        .unwrap();
     let workspace = service.config.data_dir.join("runs").join(&run_id);
     tokio::fs::create_dir_all(&workspace).await.unwrap();
     tokio::fs::write(workspace.join("work.txt"), "Private work")
@@ -792,7 +785,7 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
                     }))?;
                     checkpoint.store_in(db, &run)?;
                     db.0.execute(
-                        "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash,outcome) VALUES
+                        "INSERT INTO background_jobs(request_id,chat_id,attempt_id,payload_hash,outcome) VALUES
                         ('pending',?1,'old-attempt','hash',NULL),
                         ('running',?1,'old-attempt','hash',json_object('state','running')),
                         ('finished',?1,'old-attempt','hash',json_object('state','finished')),
@@ -843,7 +836,7 @@ async fn manual_resume_resets_the_budget_but_still_fences_the_old_attempt() {
                         .0
                         .prepare(
                             "SELECT json_extract(outcome,'$.state') FROM background_jobs
-                     WHERE run_id=? ORDER BY request_id",
+                     WHERE chat_id=? ORDER BY request_id",
                         )?
                         .query_map([run], |row| row.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?)
@@ -2633,7 +2626,7 @@ async fn failed_observation_commit_does_not_repeat_network_reads() {
     .unwrap();
     saved.store(&service.store, &run).await.unwrap();
     service.store.write(|db| {
-        db.0.execute_batch("CREATE TRIGGER refuse_checkpoint BEFORE UPDATE ON run_checkpoints WHEN json_extract(OLD.state, '$.controllerObservation.requests') >= 1 BEGIN SELECT RAISE(ABORT, 'fixture write refused'); END")?;
+        db.0.execute_batch("CREATE TRIGGER refuse_checkpoint BEFORE UPDATE ON conversation_checkpoints WHEN json_extract(OLD.state, '$.controllerObservation.requests') >= 1 BEGIN SELECT RAISE(ABORT, 'fixture write refused'); END")?;
         Ok(())
     }).await.unwrap();
     for _ in 0..2 {
@@ -2863,7 +2856,7 @@ async fn recovered_interruption_respects_controller_recovery_ceiling() {
                                 Some("Run exceeded its time limit.")
                             );
                         }
-                        assert_eq!(db.wakeup(true, &chat)?.is_some(), !cancel);
+                        assert_eq!(db.wakeup(&chat)?.is_some(), !cancel);
                         Ok(())
                     })
                     .await
@@ -3277,7 +3270,7 @@ async fn expiry_keeps_a_control_fault_received_only_by_the_background_observer()
                 "heldEnvironment": {"attempt": "attempt", "generation": "generation", "expiresAt": deadline}
             }))?;
             saved.store_in(db, &run)?;
-            db.0.execute("INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES('job',?,'attempt','hash')", [&run])?;
+            db.0.execute("INSERT INTO background_jobs(request_id,chat_id,attempt_id,payload_hash) VALUES('job',?,'attempt','hash')", [&run])?;
             Ok(())
         }
     }).await.unwrap();
@@ -3753,7 +3746,7 @@ async fn confirmed_native_startup_retry_keeps_quota_gate_and_cutoff() {
                 "chatExecution": { "messageId": "current" },
             }),
         )?;
-        let state = db.run_state(text(&run, "id"))?.unwrap();
+        let state = db.run_state(text(&run, "chatId"))?.unwrap();
         let deadline = now() + 120_000;
         let mut saved = RunCheckpoint::from_value(json!({
             "prepared": { "backend": "native", "isolated": true },
@@ -4283,7 +4276,6 @@ async fn conversation_wait_releases_attempt_on_restart_even_when_cancelled() {
             .change_run(
                 &run_id,
                 crate::runs::RunChanges {
-                    chat_id: Some(chat_id.clone()),
                     status: Some(if queued {
                         RunStatus::Queued
                     } else {
@@ -4761,10 +4753,12 @@ async fn settled_success_never_requires_readmission_before_retirement() {
             let state = db.run_state(&run)?.unwrap();
             let record = db.run(&run)?.unwrap();
             let mut saved = RunCheckpoint::fresh(None);
-            saved.settled = Some(Some(Settled::from_state(&cairn_contracts::RunState {
-                status: RunStatus::Succeeded,
-                ..state.clone()
-            })));
+            saved.settled = Some(Some(Settled::from_state(
+                &cairn_contracts::ExecutionState {
+                    status: RunStatus::Succeeded,
+                    ..state.clone()
+                },
+            )));
             assert!(recovery_cannot_replay(Some(&saved), None, &state, &record));
             Ok(())
         })

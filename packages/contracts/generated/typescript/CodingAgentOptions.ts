@@ -4,7 +4,6 @@ import type { CodingAgentChoice } from './CodingAgentChoice'
 import type { CodingAgentSwitch } from './CodingAgentSwitch'
 
 export interface CodingAgentOptions {
-  runId: string | null
   turnId: string | null
   provider: AgentProvider | null
   choices: Array<CodingAgentChoice>

@@ -45,7 +45,7 @@ class ArtifactLinksTest {
             val file =
                 Deliverable(
                     id = "file",
-                    runId = "older",
+                    chatId = "older",
                     key = "notes",
                     name = "notes.md",
                     kind = "markdown",
@@ -56,7 +56,7 @@ class ArtifactLinksTest {
                 object : Dispatcher() {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.path!!
-                        if (path.startsWith("/api/installations/fixture/api/runs/")) {
+                        if (path.startsWith("/api/installations/fixture/api/chats/")) {
                             paths.add(path)
                             if (request.getHeader("Cookie") != "cairn_session=fixture")
                                 return MockResponse()
@@ -65,7 +65,7 @@ class ArtifactLinksTest {
                         }
                         if (
                             path ==
-                                "/api/installations/fixture/api/runs/older/artifacts/file/visibility"
+                                "/api/installations/fixture/api/chats/older/artifacts/file/visibility"
                         ) {
                             assertEquals("PUT", request.method)
                             assertEquals("fixture", request.getHeader("X-CSRF-Token"))
@@ -73,8 +73,8 @@ class ArtifactLinksTest {
                         }
                         val body =
                             when (path) {
-                                "/api/installations/fixture/api/runs/older/artifacts/file?metadata=1",
-                                "/api/installations/fixture/api/runs/older/artifacts/file/visibility" ->
+                                "/api/installations/fixture/api/chats/older/artifacts/file?metadata=1",
+                                "/api/installations/fixture/api/chats/older/artifacts/file/visibility" ->
                                     wireJson.encodeToString(
                                         file.copy(
                                             visibility = if (public.get()) "public" else "private",
@@ -96,11 +96,11 @@ class ArtifactLinksTest {
                                             "cairn_session=fixture; Path=/; HttpOnly",
                                         )
                                         .setBody(beaconAccountFixture("fixture"))
-                                "/api/installations/fixture/api/runs/older/artifacts" ->
+                                "/api/installations/fixture/api/chats/older/artifacts" ->
                                     wireJson.encodeToString(listOf(file, sibling))
-                                "/api/installations/fixture/api/runs/older/artifacts/file?download=1" ->
+                                "/api/installations/fixture/api/chats/older/artifacts/file?download=1" ->
                                     "Document conservé depuis un ancien run."
-                                "/api/installations/fixture/api/runs/older/artifacts/sibling?download=1" ->
+                                "/api/installations/fixture/api/chats/older/artifacts/sibling?download=1" ->
                                     "Annexe du même run."
                                 "/api/installations/fixture/api/agents" ->
                                     wireJson.encodeToString(
@@ -176,7 +176,7 @@ class ArtifactLinksTest {
                                 onClick = {
                                     assertTrue(
                                         open(
-                                            "/api/installations/fixture/api/runs/older/artifacts/file?download=1"
+                                            "/api/installations/fixture/api/chats/older/artifacts/file?download=1"
                                         )
                                     )
                                 }
@@ -196,7 +196,7 @@ class ArtifactLinksTest {
             // Receiving the request precedes loading the document and enabling save.
             compose.waitUntil(15000) {
                 paths.contains(
-                    "/api/installations/fixture/api/runs/older/artifacts/file?download=1"
+                    "/api/installations/fixture/api/chats/older/artifacts/file?download=1"
                 ) &&
                     compose
                         .onAllNodes(hasContentDescription("Enregistrer") and isEnabled())
@@ -234,7 +234,7 @@ class ArtifactLinksTest {
             compose.onNodeWithTag("artifact-pager").performTouchInput { swipeLeft() }
             compose.waitUntil(10000) {
                 paths.contains(
-                    "/api/installations/fixture/api/runs/older/artifacts/sibling?download=1"
+                    "/api/installations/fixture/api/chats/older/artifacts/sibling?download=1"
                 )
             }
             compose.onNodeWithText("appendix.md").assertExists()
@@ -242,8 +242,8 @@ class ArtifactLinksTest {
             compose.onNodeWithContentDescription("Fermer le fichier").performClick()
             assertEquals(
                 listOf(
-                    "/api/installations/fixture/api/runs/older/artifacts",
-                    "/api/installations/fixture/api/runs/older/artifacts/file?download=1",
+                    "/api/installations/fixture/api/chats/older/artifacts",
+                    "/api/installations/fixture/api/chats/older/artifacts/file?download=1",
                 ),
                 paths.take(2),
             )

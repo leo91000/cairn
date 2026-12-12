@@ -15,17 +15,22 @@ const old = now - 2_000_000
 function fixture() {
   const db = new DatabaseSync(':memory:')
   // Extract the actual writer schemas, rather than approximating their constraints.
+  const chats = readFileSync(new URL('../../crates/installation/src/chats/storage.rs', import.meta.url), 'utf8')
+  db.exec('CREATE TABLE agents(id TEXT PRIMARY KEY); CREATE TABLE projects(id TEXT PRIMARY KEY);')
+  db.exec(chats.match(/CREATE TABLE conversations\([\s\S]*?\n\);/)[0])
+  db.exec('INSERT INTO agents(id) VALUES(\'agent\');')
+  db.exec('INSERT INTO conversations(id,slug,title,agent_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at) VALUES(\'chat\',\'slug\',\'\',\'agent\',0,\'active\',0,0,\'revision\',0,0,0)')
   const runs = readFileSync(new URL('../../crates/installation/src/runs/mod.rs', import.meta.url), 'utf8')
-  db.exec(runs.match(/r#"(CREATE TABLE runs\([\s\S]*?)"#,\n {4}projection_schema/)[1])
+  db.exec(runs.match(/SCHEMA: &str = r#"([\s\S]*?)"#;/)[1])
   const attempts = readFileSync(new URL('../../crates/installation/src/nodes/attempts.rs', import.meta.url), 'utf8')
   db.exec(attempts.match(/SCHEMA: &str = "([\s\S]*?)";/)[1])
   const store = readFileSync(new URL('../../crates/installation/src/store.rs', import.meta.url), 'utf8')
-  db.exec(store.match(/CREATE TABLE run_checkpoints\([^;]+;/)[0])
+  db.exec(store.match(/CREATE TABLE conversation_checkpoints\([^;]+;/)[0])
   const source = readFileSync(new URL('../../crates/installation/src/worker/progress.rs', import.meta.url), 'utf8')
   db.exec(source.match(/SCHEMA: &str = "([^"]+)"/)[1])
 
-  db.prepare(`INSERT INTO runs(id,chat_id,status,created_at,started_at,recovery_pending,resume_available,resume_count,boundary)
-    VALUES('run','task','running',?, ?,0,1,0,?)`).run(old, old, JSON.stringify({ chatExecution: { messageId: 'turn' } }))
+  db.prepare(`INSERT INTO conversation_executions(chat_id,status,created_at,started_at,recovery_pending,resume_available,resume_count,boundary)
+    VALUES('chat','running',?, ?,0,1,0,?)`).run(old, old, JSON.stringify({ chatExecution: { messageId: 'turn' } }))
   let checkpoint = { runnerId: 'attempt', process: { pid: 7, start: 'start', boot: 'boot' }, completed: false }
   let progress = {
     version: 1,
@@ -43,12 +48,12 @@ function fixture() {
   const write = (c = {}, p = {}) => {
     checkpoint = { ...checkpoint, ...c }
     progress = { ...progress, ...p }
-    db.prepare('INSERT OR REPLACE INTO run_checkpoints VALUES(?,?)').run('run', JSON.stringify(checkpoint))
-    db.prepare('INSERT OR REPLACE INTO run_progress VALUES(?,?)').run('run', JSON.stringify(progress))
+    db.prepare('INSERT OR REPLACE INTO conversation_checkpoints VALUES(?,?)').run('chat', JSON.stringify(checkpoint))
+    db.prepare('INSERT OR REPLACE INTO conversation_progress VALUES(?,?)').run('chat', JSON.stringify(progress))
   }
 
   write()
-  const read = () => decodeRunProgress(prepareRunProgress(db).get('run'))
+  const read = () => decodeRunProgress(prepareRunProgress(db).get('chat'))
   return { db, write, read }
 }
 
@@ -59,7 +64,7 @@ describe('writer progress → safe SQLite projection → policy', () => {
     expect(observeRunProgress(run, now)).toMatchObject({ status: 'bad', phase: 'provider', at: old })
     expect(JSON.stringify(run)).not.toContain('private-digest')
     expect(JSON.stringify(run)).not.toContain('hidden')
-    const plan = db.prepare(`EXPLAIN QUERY PLAN ${prepareRunProgress(db).sourceSQL}`).all('run').map(row => row.detail).join('\n')
+    const plan = db.prepare(`EXPLAIN QUERY PLAN ${prepareRunProgress(db).sourceSQL}`).all('chat').map(row => row.detail).join('\n')
     expect(plan).not.toMatch(/SCAN/)
     db.close()
   })
@@ -125,7 +130,7 @@ describe('writer progress → safe SQLite projection → policy', () => {
     const { db, read, write } = fixture()
     write({ completed: true, terminalCode: 0, settled: { status: 'succeeded' } }, { advancedAt: now })
     expect(observeRunProgress(read(), now).status).toBe('bad')
-    db.prepare('UPDATE runs SET status=\'succeeded\',finished_at=?').run(now)
+    db.prepare('UPDATE conversation_executions SET status=\'succeeded\',finished_at=?').run(now)
     write({ process: null })
     expect(observeRunProgress(read(), now).status).toBe('unknown')
     write({}, { finalizedAt: now })
@@ -136,20 +141,15 @@ describe('writer progress → safe SQLite projection → policy', () => {
 
 it('accepts only future canonical waits for the current resumable owner and turn', () => {
   const { db, read } = fixture()
-  const chats = readFileSync(new URL('../../crates/installation/src/chats/storage.rs', import.meta.url), 'utf8')
-  db.exec('CREATE TABLE agents(id TEXT PRIMARY KEY); CREATE TABLE projects(id TEXT PRIMARY KEY);')
-  db.exec(chats.match(/CREATE TABLE conversations\([\s\S]*?\n\);/)[0])
   const waits = readFileSync(new URL('../../crates/installation/src/waits/sql.rs', import.meta.url), 'utf8')
   db.exec(waits.match(/CREATE TABLE durable_wakeups\([\s\S]*?\n\);/)[0])
-  db.exec('INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at) VALUES(\'chat\',\'slug\',\'\',\'agent\',\'run\',0,\'active\',0,0,\'revision\',0,0,0)')
   db.prepare('INSERT INTO durable_wakeups(chat_id,id,message_id,reason,seconds,created_at,wake_at) VALUES(\'chat\',\'wait\',\'turn\',\'\',60,?,?)').run(now, now + 60000)
-  db.exec(chats.match(/CREATE UNIQUE INDEX conversations_run[^;]+;/)[0])
   db.exec(waits.match(/CREATE UNIQUE INDEX durable_wakeups_chat[^;]+;/)[0])
-  const plan = db.prepare(`EXPLAIN QUERY PLAN ${canonicalWaitSql}`).all('run', now).map(row => row.detail).join('\n')
+  const plan = db.prepare(`EXPLAIN QUERY PLAN ${canonicalWaitSql}`).all('chat', now).map(row => row.detail).join('\n')
   expect(plan).not.toMatch(/SCAN [rwc]\b/)
-  const valid = () => db.prepare(canonicalWaitSql).get('run', now).valid
+  const valid = () => db.prepare(canonicalWaitSql).get('chat', now).valid
   expect(valid()).toBe(0)
-  db.exec('UPDATE runs SET status=\'succeeded\'')
+  db.exec('UPDATE conversation_executions SET status=\'succeeded\'')
   expect(valid()).toBe(1)
   expect(observeRunProgress({ ...read(), progress: null, validFutureWait: valid() }, now)).toMatchObject({ status: 'expected', phase: 'waiting' })
   for (const statement of ['UPDATE conversations SET paused=1', 'UPDATE conversations SET paused=0,lifecycle=\'deleted\'']) {
@@ -166,7 +166,7 @@ it('accepts only future canonical waits for the current resumable owner and turn
 
 it('keeps a settled wait advisory while overdue wakeups retain their own signal', () => {
   const { db, read, write } = fixture()
-  db.exec('UPDATE runs SET status=\'waiting\'')
+  db.exec('UPDATE conversation_executions SET status=\'waiting\'')
   write({ process: null, terminalCode: 0 }, { phase: 'finalizing', finalizedAt: now })
   expect(observeRunProgress({ ...read(), validFutureWait: 1 }, now)).toMatchObject({ status: 'expected', phase: 'waiting' })
   expect(observeRunProgress({ ...read(), validFutureWait: 0 }, now)).toMatchObject({ status: 'unknown', phase: 'waiting' })
@@ -175,7 +175,7 @@ it('keeps a settled wait advisory while overdue wakeups retain their own signal'
 
 it('requires an attempt-bound physical certificate for failed and code-zero outcomes', () => {
   const { db, read, write } = fixture()
-  db.exec('UPDATE runs SET status=\'failed\'')
+  db.exec('UPDATE conversation_executions SET status=\'failed\'')
   write({ process: null, terminalCode: null, completed: true }, { phase: 'finalizing' })
   for (const code of [null, 0, 17, 70, 143]) {
     write({ terminalCode: code })
@@ -195,12 +195,12 @@ it('requires an attempt-bound physical certificate for failed and code-zero outc
 
 it('keeps new-manager/old-node terminal settlement and queued admission unknown', () => {
   const { db, read, write } = fixture()
-  db.exec('UPDATE runs SET status=\'succeeded\'')
+  db.exec('UPDATE conversation_executions SET status=\'succeeded\'')
   write({ process: null, terminalCode: 0 }, { phase: 'finalizing', finalizedAt: null })
   expect(observeRunProgress(read(), now)).toMatchObject({ status: 'unknown', phase: 'finalizing' })
   write({ terminalCode: 70, finalizationFailureAttempt: 'attempt' })
   expect(observeRunProgress(read(), now).status).toBe('bad')
-  db.exec('UPDATE runs SET status=\'queued\'')
+  db.exec('UPDATE conversation_executions SET status=\'queued\'')
   write({ terminalCode: null, finalizationFailureAttempt: null }, { phase: 'provider' })
   expect(observeRunProgress(read(), now).status).toBe('unknown')
   db.close()
@@ -210,7 +210,7 @@ it('preserves authoritative flush failures independently of absent progress cove
   const { db, read, write } = fixture()
   write({ finalizationFailureAttempt: 'attempt', terminalCode: 70 }, { turnId: 'previous' })
   for (const status of ['running', 'waiting', 'failed']) {
-    db.prepare('UPDATE runs SET status=?').run(status)
+    db.prepare('UPDATE conversation_executions SET status=?').run(status)
     expect(observeRunProgress(read(), now)).toMatchObject({ status: 'bad', phase: 'failed_flush' })
   }
 
@@ -228,7 +228,7 @@ it('keeps relay or parse gaps unknown without hiding positive finalization failu
   write({ finalizationFailureAttempt: 'attempt', terminalCode: 70 })
   expect(observeRunProgress(read(), now).status).toBe('bad')
   write({ finalizationFailureAttempt: null, terminalCode: 0, process: null }, { finalizedAt: now })
-  db.exec('UPDATE runs SET status=\'succeeded\'')
+  db.exec('UPDATE conversation_executions SET status=\'succeeded\'')
   expect(observeRunProgress(read(), now).status).toBe('good')
   db.close()
 })

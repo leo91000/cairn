@@ -60,15 +60,15 @@ CREATE TABLE account_exhaustion(
  at INTEGER NOT NULL CHECK(at BETWEEN 0 AND 9007199254740991),
  model TEXT NOT NULL
 ) WITHOUT ROWID;
--- Background title/avatar work also leases accounts and has no runs row.
+-- Background title/avatar work also leases accounts and has no execution row.
 -- Process-local credentials are invalidated on restart, before admission resumes.
 CREATE TABLE account_leases(
- run_id TEXT PRIMARY KEY NOT NULL,
+ chat_id TEXT PRIMARY KEY NOT NULL,
  account_id TEXT NOT NULL REFERENCES coding_agent_accounts(id) ON DELETE RESTRICT,
  provider TEXT NOT NULL CHECK(provider IN ('codex','claude','opencode','antigravity')),
  model TEXT NOT NULL, home TEXT NOT NULL
 );
-CREATE INDEX account_leases_account ON account_leases(account_id,run_id);
+CREATE INDEX account_leases_account ON account_leases(account_id,chat_id);
 ";
 
 const COLUMNS: &str = "id,provider,name,enabled,email,plan,identity,created_at,checked_at,state,error,last_used_at,max_concurrent_runs,reset_error,priority,model_provider,model_provider_name,revision";
@@ -346,7 +346,7 @@ impl Db<'_> {
         Ok(self
             .0
             .prepare_cached(
-                "SELECT run_id,account_id,provider,model,home FROM account_leases ORDER BY run_id",
+                "SELECT chat_id,account_id,provider,model,home FROM account_leases ORDER BY chat_id",
             )?
             .query_map([], lease_row)?
             .collect::<rusqlite::Result<_>>()?)
@@ -358,7 +358,7 @@ impl Db<'_> {
         let lease = self
             .0
             .prepare_cached(
-                "SELECT account_id,model FROM account_leases WHERE run_id=? AND provider='antigravity'",
+                "SELECT account_id,model FROM account_leases WHERE chat_id=? AND provider='antigravity'",
             )?
             .query_row([run_id], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -408,7 +408,7 @@ impl Db<'_> {
             ));
         }
         self.0.execute(
-            "INSERT INTO account_leases(run_id,account_id,provider,model,home) VALUES (?,?,?,?,?)",
+            "INSERT INTO account_leases(chat_id,account_id,provider,model,home) VALUES (?,?,?,?,?)",
             params![
                 lease.run_id,
                 lease.account_id,
@@ -422,7 +422,7 @@ impl Db<'_> {
 
     pub fn relocate_account_lease(&self, lease: &Lease) -> Result<()> {
         let changed = self.0.execute(
-            "UPDATE account_leases SET home=? WHERE run_id=? AND account_id=? AND provider=?",
+            "UPDATE account_leases SET home=? WHERE chat_id=? AND account_id=? AND provider=?",
             params![
                 lease.home.to_string_lossy(),
                 lease.run_id,
@@ -440,7 +440,7 @@ impl Db<'_> {
 
     pub fn remove_account_lease(&self, run: &str) -> Result<()> {
         self.0
-            .execute("DELETE FROM account_leases WHERE run_id=?", [run])?;
+            .execute("DELETE FROM account_leases WHERE chat_id=?", [run])?;
         Ok(())
     }
 }

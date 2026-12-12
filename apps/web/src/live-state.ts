@@ -1,11 +1,11 @@
 import type { ChatView } from '../../../packages/contracts/chats'
 import type { ChatChanges, LiveState } from '../../../packages/contracts/live'
 
-/** The conversation's run is the state's own `run`: compact streams and saved copies omit it. */
-export function withChatRun(state: LiveState): LiveState {
-  if (!state.chat || state.chat.run !== undefined)
+/** The conversation's execution is the state's own `execution`: compact streams and saved copies omit it. */
+export function withChatExecution(state: LiveState): LiveState {
+  if (!state.chat || state.chat.execution !== undefined)
     return state
-  return { ...state, chat: { ...state.chat, run: state.run } }
+  return { ...state, chat: { ...state.chat, execution: state.execution } }
 }
 
 export function applyChatChanges(chats: ChatView[], changes: ChatChanges): ChatView[] {
@@ -26,7 +26,7 @@ export function applyChatChanges(chats: ChatView[], changes: ChatChanges): ChatV
  * list, and list changes on their own; both apply to the list received before.
  */
 export function nextLiveState(previous: LiveState | undefined, state: LiveState | undefined, changes?: ChatChanges): LiveState | undefined {
-  let next = state ? withChatRun(state) : previous
+  let next = state ? withChatExecution(state) : previous
   if (next && state && !state.chats && previous?.chats)
     next = { ...next, chats: previous.chats }
   if (next?.chats && changes)

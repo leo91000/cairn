@@ -1,5 +1,5 @@
 import type { ChatWakeup } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineNotice } from '../../../packages/contracts/generated/typescript/TimelineNotice'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import type { ActivityGroups } from '../src/activity'
@@ -11,13 +11,13 @@ import { activityEntries } from '../src/activity'
  * plain lifecycle notices. The server's own folding is qualified by the Rust reducer tests and
  * the shared `timeline-corpus.json`, never re-derived here.
  */
-export function withTimeline(input: RunEvent[]): { events: RunEvent[], cards: TimelineEntry[] } {
-  const events: RunEvent[] = []
+export function withTimeline(input: ChatEvent[]): { events: ChatEvent[], cards: TimelineEntry[] } {
+  const events: ChatEvent[] = []
   const cards = new Map<string, TimelineEntry>()
   let turn = 0
-  const card = (event: RunEvent, id: string, content: TimelineEntry['content']): TimelineEntry => ({
+  const card = (event: ChatEvent, id: string, content: TimelineEntry['content']): TimelineEntry => ({
     id,
-    runId: event.runId,
+    chatId: event.chatId,
     position: event.id,
     revision: event.id,
     source: event.id,
@@ -27,7 +27,7 @@ export function withTimeline(input: RunEvent[]): { events: RunEvent[], cards: Ti
     updatedAt: event.createdAt,
     content,
   })
-  const notice = (event: RunEvent, value: Partial<TimelineNotice>) => {
+  const notice = (event: ChatEvent, value: Partial<TimelineNotice>) => {
     cards.set(`notice:${event.id}`, card(event, `notice:${event.id}`, {
       kind: 'notice',
       notice: {
@@ -120,7 +120,7 @@ export function withTimeline(input: RunEvent[]): { events: RunEvent[], cards: Ti
 }
 
 /** `activityEntries` over raw test events, with the stand-in cards above. */
-export function fixtureEntries(input: RunEvent[], chat = false, groups?: ActivityGroups, pendingWakeup?: ChatWakeup | null) {
+export function fixtureEntries(input: ChatEvent[], chat = false, groups?: ActivityGroups, pendingWakeup?: ChatWakeup | null) {
   const { events, cards } = withTimeline(input)
   return activityEntries(events, chat, groups, pendingWakeup, cards)
 }

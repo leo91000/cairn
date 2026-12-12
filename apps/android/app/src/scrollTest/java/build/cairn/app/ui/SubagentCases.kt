@@ -90,11 +90,11 @@ abstract class SubagentCases {
     fun workingIndicatorFollowsStatusOnlyUpdates() =
         conversation(withSubagents = false) { current ->
             compose.onNodeWithTag("agent-working").assertIsDisplayed()
-            current.updateAndGet { it.copy(run = it.run!!.copy(status = "queued")) }
+            current.updateAndGet { it.copy(execution = it.execution!!.copy(status = "queued")) }
             compose.waitUntil(10000) {
                 compose.onAllNodesWithTag("agent-working").fetchSemanticsNodes().isEmpty()
             }
-            current.updateAndGet { it.copy(run = it.run!!.copy(status = "running")) }
+            current.updateAndGet { it.copy(execution = it.execution!!.copy(status = "running")) }
             compose.waitUntil(10000) {
                 compose.onAllNodesWithTag("agent-working").fetchSemanticsNodes().isNotEmpty()
             }
@@ -112,24 +112,22 @@ abstract class SubagentCases {
                     title = "Audit des webhooks",
                     agentId = MAIN_AGENT_ID,
                     agentName = "Agent principal",
-                    runId = "run",
-                    run =
-                        Run(
-                            id = "run",
+                    execution =
+                        ConversationExecution(
+                            chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             status = "running",
                             startedAt = now - 90_000,
-                            taskId = "",
                         ),
                 )
             var serial = 0L
             fun event(type: String, at: Long, payload: JsonObject) =
-                RunEvent(
+                ChatEvent(
                     id = ++serial,
                     createdAt = now - at,
                     type = type,
                     text = "",
                     payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
-                    runId = "run",
+                    chatId = chat.id,
                 )
             fun item(type: String, at: Long, body: JsonObjectBuilder.() -> Unit) =
                 event(type, at, buildJsonObject { put("item", buildJsonObject(body)) })
@@ -276,7 +274,6 @@ abstract class SubagentCases {
                             state,
                             "6cc6efab-10af-54c7-a91b-dcff664166a1",
                             openChat = {},
-                            openRun = {},
                             back = {},
                         )
                 }

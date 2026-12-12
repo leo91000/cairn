@@ -22,11 +22,11 @@ function record(): CachedHistory {
     version: 2,
     cursor: 2,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [{
       id: 2,
-      runId: 'r',
+      chatId: 'c',
       createdAt: 1,
       type: 'item.completed',
       text: 'saved',
@@ -45,26 +45,26 @@ it('isolates sessions and routes, and copies snapshots before retaining them', a
   value.events[0].text = 'mutated'
   expect((await readHistory('session', '/chats/a/stream'))?.events[0].text).toBe('saved')
   expect(await readHistory('other', '/chats/a/stream')).toBeUndefined()
-  expect(await readHistory('session', '/runs/a/stream')).toBeUndefined()
+  expect(await readHistory('session', '/chats/b/stream')).toBeUndefined()
   expect(await cacheScope('session')).not.toContain('session')
 })
-it('saves a conversation without the list and the duplicated chat run, and the list apart', async () => {
-  const run = { id: 'r', status: 'succeeded' }
+it('saves a conversation without the list and the duplicated chat execution, and the list apart', async () => {
+  const execution = { chatId: 'c', status: 'succeeded' }
   const value = {
     ...record(),
     state: {
-      run,
+      execution,
       chat: { id: 'c', messages: [] },
       chats: [{ id: 'c' }, { id: 'd' }],
       artifacts: [],
     },
   } as unknown as CachedHistory
-  value.state.chat!.run = run as never
+  value.state.chat!.execution = execution as never
   await writeHistory('session', '/chats/c/stream', value)
 
   const saved = await readHistory('session', '/chats/c/stream')
   expect(saved?.state.chats).toBeUndefined()
-  expect(saved?.state.chat?.run).toEqual(run)
+  expect(saved?.state.chat?.execution).toEqual(execution)
 
   expect(await readChatList('session')).toBeUndefined()
   await writeChatList('session', { chats: [{ id: 'c' }] as never, planTurnsEnabled: true, savedAt: Date.now() })
@@ -139,7 +139,7 @@ it('retains a bounded suffix of timeline cards together with their source events
   const events = Array.from({ length: 4 }, (_, i) => ({ ...record().events[0], id: i + 1 }))
   const entries = events.map(event => ({
     id: `reply:${event.id}`,
-    runId: 'r',
+    chatId: 'c',
     position: event.id === 4 ? 1 : event.id,
     source: event.id,
     revision: event.id,
@@ -172,7 +172,7 @@ it('retains an older active background wait when the history suffix is trimmed',
   const events = Array.from({ length: 4 }, (_, i) => ({ ...record().events[0], id: i + 1, text: 'x'.repeat(600 * 1024) }))
   const wait = {
     id: 'wait:1',
-    runId: 'r',
+    chatId: 'c',
     position: 1,
     source: 1,
     revision: 1,

@@ -7,6 +7,15 @@
       "minimum": 0,
       "type": "integer"
     },
+    "chatsByStatus": {
+      "additionalProperties": {
+        "format": "uint32",
+        "minimum": 0,
+        "type": "integer"
+      },
+      "description": "Retained conversations with execution state by status.",
+      "type": "object"
+    },
     "concurrency": {
       "format": "uint32",
       "minimum": 0,
@@ -21,19 +30,10 @@
       "format": "uint32",
       "minimum": 0,
       "type": "integer"
-    },
-    "runsByStatus": {
-      "additionalProperties": {
-        "format": "uint32",
-        "minimum": 0,
-        "type": "integer"
-      },
-      "description": "Retained runs by status.",
-      "type": "object"
     }
   },
   "required": [
-    "runsByStatus",
+    "chatsByStatus",
     "agents",
     "projects",
     "hookRules",

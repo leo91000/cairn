@@ -78,7 +78,7 @@ impl BeforeRetirement {
 
 fn pressure_requested_by(record: &Value, run: &Value) -> bool {
     record["requestingRun"].is_string()
-        && record["requestingRun"] == run["id"]
+        && record["requestingRun"] == run["chatId"]
         && record["requestingExecution"] == *crate::waits::execution_id(run)
         && record["requestingRevision"] == run["environmentAdmissionRevision"]
 }
@@ -609,7 +609,7 @@ pub(crate) fn reclaim_under_pressure(
         &json!({
             "id": pressure_reclaim_key(node),
             "victim": victim,
-            "requestingRun": requester.map(|run| &run["id"]),
+            "requestingRun": requester.map(|run| &run["chatId"]),
             "requestingExecution": requester.map(crate::waits::execution_id),
             "requestingRevision": requester.map(|run| &run["environmentAdmissionRevision"]),
             "backgroundRetirementId": background_retirement,
@@ -814,16 +814,16 @@ pub fn pending(db: &Db<'_>, run: &str) -> Result<bool> {
 pub(crate) fn runs_on_node(db: &Db<'_>, node: &str) -> Result<Vec<String>> {
     let mut runs =
         db.0.prepare_cached(
-            "SELECT runs.id FROM runs LEFT JOIN run_checkpoints ON run_checkpoints.run_id=runs.id
-             WHERE (json_type(runs.boundary,'$.environmentExpired') IS NOT 'true'
-                 AND (runs.placement_node_id=?1 OR json_extract(run_checkpoints.state,'$.nodeId')=?1))
+            "SELECT r.chat_id FROM conversation_executions r LEFT JOIN conversation_checkpoints c ON c.chat_id=r.chat_id
+             WHERE (json_type(r.boundary,'$.environmentExpired') IS NOT 'true'
+                 AND (r.placement_node_id=?1 OR json_extract(c.state,'$.nodeId')=?1))
                 OR EXISTS(SELECT 1 FROM placements p JOIN attempts a ON a.id=p.id
-                    WHERE p.run_id=runs.id AND p.node_id=?1 AND a.released=0
-                      AND (json_type(runs.boundary,'$.environmentExpired') IS NOT 'true'
-                        OR runs.placement_target_node_id IS NULL OR runs.placement_target_node_id=p.node_id)
+                    WHERE p.chat_id=r.chat_id AND p.node_id=?1 AND a.released=0
+                      AND (json_type(r.boundary,'$.environmentExpired') IS NOT 'true'
+                        OR r.placement_target_node_id IS NULL OR r.placement_target_node_id=p.node_id)
                       AND NOT EXISTS(SELECT 1 FROM records retired
                           WHERE retired.kind='environment-retirements'
-                            AND json_extract(retired.data,'$.runId')=runs.id
+                            AND json_extract(retired.data,'$.runId')=r.chat_id
                             AND (json_extract(retired.data,'$.attempt')=a.id
                               OR EXISTS(SELECT 1 FROM json_each(retired.data,'$.attempts') held
                                   WHERE json_extract(held.value,'$.id')=a.id))))",
@@ -845,7 +845,7 @@ pub(crate) fn expire_node_in(
     let mut expired = Vec::new();
     for run in runs_on_node(db, node)? {
         let purging = db
-            .conversation_for_run(&run)?
+            .conversation(&run)?
             .is_some_and(|chat| chat.lifecycle == cairn_contracts::ConversationLifecycle::Purging);
         if db.get(PENDING, &run)?.is_some() || purging {
             continue;
@@ -940,7 +940,7 @@ pub(crate) fn request_in(
     let mut had_wait = false;
     let mut preserve_wait_boundary = false;
     let mut wait_input_turn = None;
-    if let Some(mut chat) = db.conversation_for_run(run_id)? {
+    if let Some(mut chat) = db.conversation(run_id)? {
         if active && crate::chats::continuation::accepted_wait_input(db, &chat, &run)? {
             wait_input_turn = run["chatExecution"]["messageId"]
                 .as_str()
@@ -1071,7 +1071,7 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     if !pending.cancelled
         && current["chatExecution"]["messageId"]
             == pending.environment["chatExecution"]["messageId"]
-        && let Some(mut chat) = db.conversation_for_run(run_id)?
+        && let Some(mut chat) = db.conversation(run_id)?
         && chat.wakeup.is_none()
     {
         // A refusal may have arrived after the first snapshot. If revocation
@@ -1099,7 +1099,7 @@ fn detach_pending_in(db: &Db<'_>, run_id: &str) -> Result<()> {
     } else if (pending.environment["status"] == RunStatus::Succeeded
         || current["status"] == RunStatus::Succeeded)
         && db
-            .conversation_for_run(run_id)?
+            .conversation(run_id)?
             .is_some_and(|chat| chat.wakeup.is_some())
     {
         db.change_run(
@@ -1130,7 +1130,7 @@ pub(crate) fn pending_keeps_wait_queue(db: &Db<'_>, run: &Value) -> Result<bool>
     if run["environmentExpired"] != true {
         return Ok(false);
     }
-    let Some(pending) = db.get(PENDING, crate::validation::text(run, "id"))? else {
+    let Some(pending) = db.get(PENDING, crate::validation::text(run, "chatId"))? else {
         return Ok(false);
     };
     let pending: Pending = serde_json::from_value(pending)?;
@@ -1246,7 +1246,7 @@ fn detach_environment_in(
     let retirement_id = retirement.id.clone();
     db.put(RETIREMENTS, &serde_json::to_value(retirement)?)?;
 
-    let chat = db.conversation_for_run(run_id)?;
+    let chat = db.conversation(run_id)?;
     let interrupted = RunStatus::of(&run).is_some_and(RunStatus::is_active);
     let waiting = chat.as_ref().is_some_and(|chat| chat.wakeup.is_some());
     let chat_ready = chat.as_ref().is_none_or(|chat| {
@@ -1300,7 +1300,6 @@ fn detach_environment_in(
         session_id: Some(None),
         resume_available: Some(false),
         workspace: Some(None),
-        workspace_cleaned_at: Some(None),
         recovery_pending: Some(false),
         capacity_wait_until: Some(None),
         account_wait_reason: Some(None),
@@ -1412,7 +1411,7 @@ fn detach_environment_in(
     )?;
 
     // Terminal settlement can pause the chat and advance its revision.
-    if let Some(mut chat) = db.conversation_for_run(run_id)? {
+    if let Some(mut chat) = db.conversation(run_id)? {
         chat.environment_expired = !resume;
         chat.environment_expired_at = Some(expired_at);
         chat.environment_error = None;
@@ -1794,7 +1793,7 @@ fn save_progress(
         db.put(RETIREMENTS, &serde_json::to_value(retirement)?)?;
     }
     // The expired conversation shows why its previous environment is still retained.
-    if let Some(mut chat) = db.conversation_for_run(&run)?
+    if let Some(mut chat) = db.conversation(&run)?
         && current
         && chat.environment_error != error
         && (error.is_none() || chat.environment_expired)
@@ -1817,19 +1816,20 @@ mod tests {
         store
             .transaction(|db| {
                 for live in [false, true] {
-                    let (run, chat) = (id(), id());
-                    db.add_run_fixture(&json!({
-                        "id": run, "taskId": chat, "status": "running",
-                        "sessionId": "saved", "workspace": "/saved",
-                        "chatExecution": { "messageId": "turn", "text": "Finish the job" },
-                    }))?;
+                    let chat = id();
+                    let run = chat.clone();
                     let time = now();
                     db.save_conversation_boundary(&json!({
-                        "id": chat, "runId": run,
+                        "id": chat,
                         "wakeup": {
                             "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
                             "createdAt": time - 2_000, "wakeAt": time - 1_000,
                         },
+                    }))?;
+                    db.add_run_fixture(&json!({
+                        "chatId": chat, "status": "running",
+                        "sessionId": "saved", "workspace": "/saved",
+                        "chatExecution": { "messageId": "turn", "text": "Finish the job" },
                     }))?;
                     request_in(
                         db,
@@ -1877,18 +1877,19 @@ mod tests {
         let store = crate::store::Store::open(directory.path()).unwrap();
         store
             .transaction(|db| {
-                let (run, chat, turn) = (id(), id(), id());
+                let (chat, turn) = (id(), id());
+                let run = chat.clone();
                 let time = now();
-                db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "failed", "finishedAt": time,
-                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
-                }))?;
                 db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run,
+                    "id": chat,
                     "wakeup": {
                         "id": id(), "messageId": turn, "reason": "Wait", "seconds": 1,
                         "createdAt": time - 2_000, "wakeAt": time - 1_000,
                     },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "failed", "finishedAt": time,
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
                 }))?;
                 request_in(
                     db,
@@ -1919,19 +1920,20 @@ mod tests {
         let store = crate::store::Store::open(directory.path()).unwrap();
         store
             .transaction(|db| {
-                let (run, chat, turn, first, second) = (id(), id(), id(), id(), id());
+                let (chat, turn, first, second) = (id(), id(), id(), id());
+                let run = chat.clone();
                 let time = now();
-                db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "running", "startedAt": time - 5_000,
-                    "executionBackend": "native", "sessionId": "saved",
-                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
-                }))?;
                 db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run,
+                    "id": chat,
                     "wakeup": {
                         "id": id(), "messageId": turn, "reason": "Wait", "seconds": 1,
                         "createdAt": time - 2_000, "wakeAt": time - 1_000,
                     },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "running", "startedAt": time - 5_000,
+                    "executionBackend": "native", "sessionId": "saved",
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
                 }))?;
                 db.save_checkpoint_boundary(&run, &json!({
                     "launched": true, "launchedTurn": turn, "runnerId": id(),
@@ -1976,18 +1978,11 @@ mod tests {
         let store = crate::store::Store::open(directory.path()).unwrap();
         store
             .transaction(|db| {
-                let (run, chat, turn, next, destination) = (id(), id(), id(), id(), id());
-                db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "running",
-                    "sessionId": "saved", "workspace": "/saved",
-                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
-                }))?;
-                let saved = db.run(&run)?.unwrap();
-                db.save_agent(&serde_json::from_value(saved["snapshot"]["agent"].clone())?)?;
+                let (chat, turn, next, destination) = (id(), id(), id(), id());
+                let run = chat.clone();
                 let time = now();
                 db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run,
+                    "id": chat,
                     "agentId": crate::config::MAIN_AGENT_ID,
                     "nativeProvenanceUnknown": false,
                     "wakeup": {
@@ -1995,6 +1990,14 @@ mod tests {
                         "createdAt": time - 2_000, "wakeAt": time - 1_000,
                     },
                 }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "running",
+                    "sessionId": "saved", "workspace": "/saved",
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+                }))?;
+                let saved = db.run(&run)?.unwrap();
+                db.save_agent(&serde_json::from_value(saved["snapshot"]["agent"].clone())?)?;
                 assert!(request_in(
                     db,
                     &run,
@@ -2110,25 +2113,26 @@ mod tests {
         let store = crate::store::Store::open(directory.path()).unwrap();
         store
             .transaction(|db| {
-                let (run, chat, turn, wakeup, first, before, after) =
-                    (id(), id(), id(), id(), id(), id(), id());
+                let (chat, turn, wakeup, first, before, after) =
+                    (id(), id(), id(), id(), id(), id());
+                let run = chat.clone();
                 let time = now();
-                db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "running", "createdAt": time - 900_000,
-                    "sessionId": "saved", "workspace": "/saved",
-                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
-                }))?;
-                let saved = db.run(&run)?.unwrap();
-                db.save_agent(&serde_json::from_value(saved["snapshot"]["agent"].clone())?)?;
                 db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run, "agentId": crate::config::MAIN_AGENT_ID,
+                    "id": chat, "agentId": crate::config::MAIN_AGENT_ID,
                     "nativeProvenanceUnknown": false,
                     "wakeup": {
                         "id": wakeup, "messageId": turn, "reason": "Wait", "seconds": 1,
                         "createdAt": time - 800_000, "wakeAt": time - 799_000,
                     },
                 }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "running", "createdAt": time - 900_000,
+                    "sessionId": "saved", "workspace": "/saved",
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+                }))?;
+                let saved = db.run(&run)?.unwrap();
+                db.save_agent(&serde_json::from_value(saved["snapshot"]["agent"].clone())?)?;
                 db.put_message(&json!({
                     "id": first, "chatId": chat, "text": "Earlier follow-up",
                     "mode": "queue", "status": "queued", "createdAt": time - 5_000,
@@ -2198,22 +2202,23 @@ mod tests {
                 (false, false, false),
                 (false, false, true),
             ] {
-                let (run, chat_id, turn, wakeup, followup) = (id(), id(), id(), id(), id());
+                let (chat_id, turn, wakeup, followup) = (id(), id(), id(), id());
+                let run = chat_id.clone();
                 let time = now();
-                let initial = db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat_id, "status": "running",
-                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
-                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
-                }))?;
-                db.save_agent(&serde_json::from_value(initial["snapshot"]["agent"].clone())?)?;
                 db.save_conversation_boundary(&json!({
-                    "id": chat_id, "runId": run, "agentId": crate::config::MAIN_AGENT_ID,
+                    "id": chat_id, "agentId": crate::config::MAIN_AGENT_ID,
                     "nativeProvenanceUnknown": false,
                     "wakeup": {
                         "id": wakeup, "messageId": turn, "reason": "Wait", "seconds": 1,
                         "createdAt": time - 2_000, "wakeAt": time - 1_000,
                     },
                 }))?;
+                let initial = db.add_run_fixture(&json!({
+                    "chatId": chat_id, "status": "running",
+                    "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "claude" } },
+                    "chatExecution": { "messageId": turn, "text": "Finish the job" },
+                }))?;
+                db.save_agent(&serde_json::from_value(initial["snapshot"]["agent"].clone())?)?;
                 let mut chat = db.conversation(&chat_id)?.unwrap();
                 crate::chats::continuation::request_takeover(db, &chat, &initial, time)?;
                 let mut scheduled = serde_json::to_value(chat.wakeup.take().unwrap())?;
@@ -2639,13 +2644,14 @@ mod tests {
             .transaction(|db| {
                 for completed in [false, true] {
                     let run_status = if completed { "succeeded" } else { "failed" };
-                    let (run, chat, turn, fresh, pending_rule) = (id(), id(), id(), id(), id());
+                    let (chat, turn, fresh, pending_rule) = (id(), id(), id(), id());
+                    let run = chat.clone();
+                    db.save_conversation_boundary(&json!({ "id": chat }))?;
                     db.add_run_fixture(&json!({
-                        "id": run, "taskId": chat, "status": run_status,
+                        "chatId": chat, "status": run_status,
                         "sessionId": "saved-session", "startedAt": 1, "finishedAt": 900,
                         "chatExecution": { "messageId": turn, "text": "Wake", "attachments": [] },
                     }))?;
-                    db.save_conversation_boundary(&json!({ "id": chat, "runId": run }))?;
                     db.save_checkpoint_boundary(
                         &run,
                         &json!({
@@ -2946,7 +2952,7 @@ mod tests {
         store
             .read(move |db| {
                 let recorded: i64 = db.0.query_row(
-                    "SELECT COUNT(*) FROM events WHERE run_id=? AND text='Late engine metadata'",
+                    "SELECT COUNT(*) FROM events WHERE chat_id=? AND text='Late engine metadata'",
                     [run],
                     |row| row.get(0),
                 )?;

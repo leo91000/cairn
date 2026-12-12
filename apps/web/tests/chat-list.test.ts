@@ -38,7 +38,7 @@ function saved(): CachedHistory {
     version: 2,
     cursor: 0,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),
@@ -48,13 +48,12 @@ function saved(): CachedHistory {
 it('forgets the saved copies of conversations that leave the server list', async () => {
   const { publishChats } = await import('../src/chat-list')
   const scope = await cacheScope('test-session')
-  for (const path of ['/chats/gone-slug/stream', '/chats/gone/stream', '/runs/gone-run/stream', '/chats/kept/stream'])
+  for (const path of ['/chats/gone-slug/stream', '/chats/gone/stream', '/chats/kept/stream'])
     await writeHistory(scope, path, saved())
 
   const gone = {
     id: 'gone',
     slug: 'gone-slug',
-    runId: 'gone-run',
     createdAt: 1,
   } as ChatView
   const kept = { id: 'kept', slug: '', createdAt: 1 } as ChatView
@@ -69,8 +68,6 @@ it('forgets the saved copies of conversations that leave the server list', async
   publishChats([kept])
   await vi.waitFor(() => expect(peekHistory(scope, '/chats/gone-slug/stream')).toBeUndefined())
   expect(peekHistory(scope, '/chats/gone/stream')).toBeUndefined()
-  // Run logs do not name their conversation: every saved one goes.
-  expect(peekHistory(scope, '/runs/gone-run/stream')).toBeUndefined()
   expect(peekHistory(scope, '/chats/kept/stream')).toBeDefined()
   expect(peekHistory(scope, '/chats/fresh/stream')).toBeUndefined()
 })

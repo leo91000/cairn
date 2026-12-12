@@ -716,7 +716,7 @@ async fn discord_script_runs_a_conversation_in_a_thread_end_to_end() {
     s.chat_tick(&std::collections::HashSet::new())
         .await
         .unwrap();
-    let run_id = text(&s.conversation_boundary(&chat).await.unwrap(), "runId").to_owned();
+    let run_id = text(&s.conversation_boundary(&chat).await.unwrap(), "id").to_owned();
     s.store
         .event(
             &run_id,
@@ -947,7 +947,7 @@ async fn finish_turn(s: &Service, delivery: &Value, answer: &str) {
         .conversation_boundary(text(delivery, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId").to_owned();
+    let run_id = text(&chat, "id").to_owned();
     s.store
         .event(
             &run_id,
@@ -1484,7 +1484,7 @@ async fn stop_plugin_turn_for_wait(
         .await
         .unwrap();
     let chat_id = text(&receipt, "chatId");
-    let run_id = text(&s.conversation_boundary(chat_id).await.unwrap(), "runId").to_owned();
+    let run_id = text(&s.conversation_boundary(chat_id).await.unwrap(), "id").to_owned();
     let turn = text(&receipt, "messageId");
     s.chat_acknowledge(&run_id, turn).await.unwrap();
     s.store
@@ -1512,7 +1512,7 @@ async fn stop_plugin_turn_for_wait(
     s.store
         .transaction(move |db| {
             db.0.execute(
-                "UPDATE events SET created_at=? WHERE run_id=?",
+                "UPDATE events SET created_at=? WHERE chat_id=?",
                 rusqlite::params![idle, silent_run],
             )?;
             Ok(())
@@ -1638,7 +1638,7 @@ async fn plugin_stop_discards_an_accepted_wait_after_the_previous_turn_stops() {
     let (chat, run, wakeup) = stop_plugin_turn_for_wait(&s, &connection).await;
     s.chat_pause(&chat, true).await.unwrap();
     let stopping = s.chat_detail(&chat).await.unwrap();
-    assert_eq!(stopping["run"]["status"], "cancelled");
+    assert_eq!(stopping["execution"]["status"], "cancelled");
     assert_eq!(stopping["waitResume"]["state"], "stopping");
     assert_eq!(stopping["wakeup"]["id"], wakeup);
 
@@ -1750,7 +1750,7 @@ async fn cancelling_a_queued_wait_resume_keeps_later_replies_out_of_the_plugin_d
     let stopped_wakeup = wakeup.clone();
     s.store.transaction(move |db| {
         let changed = db.0.execute(
-            "UPDATE events SET text='Unrecorded stop' WHERE run_id=? AND type='status' AND text='cancelled'
+            "UPDATE events SET text='Unrecorded stop' WHERE chat_id=? AND type='status' AND text='cancelled'
              AND id IN (SELECT event_id FROM stopped_turn_events WHERE turn_id=?)",
             rusqlite::params![stopped_run, stopped_wakeup],
         )?;
@@ -1788,8 +1788,8 @@ async fn a_queued_plugin_delivery_survives_replacing_the_stopped_turns_wait() {
         .unwrap();
     let detail = s.chat_detail(&chat_id).await.unwrap();
     assert!(detail["wakeup"].is_null());
-    assert_eq!(detail["run"]["status"], "cancelled");
-    let stopped_message = text(&detail["run"]["chatExecution"], "messageId");
+    assert_eq!(detail["execution"]["status"], "cancelled");
+    let stopped_message = text(&detail["execution"]["chatExecution"], "messageId");
     let stopped_delivery = common::plugin_deliveries(&s.store)
         .await
         .unwrap()
@@ -1969,7 +1969,7 @@ async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediatel
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     let agent = |text: &str| Some(json!({ "item": { "type": "agent_message", "text": text } }));
     s.store
         .event(
@@ -2061,7 +2061,7 @@ async fn replies_export_only_the_correlated_completed_turn_and_revoke_immediatel
 /// Dates the run's last event back, as if it was recorded `ms` ago.
 async fn age_last_event(s: &Service, run_id: &str, ms: i64) {
     let statement = format!(
-        "UPDATE events SET created_at=created_at-{ms} WHERE id=(SELECT MAX(id) FROM events WHERE run_id='{run_id}')"
+        "UPDATE events SET created_at=created_at-{ms} WHERE id=(SELECT MAX(id) FROM events WHERE chat_id='{run_id}')"
     );
     s.store
         .transaction(move |db| Ok(db.0.execute_batch(&statement)?))
@@ -2092,7 +2092,7 @@ async fn replies_answer_a_retried_turn_with_its_last_attempt() {
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
         let store = s.store.clone();
@@ -2157,7 +2157,7 @@ async fn replies_answer_a_retried_turn_stopped_by_cairn_with_its_last_attempt() 
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
         let store = s.store.clone();
@@ -2237,7 +2237,7 @@ async fn replies_wait_for_the_turn_cairn_retries_after_a_failure() {
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     let run = s.store.run(run_id).await.unwrap();
     assert_eq!(run["chatExecution"]["messageId"], receipt["messageId"]);
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
@@ -2455,7 +2455,7 @@ async fn replies_do_not_follow_a_retry_stopped_before_it_ran() {
         .conversation_boundary(text(&receipt, "chatId"))
         .await
         .unwrap();
-    let run_id = text(&chat, "runId");
+    let run_id = text(&chat, "id");
     let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
     let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
         let store = s.store.clone();
@@ -2535,7 +2535,7 @@ async fn replies_to_a_stopped_turn_do_not_carry_the_next_answer() {
             .conversation_boundary(text(&receipt, "chatId"))
             .await
             .unwrap();
-        let run_id = text(&chat, "runId");
+        let run_id = text(&chat, "id");
         let delivery = common::plugin_deliveries(&s.store).await.unwrap().remove(0);
         let event = |kind: &'static str, text: &'static str, payload: Option<Value>| {
             let store = s.store.clone();
@@ -2683,7 +2683,7 @@ async fn public_question_partial_answers_require_the_starters_authority() {
         .conversation_boundary(text(&delivery, "chatId"))
         .await
         .unwrap();
-    let run = text(&chat, "runId");
+    let run = text(&chat, "id");
     s.store
         .event(
             run,
@@ -2774,7 +2774,7 @@ async fn failures_before_acknowledgement_finish_and_followups_resume_stopped_run
             .conversation_boundary(text(&receipt, "chatId"))
             .await
             .unwrap();
-        let run = text(&chat, "runId");
+        let run = text(&chat, "id");
         s.store
             .change_run(
                 run,
@@ -2843,7 +2843,7 @@ async fn channel_fallback_questions_retry_and_controls_route_to_the_right_conver
         .conversation_boundary(text(&delivery, "chatId"))
         .await
         .unwrap();
-    let run = text(&chat, "runId");
+    let run = text(&chat, "id");
     s.store
         .event(
             run,
@@ -2985,7 +2985,7 @@ async fn optional_questions_are_not_republished_on_later_turns() {
         .conversation_boundary(text(&first, "chatId"))
         .await
         .unwrap();
-    let run = text(&chat, "runId");
+    let run = text(&chat, "id");
     s.store
         .event(
             run,
@@ -3090,7 +3090,7 @@ async fn reviewed_reduced_agent_grants_start_a_fresh_conversation() {
         .conversation_boundary(text(&second, "chatId"))
         .await
         .unwrap();
-    let run = s.store.run(text(&chat, "runId")).await.unwrap();
+    let run = s.store.run(text(&chat, "id")).await.unwrap();
     assert_eq!(run["snapshot"]["agent"]["access"]["sandbox"], "read-only");
 }
 
@@ -3375,7 +3375,7 @@ async fn plugin_management_is_owner_only_and_mcp_never_returns_secret_reads() {
         .unwrap();
     s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 boundary: Some(serde_json::json!({"isolated": true})),
@@ -3384,7 +3384,7 @@ async fn plugin_management_is_owner_only_and_mcp_never_returns_secret_reads() {
         )
         .await
         .unwrap();
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let config = s.mcps.run_configuration(&s, &run).await.unwrap();
     let token = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
     let response = common::send(

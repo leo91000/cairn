@@ -25,7 +25,7 @@ pub async fn should_yield(s: &Service) -> Result<bool> {
         .read(|db| {
             Ok(db.kv("deployment-lease")?.is_some()
                 || db.0.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM runs WHERE status='queued'
+                    "SELECT EXISTS(SELECT 1 FROM conversation_executions WHERE status='queued'
              AND provider='codex')",
                     [],
                     |row| row.get::<_, bool>(0),

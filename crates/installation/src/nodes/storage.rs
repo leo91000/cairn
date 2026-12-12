@@ -69,8 +69,10 @@ pub async fn monitor(s: Arc<Service>) {
 /// Observe running environments and retained VMs.
 fn monitored_runs(db: &mut Db<'_>) -> Result<Vec<Value>> {
     let mut runs = db.active()?;
-    let mut seen: std::collections::HashSet<String> =
-        runs.iter().map(|run| text(run, "id").to_owned()).collect();
+    let mut seen: std::collections::HashSet<String> = runs
+        .iter()
+        .map(|run| text(run, "chatId").to_owned())
+        .collect();
     for node in db.nodes_boundary()? {
         if node["revoked"] == true {
             continue;
@@ -98,7 +100,7 @@ fn monitored_runs(db: &mut Db<'_>) -> Result<Vec<Value>> {
 
 /// Records local storage usage.
 pub async fn refresh(s: &Service, run: &Value) -> Result<()> {
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let request = json!({});
     let status = controller(s, id, "storage-status", &request);
     refresh_with_status(s, run, status).await
@@ -109,7 +111,7 @@ pub(super) async fn refresh_with_status(
     run: &Value,
     status: impl Future<Output = Result<Value>>,
 ) -> Result<()> {
-    let id = text(run, "id");
+    let id = text(run, "chatId");
     let _refresh = s.node_storage_operation.storage_refresh(id).await;
     let status: DiskStatus = serde_json::from_value(status.await?)
         .map_err(|_| Error::unavailable("Node reported an unsupported storage status."))?;

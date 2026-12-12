@@ -152,8 +152,8 @@ impl Accepted {
             .read(move |db| {
                 // Capture only from a currently valid request, before its bearer expires.
                 let run = crate::installation_mcp::authorize_in(db, &bearer)?;
-                let run_id = text(&run, "id").to_owned();
-                let chat = db.conversation_for_run(&run_id)?;
+                let run_id = text(&run, "chatId").to_owned();
+                let chat = db.conversation(&run_id)?;
                 let requester = chat
                     .as_ref()
                     .and_then(|c| c.requested_by.as_ref())
@@ -166,10 +166,11 @@ impl Accepted {
                             return Err(revoked());
                         }
                         let profile = Profile::capture(db, &parent.agent_id)?;
+                        let parent_id = parent.id.clone();
                         Ok(Requester {
                             chat: parent,
                             profile,
-                            run_id: lineage.run_id.clone(),
+                            run_id: parent_id,
                         })
                     })
                     .transpose()?;
@@ -178,7 +179,7 @@ impl Accepted {
                 let native = [
                     "nativePrincipals",
                     "nativeAuthorityNodes",
-                    "nativeParentRunId",
+                    "nativeParentChatId",
                     "nativeParentAccess",
                     "nativeProvenanceUnknown",
                     "nativePluginGrants",
@@ -389,7 +390,7 @@ mod tests {
     async fn complete(f: &Fixture, run: &Value) {
         f.s.store
             .change_run(
-                text(run, "id"),
+                text(run, "chatId"),
                 crate::runs::RunChanges {
                     status: Some(RunStatus::Succeeded),
                     ..Default::default()
@@ -397,7 +398,10 @@ mod tests {
             )
             .await
             .unwrap();
-        f.s.mcps.revoke_run(&f.s, text(run, "id")).await.unwrap();
+        f.s.mcps
+            .revoke_run(&f.s, text(run, "chatId"))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -454,10 +458,10 @@ mod tests {
     #[tokio::test]
     async fn explicit_stop_revokes_completed_jobs_even_if_the_chat_resumes() {
         let (f, _, run, job) = accepted().await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let chat =
             f.s.store
-                .read(move |db| db.conversation_for_run(&run_id))
+                .read(move |db| db.conversation(&run_id))
                 .await
                 .unwrap()
                 .unwrap();
@@ -476,10 +480,10 @@ mod tests {
     #[tokio::test]
     async fn requester_deletion_revokes_without_an_own_agent_fallback() {
         let (f, _, run, job) = accepted().await;
-        let run_id = text(&run, "id").to_owned();
+        let run_id = text(&run, "chatId").to_owned();
         let chat =
             f.s.store
-                .read(move |db| db.conversation_for_run(&run_id))
+                .read(move |db| db.conversation(&run_id))
                 .await
                 .unwrap()
                 .unwrap();
@@ -672,10 +676,10 @@ mod tests {
                     f.remove_for(text(&caller["snapshot"]["agent"], "id")).await;
                 }
                 "delete" => {
-                    let run_id = text(&caller, "id").to_owned();
+                    let run_id = text(&caller, "chatId").to_owned();
                     let chat =
                         f.s.store
-                            .read(move |db| db.conversation_for_run(&run_id))
+                            .read(move |db| db.conversation(&run_id))
                             .await
                             .unwrap()
                             .unwrap();

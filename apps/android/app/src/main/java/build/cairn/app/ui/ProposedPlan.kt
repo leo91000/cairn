@@ -19,14 +19,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 
 /**
  * The approach a plan turn proposed. Only the latest one, before any later request, offers to
  * implement it: that queues an ordinary turn with the agent's usual permissions.
  */
 @Composable
-internal fun ProposedPlanCard(event: RunEvent, implement: (() -> Unit)?, enabled: Boolean) {
+internal fun ProposedPlanCard(event: ChatEvent, implement: (() -> Unit)?, enabled: Boolean) {
     val text = event.item().string("text").ifEmpty { event.text }
     Surface(
         Modifier.fillMaxWidth().testTag("proposed-plan"),

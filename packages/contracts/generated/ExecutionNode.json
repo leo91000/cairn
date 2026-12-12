@@ -35,10 +35,10 @@
         "nodeId": {
           "type": "string"
         },
-        "ownerRunId": {
+        "ownerChatId": {
           "type": "string"
         },
-        "pausedRunIds": {
+        "pausedChatIds": {
           "default": [],
           "items": {
             "type": "string"
@@ -65,7 +65,7 @@
       "required": [
         "id",
         "nodeId",
-        "ownerRunId",
+        "ownerChatId",
         "reason",
         "state"
       ],

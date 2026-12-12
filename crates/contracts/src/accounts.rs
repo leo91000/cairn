@@ -59,7 +59,7 @@ pub struct CodingAgentAccount {
     #[ts(type = "number")]
     #[serde(default = "account_parallel_runs")]
     pub max_concurrent_runs: u64,
-    pub active_run_ids: Vec<String>,
+    pub active_chat_ids: Vec<String>,
     pub usage: Option<AccountUsage>,
     /// Informational model-group quotas from an explicit Antigravity check.
     #[serde(default, skip_serializing_if = "Option::is_none")]

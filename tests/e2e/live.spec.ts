@@ -1,5 +1,5 @@
 import type { BrowserContext, Page } from '@playwright/test'
-import type { RunEvent } from '../../packages/contracts/contracts'
+import type { ChatEvent } from '../../packages/contracts/contracts'
 import type { Workspace } from './fixtures'
 import { createHash, randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
@@ -23,16 +23,17 @@ function historyNoise(id: string) {
   return Array.from({ length: 128 }, (_, index) => createHash('sha256').update(`${id}:${index}`).digest('hex')).join('')
 }
 
-async function timelineRun(workspace: Workspace, title: string) {
+async function timelineChat(workspace: Workspace, title: string) {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  return { chat, run: workspace.service.chatRun(chat.id, title) }
+  workspace.service.store.put('chats', { id: chat.id, title })
+  return { chat, execution: workspace.service.chatRun(chat.id, title) }
 }
 
 test('large timeline answers load completely through bounded content chunks', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const { run } = await timelineRun(workspace, 'Large timeline answer')
+  const { chat } = await timelineChat(workspace, 'Large timeline answer')
   const answer = `${'bounded fragment '.repeat(18_000)}end of large answer`
-  workspace.service.store.event(run.id, 'item.completed', '', {
+  workspace.service.store.event(chat.id, 'item.completed', '', {
     item: { id: 'large-answer', type: 'agent_message', text: answer },
   })
   const chunks: number[] = []
@@ -40,42 +41,35 @@ test('large timeline answers load completely through bounded content chunks', as
     if (response.url().includes('/timeline-content'))
       chunks.push(response.status())
   })
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await expect(page.locator('.activity-message').filter({ hasText: 'end of large answer' })).toBeVisible()
   expect(chunks.filter(status => status === 200).length).toBeGreaterThan(1)
 })
 
 test('chat groups visible calls despite diagnostics, updates and global event ID gaps', async ({ page, workspace }) => {
-  const original = workspace.service.store.runs().find(run => run.status === 'succeeded')!
-  const run = workspace.service.store.addRun({
-    ...original,
-    id: randomUUID(),
-    taskId: randomUUID(),
-    trigger: 'grouping-fixture',
-  })
-  const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.store.put('chats', { ...chat, runId: run.id, title: 'Visible tool groups' })
+  const other = await timelineChat(workspace, 'Other conversation')
+  const { chat, execution } = await timelineChat(workspace, 'Visible tool groups')
   for (let i = 0; i < 65; i++) {
     const item = { id: `group-tool-${i}`, type: 'command_execution', command: `echo grouping-${i}` }
-    workspace.service.store.event(run.id, 'item.started', '', { item: { ...item, status: 'in_progress' } })
-    workspace.service.store.event(run.id, 'diagnostic', 'heartbeat')
-    workspace.service.store.event(original.id, 'diagnostic', 'Other conversation')
-    workspace.service.store.event(run.id, 'item.updated', '', { item })
-    workspace.service.store.event(run.id, 'item.completed', '', { item: { ...item, exit_code: 0 } })
+    workspace.service.store.event(chat.id, 'item.started', '', { item: { ...item, status: 'in_progress' } })
+    workspace.service.store.event(chat.id, 'diagnostic', 'heartbeat')
+    workspace.service.store.event(other.chat.id, 'diagnostic', 'Other conversation')
+    workspace.service.store.event(chat.id, 'item.updated', '', { item })
+    workspace.service.store.event(chat.id, 'item.completed', '', { item: { ...item, exit_code: 0 } })
   }
 
   // Keep this test about grouping rather than paging; paging has a separate modal/anchor test.
-  const events = workspace.service.store.events(run.id, 0, 500) as RunEvent[]
+  const events = workspace.service.store.events(chat.id, 0, 500) as ChatEvent[]
   await useRelayForHttpMocks(page)
   await page.route(`**/chats/${chat.id}/stream*`, route => route.fulfill({
     contentType: 'text/event-stream',
     body: `id: ${events.at(-1)!.id}\nevent: batch\ndata: ${JSON.stringify({
       events,
-      state: { run, chat: workspace.service.chats.detail(chat.id), artifacts: [] },
+      state: { execution, chat: workspace.service.chats.detail(chat.id), artifacts: [] },
       reset: true,
       more: false,
-      history: `grouping:${run.id}`,
+      history: `grouping:${chat.id}`,
       hasOlder: false,
     })}\n\n`,
   }))
@@ -91,16 +85,10 @@ test('chat groups visible calls despite diagnostics, updates and global event ID
 })
 
 test('agent diagnostics preserve embedded JSON as terminal text', async ({ page, workspace }) => {
-  const original = workspace.service.store.runs().find(run => run.status === 'succeeded')!
-  const run = workspace.service.store.addRun({
-    ...original,
-    id: randomUUID(),
-    taskId: randomUUID(),
-    trigger: 'diagnostic-fixture',
-  })
+  const { chat } = await timelineChat(workspace, 'Agent diagnostic')
   const diagnostic = '2026-10-22T12:08:49Z WARN native: request failed: {"error":{"message":"disk full"}}\npartial result: {"error":\n'
-  workspace.service.store.event(run.id, 'diagnostic', diagnostic)
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  workspace.service.store.event(chat.id, 'diagnostic', diagnostic)
+  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
   await authenticateWorkspace(page)
   await page.getByTestId('agent-actions').locator(':scope > button').click()
   await page.getByTestId('agent-step').filter({ hasText: 'Agent diagnostic' }).click()
@@ -111,7 +99,7 @@ test('agent diagnostics preserve embedded JSON as terminal text', async ({ page,
 
 test('markdown tables wrap prose and keep wide columns reachable within the conversation', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const { run } = await timelineRun(workspace, 'Markdown tables')
+  const { chat } = await timelineChat(workspace, 'Markdown tables')
   const description = 'Missing or running required checks keep waiting; required failure wakes the agent. Optional checks do not block. Push a new commit or close the PR and the old wait should report that change.'
   const longPath = `https://example.test/${'long-path-segment/'.repeat(20)}`
   const columns = Array.from({ length: 12 }, (_, i) => `Column ${i + 1}`)
@@ -127,8 +115,8 @@ test('markdown tables wrap prose and keep wide columns reachable within the conv
     `| ${columns.map(() => '---').join(' | ')} |`,
     `| ${columns.map((_, i) => `Value ${i + 1}`).join(' | ')} |`,
   ].join('\n')
-  workspace.service.store.event(run.id, 'item.completed', text, { item: { id: 'table-layout', type: 'agent_message', text } })
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'table-layout', type: 'agent_message', text } })
+  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const message = page.locator('.activity-message').filter({ hasText: 'The paragraph after the table stays readable.' })
   await expect(message.getByRole('table')).toHaveCount(2)
@@ -183,21 +171,20 @@ test('markdown tables wrap prose and keep wide columns reachable within the conv
   }
 })
 
-for (const kind of ['chat', 'run'] as const) {
-  test(`${kind} automatically fills folded history without a click or scroll`, async ({ page, workspace }) => {
+for (const viewport of ['phone', 'desktop'] as const) {
+  test(`conversation on ${viewport} automatically fills folded history without a click or scroll`, async ({ page, workspace }) => {
     await useRelayForHttpMocks(page)
-    await page.setViewportSize(kind === 'chat' ? { width: 390, height: 844 } : { width: 1440, height: 1100 })
-    const { chat, run } = await timelineRun(workspace, 'Folded history')
-    const path = kind === 'chat' ? `/chats/${chat.id}` : `/runs/${run.id}`
+    await page.setViewportSize(viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1100 })
+    const { chat } = await timelineChat(workspace, 'Folded history')
 
     for (let i = 0; i < 100; i++) {
       const text = `Buffered message ${i}: earlier conversation context.`
-      workspace.service.store.event(run.id, 'item.completed', text, { item: { id: `buffer-${i}`, type: 'agent_message', text } })
+      workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: `buffer-${i}`, type: 'agent_message', text } })
     }
 
     // Reads fold into bounded groups; short output should still prefetch older pages.
     for (let i = 0; i < 250; i++) {
-      workspace.service.store.event(run.id, 'item.completed', 'Checked a file', {
+      workspace.service.store.event(chat.id, 'item.completed', 'Checked a file', {
         item: {
           id: `fold-${i}`,
           type: 'command_execution',
@@ -208,13 +195,13 @@ for (const kind of ['chat', 'run'] as const) {
       })
     }
 
-    workspace.service.store.event(run.id, 'item.completed', 'Latest short answer', { item: { id: 'latest-short', type: 'agent_message', text: 'Latest short answer' } })
+    workspace.service.store.event(chat.id, 'item.completed', 'Latest short answer', { item: { id: 'latest-short', type: 'agent_message', text: 'Latest short answer' } })
     const requests: string[] = []
     page.on('request', (request) => {
       if (request.url().includes('/history?'))
         requests.push(request.url())
     })
-    await page.goto(workspacePath(`${workspace.url}${path}`))
+    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
     await authenticateWorkspace(page)
     await expect(page.locator('.activity-message').filter({ hasText: 'Latest short answer' })).toBeVisible()
     await expect(page.locator('.activity-message').filter({ hasText: 'Buffered message 99:' })).toBeAttached()
@@ -228,16 +215,16 @@ for (const kind of ['chat', 'run'] as const) {
     const scroller = page.getByRole('region', { name: 'Activity output' })
     await expect.poll(() => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2)
     await expectFollowing(page)
-    await page.screenshot({ path: test.info().outputPath(`${kind}-automatic-history.png`), animations: 'disabled' })
+    await page.screenshot({ path: test.info().outputPath(`${viewport}-automatic-history.png`), animations: 'disabled' })
   })
 }
 
 test('an older page preserves expanded newer tools and their open detail sheet', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const { run } = await timelineRun(workspace, 'Earlier timeline page')
-  workspace.service.store.event(run.id, 'turn.started', '')
+  const { chat } = await timelineChat(workspace, 'Earlier timeline page')
+  workspace.service.store.event(chat.id, 'turn.started', '')
   for (let i = 0; i < 260; i++) {
-    workspace.service.store.event(run.id, 'item.completed', '', {
+    workspace.service.store.event(chat.id, 'item.completed', '', {
       item: {
         id: `inspect-${i}`,
         type: 'command_execution',
@@ -259,7 +246,7 @@ test('an older page preserves expanded newer tools and their open detail sheet',
     await route.continue()
   })
   try {
-    await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+    await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
     await authenticateWorkspace(page)
     const groups = page.getByTestId('agent-actions')
     await expect(groups.nth(1)).toBeVisible()
@@ -288,9 +275,9 @@ test('an older page preserves expanded newer tools and their open detail sheet',
 
 test('automatic history pauses on errors and resumes only after retry', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const { run } = await timelineRun(workspace, 'Retrying history')
+  const { chat } = await timelineChat(workspace, 'Retrying history')
   for (let i = 0; i < 220; i++) {
-    workspace.service.store.event(run.id, 'item.completed', 'Checked a file', {
+    workspace.service.store.event(chat.id, 'item.completed', 'Checked a file', {
       item: {
         id: `retry-${i}`,
         type: 'command_execution',
@@ -310,7 +297,7 @@ test('automatic history pauses on errors and resumes only after retry', async ({
     else
       await route.continue()
   })
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chat.id}`))
   await authenticateWorkspace(page)
   const retry = page.getByRole('button', { name: 'Retry', exact: true })
   await expect(retry).toBeVisible()
@@ -582,22 +569,22 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
   expect(await openPreviousCache()).toBe(true)
 })
 
-test('a cached run restores the reading offset while its stream is still connecting', async ({ page, workspace }) => {
+test('a cached conversation restores the reading offset while its stream is still connecting', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const run = workspace.service.store.runs()[0]
+  const { chat } = await timelineChat(workspace, 'Saved reading position')
+  const chatKey = chat.slug || chat.id
   for (let i = 0; i < 40; i++) {
     const text = `Saved reading position ${i}. A longer paragraph to exercise the scrolling activity view across reloads.`
-    workspace.service.store.event(run.id, 'item.completed', text, { item: { id: `cache-${i}`, type: 'agent_message', text } })
+    workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: `cache-${i}`, type: 'agent_message', text } })
   }
 
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await authenticateWorkspace(page)
-  await page.getByRole('button', { name: /^Conversation/ }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Saved reading position 39.' })).toBeVisible()
   const scroller = page.getByRole('region', { name: 'Activity output' })
   // Reading older output pauses following.
   await scroller.evaluate(element => element.scrollTop = 300)
-  await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(300)
   await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
     const request = indexedDB.open('cairn-history-v4')
@@ -609,7 +596,7 @@ test('a cached run restores the reading offset while its stream is still connect
       tx.oncomplete = () => db.close()
     }
   }))).toBe(300)
-  // A previous visit may have cached "running" just before the run completed.
+  // A previous visit may have cached "running" just before the conversation completed.
   await page.goto(workspacePath(`${workspace.url}/agents`))
   await page.evaluate(() => new Promise<void>((resolve, reject) => {
     const request = indexedDB.open('cairn-history-v4')
@@ -622,8 +609,8 @@ test('a cached run restores the reading offset while its stream is still connect
         for (const entry of read.result) {
           const value = JSON.parse(entry.text)
           // The saved conversation list is not a conversation.
-          if (value.state?.run)
-            value.state.run.status = 'running'
+          if (value.state?.execution)
+            value.state.execution.status = 'running'
           store.put({ ...entry, text: JSON.stringify(value) })
         }
       }
@@ -640,7 +627,8 @@ test('a cached run restores the reading offset while its stream is still connect
   const gate = new Promise<void>((resolve) => {
     release = resolve
   })
-  await page.route(`**/api/runs/${run.id}/stream?**`, async (route) => {
+  const streamRoute = new RegExp(`/api/chats/(?:${chat.id}|${chat.slug})/stream\\?`)
+  await page.route(streamRoute, async (route) => {
     await gate
     try {
       await route.continue()
@@ -652,12 +640,11 @@ test('a cached run restores the reading offset while its stream is still connect
     }
   })
   try {
-    await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
-    // A run opens on its conversation, restoring the cached reading offset before the stream connects.
+    await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
+    // Restores the cached reading offset before the stream connects.
     // Scroll anchoring may then absorb a sub-pixel change above the reader by moving the offset.
-    await expect(page.getByRole('button', { name: /^Conversation/ })).toHaveAttribute('aria-pressed', 'true')
     await expect.poll(() => scroller.evaluate(element => Math.abs(element.scrollTop - 300))).toBeLessThanOrEqual(1)
-    await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
   }
   finally {
     release()
@@ -665,9 +652,8 @@ test('a cached run restores the reading offset while its stream is still connect
   }
 
   await expect(page.getByRole('status').filter({ hasText: 'Updating…' })).toHaveCount(0)
-  await expect(page.getByRole('button', { name: /^Conversation/ })).toHaveAttribute('aria-pressed', 'true')
   // The way back resumes following and keeps keyboard focus in the reader.
-  const latest = page.getByRole('button', { name: 'Latest activity', exact: true })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
   await latest.focus()
   await page.keyboard.press('Enter')
   await expect(scroller).toBeFocused()
@@ -690,7 +676,8 @@ test('a cached run restores the reading offset while its stream is still connect
 
 test('following the latest output resumes a long backlog on the recent window, while a reader keeps its place', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
-  const run = workspace.service.store.runs()[0]
+  const { chat } = await timelineChat(workspace, 'Backlog resume')
+  const chatKey = chat.slug || chat.id
   const write = (from: number, to: number) => {
     // The native fixture starts a Rust helper for each call, so append each
     // disconnected batch in one transaction instead of one process per event.
@@ -699,33 +686,32 @@ test('following the latest output resumes a long backlog on the recent window, w
       const text = `Resume line ${String(i).padStart(3, '0')}. A paragraph to retain a stable reading position.`
       return { type: 'item.completed', text, payload: { item: { id: `resume-${i}`, type: 'agent_message', text } } }
     })
-    workspace.service.store.seedEvents(run.id, events)
+    workspace.service.store.seedEvents(chat.id, events)
   }
 
   const line = (i: number) => page.locator('.activity-message').filter({ hasText: `Resume line ${String(i).padStart(3, '0')}.` })
-  const saved = () => page.evaluate(runId => new Promise<{ cursor: number, top?: number, follow?: boolean } | null>((resolve) => {
+  const saved = () => page.evaluate(chatId => new Promise<{ cursor: number, top?: number, follow?: boolean } | null>((resolve) => {
     const open = indexedDB.open('cairn-history-v4')
     open.onsuccess = () => {
       const db = open.result
       const tx = db.transaction('entries')
       const request = tx.objectStore('entries').getAll()
       request.onsuccess = () => {
-        const value = request.result.map(entry => JSON.parse(entry.text)).find(entry => entry.state?.run?.id === runId)
+        const value = request.result.map(entry => JSON.parse(entry.text)).find(entry => entry.state?.execution?.chatId === chatId)
         resolve(value ? { cursor: value.cursor, top: value.position?.top, follow: value.position?.follow } : null)
       }
 
       tx.oncomplete = () => db.close()
     }
-  }), run.id)
+  }), chat.id)
   const streams: string[] = []
   page.on('request', (request) => {
-    if (request.url().includes(`/api/runs/${run.id}/stream?`))
+    if (request.url().includes(`/api/chats/${chat.id}/stream?`) || request.url().includes(`/api/chats/${chat.slug}/stream?`))
       streams.push(request.url())
   })
   write(0, 40)
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await authenticateWorkspace(page)
-  await page.getByRole('button', { name: /^Conversation/ }).click()
   await expect(line(39)).toBeVisible()
   await expect.poll(async () => (await saved())?.cursor ?? 0).toBeGreaterThan(0)
 
@@ -733,7 +719,7 @@ test('following the latest output resumes a long backlog on the recent window, w
   await page.goto(workspacePath(`${workspace.url}/agents`))
   write(40, 300)
   streams.length = 0
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await expect(line(299)).toBeVisible()
   expect(new URL(streams[0]).searchParams.get('recent')).toBe('1')
   await expect(line(39)).toHaveCount(0)
@@ -748,7 +734,7 @@ test('following the latest output resumes a long backlog on the recent window, w
   // A reader of older messages keeps the replay and its place. Reading mid-history
   // stays clear of older-page prefetching, which shifts the offset to hold the content.
   await scroller.evaluate(el => el.scrollTop = Math.round(el.scrollHeight / 2))
-  await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
   const top = await scroller.evaluate(el => el.scrollTop)
   await expect.poll(async () => (await saved())?.top).toBe(top)
   expect((await saved())?.follow).toBe(false)
@@ -763,54 +749,49 @@ test('following the latest output resumes a long backlog on the recent window, w
   await page.goto(workspacePath(`${workspace.url}/agents`))
   write(300, 560)
   streams.length = 0
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await expect(line(559)).toBeAttached()
   expect(new URL(streams[0]).searchParams.get('recent')).toBeNull()
   await expect.poll(async () => Math.abs(await anchorTop() - before)).toBeLessThan(2)
-  await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
 })
 
 test('recent history loads older pages without moving the reader and survives a blocked reconnect', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
 
-  // Other journeys append to the shared fixture run. Keep this history bounded.
-  const original = workspace.service.store.runs().find(run => run.status === 'succeeded')!
-  const run = workspace.service.store.addRun({
-    ...original,
-    id: randomUUID(),
-    taskId: randomUUID(),
-    trigger: 'history-fixture',
-  })
-
-  const previousEventId = workspace.service.store.events(original.id).at(-1)?.id ?? 0
+  // Keep this history bounded in its own conversation.
+  const other = await timelineChat(workspace, 'Preceding conversation')
+  workspace.service.store.event(other.chat.id, 'diagnostic', 'boundary')
+  const previousEventId = workspace.service.store.events(other.chat.id).at(-1)?.id ?? 0
+  const { chat } = await timelineChat(workspace, 'Paged history')
+  const chatKey = chat.slug || chat.id
   const events = Array.from({ length: 350 }, (_, i) => {
     const text = `Paged line ${String(i).padStart(3, '0')}. A paragraph to retain a stable reading position.`
     return { type: 'item.completed', text, payload: { item: { id: `page-${i}`, type: 'agent_message', text } } }
   })
-  workspace.service.store.seedEvents(run.id, events)
+  workspace.service.store.seedEvents(chat.id, events)
 
-  const savedEvents = workspace.service.store.events(run.id)
+  const savedEvents = workspace.service.store.events(chat.id)
   expect(savedEvents).toHaveLength(350)
   expect(savedEvents.map(({
-    runId,
+    chatId,
     type,
     text,
     payload,
   }) => ({
-    runId,
+    chatId,
     type,
     text,
     payload,
   }))).toEqual(
-    events.map(event => ({ runId: run.id, ...event })),
+    events.map(event => ({ chatId: chat.id, ...event })),
   )
   expect(savedEvents[0].id).toBeGreaterThan(previousEventId)
   expect(new Set(savedEvents.map(event => event.id)).size).toBe(350)
   expect(savedEvents.every((event, index) => index === 0 || event.id > savedEvents[index - 1].id)).toBe(true)
 
-  await page.goto(workspacePath(`${workspace.url}/runs/${run.id}`))
+  await page.goto(workspacePath(`${workspace.url}/chats/${chatKey}`))
   await authenticateWorkspace(page)
-  await page.getByRole('button', { name: /^Conversation/ }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 249' })).toHaveCount(0)
   let release!: () => void
@@ -845,7 +826,7 @@ test('recent history loads older pages without moving the reader and survives a 
   // asserting that reopening needs no history requests at all.
   await expect.poll(async () => {
     await scroller.evaluate(el => el.scrollTop = 0)
-    return page.evaluate(runId => new Promise<boolean>((resolve) => {
+    return page.evaluate(chatId => new Promise<boolean>((resolve) => {
       const open = indexedDB.open('cairn-history-v4')
       open.onsuccess = () => {
         const db = open.result
@@ -853,14 +834,14 @@ test('recent history loads older pages without moving the reader and survives a 
         const request = tx.objectStore('entries').getAll()
         request.onsuccess = () => resolve(request.result.some((entry) => {
           const saved = JSON.parse(entry.text)
-          return saved.state?.run?.id === runId && saved.entries.length >= 350 && saved.hasOlder === false
+          return saved.state?.execution?.chatId === chatId && saved.entries.length >= 350 && saved.hasOlder === false
         }))
         tx.oncomplete = () => db.close()
       }
-    }), run.id)
+    }), chat.id)
   }).toBe(true)
   // Move back to the latest content and let its bounded disk snapshot commit.
-  await page.getByRole('button', { name: 'Latest activity', exact: true }).click()
+  await page.getByRole('button', { name: 'Latest messages', exact: true }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
   await expect.poll(() => page.evaluate(() => new Promise<number>((resolve) => {
     const open = indexedDB.open('cairn-history-v4')
@@ -874,20 +855,19 @@ test('recent history loads older pages without moving the reader and survives a 
   }))).toBeGreaterThanOrEqual(350)
   let repeatedHistoryReads = 0
   page.on('request', (request) => {
-    if (request.url().includes(`/runs/${run.id}/history?`) || request.url().includes(`/runs/${run.id}/events?`))
+    if (request.url().includes(`/chats/${chat.id}/history?`) || request.url().includes(`/chats/${chat.slug}/history?`))
       repeatedHistoryReads++
   })
-  await page.route(`**/api/runs/${run.id}/stream?**`, route => route.abort())
+  const streamRoute = new RegExp(`/api/chats/(?:${chat.id}|${chat.slug})/stream\\?`)
+  await page.route(streamRoute, route => route.abort())
   await page.reload()
-  await page.getByRole('button', { name: /^Conversation/ }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 349' })).toBeVisible()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 000' })).toBeAttached()
   await scroller.evaluate(el => el.scrollTop = 0)
   await page.waitForTimeout(750)
   expect(repeatedHistoryReads).toBe(0)
-  await page.unroute(`**/api/runs/${run.id}/stream?**`)
+  await page.unroute(streamRoute)
   await page.reload()
-  await page.getByRole('button', { name: /^Conversation/ }).click()
   await expect(page.locator('.activity-message').filter({ hasText: 'Paged line 000' })).toBeAttached()
   await scroller.evaluate(el => el.scrollTop = 0)
   await page.waitForTimeout(750)

@@ -621,225 +621,22 @@ abstract class NodePlacementCases {
         }
     }
 
-    @Test fun suspendedChatTimelineShowsAStaticNoticeInsteadOfWorking() = suspendedTimeline(true)
-
-    @Test fun suspendedRunTimelineAndResultDescribeThePause() = suspendedTimeline(false)
-
     @Test
-    fun aDelegatedRunCanBeReadThroughItsRequesterButItsWorktreeCannotBeCleanedWithoutAgentAccess() =
-        delegatedRunWorktreeCleanup(hasAgentAccess = false)
-
-    @Test
-    fun aMemberWithAgentAccessCanCleanManagedWorktreesInAMultiProjectRun() =
-        delegatedRunWorktreeCleanup(hasAgentAccess = true)
-
-    @Test
-    fun pendingConversationInputKeepsManagedWorktrees() =
-        delegatedRunWorktreeCleanup(hasAgentAccess = true, pendingInput = true)
-
-    @Test
-    fun scheduledContinuationKeepsManagedWorktrees() =
-        delegatedRunWorktreeCleanup(
-            hasAgentAccess = true,
-            wakeup =
-                ChatWakeup(
-                    id = "wait",
-                    messageId = "turn",
-                    reason = "Reprendre après la vérification",
-                    createdAt = 2,
-                    seconds = 3600,
-                    wakeAt = 3_600_002,
-                ),
-        )
-
-    private fun delegatedRunWorktreeCleanup(
-        hasAgentAccess: Boolean,
-        wakeup: ChatWakeup? = null,
-        pendingInput: Boolean = false,
-    ) {
-        val requesterAgentId = MAIN_AGENT_ID
-        val privateAgentId = "00000000-0000-4000-8000-000000000096"
-        val requestingChat =
-            Chat(
-                id = "00000000-0000-4000-8000-000000000097",
-                title = "Conversation demandeuse",
-                agentId = requesterAgentId,
-            )
-        val delegatedChatId = "00000000-0000-4000-8000-000000000098"
-        val delegatedChat =
-            Chat(
-                id = delegatedChatId,
-                title = "Conversation déléguée",
-                agentId = privateAgentId,
-                requester = ChatRequester(requestingChat.id),
-            )
-        assertTrue(
-            canDirectChat(
-                listOf(requesterAgentId),
-                delegatedChat,
-                listOf(requestingChat, delegatedChat),
-            )
-        )
-        val privateAgent =
-            Agent(
-                access =
-                    AccessPolicy(
-                        mcpTools = build.cairn.contracts.McpTools(emptyMap()),
-                        projects = null,
-                        skills = null,
-                        mcps = null,
-                    ),
-                createdAt = 0,
-                exclusiveNodes = emptyList(),
-                id = privateAgentId,
-                name = "Agent privé",
-                plugins = emptyList(),
-                revision = "fixture",
-            )
-        val run =
-            Run(
-                id = "00000000-0000-4000-8000-000000000099",
-                taskId = delegatedChatId,
-                status = if (wakeup == null) "failed" else "succeeded",
-                createdAt = 1,
-                startedAt = 1,
-                finishedAt = 2,
-                workspace = "/workspace/private",
-                wakeup = wakeup,
-                workspaces =
-                    listOf(
-                        RunWorkspace("worktree", "/workspace/private/first", "first-project"),
-                        RunWorkspace("worktree", "/workspace/private/second", "second-project"),
-                    ),
-                snapshot =
-                    Snapshot(
-                        task =
-                            build.cairn.contracts.RunTaskSnapshot(
-                                id = delegatedChatId,
-                                name = "Travail délégué privé",
-                                prompt = "Inspecter l’espace de travail privé.",
-                                agentId = privateAgentId,
-                            ),
-                        agent = privateAgent,
-                    ),
-            )
-        MockWebServer().use { server ->
-            server.dispatcher =
-                object : Dispatcher() {
-                    override fun dispatch(request: RecordedRequest): MockResponse {
-                        val path = request.path!!.substringBefore('?')
-                        val live =
-                            if (path == "/api/installations/fixture/api/runs/${run.id}/stream")
-                                LiveState(
-                                    run = run,
-                                    runConversationPaused = wakeup != null,
-                                    workspaceCleanupBlockedByInput = pendingInput,
-                                )
-                            else null
-                        if (live != null) {
-                            val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), live, true, false))}\n\n"
-                            return MockResponse()
-                                .setHeader("Content-Type", "text/event-stream")
-                                .setBody(nodeWireFixture(request.path, frame))
-                        }
-                        val body =
-                            when {
-                                path == "/api/installations" ->
-                                    beaconInstallationsFixture()
-                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
-                                path == "/api/account/session" ->
-                                    beaconAccountFixture("fixture")
-                                        .replace("\"role\":\"owner\"", "\"role\":\"member\"")
-                                path == "/api/installations/fixture/api/usable-agents" ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.UsableAgentsOutput(
-                                            if (hasAgentAccess)
-                                                listOf(requesterAgentId, privateAgentId)
-                                            else listOf(requesterAgentId)
-                                        )
-                                    )
-                                path == "/api/installations/fixture/api/overview" -> "{}"
-                                path.endsWith("/models") -> """{"connected":true,"models":[]}"""
-                                path.endsWith("/agents") ->
-                                    wireJson.encodeToString(
-                                        build.cairn.contracts.ListAgentsOutput(emptyList())
-                                    )
-                                else ->
-                                    if (path.endsWith("/projects")) "{\"projects\":[]}"
-                                    else if (path.endsWith("/tasks")) "{\"tasks\":[]}"
-                                    else if (path.endsWith("/mcps")) "{\"mcps\":[]}" else "[]"
-                            }
-                        return MockResponse().setBody(nodeWireFixture(request.path, body))
-                    }
-                }
-            server.start()
-            val vm = connectedViewModel()
-            val conversations =
-                LiveSnapshot(
-                    state = LiveState(chats = listOf(requestingChat, delegatedChat)),
-                    synced = true,
-                    catchingUp = false,
-                )
-            compose.setContent {
-                val state by vm.state.collectAsStateWithLifecycle()
-                LaunchedEffect(Unit) {
-                    vm.state.first { it.ready }
-                    vm.connect(server.url("/").toString())
-                }
-                CairnTheme {
-                    androidx.compose.runtime.CompositionLocalProvider(
-                        LocalFilSnapshot provides FilSnapshot(conversations)
-                    ) {
-                        if (state.session.authenticated) RunScreen(vm, state, run.id, openRun = {})
-                    }
-                }
-            }
-            try {
-                compose.waitUntil(20000) {
-                    compose
-                        .onAllNodesWithText("Travail délégué privé", substring = true)
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
-                }
-                if (wakeup != null) {
-                    compose.onNodeWithContentDescription("Arrêter").assertExists()
-                    assertTrue(
-                        compose
-                            .onAllNodesWithText("Reprise programmée en pause")
-                            .fetchSemanticsNodes()
-                            .isNotEmpty()
-                    )
-                }
-                compose.onNodeWithContentDescription("Options de l’exécution").performClick()
-                compose.onNodeWithText("Détails de l’exécution").performClick()
-                compose.onNodeWithText("Espace de travail").assertExists()
-                val cleanup = compose.onNodeWithText("Nettoyer le worktree")
-                if (hasAgentAccess && wakeup == null && !pendingInput) cleanup.assertExists()
-                else cleanup.assertDoesNotExist()
-            } finally {
-                vm.api.closeStreams()
-            }
-        }
-    }
-
-    private fun suspendedTimeline(chatPage: Boolean) {
+    fun suspendedChatTimelineShowsAStaticNoticeInsteadOfWorking() {
         MockWebServer().use { server ->
             val reservation =
                 ExclusiveReservation(
                     id = "00000000-0000-4000-8000-000000000094",
                     nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                    ownerRunId = "owner",
+                    ownerChatId = "owner",
                     reason = "Compilation Android",
                     state = "acquired",
                 )
-            val run =
-                Run(
-                    id = "00000000-0000-4000-8000-000000000095",
+            val execution =
+                ConversationExecution(
+                    chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     status = "running",
-                    taskName = "Exécution voisine",
                     suspendedByExclusive = reservation,
-                    taskId = "",
                 )
             val chat =
                 Chat(
@@ -847,7 +644,7 @@ abstract class NodePlacementCases {
                     title = "Conversation suspendue",
                     agentName = "Agent principal",
                     status = "running",
-                    run = run,
+                    execution = execution,
                     suspendedByExclusive = reservation,
                 )
             server.dispatcher =
@@ -860,8 +657,6 @@ abstract class NodePlacementCases {
                                     LiveState(chats = listOf(chat))
                                 "/api/installations/fixture/api/chats/6cc6efab-10af-54c7-a91b-dcff664166a1/stream" ->
                                     LiveState(chat = chat)
-                                "/api/installations/fixture/api/runs/neighbor/stream" ->
-                                    LiveState(run = run)
                                 else -> null
                             }
                         if (live != null) {
@@ -935,15 +730,12 @@ abstract class NodePlacementCases {
                 }
                 CairnTheme {
                     if (state.session.authenticated) {
-                        if (chatPage)
-                            ChatScreen(
-                                vm,
-                                state,
-                                "6cc6efab-10af-54c7-a91b-dcff664166a1",
-                                openChat = {},
-                                openRun = {},
-                            )
-                        else RunScreen(vm, state, "neighbor", openRun = {})
+                        ChatScreen(
+                            vm,
+                            state,
+                            "6cc6efab-10af-54c7-a91b-dcff664166a1",
+                            openChat = {},
+                        )
                     }
                 }
             }
@@ -955,12 +747,7 @@ abstract class NodePlacementCases {
             }
             compose.onNodeWithTag("agent-working").assertDoesNotExist()
             compose.onNodeWithTag("chat-working-avatar").assertDoesNotExist()
-            capture(if (chatPage) "exclusive-chat-timeline" else "exclusive-run-timeline")
-            if (!chatPage) {
-                compose.onNodeWithText("Résultat").performClick()
-                compose.onNodeWithText("Exécution suspendue").assertExists()
-                compose.onNodeWithText("Le travail est en cours").assertDoesNotExist()
-            }
+            capture("exclusive-chat-timeline")
         }
     }
 
@@ -980,10 +767,10 @@ abstract class NodePlacementCases {
                                     "/api/installations/fixture/api/nodes/reservations/exclusive/00000000-0000-4000-8000-000000000094/release" -> {
                                     releases += request
                                     releasing.set(true)
-                                    """{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"releasing","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}"""
+                                    """{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"releasing","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}"""
                                 }
                                 path == "/api/installations/fixture/api/nodes" ->
-                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerRunId":"owner-run","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedRunIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
+                                    """[{"id":"b40903f9-0487-53d0-a309-c589f0cae405","name":"Serveur réservé","status":"online","accepting":true,"executionReady":true,"capabilities":{"kvm":true},"exclusiveReservation":{"id":"00000000-0000-4000-8000-000000000094","nodeId":"b40903f9-0487-53d0-a309-c589f0cae405","ownerChatId":"owner-chat","reason":"Compilation Android","state":"${if (releasing.get()) "releasing" else "acquired"}","createdAt":100,"expiresAt":4102444800000,"waitUntil":4102444800000,"pausedChatIds":["neighbor-one","neighbor-two"],"minimumAvailableMemoryMiB":4096}}]"""
                                 path == "/api/installations" -> beaconInstallationsFixture()
                                 path == "/api/account/session" -> beaconAccountFixture("fixture")
                                 path == "/api/installations/fixture/api/overview" ->
@@ -1034,11 +821,11 @@ abstract class NodePlacementCases {
                 compose.onAllNodesWithText("Exclusivité acquise").fetchSemanticsNodes().isNotEmpty()
             }
             compose.onNodeWithText("Compilation Android").assertExists()
-            compose.onNodeWithText("2 tâches suspendues").assertExists()
+            compose.onNodeWithText("2 conversations suspendues").assertExists()
             compose.onNodeWithText("Expire le", substring = true).assertExists()
             compose.onNodeWithText("RAM disponible demandée : 4 Gio").assertExists()
-            compose.onNodeWithText("Ouvrir l’exécution").performScrollTo().performClick()
-            assertEquals(listOf("owner-run"), opened.toList())
+            compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
+            assertEquals(listOf("owner-chat"), opened.toList())
             capture("exclusive-reservation")
             compose.waitUntil(10000) {
                 compose
@@ -1057,7 +844,7 @@ abstract class NodePlacementCases {
             assertEquals("POST", releases.single().method)
             assertEquals("fixture", releases.single().getHeader("X-CSRF-Token"))
             compose.onNodeWithText("Libérer la réservation").assertIsNotEnabled()
-            compose.onNodeWithText("2 tâches suspendues").assertExists()
+            compose.onNodeWithText("2 conversations suspendues").assertExists()
         }
     }
 
@@ -1099,22 +886,21 @@ abstract class NodePlacementCases {
                 }
             server.start()
             val vm = connectedViewModel()
-            val run =
+            val execution =
                 mutableStateOf(
-                    Run(
-                        id = "00000000-0000-4000-8000-000000000095",
+                    ConversationExecution(
+                        chatId = "00000000-0000-4000-8000-000000000095",
                         status = "running",
                         nodeId = LOCAL_NODE_ID,
                         suspendedByExclusive =
                             ExclusiveReservation(
                                 id = "00000000-0000-4000-8000-000000000094",
                                 nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
-                                ownerRunId = "owner-run",
+                                ownerChatId = "owner-chat",
                                 reason = "Compilation Android",
                                 state = "acquired",
                                 expiresAt = 4102444800000,
                             ),
-                        taskId = "",
                     )
                 )
             compose.setContent {
@@ -1126,8 +912,8 @@ abstract class NodePlacementCases {
                 CairnTheme {
                     if (state.session.authenticated)
                         Page {
-                            RunCard(run.value) {}
-                            NodePlacement(vm, run.value)
+                            Status(runPresentationStatus(execution.value))
+                            NodePlacement(vm, execution.value)
                         }
                 }
             }
@@ -1148,7 +934,7 @@ abstract class NodePlacementCases {
                 .assertExists()
             capture("exclusive-suspended-run")
             compose.onNodeWithContentDescription("Fermer Node d’exécution").performClick()
-            compose.runOnIdle { run.value = run.value.copy(status = "failed") }
+            compose.runOnIdle { execution.value = execution.value.copy(status = "failed") }
             compose.onNodeWithText("Échec").assertExists()
             compose.onNodeWithText("Suspendue (exclusivité)").assertDoesNotExist()
             compose.onNodeWithText("Suspendue pour une réservation exclusive").assertDoesNotExist()
@@ -1195,15 +981,14 @@ abstract class NodePlacementCases {
             server.start()
             val vm = connectedViewModel()
             // A legacy native file workspace is only saved once execution stops.
-            val run =
+            val execution =
                 mutableStateOf(
-                    Run(
-                        id = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
+                    ConversationExecution(
+                        chatId = "beac7d45-75ca-544c-a4f6-a61c1e5787f2",
                         status = "running",
                         nodeId = "aa3fdfe2-c3db-5061-bfdc-7aeeeceb3503",
                         executionBackend = "native",
                         storage = RunStorage(mode = "native"),
-                        taskId = "",
                     )
                 )
             compose.setContent {
@@ -1213,7 +998,7 @@ abstract class NodePlacementCases {
                     vm.connect(server.url("/").toString())
                 }
                 CairnTheme {
-                    if (state.session.authenticated) Page { NodePlacement(vm, run.value) }
+                    if (state.session.authenticated) Page { NodePlacement(vm, execution.value) }
                 }
             }
             compose.waitUntil(20000) {
@@ -1221,8 +1006,10 @@ abstract class NodePlacementCases {
             }
             // Native directories report their usage while running, like VM disks.
             compose.runOnIdle {
-                run.value =
-                    run.value.copy(storage = RunStorage(mode = "native", localBytes = 191392768))
+                execution.value =
+                    execution.value.copy(
+                        storage = RunStorage(mode = "native", localBytes = 191392768)
+                    )
             }
             compose.onNodeWithText("Disque local").assertExists()
             compose.waitUntil(20000) {
@@ -1360,8 +1147,8 @@ abstract class NodePlacementCases {
                         Page {
                             NodePlacement(
                                 vm,
-                                Run(
-                                    id = "00000000-0000-4000-8000-000000000095",
+                                ConversationExecution(
+                                    chatId = "00000000-0000-4000-8000-000000000095",
                                     status = "succeeded",
                                     environmentExpired = expired.value,
                                     nodeId = "b40903f9-0487-53d0-a309-c589f0cae405",
@@ -1376,7 +1163,6 @@ abstract class NodePlacementCases {
                                             mode = "vm-image",
                                             localBytes = 191392768,
                                         ),
-                                    taskId = "",
                                 ),
                             )
                         }

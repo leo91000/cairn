@@ -35,7 +35,7 @@ pub(super) async fn execute(
     mut admission: Admission,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let admission_revision = run["environmentAdmissionRevision"].clone();
     let saved = RunCheckpoint::load(&s.store, &run_id).await?;
     let existing = saved.is_some();
@@ -54,7 +54,7 @@ pub(super) async fn execute(
         .job_redactions
         .lock()
         .await
-        .insert(text(&run, "id").to_owned(), sensitive.clone());
+        .insert(text(&run, "chatId").to_owned(), sensitive.clone());
     let result = launch::execute(
         s,
         &mut run,

@@ -1,12 +1,11 @@
 //! Durable event envelopes. Engine payloads are redacted by execution adapters;
-//! the timeline presents messages, the run cycle, errors and retries (C1). Wait,
-//! tool and artifact payloads remain boundaries of A8/A16 and C2–C4.
+//! the timeline presents messages, the execution cycle, errors and retries (C1).
 use crate::*;
 
 /// The event's ordering identity is distinct from a client's presentation identity.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunEvent {
+pub struct ChatEvent {
     #[ts(type = "number")]
     #[serde(deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = -9007199254740991_i64, max = 9007199254740991_i64))]
@@ -30,7 +29,7 @@ pub struct RunEvent {
     #[ts(type = "number", optional)]
     pub display_id: Option<i64>,
     #[serde(default)]
-    pub run_id: String,
+    pub chat_id: String,
     /// The timeline presents this event. Clients render it only through its
     /// card and read it as a boundary of families that are not converted yet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -60,9 +59,6 @@ pub enum EventKind {
     ChatWait,
     ChatWaitReady,
     ChatWakeup,
-    RunWait,
-    RunWaitReady,
-    RunWakeup,
     RetryScheduled,
     ThreadStarted,
     TurnStarted,
@@ -93,9 +89,6 @@ impl EventKind {
             Self::ChatWait => "chat.wait",
             Self::ChatWaitReady => "chat.wait_ready",
             Self::ChatWakeup => "chat.wakeup",
-            Self::RunWait => "run.wait",
-            Self::RunWaitReady => "run.wait_ready",
-            Self::RunWakeup => "run.wakeup",
             Self::RetryScheduled => "retry.scheduled",
             Self::ThreadStarted => "thread.started",
             Self::TurnStarted => "turn.started",
@@ -126,9 +119,6 @@ impl EventKind {
             "chat.wait" => Self::ChatWait,
             "chat.wait_ready" => Self::ChatWaitReady,
             "chat.wakeup" => Self::ChatWakeup,
-            "run.wait" => Self::RunWait,
-            "run.wait_ready" => Self::RunWaitReady,
-            "run.wakeup" => Self::RunWakeup,
             "retry.scheduled" => Self::RetryScheduled,
             "thread.started" => Self::ThreadStarted,
             "turn.started" => Self::TurnStarted,
@@ -165,7 +155,7 @@ impl<'de> serde::Deserialize<'de> for EventKind {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 pub struct HistoryPage {
-    pub events: Vec<RunEvent>,
+    pub events: Vec<ChatEvent>,
     /// Timeline cards that first appeared within this page or last changed in it.
     #[serde(default)]
     pub entries: Vec<TimelineEntry>,
@@ -182,8 +172,8 @@ pub struct HistoryPage {
 /// Agent windows use bounded previews; UI history retains its full event frames.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunHistoryWindowOutput {
-    pub events: Vec<RunEventPage>,
+pub struct ChatHistoryWindowOutput {
+    pub events: Vec<ChatEventPage>,
     pub history: String,
     #[ts(type = "number")]
     pub oldest: i64,
@@ -191,16 +181,16 @@ pub struct RunHistoryWindowOutput {
 }
 
 /// An oversized event retains its cursor, while its exact JSON remains available
-/// through read_run_content. No success-shaped partial event is returned.
+/// through read_chat_content. No success-shaped partial event is returned.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(
     tag = "kind",
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum RunEventPage {
+pub enum ChatEventPage {
     Complete {
-        event: RunEvent,
+        event: ChatEvent,
     },
     Truncated {
         preview: EventPreview,
@@ -216,7 +206,7 @@ pub struct EventPreview {
     #[serde(deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = -9007199254740991_i64, max = 9007199254740991_i64))]
     pub id: i64,
-    pub run_id: String,
+    pub chat_id: String,
     #[ts(type = "number")]
     #[serde(deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = -9007199254740991_i64, max = 9007199254740991_i64))]
@@ -230,8 +220,8 @@ pub struct EventPreview {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadRunHistoryInput {
-    pub run_id: RunId,
+pub struct ReadChatHistoryInput {
+    pub chat_id: ConversationId,
     #[serde(default = "history_end", deserialize_with = "crate::wire_integer")]
     #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
     #[ts(type = "number")]
@@ -244,7 +234,7 @@ fn history_end() -> i64 {
     9_007_199_254_740_991
 }
 
-impl ReadRunHistoryInput {
+impl ReadChatHistoryInput {
     pub fn validate(&self) -> Result<(), String> {
         if self.before < 1 || self.history.is_empty() || self.history.len() > 200 {
             return Err("Invalid history cursor or revision.".into());
@@ -263,10 +253,10 @@ mod tests {
             serde_json::from_str(include_str!("../../../tests/fixtures/event-contracts.json"))
                 .unwrap();
         for value in corpus["events"].as_array().unwrap() {
-            let event: RunEvent = serde_json::from_value(value.clone()).unwrap();
+            let event: ChatEvent = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(serde_json::to_value(event).unwrap(), *value);
         }
-        let window: RunHistoryWindowOutput =
+        let window: ChatHistoryWindowOutput =
             serde_json::from_value(corpus["windowOutput"].clone()).unwrap();
         assert_eq!(
             serde_json::to_value(window).unwrap(),
@@ -274,10 +264,10 @@ mod tests {
         );
         let history: HistoryPage = serde_json::from_value(corpus["history"].clone()).unwrap();
         assert_eq!(serde_json::to_value(history).unwrap(), corpus["history"]);
-        let input: ReadRunHistoryInput = serde_json::from_value(corpus["window"].clone()).unwrap();
+        let input: ReadChatHistoryInput = serde_json::from_value(corpus["window"].clone()).unwrap();
         input.validate().unwrap();
         for value in corpus["invalidEvents"].as_array().unwrap() {
-            assert!(serde_json::from_value::<RunEvent>(value.clone()).is_err());
+            assert!(serde_json::from_value::<ChatEvent>(value.clone()).is_err());
         }
     }
 }

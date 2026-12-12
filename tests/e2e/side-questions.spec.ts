@@ -149,14 +149,14 @@ test('asks side questions about a running reply without steering, queuing or rec
 
   // Nothing joined the queue or the conversation, and the reply keeps running.
   const detail = await workspace.api(`/api/chats/${chat.id}`)
-  expect(detail.run.status).toBe('running')
+  expect(detail.execution.status).toBe('running')
   // Only the turn's own message, which this fixture never acknowledges as delivered.
   expect(detail.messages.map((queued: { text: string }) => queued.text)).toEqual(['Review the layout. fixture:chat-hang'])
   expect(detail.sideQuestions.map((question: { status: string }) => question.status)).toEqual(['answered', 'answered'])
   expect(detail.sideQuestions[0].quote).toBe('trace the component boundaries')
   expect(detail.sideQuestions[1].quote).toBe('')
   expect(detail.sideQuestions[0].itemId).toBe(detail.sideQuestions[1].itemId)
-  const events = JSON.stringify(workspace.service.store.events(detail.run.id, 0, 200))
+  const events = JSON.stringify(workspace.service.store.events(chat.id, 0, 200))
   for (const side of ['Why trace the boundaries first?', 'Which boundaries?', 'Side answer'])
     expect(events).not.toContain(side)
 
@@ -165,7 +165,7 @@ test('asks side questions about a running reply without steering, queuing or rec
   const running = (await header.boundingBox())!.height
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('finish now')
   await page.getByRole('button', { name: 'Send now' }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status).toBe('succeeded')
   // The end of the turn does not move the conversation, which keeps following its end.
   expect((await header.boundingBox())!.height).toBe(running)
   await message.getByRole('button', { name: 'Show 2 side questions about this reply' }).click()
@@ -185,7 +185,7 @@ test('an open reply panel follows later snapshots without following a reused ite
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
   try {
     await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
-    const run = (await workspace.api(`/api/chats/${chat.id}`)).run.id
+    const run = chat.id
     const snapshot = (text: string) => {
       workspace.service.store.event(run, 'item.updated', '', { item: { id: 'streamed-reply', type: 'agent_message', text } })
       const events = workspace.service.store.events(run, 0, 200) as Array<{ id: number, payload?: { item?: { id?: string } } }>
@@ -263,7 +263,7 @@ test('anchors an event-less question before an item ID is reused', async ({ page
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
-  const run = (await workspace.api(`/api/chats/${chat.id}`)).run.id
+  const run = chat.id
   workspace.service.store.event(run, 'turn.started', '')
   workspace.service.store.event(run, 'item.completed', '', { item: { id: 'reused-reply', type: 'agent_message', text: 'First distinct reply' } })
   const question = { id: randomUUID(), text: 'Why first?', itemId: 'reused-reply' }
@@ -287,8 +287,7 @@ test('links reused native item IDs to the selected reply', async ({ page, worksp
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
-  const detail = await workspace.api(`/api/chats/${chat.id}`)
-  const run = detail.run.id
+  const run = chat.id
   workspace.service.store.event(run, 'turn.started', '')
   workspace.service.store.event(run, 'item.updated', '', { item: { id: 'reused-reply', type: 'agent_message', text: 'First draft' } })
   workspace.service.store.event(run, 'item.completed', '', { item: { id: 'reused-reply', type: 'agent_message', text: 'First distinct reply' } })
@@ -465,7 +464,7 @@ test('a filtered panel leaves hidden answers unread', async ({ page, workspace }
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Review. fixture:chat-hang', provider: 'claude' })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).canAskSideQuestion).toBe(true)
-  const run = (await workspace.api(`/api/chats/${chat.id}`)).run.id
+  const run = chat.id
   workspace.service.store.event(run, 'item.completed', '', { item: { id: 'reply-a', type: 'agent_message', text: 'Reply A' } })
   workspace.service.store.event(run, 'item.completed', '', { item: { id: 'reply-b', type: 'agent_message', text: 'Reply B' } })
   const events = workspace.service.store.events(run, 0, 200) as Array<{ id: number, payload?: { item?: { id?: string } } }>
@@ -513,7 +512,7 @@ test('a pending side question can be withdrawn while the reply continues', async
   await expect(panel.getByText('Withdrawn')).toBeVisible()
   const detail = await workspace.api(`/api/chats/${chat.id}`)
   expect(detail.sideQuestions[0]).toMatchObject({ id: asked.id, status: 'cancelled' })
-  expect(detail.run.status).toBe('running')
+  expect(detail.execution.status).toBe('running')
   // Frees the workspace's runner for the next journey.
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')
 })
@@ -533,9 +532,9 @@ test('a Codex reply answers side questions from its running turn', async ({ page
   await expect(panel.getByText('Side answer: Why trace the boundaries first?')).toBeVisible()
   // The question neither steered nor joined the running turn.
   const detail = await workspace.api(`/api/chats/${chat.id}`)
-  expect(detail.run.status).toBe('running')
+  expect(detail.execution.status).toBe('running')
   expect(detail.sideQuestions.map((question: { status: string }) => question.status)).toEqual(['answered'])
-  const events = JSON.stringify(workspace.service.store.events(detail.run.id, 0, 200))
+  const events = JSON.stringify(workspace.service.store.events(chat.id, 0, 200))
   for (const side of ['Why trace the boundaries first?', 'Side answer'])
     expect(events).not.toContain(side)
   await workspace.api(`/api/chats/${chat.id}/stop`, 'POST')

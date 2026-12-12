@@ -71,7 +71,6 @@ internal fun rememberConversationDeletion(
                 api.deleteChat(ConfirmChatInput(chatId = id, confirm = true))
                 // Only this conversation's saved copy goes; the others remain valid.
                 historyCache.forget(historyCache.key(api.cacheScope, api.csrf, savedChatPath(id)))
-                historyCache.removeRunLogs(api.cacheScope, api.csrf)
                 discardDeletedChatDraft(id)
                 hidden = hidden + id
                 confirming = null

@@ -1,5 +1,5 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { workingStep } from '../src/signal'
 import {
@@ -13,10 +13,10 @@ import { fixtureEntries } from './timeline-fixture'
 
 let serial = 0
 
-function event(type: string, payload: Record<string, unknown>, createdAt = ++serial * 1000): RunEvent {
+function event(type: string, payload: Record<string, unknown>, createdAt = ++serial * 1000): ChatEvent {
   return {
     id: ++serial,
-    runId: 'run',
+    chatId: 'chat',
     createdAt,
     type,
     text: '',
@@ -161,8 +161,8 @@ describe('subagents', () => {
         status: 'in_progress',
       }),
       event('turn.failed', { type: 'turn.failed' }),
-      { ...event('turn.started', { type: 'turn.started' }), runId: 'next-run' },
-      { ...subagent('item.started', 'Previous'), runId: 'next-run' },
+      { ...event('turn.started', { type: 'turn.started' }), chatId: 'next-chat' },
+      { ...subagent('item.started', 'Previous'), chatId: 'next-chat' },
     ], true)
     const agents = entries.flatMap(entry => entry.kind === 'team' ? entry.agents : [])
     expect(agents.map(agent => agent.subagent?.state)).toEqual(['stopped', 'running'])
@@ -363,7 +363,7 @@ describe('delegated tasks', () => {
   })
   const view = (id: string, values: Partial<ChatView> = {}): ChatView => ({
     questions: [],
-    run: null,
+    execution: null,
     messages: [],
     slug: '',
     revision: '',
@@ -376,7 +376,6 @@ describe('delegated tasks', () => {
     title: id,
     agentId: 'main',
     projectId: null,
-    runId: 'child-run',
     paused: false,
     createdAt: 1,
     updatedAt: 1,
@@ -409,8 +408,8 @@ describe('delegated tasks', () => {
     }
 
     expect(state(view('a'))).toEqual(['running', 'Working'])
-    expect(state(view('a', { runId: null, status: 'queued' }))).toEqual(['running', 'Waiting for a runner'])
-    expect(state(view('a', { runId: null, status: 'idle' }))).toEqual(['stopped', 'Stopped'])
+    expect(state(view('a', { status: 'queued' }))).toEqual(['running', 'Waiting for a runner'])
+    expect(state(view('a', { status: 'idle' }))).toEqual(['stopped', 'Stopped'])
     expect(state(view('a', { status: 'succeeded', pendingQuestions: 1 }))).toEqual(['running', 'Asks a question'])
     expect(state(view('a', { status: 'succeeded', preview: '2 findings' }))).toEqual(['done', '2 findings'])
     expect(state(view('a', { status: 'succeeded' }))).toEqual(['done', 'Reported back'])

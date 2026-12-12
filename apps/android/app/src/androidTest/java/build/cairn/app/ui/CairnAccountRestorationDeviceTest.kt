@@ -71,7 +71,7 @@ class CairnAccountRestorationDeviceTest {
                         "v2:restore:1",
                         LiveState(),
                         listOf(
-                            RunEvent(
+                            ChatEvent(
                                 id = 7,
                                 createdAt = 1,
                                 type = "chat.user",

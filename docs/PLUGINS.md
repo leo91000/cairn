@@ -701,7 +701,7 @@ required = [ "sha" ]
 properties.sha = { type = "string", pattern = "^[0-9a-f]{40}$" }
 ```
 
-`wait_for` provides native `delay`, `at` and `run_finished` conditions. Plugins add
+`wait_for` provides native `delay`, `at`, `job_finished` and `task_finished` conditions. Plugins add
 service-specific conditions through the same `condition` handler; no host-side
 service-specific dispatch is needed. Temporal waits take no `timeoutSeconds`;
 plugin conditions require it. Agents can group a plugin condition with other

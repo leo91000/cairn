@@ -66,18 +66,19 @@ async fn storage_freeze_and_thaw_protect_a_turn_with_a_ready_wait() {
         let (run, chat) = s
             .store
             .transaction(|db| {
-                let (run, chat) = (id(), id());
+                let chat = id();
+                let run = chat.clone();
                 let time = now();
-                db.add_run_fixture(&json!({
-                    "id": run, "taskId": chat, "status": "running", "createdAt": time - 900_000,
-                    "chatExecution": { "messageId": "turn", "text": "Finish the job" },
-                }))?;
                 db.save_conversation_boundary(&json!({
-                    "id": chat, "runId": run,
+                    "id": chat,
                     "wakeup": {
                         "id": "wake", "messageId": "turn", "reason": "Wait", "seconds": 1,
                         "createdAt": time - 800_000, "wakeAt": time - 799_000,
                     },
+                }))?;
+                db.add_run_fixture(&json!({
+                    "chatId": chat, "status": "running", "createdAt": time - 900_000,
+                    "chatExecution": { "messageId": "turn", "text": "Finish the job" },
                 }))?;
                 Ok((run, chat))
             })
@@ -97,7 +98,7 @@ async fn storage_freeze_and_thaw_protect_a_turn_with_a_ready_wait() {
                 .await
                 .unwrap();
             let detail = s.chat_detail(&chat).await.unwrap();
-            assert_eq!(detail["run"]["storage"]["paused"], paused);
+            assert_eq!(detail["execution"]["storage"]["paused"], paused);
             if paused {
                 assert!(detail["waitResume"].is_null());
             } else {

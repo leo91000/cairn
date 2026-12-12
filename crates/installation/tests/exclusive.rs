@@ -107,8 +107,8 @@ impl Fixture {
             .chat_tick(&HashSet::from([self.run.clone()]))
             .await
             .unwrap();
-        let run = self.s.chat_detail(text(&chat, "id")).await.unwrap()["run"].clone();
-        let run_id = text(&run, "id").to_owned();
+        let run = self.s.chat_detail(text(&chat, "id")).await.unwrap()["execution"].clone();
+        let run_id = text(&run, "chatId").to_owned();
         self.s
             .store
             .change_run(

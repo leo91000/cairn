@@ -14,11 +14,6 @@
       "format": "uuid",
       "type": "string"
     },
-    "runId": {
-      "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
-      "format": "uuid",
-      "type": "string"
-    },
     "turnId": {
       "maxLength": 200,
       "minLength": 1,
@@ -27,7 +22,6 @@
   },
   "required": [
     "chatId",
-    "runId",
     "requestId",
     "turnId",
     "provider"

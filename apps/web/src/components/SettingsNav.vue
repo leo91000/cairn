@@ -5,7 +5,6 @@ import { useRoute, useRouter } from 'vue-router'
 import { ownerPage, state } from '../api'
 import { accountKeyboardFocusParam, installationHost } from '../beacon-location'
 import {
-  Activity,
   BookOpen,
   ChevronRight,
   FolderGit2,
@@ -23,8 +22,7 @@ import { focusSettingsDestinationKey, integrationPaths, settingsKeyboardDestinat
 import Icon from './Icon.vue'
 
 // Everything that equips the agents and configures Cairn, in one place: the settings sidebar on
-// wide screens, the Settings screen itself on phones. Phones also reach the run journal here,
-// since their dock only holds the Fil, Rules and Settings.
+// wide screens, the Settings screen itself on phones.
 const props = withDefaults(defineProps<{ variant?: 'sidebar' | 'page', disabled?: boolean }>(), { variant: 'sidebar', disabled: false })
 const route = useRoute()
 const router = useRouter()
@@ -42,7 +40,6 @@ interface Item {
 }
 
 const groups = computed<Array<{ title: string, items: Item[] }>>(() => [
-  ...(props.variant === 'page' ? [{ title: 'Activity', items: [{ to: '/runs', label: 'Runs', icon: Activity }] }] : []),
   {
     title: 'Workspace',
     items: [

@@ -2,7 +2,7 @@
 
 export interface Deliverable {
   id: string
-  runId: string
+  chatId: string
   messageId: string | null
   key: string
   version: number

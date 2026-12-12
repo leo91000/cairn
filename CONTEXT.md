@@ -57,7 +57,7 @@ La part de la fenêtre de contexte du modèle qu’occupait la dernière requêt
 _Avoid_ : consommation, usage cumulé
 
 **Carte de timeline** :
-Ce qu’une conversation ou un journal d’exécution affiche d’un ou plusieurs événements, interprété une fois par Cairn : message, réponse de l’agent, avis de cycle, d’erreur ou de nouvelle tentative. Une carte garde son identité quand une réponse s’allonge ou qu’une erreur est réessayée ; les apps la présentent sans relire les événements.
+Ce qu’une conversation affiche d’un ou plusieurs événements, interprété une fois par Cairn : message, réponse de l’agent, avis de cycle, d’erreur ou de nouvelle tentative. Une carte garde son identité quand une réponse s’allonge ou qu’une erreur est réessayée ; les apps la présentent sans relire les événements.
 _Avoid_ : événement (la source brute d’une carte), entrée d’activité
 
 **Compaction du contexte** :

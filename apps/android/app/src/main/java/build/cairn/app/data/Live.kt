@@ -32,11 +32,11 @@ class LiveAccumulator {
     var cursor: Long = 0
         private set
 
-    private var rows = listOf<RunEvent>()
+    private var rows = listOf<ChatEvent>()
     private var cards = mapOf<String, TimelineCard>()
     private var streamCards = mapOf<String, TimelineCard>()
 
-    val events: List<RunEvent>
+    val events: List<ChatEvent>
         get() = rows
 
     val entries: List<TimelineCard>
@@ -49,7 +49,7 @@ class LiveAccumulator {
         streamCards = emptyMap()
     }
 
-    fun restore(events: List<RunEvent>, accepted: Long, entries: List<TimelineCard>) {
+    fun restore(events: List<ChatEvent>, accepted: Long, entries: List<TimelineCard>) {
         rows = events.toList()
         cards = entries.associateBy { it.id }
         streamCards = cards
@@ -58,7 +58,7 @@ class LiveAccumulator {
 
     /** Commits a complete valid batch only, so a reconnect never skips data after a failure. */
     fun append(
-        incoming: List<RunEvent>,
+        incoming: List<ChatEvent>,
         changes: List<TimelineChange> = emptyList(),
         accepted: Long = cursor,
     ) {
@@ -129,7 +129,7 @@ const val LIVE_STATUS = "En direct"
 
 data class LiveSnapshot(
     val state: LiveState? = null,
-    val events: List<RunEvent> = emptyList(),
+    val events: List<ChatEvent> = emptyList(),
     /** Timeline cards, in the order they first appeared. */
     val entries: List<TimelineCard> = emptyList(),
     val httpStatus: Int? = null,
@@ -292,7 +292,7 @@ class LiveSession {
 }
 
 /** Resolve source events before committing a stream/page cursor. */
-suspend fun CairnApi.readLargeEvents(path: String, events: List<RunEvent>): List<RunEvent> {
+suspend fun CairnApi.readLargeEvents(path: String, events: List<ChatEvent>): List<ChatEvent> {
     return events.map { preview ->
         if (preview.payload?.get("_cairnEventContent")?.jsonPrimitive?.booleanOrNull != true) {
             return@map preview
@@ -303,11 +303,11 @@ suspend fun CairnApi.readLargeEvents(path: String, events: List<RunEvent>): List
         var total: Long? = null
         while (true) {
             val part =
-                send<build.cairn.contracts.RunContentOutput>(
+                send<build.cairn.contracts.ChatContentOutput>(
                     "POST",
                     path.removeSuffix("/stream") + "/event-content",
                     buildJsonObject {
-                        put("runId", preview.runId)
+                        put("chatId", preview.chatId)
                         put("eventId", preview.id)
                         put("offset", offset)
                         put("sha256", checksum?.let(::JsonPrimitive) ?: JsonNull)
@@ -315,7 +315,7 @@ suspend fun CairnApi.readLargeEvents(path: String, events: List<RunEvent>): List
                 )
             require(
                 part.eventId == preview.id &&
-                    part.runId == preview.runId &&
+                    part.chatId == preview.chatId &&
                     part.offset == offset &&
                     part.totalBytes in 0L..(256L * 1024 * 1024) &&
                     (checksum == null || part.sha256 == checksum) &&
@@ -334,10 +334,10 @@ suspend fun CairnApi.readLargeEvents(path: String, events: List<RunEvent>): List
             require(next > offset) { "Curseur d’événement invalide." }
             offset = next
         }
-        val event = wireJson.decodeFromString<RunEvent>(text.toString())
+        val event = wireJson.decodeFromString<ChatEvent>(text.toString())
         require(
             event.id == preview.id &&
-                event.runId == preview.runId &&
+                event.chatId == preview.chatId &&
                 event.type == preview.type &&
                 event.createdAt == preview.createdAt &&
                 event.payload?.get("_cairnEventContent")?.jsonPrimitive?.booleanOrNull != true
@@ -361,7 +361,7 @@ suspend fun CairnApi.readLargeTimeline(
         var total: Long? = null
         while (true) {
             val part =
-                send<build.cairn.contracts.RunContentOutput>(
+                send<build.cairn.contracts.ChatContentOutput>(
                     "POST",
                     path.removeSuffix("/stream") + "/timeline-content",
                     wireJson.encodeToJsonElement(
@@ -374,7 +374,7 @@ suspend fun CairnApi.readLargeTimeline(
                 )
             require(
                 part.entryId == snapshot.id &&
-                    part.runId == snapshot.runId &&
+                    part.chatId == snapshot.chatId &&
                     part.offset == offset &&
                     (checksum == null || part.sha256 == checksum) &&
                     (total == null || part.totalBytes == total)
@@ -395,7 +395,7 @@ suspend fun CairnApi.readLargeTimeline(
         val card = wireJson.decodeFromString<TimelineCard>(text.toString())
         require(
             card.id == snapshot.id &&
-                card.runId == snapshot.runId &&
+                card.chatId == snapshot.chatId &&
                 card.position == snapshot.position &&
                 card.revision == snapshot.revision &&
                 card.source == snapshot.source
@@ -442,7 +442,8 @@ fun CairnApi.live(path: String, session: LiveSession = LiveSession()): Flow<Live
                     val reset =
                         batch.reset ||
                             (snapshot.history != null && batch.history != snapshot.history) ||
-                            (batch.state != null && snapshot.state?.run?.id != batch.state.run?.id)
+                            (batch.state != null &&
+                                snapshot.state?.execution?.chatId != batch.state.execution?.chatId)
                     if (reset) accumulator.clear()
                     // A reconnect's recent window must not hide pages restored from disk.
                     val replaceBoundary =
@@ -517,7 +518,7 @@ fun CairnApi.live(path: String, session: LiveSession = LiveSession()): Flow<Live
     .conflate()
 
 /** Prepending a full page keeps the newer copy of an event already loaded. */
-internal fun mergeHistory(older: List<RunEvent>, recent: List<RunEvent>): List<RunEvent> {
+internal fun mergeHistory(older: List<ChatEvent>, recent: List<ChatEvent>): List<ChatEvent> {
     return Performance.measure(PerfOperation.HISTORY_MERGE) {
         (recent + older).distinctBy { it.id }.sortedBy { it.id }
     }

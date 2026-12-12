@@ -110,7 +110,7 @@ class CompactFilTest {
                 unread = true,
                 readAt = 20,
                 finishedAt = 20,
-                requestedBy = ConversationRequester(chatId = "parent", runId = "run"),
+                requestedBy = ConversationRequester(chatId = "parent"),
             )
         val feed = buildFeed(listOf(delegated))
         assertTrue(feed.unread.isEmpty())
@@ -155,11 +155,5 @@ class CompactFilTest {
         assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/account"))
         assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/appearance"))
         assertEquals(PerfScreen.SETTINGS, PerfScreen.fromRoute("settings/search"))
-    }
-
-    @Test
-    fun `run log and run details share the run diagnostic classification`() {
-        assertEquals(PerfScreen.RUN, PerfScreen.fromRoute("runs"))
-        assertEquals(PerfScreen.RUN, PerfScreen.fromRoute("run/{id}"))
     }
 }

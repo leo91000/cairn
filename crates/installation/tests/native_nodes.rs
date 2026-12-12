@@ -422,7 +422,7 @@ impl Fixture {
         let run = self
             .service
             .store
-            .run(chat["runId"].as_str().unwrap())
+            .run(chat["id"].as_str().unwrap())
             .await
             .unwrap();
         assert_eq!(run["nativePrincipals"], json!([TRUSTED]));
@@ -431,8 +431,7 @@ impl Fixture {
 
     fn run(&self) -> Value {
         json!({
-            "id": id(),
-            "taskId": id(),
+            "chatId": id(),
             "projectId": "",
             "status": "queued",
             "createdAt": now(),
@@ -531,14 +530,14 @@ async fn unplaced_administrator_preview(backend: &str) {
             .as_array()
             .unwrap()
             .iter()
-            .any(|run| run["id"] == vm["id"])
+            .any(|run| run["id"] == vm["chatId"])
     );
     assert!(
         preview["preview"]["conversations"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|run| run["id"] == first["id"])
+            .any(|run| run["id"] == first["chatId"])
     );
 
     let second = f.run();
@@ -561,7 +560,7 @@ async fn unplaced_administrator_preview(backend: &str) {
         .await;
     let listed = fresh["preview"]["conversations"].as_array().unwrap();
     assert_eq!(listed.len(), 2);
-    assert!(listed.iter().any(|run| run["id"] == second["id"]));
+    assert!(listed.iter().any(|run| run["id"] == second["chatId"]));
     let (status, pending) = f
         .owner_call(
             "POST",
@@ -584,13 +583,13 @@ async fn saved_native_conversation(f: &Fixture) -> Value {
     add_conversation_run_fixture(&f.service.store, &mut run).await;
     common::set_checkpoint(
         &f.service.store,
-        text(&run, "id"),
+        text(&run, "chatId"),
         json!({
             "launched": true, "prepared": { "cwd": "/saved/native/workspace" },
         }),
     )
     .await;
-    f.service.store.run(text(&run, "id")).await.unwrap()
+    f.service.store.run(text(&run, "chatId")).await.unwrap()
 }
 
 async fn resume_coordinator(f: &Fixture, traced: bool) -> (Value, Value) {

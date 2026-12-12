@@ -1,5 +1,5 @@
 import type { Locator, Page, TestInfo } from '@playwright/test'
-import type { RunEvent } from '../../packages/contracts/contracts'
+import type { ChatEvent } from '../../packages/contracts/contracts'
 import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import {
@@ -7,6 +7,7 @@ import {
   expect,
   expectSingleScroll,
   openAgentSection,
+  openChatDetails,
   test,
   useRelayForHttpMocks,
   workspacePath,
@@ -50,10 +51,10 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await expect(page.locator('.shell')).toBeVisible()
-  const runs = await page.request.get(`/api/installations/${workspace.installationId}/api/runs`).then(response => response.json())
-  const run = runs.find((item: { status: string }) => item.status === 'succeeded')
+  const chats = await page.request.get(`/api/installations/${workspace.installationId}/api/chats`).then(response => response.json())
+  const chat = chats.find((item: { status: string }) => item.status === 'succeeded')
 
-  // The sidebar (wide screens) or the dock (phones) leads to the Fil, Rules, Runs and the Settings mode.
+  // The sidebar (wide screens) or the dock (phones) leads to the Fil, Rules and the Settings mode.
   async function navigate(url: string) {
     const documentIdentity = randomUUID()
     await page.evaluate((identity) => {
@@ -61,7 +62,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       pageWindow.__cairnLayoutDocumentIdentity = identity
     }, documentIdentity)
 
-    const destination = url.startsWith('/runs/') ? '/runs' : url
+    const destination = url.startsWith('/chats/') ? '/' : url
     const settingsSections: Record<string, string> = {
       '/agents': 'Agents',
       '/projects': 'Projects',
@@ -82,7 +83,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       else {
         if (await back.isVisible())
           await back.click()
-        await sidebar.getByRole('link', { name: destination === '/' ? 'Fil' : destination === '/rules' ? 'Rules' : 'Runs', exact: true }).click()
+        await sidebar.getByRole('link', { name: destination === '/' ? 'Fil' : 'Rules', exact: true }).click()
       }
     }
     else {
@@ -90,14 +91,14 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       if (!await dock.isVisible()) {
         // Phone reading screens hide the dock. Return through their SPA controls:
         // reloading here can race a poll and make WebKit report an access-control error.
-        const back = page.getByRole('link', { name: /^Back to (?:runs|agents)$/ }).or(
+        const back = page.getByRole('link', { name: /^Back to (?:the Fil|agents)$/ }).or(
           page.getByRole('button', { name: 'Back to settings', exact: true }),
         )
         await back.click()
       }
 
       await dock.getByRole('link', { name: destination === '/' ? 'Fil' : destination === '/rules' ? 'Rules' : 'Settings', exact: true }).click()
-      const section = destination === '/runs' ? 'Runs' : settingsSections[destination]
+      const section = settingsSections[destination]
       if (section)
         await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: section, exact: true }).click()
     }
@@ -108,7 +109,6 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     const headings: Record<string, string> = {
       '/': 'Fil',
       '/rules': 'Rules',
-      '/runs': 'Run history',
       '/agents': 'Agents',
       '/projects': 'Projects',
       '/skills': 'Skills library',
@@ -119,9 +119,14 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     }
     if (headings[destination])
       await expect(page.getByRole('heading', { name: headings[destination], exact: true }).first()).toBeVisible()
-    if (url.startsWith('/runs/')) {
-      await page.locator(`.run-table a[href="${workspacePath(url)}"]`).first().click()
-      await expect(page.locator('.run-title-meta')).toBeVisible()
+    if (url.startsWith('/chats/')) {
+      const targetId = url.slice('/chats/'.length)
+      const toggle = page.getByRole('button', { name: /^Show all|Show everything|All/i })
+      const row = page.locator(`[data-fil-key="chat:${targetId}"]`)
+      if (!await row.isVisible() && await toggle.count())
+        await toggle.first().click()
+      await row.first().click()
+      await expect(page.locator('.chat-header')).toBeVisible()
     }
 
     const currentDocumentIdentity = await page.evaluate(() => {
@@ -136,14 +141,13 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   const screens = [
     ['overview', '/', '.fil'],
     ['rules', '/rules', '[aria-label="Rule list"]'],
-    ['runs', '/runs', 'tbody tr'],
     ['agents', '/agents', '.resource-card'],
     ['projects', '/projects', '.resource-card'],
     ['skills', '/skills', '.skill-card'],
     ['connections', '/connections', '.account-group'],
     ['settings', '/settings/installation', '.settings-section'],
     ['mcps', '/mcps', '.page-heading'],
-    ['result', `/runs/${run.id}`, '.run-panel'],
+    ['conversation', `/chats/${chat.id}`, '.chat-header'],
   ]
   for (const viewport of [...(colorScheme === 'dark' ? [{ width: 1440, height: 1000 }] : []), { width: 320, height: 568 }, { width: 390, height: 664 }, { width: 430, height: 932 }, { width: 844, height: 390 }]) {
     await page.setViewportSize(viewport)
@@ -161,15 +165,14 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       }
     }
 
-    await page.getByRole('button', { name: /^Conversation/ }).click()
     await expect(page.getByTestId('agent-actions').first()).toBeAttached()
     expect((await page.locator('.activity-scroll').boundingBox())!.height).toBeGreaterThan(65)
-    const head = await page.locator('.run-panel-head').boundingBox()
-    const actions = await page.locator('.activity-toolbar').boundingBox()
-    expect(actions!.y).toBeGreaterThanOrEqual(head!.y + head!.height)
-    // Reading older output pauses following and offers a way back to the latest activity.
+    const head = await page.locator('.chat-header').boundingBox()
+    const actions = await page.locator('.activity-scroll').boundingBox()
+    expect(actions!.y).toBeGreaterThanOrEqual(head!.y + head!.height - 1)
+    // Reading older output pauses following and offers a way back to the latest messages.
     await page.locator('.activity-scroll').evaluate(element => element.scrollTop = 0)
-    await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toBeVisible()
     await screenshot(`${viewport.width}-activity`)
     // The agent's actions collapse into a sentence, expand into a timeline and open one step in a sheet.
     const sheet = page.getByTestId('agent-step-sheet')
@@ -245,8 +248,12 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await expect(viewer).not.toBeVisible()
     await expect(page.getByRole('button', { name: 'Open activity fullscreen' })).toBeFocused()
     await expect(page.getByTestId('agent-step').first()).toBeVisible()
-    await page.getByRole('button', { name: 'Run details', exact: true }).click()
-    await screenshot(`${viewport.width}-brief`)
+    const { action } = await openChatDetails(page)
+    await action('Technical details').click()
+    await expect(page.getByRole('dialog', { name: 'Technical details', exact: true })).toBeVisible()
+    await screenshot(`${viewport.width}-technical-details`)
+    await page.keyboard.press('Escape')
+    await expect(page.getByRole('dialog', { name: 'Technical details', exact: true })).toHaveCount(0)
 
     // Agents are edited on their own page rather than in a dialog.
     await navigate('/agents')
@@ -329,12 +336,9 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
   await expect(dock.getByRole('link', { name: 'Rules', exact: true })).toHaveAttribute('aria-current', 'page')
   await expect(page.getByRole('region', { name: 'Rule list' })).toBeVisible()
 
-  const outcomeRun = workspace.service.store.addRun({
-    ...workspace.service.store.run(run.id),
-    id: randomUUID(),
-    taskId: randomUUID(),
-    trigger: 'layout-command-outcomes',
-  })
+  const outcomeChat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.store.put('chats', { id: outcomeChat.id, title: 'Command outcomes' })
+  workspace.service.chatRun(outcomeChat.id, 'Command outcomes')
   const sheet = page.getByTestId('agent-step-sheet')
 
   async function openStep(text: string) {
@@ -346,10 +350,10 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await expect(sheet).toBeVisible()
   }
 
-  const outcomeEvents: RunEvent[] = [
+  const outcomeEvents: ChatEvent[] = [
     {
       id: 1,
-      runId: outcomeRun.id,
+      chatId: outcomeChat.id,
       createdAt: 1000,
       type: 'error',
       text: '',
@@ -357,7 +361,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     },
     {
       id: 2,
-      runId: outcomeRun.id,
+      chatId: outcomeChat.id,
       createdAt: 2000,
       type: 'item.completed',
       text: '',
@@ -372,7 +376,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     },
     {
       id: 3,
-      runId: outcomeRun.id,
+      chatId: outcomeChat.id,
       createdAt: 3000,
       type: 'item.completed',
       text: '',
@@ -387,7 +391,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     },
     {
       id: 4,
-      runId: outcomeRun.id,
+      chatId: outcomeChat.id,
       createdAt: 4000,
       type: 'item.completed',
       text: '',
@@ -402,7 +406,7 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     },
     {
       id: 5,
-      runId: outcomeRun.id,
+      chatId: outcomeChat.id,
       createdAt: 5000,
       type: 'turn.completed',
       text: '',
@@ -410,8 +414,8 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     },
   ]
   for (const event of outcomeEvents)
-    workspace.service.store.event(outcomeRun.id, event.type, event.text, event.payload)
-  await navigate(`/runs/${outcomeRun.id}`)
+    workspace.service.store.event(outcomeChat.id, event.type, event.text, event.payload)
+  await navigate(`/chats/${outcomeChat.id}`)
   // Expected outcomes and a recovered connection are not failures: only the test run counts.
   await expect(page.getByTestId('agent-actions')).toContainText('1 failure')
   for (const [step, label] of [['Connection restored', 'Recovered'], ['rg needle src', 'No matches'], ['diff before after', 'Differences found']]) {

@@ -15,10 +15,9 @@
       "minimum": 1,
       "type": "integer"
     },
-    "memberRunIds": {
+    "memberChatIds": {
       "default": [],
       "items": {
-        "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
         "format": "uuid",
         "type": "string"
       },

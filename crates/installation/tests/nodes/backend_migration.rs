@@ -17,7 +17,8 @@ struct Change {
 impl Change {
     async fn new(status: RunStatus) -> Self {
         let owner = Owner::new().await;
-        let (agent, chat, run, source, destination) = (id(), id(), id(), id(), id());
+        let (agent, chat, source, destination) = (id(), id(), id(), id());
+        let run = chat.clone();
         for node in [&source, &destination] {
             owner
                 .put_node_fixture(schedulable_node(node, &limits(4, 8192, 65536)))
@@ -27,8 +28,13 @@ impl Change {
             .grant_nodes(&agent, json!([source, destination]))
             .await;
         let message = id();
+        owner
+            .save_conversation_boundary(json!({
+                "id": chat, "agentId": agent, "title": "kept",
+                "nativeProvenanceUnknown": true,
+            }))
+            .await;
         let mut record = run_record(&run, status);
-        record["taskId"] = chat.clone().into();
         record["snapshot"] = agent_run(&run, &agent)["snapshot"].clone();
         record["nodeId"] = source.clone().into();
         record["pinnedNodeId"] = source.clone().into();
@@ -38,12 +44,6 @@ impl Change {
             "messageId": message, "text": "Keep working", "attachments": [],
         });
         owner.add_run_fixture(&record).await;
-        owner
-            .save_conversation_boundary(json!({
-                "id": chat, "runId": run, "agentId": agent, "title": "kept",
-                "nativeProvenanceUnknown": true,
-            }))
-            .await;
         owner
             .set_checkpoint(
                 &run,
@@ -192,7 +192,7 @@ impl Change {
             .read(move |db| {
                 Ok(db
                     .0
-                    .prepare("SELECT text FROM events WHERE run_id=? ORDER BY id")?
+                    .prepare("SELECT text FROM events WHERE chat_id=? ORDER BY id")?
                     .query_map([run], |row| row.get::<_, String>(0))?
                     .collect::<std::result::Result<Vec<_>, _>>()?)
             })
@@ -239,10 +239,10 @@ async fn confirmed_node_change_expires_the_environment_and_imposes_its_destinati
         .service
         .store
         .transaction({
-            let (chat, run) = (change.chat.clone(), change.run.clone());
+            let chat = change.chat.clone();
             move |db| {
                 let question = json!({
-                    "id": id(), "chatId": chat, "runId": run, "source": "cairn",
+                    "id": id(), "chatId": chat, "source": "cairn",
                     "status": "pending", "blocking": true, "createdAt": now(),
                     "fields": [{ "id": "choice", "title": "Pick one" }],
                 });
@@ -917,14 +917,14 @@ async fn an_idle_conversation_keeps_its_wakeup_when_changing_node() {
         .await;
     assert_eq!(status, StatusCode::OK, "{moved}");
     let waiting = change.detail().await;
-    assert_eq!(waiting["run"]["status"], RunStatus::Succeeded);
+    assert_eq!(waiting["execution"]["status"], RunStatus::Succeeded);
     assert_eq!(waiting["wakeup"], wakeup);
-    assert_eq!(waiting["run"]["targetNodeId"], change.destination);
+    assert_eq!(waiting["execution"]["targetNodeId"], change.destination);
     assert_eq!(waiting["environmentExpirationCause"], "node-change");
 
     change.tick().await;
     let resumed = change.detail().await;
-    let run = &resumed["run"];
+    let run = &resumed["execution"];
     assert_eq!(run["status"], RunStatus::Queued);
     assert_eq!(run["targetNodeId"], change.destination);
     assert!(run["sessionId"].is_null());
@@ -1041,7 +1041,7 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             .unwrap();
         let detached = change.detail().await;
         assert_eq!(detached["environmentExpired"], true);
-        assert_eq!(detached["run"]["status"], RunStatus::Cancelled);
+        assert_eq!(detached["execution"]["status"], RunStatus::Cancelled);
         if stopped {
             assert!(detached["wakeup"].is_null());
             continue;
@@ -1050,7 +1050,7 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
         assert_eq!(detached["waitResume"]["state"], "environment_lost");
         change.tick().await;
         let held = change.detail().await;
-        assert_eq!(held["run"]["status"], RunStatus::Cancelled);
+        assert_eq!(held["execution"]["status"], RunStatus::Cancelled);
         assert_eq!(held["wakeup"], wakeup);
 
         let message = id();
@@ -1261,9 +1261,9 @@ async fn a_pending_expiration_holds_a_due_conversation_wakeup_until_detachment()
     // The scheduler sees the due wakeup before the retirement task detaches the run.
     change.tick().await;
     let held = change.detail().await;
-    assert_eq!(held["run"]["status"], RunStatus::Succeeded);
+    assert_eq!(held["execution"]["status"], RunStatus::Succeeded);
     assert_eq!(
-        held["run"]["chatExecution"]["messageId"],
+        held["execution"]["chatExecution"]["messageId"],
         wakeup["messageId"]
     );
     assert_eq!(held["wakeup"], wakeup);
@@ -1276,12 +1276,15 @@ async fn a_pending_expiration_holds_a_due_conversation_wakeup_until_detachment()
     let detached = change.detail().await;
     assert_eq!(
         detached["wakeup"]["messageId"],
-        detached["run"]["chatExecution"]["messageId"]
+        detached["execution"]["chatExecution"]["messageId"]
     );
     change.tick().await;
     let continued = change.detail().await;
-    assert_eq!(continued["run"]["status"], RunStatus::Queued);
-    assert_eq!(continued["run"]["chatExecution"]["messageId"], wakeup["id"]);
+    assert_eq!(continued["execution"]["status"], RunStatus::Queued);
+    assert_eq!(
+        continued["execution"]["chatExecution"]["messageId"],
+        wakeup["id"]
+    );
     assert!(continued["wakeup"].is_null());
 }
 

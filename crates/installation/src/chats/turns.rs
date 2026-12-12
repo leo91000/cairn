@@ -1,7 +1,7 @@
 use super::*;
 
-pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result<()> {
-    let Some(mut chat) = db.conversation_for_run(run_id)? else {
+pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Result<()> {
+    let Some(mut chat) = db.conversation(chat_id)? else {
         return Ok(());
     };
     let chat_id = chat.id.clone();
@@ -16,7 +16,7 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
     message.status = MessageStatus::Delivered;
     db.save_message(&message)?;
     db.delete(&retained_followup_key(&message.id))?;
-    crate::rules::engine::conversations::delivered_input(db, &chat_id, run_id, message_id)?;
+    crate::rules::engine::conversations::delivered_input(db, &chat_id, &chat_id, message_id)?;
     let private = db.private_answer_message(message_id)?;
     if let Some(question_id) = message.question_id.as_deref()
         && let Some(mut question) = find_question(db, &chat_id, question_id)?
@@ -40,15 +40,15 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
     })?;
     let turn: Option<String> =
         db.0.prepare_cached(
-            "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM runs WHERE id=?",
+            "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM conversation_executions WHERE chat_id=?",
         )?
-        .query_row([run_id], |row| row.get::<_, Option<String>>(0))
+        .query_row([&chat_id], |row| row.get::<_, Option<String>>(0))
         .optional()?
         .flatten();
     if let Some(turn) = turn {
         payload["turnMessageId"] = turn.into();
     }
-    db.event(run_id, &EventKind::ChatUser, text, Some(&payload))?;
+    db.event(&chat_id, &EventKind::ChatUser, text, Some(&payload))?;
     touch(&mut chat);
     db.save_conversation(&chat)?;
     Ok(())
@@ -56,7 +56,7 @@ pub(super) fn acknowledge(db: &Db<'_>, run_id: &str, message_id: &str) -> Result
 
 /// Recheck preparation against the currently selected execution.
 pub(super) fn same_turn(expected: &Value, current: &Value) -> bool {
-    expected["id"] == current["id"]
+    expected["chatId"] == current["chatId"]
         && expected["status"] == current["status"]
         && expected["recoveryPending"] == current["recoveryPending"]
         && crate::waits::execution_id(expected) == crate::waits::execution_id(current)
@@ -64,7 +64,7 @@ pub(super) fn same_turn(expected: &Value, current: &Value) -> bool {
 }
 
 pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value>> {
-    let id = text(expected, "id");
+    let id = text(expected, "chatId");
     let current = db.run(id)?;
     let unchanged = current
         .as_ref()
@@ -76,7 +76,7 @@ pub(super) fn steering_run(db: &Db<'_>, expected: &Value) -> Result<Option<Value
     // input intervenes. Ordinary paused turns still accept questionnaire input.
     if let Some(run) = &current
         && !run["cancelRequestedAt"].is_null()
-        && let Some(chat) = db.conversation_for_run(id)?
+        && let Some(chat) = db.conversation(id)?
         && (!chat.paused || continuation::stopping_for_wait(db, &chat, run)?)
     {
         return Ok(None);
@@ -165,7 +165,7 @@ fn cancel_uncertain_message(db: &Db<'_>, chat_id: &str, message: &mut Message) -
 pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     let chat = conversation(db, chat_id)?;
     let wait_run = if chat.wakeup.is_some() {
-        db.run(chat.run_id.as_deref().unwrap_or_default())?
+        db.run(&chat.id)?
     } else {
         None
     };
@@ -176,13 +176,10 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     {
         return Ok(None);
     }
-    let guarded_success = if let Some(run_id) = &chat.run_id {
-        db.run_state(run_id)?
-            .is_some_and(|run| run.status == RunStatus::Succeeded)
-            && RunCheckpoint::native_replay_refused_in(db, run_id)?
-    } else {
-        false
-    };
+    let guarded_success = db
+        .run_state(&chat.id)?
+        .is_some_and(|run| run.status == RunStatus::Succeeded)
+        && RunCheckpoint::native_replay_refused_in(db, &chat.id)?;
     let mut messages = db.conversation_messages(chat_id)?;
     for message in &mut messages {
         if message.status == MessageStatus::Sending {
@@ -241,7 +238,7 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
     .min()
     .unwrap_or(0);
     Ok(
-        RunCheckpoint::retained_input_deadline_in(db, text(run, "id"))?
+        RunCheckpoint::retained_input_deadline_in(db, text(run, "chatId"))?
             .map_or(ended, |deadline| ended.min(deadline.saturating_sub(1))),
     )
 }
@@ -251,7 +248,7 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
 /// recovery, so the agent that may have it is told to check what it already did.
 pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     // A stopped turn gives the session to its wakeup or the next unclaimed message.
     if let Some(chat) = db.conversation(chat_id)?
         && continuation::preserves_queue(db, &chat, run)?
@@ -304,7 +301,7 @@ pub(crate) fn turn_held(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bool>
 /// one, the agent may have it, whatever later attempts reported. Checkpoints saved before
 /// turns were recorded only know whether the run ever launched.
 pub(super) fn never_received(db: &Db<'_>, run: &Value) -> Result<bool> {
-    let Some(checkpoint) = RunCheckpoint::load_in(db, text(run, "id"))? else {
+    let Some(checkpoint) = RunCheckpoint::load_in(db, text(run, "chatId"))? else {
         return Ok(run["startedAt"].is_null());
     };
     // A launch without a chat message records an empty turn.
@@ -326,7 +323,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
     let ended_at = turn_end(db, run)?;
     let mut unsent = Unsent::default();
     let replay_refused = RunCheckpoint::antigravity_replay_refused_in(db, run)?;
-    let checkpoint = RunCheckpoint::load_in(db, text(run, "id"))?;
+    let checkpoint = RunCheckpoint::load_in(db, text(run, "chatId"))?;
     let native_uncertain = checkpoint
         .as_ref()
         .is_some_and(RunCheckpoint::native_replay_refused);
@@ -396,7 +393,7 @@ pub(super) fn unsent(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<Unsent> 
 /// The tick settles a turn that did not succeed once: later ticks leave a person's
 /// resumption alone. A run continues across turns; its end time names this one.
 pub(super) fn settled_key(run: &Value) -> String {
-    format!("turn-settled:{}", text(run, "id"))
+    format!("turn-settled:{}", text(run, "chatId"))
 }
 
 pub(super) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
@@ -406,10 +403,10 @@ pub(super) fn settled(db: &Db<'_>, run: &Value) -> Result<bool> {
 }
 
 /// Returns a person's unsent messages to them instead of replaying them, and holds the rest
-/// behind a pause, queued again. The run is read again here: a manual resume since the
+/// behind a pause, queued again. The execution is read again here: a manual resume since the
 /// tick read it keeps its message.
 pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<()> {
-    let Some(run) = db.run(text(ended, "id"))? else {
+    let Some(run) = db.run(text(ended, "chatId"))? else {
         return Ok(());
     };
     if run["status"] != ended["status"]
@@ -448,7 +445,7 @@ pub(crate) fn settle_turn(db: &Db<'_>, chat_id: &str, ended: &Value) -> Result<(
         // This turn cannot be replayed once its message went back to its author.
         if Some(message.id.as_str()) == turn {
             db.set(
-                &format!("turn-returned:{}", text(&run, "id")),
+                &format!("turn-returned:{}", text(&run, "chatId")),
                 &message.id.clone().into(),
                 None,
             )?;
@@ -562,7 +559,7 @@ pub(super) fn continue_run(
 ) -> Result<()> {
     let agent = &snapshot["snapshot"]["agent"];
     require_workspace_access(run, agent)?;
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let mut checkpoint = match RunCheckpoint::load_in(db, run_id)? {
         Some(value) => value,
         // A turn stopped or failed before it ever launched starts afresh.
@@ -796,7 +793,7 @@ pub(super) fn launch_turn(
     }
     // Retry preparation if a new turn, retirement or backend choice committed
     // while the snapshot was being built. The message stays queued.
-    let current = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let current = db.run(&chat.id)?;
     let same_run = match (&run, &current) {
         (Some(expected), Some(current)) => same_turn(expected, current),
         (None, None) => true,
@@ -836,7 +833,7 @@ pub(super) fn launch_turn(
         return Ok(());
     }
     if let Some(run) = &current {
-        let run_id = text(run, "id");
+        let run_id = text(run, "chatId");
         // The expiry owner settles the last turn before a follow-up can use
         // this conversation again. Its poll may be behind the scheduler.
         if crate::environment_expiration::pending(db, run_id)?
@@ -911,7 +908,7 @@ pub(super) fn launch_turn(
             execution,
             message["wakeup"]["id"].as_str(),
         )?;
-        text(&run, "id").to_owned()
+        text(&run, "chatId").to_owned()
     } else {
         crate::native::policy::apply(&mut snapshot, &serde_json::to_value(&chat)?);
         snapshot["chatExecution"] = serde_json::to_value(execution)?;
@@ -919,8 +916,7 @@ pub(super) fn launch_turn(
             snapshot["delegatedProject"] = json!({ "project": seed["project"] });
         }
         crate::runs::admit_prepared(db, &snapshot)?;
-        chat.run_id = Some(text(&snapshot, "id").to_owned());
-        text(&snapshot, "id").to_owned()
+        chat.id.clone()
     };
     db.delete(&format!("turn-returned:{run_id}"))?;
     db.delete(&format!("turn-settled:{run_id}"))?;
@@ -960,7 +956,7 @@ pub(super) fn launch_turn(
     db.delete(&format!("chat-error:{}", chat.id))?;
     if let Some(observed_wakeup) = observed_wakeup {
         db.event(
-            chat.run_id.as_deref().unwrap_or(""),
+            &chat.id,
             &EventKind::ChatWakeup,
             "Resuming after scheduled wait",
             Some(&observed_wakeup),

@@ -12,16 +12,16 @@ sealed interface QualificationResult {
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("resumed")
-    data class A(val runId: String) : QualificationResult {
+    data class A(val chatId: String) : QualificationResult {
         init {
-            java.util.UUID.fromString(runId)
+            java.util.UUID.fromString(chatId)
         }
     }
 
     @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
     @Serializable
     @SerialName("rejected")
-    data class B(val response: ResumeRunError) : QualificationResult {
+    data class B(val response: QualificationError) : QualificationResult {
         init {}
     }
 }

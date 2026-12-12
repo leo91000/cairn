@@ -24,8 +24,7 @@
     }
   },
   "properties": {
-    "runId": {
-      "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
+    "chatId": {
       "format": "uuid",
       "type": "string"
     },
@@ -34,7 +33,7 @@
     }
   },
   "required": [
-    "runId",
+    "chatId",
     "selection"
   ],
   "title": "ConfigurePlacementInput",

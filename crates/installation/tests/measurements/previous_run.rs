@@ -1,14 +1,13 @@
 //! Frozen version-12 point/list reader mappings (4af96bbe), only for measurement.
-use cairn_contracts::{Retry, RunState};
+use cairn_contracts::{ExecutionState, Retry};
 use cairn_installation::run_status::RunStatus;
 use serde_json::Value;
 
 const STATE_COLUMNS: &str = "id,task_id,project_id,status,created_at,started_at,finished_at,summary,error,session_id,workspace,workspace_cleaned_at,recovery_pending,resume_available,resume_count,cancel_requested_at,account_id,account_name,account_wait_reason,account_required,capacity_wait_until,retry_attempt,retry_limit,retry_next_at,retry_started_at,retry_deadline_at,retry_cause,requested_by";
 
-fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
-    Ok(RunState {
-        id: row.get(0)?,
-        chat_id: row.get(1)?,
+fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionState> {
+    Ok(ExecutionState {
+        chat_id: row.get(0)?,
         project_id: row.get(2)?,
         status: RunStatus::parse(&row.get::<_, String>(3)?)
             .ok_or_else(|| rusqlite::Error::InvalidQuery)?,
@@ -19,7 +18,6 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
         error: row.get(8)?,
         session_id: row.get(9)?,
         workspace: row.get(10)?,
-        workspace_cleaned_at: row.get(11)?,
         recovery_pending: row.get(12)?,
         resume_available: row.get(13)?,
         resume_count: row.get(14)?,
@@ -39,17 +37,8 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunState> {
                 )
             })?,
         capacity_wait_until: row.get(20)?,
-        requested_by: row
-            .get::<_, Option<String>>(27)?
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    27,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?,
+        provider: None,
+        requested_by: None,
         retry: match row.get::<_, Option<u32>>(21)? {
             None => None,
             Some(attempt) => Some(Retry {

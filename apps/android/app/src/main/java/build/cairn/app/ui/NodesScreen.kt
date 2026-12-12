@@ -32,7 +32,7 @@ private fun uninstallCommand(node: ExecutionNode) =
 fun NodesScreen(
     vm: CairnViewModel,
     state: Workspace,
-    openRun: (String) -> Unit = {},
+    openChat: (String) -> Unit = {},
     openAgents: () -> Unit = {},
 ) {
     var nodes by remember { mutableStateOf<List<ExecutionNode>>(emptyList()) }
@@ -256,7 +256,7 @@ fun NodesScreen(
                                     Text(exclusiveReservationState(reservation.state))
                                     Text(reservation.reason)
                                     Text(
-                                        "${reservation.pausedRunIds.size} tâche${if (reservation.pausedRunIds.size == 1) "" else "s"} suspendue${if (reservation.pausedRunIds.size == 1) "" else "s"}"
+                                        "${reservation.pausedChatIds.size} conversation${if (reservation.pausedChatIds.size == 1) "" else "s"} suspendue${if (reservation.pausedChatIds.size == 1) "" else "s"}"
                                     )
                                     Text(
                                         reservation.expiresAt?.let { "Expire le ${date(it)}" }
@@ -271,8 +271,10 @@ fun NodesScreen(
                                         Text(it, color = MaterialTheme.colorScheme.error)
                                     }
                                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        TextButton(onClick = { openRun(reservation.ownerRunId) }) {
-                                            Text("Ouvrir l’exécution")
+                                        TextButton(
+                                            onClick = { openChat(reservation.ownerChatId) }
+                                        ) {
+                                            Text("Ouvrir la conversation")
                                         }
                                         OutlinedButton(
                                             enabled =

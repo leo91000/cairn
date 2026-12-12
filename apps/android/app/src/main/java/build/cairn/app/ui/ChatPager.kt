@@ -33,7 +33,6 @@ fun ChatScreen(
     initialProject: String = "",
     composerFocusRequest: Int = 0,
     openChat: (String) -> Unit,
-    openRun: (String) -> Unit,
     back: () -> Unit = {},
     create: () -> Unit = back,
     openConnections: () -> Unit = {},
@@ -50,7 +49,6 @@ fun ChatScreen(
             initialProject = initialProject,
             composerFocusRequest = composerFocusRequest,
             openChat = openChat,
-            openRun = openRun,
             back = back,
             create = create,
             openConnections = openConnections,
@@ -64,7 +62,6 @@ fun ChatScreen(
         "chat:$id",
         conversations,
         openChat,
-        openRun,
         back,
         create,
         openConnections,
@@ -101,7 +98,6 @@ private fun FilPager(
     start: String,
     conversations: LiveSnapshot,
     openChat: (String) -> Unit,
-    openRun: (String) -> Unit,
     back: () -> Unit,
     create: () -> Unit,
     openConnections: () -> Unit,
@@ -147,9 +143,7 @@ private fun FilPager(
         val selectedKey = keys.getOrNull(pager.settledPage)
         val reportScreen = LocalPerformanceScreen.current
         DisposableEffect(selectedKey) {
-            reportScreen(
-                if (selectedKey?.startsWith("run:") == true) PerfScreen.RUN else PerfScreen.CHAT
-            )
+            reportScreen(PerfScreen.CHAT)
             onDispose { reportScreen(null) }
         }
         LaunchedEffect(selectedKey) { focus.clearFocus() }
@@ -188,7 +182,6 @@ private fun FilPager(
                         conversations,
                         selected = selected,
                         openChat = showChat,
-                        openRun = openRun,
                         back = back,
                         create = create,
                         openConnections = openConnections,

@@ -42,7 +42,7 @@ class ArtifactSwipeTest {
         (1..5).map { index ->
             Deliverable(
                 id = "$index",
-                runId = "fixture",
+                chatId = "fixture",
                 key = "$index",
                 name = "Image $index.png",
                 kind = "image",

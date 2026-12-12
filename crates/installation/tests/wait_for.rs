@@ -53,7 +53,7 @@ impl Fixture {
         .unwrap();
         github.attach(&s);
         s.agent_fixture(
-            json!({ "name": "Main agent", "access": { "installation": true } }),
+            json!({ "name": "Main agent", "access": { "installation": true, "delegation": true } }),
             Some(MAIN_AGENT_ID),
         )
         .await
@@ -90,8 +90,8 @@ impl Fixture {
         .await
         .unwrap();
         s.chat_tick(&HashSet::new()).await.unwrap();
-        let run = s.chat_detail(&chat).await.unwrap()["run"].clone();
-        let run_id = text(&run, "id").to_owned();
+        let run = s.chat_detail(&chat).await.unwrap()["execution"].clone();
+        let run_id = text(&run, "chatId").to_owned();
         s.store
             .change_run(
                 &run_id,
@@ -155,8 +155,12 @@ impl Fixture {
             .chat_run_fixture(agent_id, None, "Check result")
             .await
             .unwrap();
+        let target_id = text(&run, "chatId").to_owned();
+        let mut chat = self.s.conversation_boundary(&target_id).await.unwrap();
+        chat["requestedBy"] = json!({ "chatId": self.chat });
+        self.s.store.save_conversation_boundary(chat).await.unwrap();
         self.s
-            .chat_acknowledge(text(&run, "id"), text(&run["chatExecution"], "messageId"))
+            .chat_acknowledge(&target_id, text(&run["chatExecution"], "messageId"))
             .await
             .unwrap();
         run
@@ -198,7 +202,7 @@ impl Fixture {
         let run = self.run.clone();
         self.s.store.read(move |db| {
             let event: String = db.0.query_row(
-                "SELECT payload FROM events WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+                "SELECT payload FROM events WHERE chat_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
                 [run],
                 |row| row.get(0),
             )?;
@@ -224,12 +228,12 @@ impl Fixture {
 async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let input = json!({ "type": "run_finished", "runId": target["id"] });
+    let input = json!({ "type": "task_finished", "chatId": target["chatId"] });
     let wait = f.schedule(input.clone()).await;
     assert_eq!(wait, f.schedule(input).await);
     assert_eq!(wait["deferred"], true);
     f.finish().await;
-    assert_eq!(f.tick().await["run"]["status"], "succeeded");
+    assert_eq!(f.tick().await["execution"]["status"], "succeeded");
     let restarted = f.restart().await;
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     assert_eq!(
@@ -238,7 +242,7 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
     );
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Succeeded),
                 finished_at: Some(Some(now())),
@@ -252,15 +256,19 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
         .await
         .unwrap();
     assert_eq!(
-        restarted.chat_detail(&f.chat).await.unwrap()["run"]["status"],
+        restarted.chat_detail(&f.chat).await.unwrap()["execution"]["status"],
         "succeeded"
     );
     restarted.chat_tick(&HashSet::new()).await.unwrap();
     let resumed = restarted.chat_detail(&f.chat).await.unwrap();
-    assert_eq!(resumed["run"]["status"], "queued");
-    assert_eq!(resumed["run"]["sessionId"], "saved-session");
-    assert_eq!(resumed["run"]["workspace"], "/saved/workspace");
-    assert!(f.resumed_observation().await.contains(text(&target, "id")));
+    assert_eq!(resumed["execution"]["status"], "queued");
+    assert_eq!(resumed["execution"]["sessionId"], "saved-session");
+    assert_eq!(resumed["execution"]["workspace"], "/saved/workspace");
+    assert!(
+        f.resumed_observation()
+            .await
+            .contains(text(&target, "chatId"))
+    );
     assert!(resumed["wakeup"].is_null());
     assert_eq!(resumed["messages"].as_array().unwrap().len(), 1);
     assert_eq!(f.calls().len(), 0, "Internal conditions never query GitHub");
@@ -280,8 +288,8 @@ async fn reconnect_revalidates_saved_wait_history_after_changing_the_project_ori
 async fn reconnect_revalidates_saved_wait_history_after_purging_a_run_dependency() {
     let f = Fixture::new().await;
     let target = f.target().await;
-    let target_chat = text(&target, "taskId");
-    f.schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+    let target_chat = text(&target, "chatId");
+    f.schedule(json!({ "type": "task_finished", "chatId": target_chat }))
         .await;
     f.finish().await;
     f.set_status(&target, "succeeded").await;
@@ -297,13 +305,16 @@ async fn reconnect_revalidates_saved_wait_history_after_purging_a_run_dependency
         .iter()
         .find(|event| event["type"] == "chat.wakeup")
         .unwrap();
-    assert_eq!(previous["payload"]["observation"]["status"], "succeeded");
+    assert_eq!(previous["payload"]["observation"]["status"], "deleted");
     let event_id = previous["id"].clone();
-    let (target_run, target_chat) = (text(&target, "id").to_owned(), target_chat.to_owned());
+    let target_chat = target_chat.to_owned();
     f.s.store
         .transaction(move |db| {
             // The purge removes these rows once its external cleanup has settled.
-            db.0.execute("DELETE FROM runs WHERE id=?", [target_run])?;
+            db.0.execute(
+                "DELETE FROM conversation_executions WHERE chat_id=?",
+                [&target_chat],
+            )?;
             db.remove_conversation(&target_chat)
         })
         .await
@@ -432,13 +443,13 @@ async fn installation_access_can_wait_for_another_agents_run() {
             .unwrap();
     let target = f.target_for(text(&agent, "id")).await;
     let wait = f
-        .schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+        .schedule(json!({ "type": "task_finished", "chatId": target["chatId"] }))
         .await;
     assert_eq!(wait["deferred"], true);
     f.finish().await;
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Succeeded),
                 ..Default::default()
@@ -447,8 +458,12 @@ async fn installation_access_can_wait_for_another_agents_run() {
         .await
         .unwrap();
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
-    assert!(f.resumed_observation().await.contains(text(&target, "id")));
+    assert_eq!(resumed["execution"]["status"], "queued");
+    assert!(
+        f.resumed_observation()
+            .await
+            .contains(text(&target, "chatId"))
+    );
 }
 
 #[tokio::test]
@@ -458,7 +473,7 @@ async fn already_finished_sources_return_results_without_scheduling_or_ending_th
         let target = f.target().await;
         f.s.store
             .change_run(
-                text(&target, "id"),
+                text(&target, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::parse(status).unwrap()),
                     ..Default::default()
@@ -474,7 +489,7 @@ async fn already_finished_sources_return_results_without_scheduling_or_ending_th
         .await
         .unwrap();
         let result = f
-            .schedule(json!({ "type": "run_finished", "runId": target["id"] }))
+            .schedule(json!({ "type": "task_finished", "chatId": target["chatId"] }))
             .await;
         assert_eq!(result["deferred"], false);
         assert_eq!(result["observation"]["status"], status);
@@ -723,7 +738,7 @@ async fn github_monitor_pins_identity_and_wakes_on_failure_without_polling_the_l
     f.finish().await;
     conditions::poll_once(&f.s).await.unwrap();
     assert_eq!(f.calls().len(), 2);
-    assert_eq!(f.tick().await["run"]["status"], "succeeded");
+    assert_eq!(f.tick().await["execution"]["status"], "succeeded");
     conditions::poll_once(&f.s).await.unwrap();
     assert_eq!(
         f.calls().len(),
@@ -774,7 +789,6 @@ async fn github_monitor_only_probes_resumable_wakeups() {
         ("status", json!("running")),
         ("recoveryPending", json!(true)),
         ("cancelRequestedAt", json!(1)),
-        ("workspaceCleanedAt", json!(1)),
         ("chatExecution", json!({ "messageId": "another-turn" })),
     ] {
         f.s.store
@@ -838,16 +852,16 @@ async fn pending_conditions_time_out_and_pause_holds_the_same_deadline() {
         let condition = if github {
             f.github_condition()
         } else {
-            json!({ "type": "run_finished", "runId": f.target().await["id"] })
+            json!({ "type": "task_finished", "chatId": f.target().await["chatId"] })
         };
         f.schedule(condition).await;
         f.finish().await;
         f.s.chat_pause(&f.chat, true).await.unwrap();
         f.due().await;
-        assert_eq!(f.tick().await["run"]["status"], "succeeded");
+        assert_eq!(f.tick().await["execution"]["status"], "succeeded");
         f.s.chat_pause(&f.chat, false).await.unwrap();
         let result = f.tick().await;
-        assert_eq!(result["run"]["status"], "queued");
+        assert_eq!(result["execution"]["status"], "queued");
         assert!(f.resumed_observation().await.contains("timed_out"));
         assert!(result["wakeup"].is_null());
     }
@@ -873,7 +887,10 @@ async fn late_github_results_cannot_restore_a_wait_replaced_by_user_input() {
     observer.await.unwrap().unwrap();
     assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
     let detail = f.tick().await;
-    assert_eq!(detail["run"]["chatExecution"]["text"], "Change the plan");
+    assert_eq!(
+        detail["execution"]["chatExecution"]["text"],
+        "Change the plan"
+    );
 }
 
 #[tokio::test]
@@ -887,7 +904,7 @@ async fn transient_github_errors_preserve_the_wait_and_never_expose_cli_output()
     assert!(failed["wakeup"].is_object());
     assert!(failed["wakeup"]["lastError"].is_string());
     assert!(!failed.to_string().contains("fixture-secret"));
-    assert_eq!(f.tick().await["run"]["status"], "succeeded");
+    assert_eq!(f.tick().await["execution"]["status"], "succeeded");
     // GitHub answers again, without a result yet: the conversation no longer reports an outage.
     f.github_state("in_progress", None, 0);
     f.next_poll().await;
@@ -898,7 +915,7 @@ async fn transient_github_errors_preserve_the_wait_and_never_expose_cli_output()
     f.github_state("completed", Some("success"), 0);
     f.next_poll().await;
     conditions::poll_once(&f.s).await.unwrap();
-    assert_eq!(f.tick().await["run"]["status"], "queued");
+    assert_eq!(f.tick().await["execution"]["status"], "queued");
 }
 
 #[tokio::test]
@@ -946,7 +963,7 @@ async fn permissions_origins_and_workflow_commit_mismatches_are_rechecked() {
         "unavailable"
     );
     let resumed = f.tick().await;
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     assert!(f.resumed_observation().await.contains("unavailable"));
 }
 
@@ -976,7 +993,7 @@ async fn delay_replaces_condition_waits_and_private_tokens_follow_agent_identity
     other["snapshot"]["agent"]["id"] = id().into();
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges {
                 snapshot: Some(serde_json::from_value(other["snapshot"].clone()).unwrap()),
                 ..Default::default()
@@ -988,7 +1005,7 @@ async fn delay_replaces_condition_waits_and_private_tokens_follow_agent_identity
         &f.s,
         &f.token,
         &json!({
-            "conditions": [{ "type": "run_finished", "runId": target["id"] }],
+            "conditions": [{ "type": "task_finished", "chatId": target["chatId"] }],
             "timeoutSeconds": 420,
             "reason": "Observe another agent",
         }),
@@ -1009,24 +1026,25 @@ async fn deferred_target_conversations_are_not_finished_and_cycles_are_rejected(
     .await
     .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let target = f.s.chat_detail(other_id).await.unwrap()["run"].clone();
+    let target = f.s.chat_detail(other_id).await.unwrap()["execution"].clone();
     f.s.chat_acknowledge(
-        text(&target, "id"),
+        text(&target, "chatId"),
         text(&target["chatExecution"], "messageId"),
     )
     .await
     .unwrap();
     let mut other = f.s.conversation_boundary(other_id).await.unwrap();
+    other["requestedBy"] = json!({ "chatId": f.chat });
     other["wakeup"] = json!({
         "id": id(), "messageId": target["chatExecution"]["messageId"],
         "reason": "Dependency fixture", "seconds": 420, "createdAt": now(),
-        "condition": { "type": "run_finished", "runId": f.run },
+        "condition": { "type": "task_finished", "chatId": f.chat },
         "wakeAt": now() + 420000,
     });
     let mut other = f.s.store.save_conversation_boundary(other).await.unwrap();
     f.s.store
         .change_run(
-            text(&target, "id"),
+            text(&target, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Succeeded),
                 ..Default::default()
@@ -1035,7 +1053,7 @@ async fn deferred_target_conversations_are_not_finished_and_cycles_are_rejected(
         .await
         .unwrap();
     let input = json!({
-        "conditions": [{ "type": "run_finished", "runId": target["id"] }],
+        "conditions": [{ "type": "task_finished", "chatId": target["chatId"] }],
         "timeoutSeconds": 420,
         "reason": "Join other work",
     });
@@ -1060,7 +1078,8 @@ async fn input_validation_self_waits_and_pending_steering_cannot_register_wakeup
     for condition in [
         json!({ "type": "http", "url": "http://localhost/" }),
         json!({ "type": "run_finished", "runId": f.run }),
-        json!({ "type": "run_finished", "runId": "not-a-uuid" }),
+        json!({ "type": "task_finished", "chatId": f.chat }),
+        json!({ "type": "task_finished", "chatId": "not-a-uuid" }),
         json!({ "type": "github_workflow", "projectId": id(), "runId": 42, "headSha": SHA }),
         json!({ "type": "github_workflow", "projectId": f.project, "runId": 42, "headSha": "main" }),
     ] {
@@ -1117,7 +1136,7 @@ async fn queued_follow_ups_do_not_prevent_registering_a_wait() {
     f.finish().await;
 
     let held = f.tick().await;
-    assert_eq!(held["run"]["status"], "succeeded");
+    assert_eq!(held["execution"]["status"], "succeeded");
     assert!(held["wakeup"]["condition"].is_object());
 }
 
@@ -1173,7 +1192,10 @@ async fn newly_queued_input_during_the_initial_probe_cannot_be_held_by_a_wait() 
         assert_eq!(request.await.unwrap().unwrap_err().status, 409);
         assert!(f.s.chat_detail(&f.chat).await.unwrap()["wakeup"].is_null());
         f.finish().await;
-        assert_eq!(f.tick().await["run"]["chatExecution"]["messageId"], earlier);
+        assert_eq!(
+            f.tick().await["execution"]["chatExecution"]["messageId"],
+            earlier
+        );
     }
 }
 
@@ -1238,10 +1260,10 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
         f.s.chat_tick(&HashSet::from([f.run.clone()]))
             .await
             .unwrap();
-        let mut run = f.s.chat_detail(chat).await.unwrap()["run"].clone();
+        let mut run = f.s.chat_detail(chat).await.unwrap()["execution"].clone();
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Running),
                     ..Default::default()
@@ -1249,8 +1271,8 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
             )
             .await
             .unwrap();
-        run = f.s.store.run(text(&run, "id")).await.unwrap();
-        f.s.chat_acknowledge(text(&run, "id"), &message)
+        run = f.s.store.run(text(&run, "chatId")).await.unwrap();
+        f.s.chat_acknowledge(text(&run, "chatId"), &message)
             .await
             .unwrap();
         let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
@@ -1265,7 +1287,7 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
         .unwrap();
         f.s.store
             .change_run(
-                text(&run, "id"),
+                text(&run, "chatId"),
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_contracts::RunStatus::Succeeded),
                     ..Default::default()
@@ -1342,7 +1364,7 @@ async fn git_suffixes_and_installation_grant_flags_cannot_change_the_target_scop
     let target = f.target().await;
     let key = cairn_installation::auth::hex_digest(&f.token);
     let mut grant = f.s.store.mcp_run_grant(&key).await.unwrap().unwrap();
-    grant.installation = false;
+    grant.workspace = false;
     f.s.store
         .transaction(move |db| db.save_mcp_run_grant(&key, &grant, None))
         .await
@@ -1351,7 +1373,7 @@ async fn git_suffixes_and_installation_grant_flags_cannot_change_the_target_scop
         &f.s,
         &f.token,
         &json!({
-            "conditions": [{ "type": "run_finished", "runId": target["id"] }],
+            "conditions": [{ "type": "task_finished", "chatId": target["chatId"] }],
             "reason": "Narrower grant", "timeoutSeconds": 420,
         }),
     )
@@ -1417,10 +1439,10 @@ async fn scoped_agent_token_removal_never_falls_back_to_shared_credentials() {
     .await
     .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let run = f.s.chat_detail(chat_id).await.unwrap()["run"].clone();
+    let run = f.s.chat_detail(chat_id).await.unwrap()["execution"].clone();
     f.s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 ..Default::default()
@@ -1428,7 +1450,7 @@ async fn scoped_agent_token_removal_never_falls_back_to_shared_credentials() {
         )
         .await
         .unwrap();
-    f.s.chat_acknowledge(text(&run, "id"), &message)
+    f.s.chat_acknowledge(text(&run, "chatId"), &message)
         .await
         .unwrap();
     let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
@@ -1446,7 +1468,7 @@ async fn scoped_agent_token_removal_never_falls_back_to_shared_credentials() {
     assert!(!result.to_string().contains("fixture-only-token"));
     f.s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Succeeded),
                 ..Default::default()
@@ -1497,7 +1519,7 @@ fn child_cpu_ms() -> f64 {
 #[tokio::test]
 #[ignore = "reproducible local metadata measurements; run explicitly without other tests"]
 async fn measure_wait_metadata() {
-    for mode in ["delay", "at", "run_finished", "github_pr_checks"] {
+    for mode in ["delay", "at", "task_finished", "github_pr_checks"] {
         let f = Fixture::new().await;
         let target = f.target().await;
         if mode == "github_pr_checks" {
@@ -1510,8 +1532,8 @@ async fn measure_wait_metadata() {
             let reason = format!("Measurement {i}");
             let started = std::time::Instant::now();
             if !matches!(mode, "delay" | "at") {
-                let condition = if mode == "run_finished" {
-                    json!({ "type": "run_finished", "runId": target["id"] })
+                let condition = if mode == "task_finished" {
+                    json!({ "type": "task_finished", "chatId": target["chatId"] })
                 } else {
                     json!({ "type": "github_pr_checks", "projectId": f.project, "prNumber": 7, "headSha": SHA })
                 };

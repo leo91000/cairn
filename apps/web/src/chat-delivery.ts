@@ -1,5 +1,5 @@
 import type { ChatDetail, ChatMessage } from '../../../packages/contracts/chats'
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { providers } from '../../../packages/contracts/accounts'
 
@@ -13,12 +13,12 @@ export interface SendingMessage {
 
 /** The wait a finished turn scheduled; the header counts it down, as `waitStatus` words it. */
 export function scheduledWakeup(chat: ChatDetail | null | undefined) {
-  if (chat?.paused || (chat?.lifecycle && chat.lifecycle !== 'active') || chat?.run?.status !== 'succeeded' || !chat.wakeup)
+  if (chat?.paused || (chat?.lifecycle && chat.lifecycle !== 'active') || chat?.execution?.status !== 'succeeded' || !chat.wakeup)
     return null
   return chat.wakeup
 }
 
-export function chatWaitNotice(run: Run | null | undefined) {
+export function chatWaitNotice(run: ConversationExecution | null | undefined) {
   const reason = run?.status === 'queued' ? run.accountWaitReason?.trim() : ''
   if (!reason)
     return null
@@ -37,7 +37,7 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
   if (outgoing && !messages.some(message => message.id === outgoing.id))
     messages.push(outgoing)
   // As on Android, a run waiting on its background work is still active.
-  const active = !!chat?.run && ['queued', 'running', 'waiting'].includes(chat.run.status)
+  const active = !!chat?.execution && ['queued', 'running', 'waiting'].includes(chat.execution.status)
   // A scheduled wait resumes the task before queued follow-ups start. After a turn that failed
   // or stopped, the next message starts a new one: what it never delivered came back unsent.
   const resume = chat?.waitResume
@@ -51,7 +51,7 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
     if (acknowledged.has(message.id))
       continue
     const local = message.id === outgoing?.id && !chat?.messages.some(saved => saved.id === message.id)
-    const starting = active && chat?.run?.chatExecution?.messageId === message.id
+    const starting = active && chat?.execution?.chatExecution?.messageId === message.id
     const steering = active && message.mode === 'steer' && (!chat?.paused || !!message.questionId)
     if (local || starting || steering || (canStart && message === first)) {
       // Delivered question answers get their transcript text (including privacy
@@ -60,7 +60,7 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
         continue
       // Sending, starting the agent and handing it a steer are the engine's business: the
       // conversation shows the agent thinking instead. Only a wait the person can resolve is named.
-      const notice = chat?.run?.status === 'queued' ? chatWaitNotice(chat.run) : null
+      const notice = chat?.execution?.status === 'queued' ? chatWaitNotice(chat.execution) : null
       sending.push({
         message,
         label: notice?.account ? `Waiting for a ${notice.account} account` : '',
@@ -104,10 +104,10 @@ export function restoredComposer(returned: ChatMessage[], draft: string) {
 
 /** After a Stop, even one still settling, or a failed turn, the next message resumes an empty paused queue. */
 export function resumesOnSend(chat: ChatDetail | null | undefined, queued: number) {
-  const stopped = ['failed', 'interrupted', 'cancelled'].includes(chat?.run?.status ?? '') || !!chat?.run?.cancelRequestedAt
+  const stopped = ['failed', 'interrupted', 'cancelled'].includes(chat?.execution?.status ?? '') || !!chat?.execution?.cancelRequestedAt
   // A turn message still unacknowledged when it stopped, or steering already claimed by it,
   // may be held for a replay first.
-  const turn = chat?.run?.chatExecution?.messageId
+  const turn = chat?.execution?.chatExecution?.messageId
   const starting = chat?.messages.some(message => message.status === 'sending' || (message.id === turn && message.status === 'queued'))
   return !!chat?.paused && !queued && stopped && !starting
 }

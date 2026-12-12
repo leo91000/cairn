@@ -41,10 +41,6 @@ export async function startConversation(workspace: Workspace, title: string, tex
   const chat = await workspace.api('/api/chats', 'POST', { agentId })
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
   workspace.service.store.put('chats', { id: chat.id, title })
-  let runId: string
-  await expect.poll(() => {
-    runId = workspace.service.chats.detail(chat.id).runId!
-    return runId
-  }, { timeout: 20000 }).toBeTruthy()
-  return { chat, run: workspace.service.store.run(runId!) }
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution, { timeout: 20000 }).not.toBeNull()
+  return { chat, execution: workspace.service.chats.detail(chat.id).execution! }
 }

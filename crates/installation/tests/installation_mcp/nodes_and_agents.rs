@@ -323,58 +323,61 @@ async fn pending_recovery_can_be_inspected_and_cancelled_through_both_tool_inter
         ("/mcp", owner_token.as_str()),
         ("/mcp-installation", agent_token),
     ] {
-        for chat_retry in [true, false] {
-            let chat = s.chat_create(json!({})).await.unwrap();
-            s.chat_send(
-                chat["id"].as_str().unwrap(),
-                json!({ "text": "Keep this request", "id": uuid::Uuid::new_v4().to_string() }),
+        let chat = s.chat_create(json!({})).await.unwrap();
+        s.chat_send(
+            chat["id"].as_str().unwrap(),
+            json!({ "text": "Keep this request", "id": uuid::Uuid::new_v4().to_string() }),
+        )
+        .await
+        .unwrap();
+        s.chat_tick(&std::collections::HashSet::default())
+            .await
+            .unwrap();
+        let chat = s.chat_detail(chat["id"].as_str().unwrap()).await.unwrap();
+        let chat_id = chat["id"].as_str().unwrap();
+        let retry = json!({
+            "attempt": 2,
+            "limit": 5,
+            "nextAttemptAt": cairn_installation::config::now() + 60_000,
+            "startedAt": cairn_installation::config::now(),
+            "deadlineAt": cairn_installation::config::now() + 600_000,
+            "cause": { "kind": "timeout", "message": "Temporary timeout", "startup": true },
+        });
+        s.store
+            .change_run(
+                chat_id,
+                cairn_installation::runs::RunChanges {
+                    retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
-            s.chat_tick(&std::collections::HashSet::default())
-                .await
-                .unwrap();
-            let chat = s.chat_detail(chat["id"].as_str().unwrap()).await.unwrap();
-            let run_id = chat["runId"].as_str().unwrap();
-            let retry = json!({
-                "attempt": 2,
-                "limit": 5,
-                "nextAttemptAt": cairn_installation::config::now() + 60_000,
-                "startedAt": cairn_installation::config::now(),
-                "deadlineAt": cairn_installation::config::now() + 600_000,
-                "cause": { "kind": "timeout", "message": "Temporary timeout", "startup": true },
-            });
-            s.store
-                .change_run(
-                    run_id,
-                    cairn_installation::runs::RunChanges {
-                        retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                        ..Default::default()
-                    },
-                )
-                .await
-                .unwrap();
-            let (_, history) =
-                node_management_call(&app, endpoint, token, "get_run", json!({ "runId": run_id }))
-                    .await;
-            assert_eq!(result(&history)["run"]["run"]["retry"], retry);
-            let (name, args) = if chat_retry {
-                ("stop_chat", json!({ "chatId": chat["id"] }))
-            } else {
-                ("cancel_run", json!({ "runId": run_id }))
-            };
-            let (status, response) = node_management_call(&app, endpoint, token, name, args).await;
-            assert_eq!(status, StatusCode::OK, "{response}");
-            result(&response);
-            let stopped = s.store.run(run_id).await.unwrap();
-            assert_eq!(stopped["status"], RunStatus::Cancelled);
-            assert!(stopped["retry"].is_null());
-            let retained = s.chat_detail(chat["id"].as_str().unwrap()).await.unwrap();
-            assert_eq!(retained["messages"].as_array().unwrap().len(), 1);
-            if chat_retry {
-                assert_eq!(retained["paused"], true);
-            }
-        }
+        let (_, history) = node_management_call(
+            &app,
+            endpoint,
+            token,
+            "get_chat",
+            json!({ "chatId": chat_id }),
+        )
+        .await;
+        assert_eq!(result(&history)["chat"]["execution"]["retry"], retry);
+        let (status, response) = node_management_call(
+            &app,
+            endpoint,
+            token,
+            "stop_chat",
+            json!({ "chatId": chat_id }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        result(&response);
+        let stopped = s.store.run(chat_id).await.unwrap();
+        assert_eq!(stopped["status"], RunStatus::Cancelled);
+        assert!(stopped["retry"].is_null());
+        let retained = s.chat_detail(chat_id).await.unwrap();
+        assert_eq!(retained["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(retained["paused"], true);
     }
 }
 
@@ -490,7 +493,7 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         assert_eq!(node["slots"], 6);
         s.store
             .update_run_boundary_fixture(
-                run["id"].as_str().unwrap(),
+                run["chatId"].as_str().unwrap(),
                 json!({ "pinnedNodeId": previous }),
             )
             .await
@@ -520,11 +523,13 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         .await;
         assert_eq!(result(&retired)["node"]["revoked"], true);
         assert_eq!(result(&retired)["releasedPlacements"], 1);
-        assert!(s.store.run(run["id"].as_str().unwrap()).await.unwrap()["pinnedNodeId"].is_null());
+        assert!(
+            s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["pinnedNodeId"].is_null()
+        );
         // Ordinary revocation preserves an explicit preference, as the owner UI does.
         s.store
             .update_run_boundary_fixture(
-                run["id"].as_str().unwrap(),
+                run["chatId"].as_str().unwrap(),
                 json!({ "preferredNodeId": next }),
             )
             .await
@@ -539,7 +544,7 @@ async fn node_switch_controls_match_public_mcp_and_installation_tools_and_keep_t
         .await;
         assert_eq!(result(&retired)["releasedPlacements"], 0);
         assert_eq!(
-            s.store.run(run["id"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
+            s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["preferredNodeId"],
             next
         );
     }
@@ -1154,7 +1159,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "run_hook_rule",
         "preview_schedule",
         "snooze_chat",
-        "get_run",
+        "get_chat",
         "delete_agent",
     ] {
         assert!(tools.iter().any(|tool| tool["name"] == name), "{name}");
@@ -1169,6 +1174,11 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "delete_task",
         "list_task_activity",
         "run_task",
+        "list_runs",
+        "get_run",
+        "cancel_run",
+        "cleanup_run",
+        "resume_run",
         "retry_run",
         "convert_run_to_chat",
         "set_outcome_aside",
@@ -1203,15 +1213,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "cancel_mcp_connection",
     ]);
     public_names.extend([
-        "cancel_run",
-        "cleanup_run",
-        "list_runs",
-        "get_run",
-        "read_run_history",
-        "read_run_timeline",
-        "read_run_content",
-    ]);
-    public_names.extend([
         "get_conversation_retention",
         "set_conversation_retention",
         "get_chat_coding_agent_options",
@@ -1229,15 +1230,16 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "compact_chat",
         "delete_chat",
         "resume_chat",
+        "read_chat_history",
+        "read_chat_timeline",
         "read_chat_content",
     ]);
     public_names.extend(["get_chat_share", "set_chat_share", "revoke_chat_share"]);
     public_names.insert("upload_chat_attachment");
-    public_names.insert(cairn_contracts::RESUME_RUN_ID);
     public_names.extend([
-        "list_run_artifacts",
-        "read_run_artifact",
-        "set_run_artifact_visibility",
+        "list_chat_artifacts",
+        "read_chat_artifact",
+        "set_chat_artifact_visibility",
     ]);
     public_names.insert("manage_plugin");
     public_names.extend([
@@ -1365,7 +1367,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     assert_eq!(deletion["annotations"]["readOnlyHint"], false);
 
     let (target, _) = active_run(&s, &main).await;
-    let queued_id = target["id"].clone();
+    let queued_id = target["chatId"].clone();
     s.store
         .change_run(
             queued_id.as_str().unwrap(),
@@ -1379,11 +1381,11 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     let cancelled = call(
         &s,
         &configuration,
-        "cancel_run",
-        json!({ "runId": queued_id }),
+        "stop_chat",
+        json!({ "chatId": queued_id }),
     )
     .await;
-    assert_eq!(result(&cancelled)["cancelled"], true);
+    assert_eq!(result(&cancelled)["paused"], true);
     assert_eq!(
         s.store.run(queued_id.as_str().unwrap()).await.unwrap()["status"],
         RunStatus::Cancelled
@@ -1393,22 +1395,31 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         json!({ "type": "engine.retry", "attempt": 2, "maxRetries": 10, "reason": "overloaded" });
     s.store
         .event(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             &EventKind::EngineRetry,
             "retry",
             Some(engine.clone()),
         )
         .await
         .unwrap();
-    let history = call(&s, &configuration, "get_run", json!({ "runId": run["id"] })).await;
-    assert_eq!(result(&history)["run"]["run"]["id"], run["id"]);
-    let events = result(&history)["events"].as_array().unwrap().clone();
+    let history = call(
+        &s,
+        &configuration,
+        "get_chat",
+        json!({ "chatId": run["chatId"] }),
+    )
+    .await;
+    assert_eq!(result(&history)["chat"]["id"], run["chatId"]);
+    assert_eq!(
+        result(&history)["chat"]["execution"]["chatId"],
+        run["chatId"]
+    );
     let window = call(
         &s,
         &configuration,
-        "read_run_history",
+        "read_chat_history",
         json!({
-            "runId": run["id"], "history": result(&history)["history"],
+            "chatId": run["chatId"], "history": result(&history)["history"],
         }),
     )
     .await;
@@ -1418,12 +1429,6 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|record| record["event"]["type"] == "engine.retry")
-    );
-
-    assert!(
-        events
-            .iter()
             .any(|record| record["event"]["type"] == "engine.retry"
                 && record["event"]["payload"] == engine)
     );
@@ -1431,8 +1436,8 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     let timeline = call(
         &s,
         &configuration,
-        "read_run_timeline",
-        json!({ "runId": run["id"] }),
+        "read_chat_timeline",
+        json!({ "chatId": run["chatId"] }),
     )
     .await;
     let cards = result(&timeline)["entries"].as_array().unwrap().clone();
@@ -1449,11 +1454,11 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
     let chunk = call(
         &s,
         &configuration,
-        "read_run_content",
-        json!({ "runId": run["id"] }),
+        "read_chat_content",
+        json!({ "chatId": run["chatId"] }),
     )
     .await;
-    assert_eq!(result(&chunk)["runId"], run["id"]);
+    assert_eq!(result(&chunk)["chatId"], run["chatId"]);
 }
 
 #[tokio::test]
@@ -1470,7 +1475,7 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
     let (run, _) = active_run(&s, &agent).await;
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges {
                 status: Some(RunStatus::Succeeded),
                 ..Default::default()
@@ -1533,7 +1538,7 @@ async fn delete_agent_removes_an_unused_profile_and_preserves_completed_history(
         json!([MAIN_AGENT_ID])
     );
     assert_eq!(
-        s.store.run(run["id"].as_str().unwrap()).await.unwrap()["snapshot"]["agent"]["id"],
+        s.store.run(run["chatId"].as_str().unwrap()).await.unwrap()["snapshot"]["agent"]["id"],
         id
     );
     let missing = call(&s, &configuration, "delete_agent", json!({ "id": id })).await;
@@ -1586,7 +1591,7 @@ async fn delete_agent_cannot_use_a_revoked_installation_grant() {
         .await
         .unwrap();
     s.mcps
-        .revoke_run(&s, run["id"].as_str().unwrap())
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
     let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
@@ -1623,7 +1628,7 @@ async fn merge_agents_cannot_use_a_revoked_installation_grant() {
         .await
         .unwrap();
     s.mcps
-        .revoke_run(&s, run["id"].as_str().unwrap())
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
     let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
@@ -1787,26 +1792,32 @@ async fn installation_access_manages_resources_and_other_agents_work() {
     let connections = call(&s, &configuration, "list_mcps", json!({})).await;
     assert!(result(&connections)["mcps"].as_array().unwrap().is_empty());
 
-    let runs = call(&s, &configuration, "list_runs", json!({})).await;
+    let chats = call(&s, &configuration, "list_chats", json!({})).await;
     assert!(
-        result(&runs)
+        result(&chats)["chats"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item["id"] == foreign["id"])
+            .any(|item| item["id"] == foreign["chatId"])
     );
-    for name in ["get_run", "read_run_content"] {
-        let read = call(&s, &configuration, name, json!({ "runId": foreign["id"] })).await;
+    for name in ["get_chat", "read_chat_content"] {
+        let read = call(
+            &s,
+            &configuration,
+            name,
+            json!({ "chatId": foreign["chatId"] }),
+        )
+        .await;
         result(&read);
     }
     let cancelled = call(
         &s,
         &configuration,
-        "cancel_run",
-        json!({ "runId": foreign["id"] }),
+        "stop_chat",
+        json!({ "chatId": foreign["chatId"] }),
     )
     .await;
-    assert_eq!(result(&cancelled)["cancelled"], true);
+    assert_eq!(result(&cancelled)["paused"], true);
 }
 
 #[tokio::test]
@@ -2011,7 +2022,7 @@ async fn management_discovery_and_legacy_teardown_are_fenced_by_revocation() {
             .await
             .unwrap();
         s.mcps
-            .revoke_run(&s, run["id"].as_str().unwrap())
+            .revoke_run(&s, run["chatId"].as_str().unwrap())
             .await
             .unwrap();
         release.notify_one();
@@ -2115,7 +2126,7 @@ async fn management_oauth_refresh_cannot_save_credentials_after_revocation() {
         .await
         .unwrap();
     s.mcps
-        .revoke_run(&s, run["id"].as_str().unwrap())
+        .revoke_run(&s, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
     release.notify_one();
@@ -2141,7 +2152,7 @@ async fn run_grants_enforce_revocation_completion_and_chat_turn_binding() {
     let token = configuration["env"]["CAIRN_MCP_RUN_TOKEN"]
         .as_str()
         .unwrap();
-    let id = run["id"].as_str().unwrap();
+    let id = run["chatId"].as_str().unwrap();
     s.store
         .update_run_boundary_fixture(id, json!({ "chatExecution": { "messageId": "new-turn" } }))
         .await
@@ -2252,7 +2263,7 @@ async fn workspace_grants_do_not_acquire_installation_access_and_vm_channels_bin
         .as_str()
         .unwrap();
     let home = root.path().join("channel");
-    let _channel = channel::serve(&s, &home, run["id"].as_str().unwrap())
+    let _channel = channel::serve(&s, &home, run["chatId"].as_str().unwrap())
         .await
         .unwrap();
     let http = reqwest::Client::builder()

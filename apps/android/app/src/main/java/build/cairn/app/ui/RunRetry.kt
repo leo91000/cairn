@@ -13,16 +13,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.Run
+import build.cairn.app.data.ConversationExecution
 import kotlin.math.ceil
 
 /** Mirrors the web retry notice; server admission remains authoritative at expiry. */
-internal fun retryNotice(run: Run?, now: Long = System.currentTimeMillis()): String? {
-    val retry = run?.retry ?: return null
+internal fun retryNotice(
+    execution: ConversationExecution?,
+    now: Long = System.currentTimeMillis(),
+): String? {
+    val retry = execution?.retry ?: return null
     val nextAttempt = retry.nextAttemptAt?.takeIf { it != 0L } ?: return null
-    if (run.status != "queued" || !run.accountRequired.isNullOrEmpty()) return null
+    if (execution.status != "queued" || !execution.accountRequired.isNullOrEmpty()) return null
 
-    val reason = run.accountWaitReason?.trim().orEmpty()
+    val reason = execution.accountWaitReason?.trim().orEmpty()
     if (reason.isNotEmpty() && !reason.startsWith("Temporary agent error.")) return null
 
     val seconds = ceil((nextAttempt.toDouble() - now.toDouble()) / 1000).toLong().coerceAtLeast(0)
@@ -32,34 +35,38 @@ internal fun retryNotice(run: Run?, now: Long = System.currentTimeMillis()): Str
 
 /** Tick only a visible retry, inside its notice's composition; never request server updates. */
 @Composable
-private fun retryNow(run: Run?): Long =
-    if (retryNotice(run) != null) rememberNow(run?.retry?.nextAttemptAt)
+private fun retryNow(execution: ConversationExecution?): Long =
+    if (retryNotice(execution) != null) rememberNow(execution?.retry?.nextAttemptAt)
     else System.currentTimeMillis()
 
 @Composable
 internal fun ChatRunWaitingNotice(
-    run: Run?,
+    execution: ConversationExecution?,
     openConnections: () -> Unit,
     canManage: Boolean = true,
     busy: Boolean = false,
     cancelRetry: (() -> Unit)? = null,
 ) {
-    val now = retryNow(run)
-    if (run != null && retryNotice(run, now) != null) {
-        RecoveryNotice(run, now, busy, cancelRetry)
+    val now = retryNow(execution)
+    if (execution != null && retryNotice(execution, now) != null) {
+        RecoveryNotice(execution, now, busy, cancelRetry)
         return
     }
-    chatWaitNotice(run, now)?.let { ChatWaitingNotice(it, openConnections, canManage) }
+    chatWaitNotice(execution, now)?.let { ChatWaitingNotice(it, openConnections, canManage) }
 }
 
 @Composable
-internal fun RunWaitingReason(run: Run, busy: Boolean = false, cancelRetry: (() -> Unit)? = null) {
-    val now = retryNow(run)
-    if (retryNotice(run, now) != null) {
-        RecoveryNotice(run, now, busy, cancelRetry)
+internal fun RunWaitingReason(
+    execution: ConversationExecution,
+    busy: Boolean = false,
+    cancelRetry: (() -> Unit)? = null,
+) {
+    val now = retryNow(execution)
+    if (retryNotice(execution, now) != null) {
+        RecoveryNotice(execution, now, busy, cancelRetry)
         return
     }
-    run.accountWaitReason?.let {
+    execution.accountWaitReason?.let {
         Notice(
             it,
             Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -71,14 +78,19 @@ internal fun RunWaitingReason(run: Run, busy: Boolean = false, cancelRetry: (() 
 
 /** One local clock, an attempt budget and a real pause/stop action. */
 @Composable
-internal fun RecoveryNotice(run: Run, now: Long, busy: Boolean, cancelRetry: (() -> Unit)?) {
-    val retry = run.retry ?: return
+internal fun RecoveryNotice(
+    execution: ConversationExecution,
+    now: Long,
+    busy: Boolean,
+    cancelRetry: (() -> Unit)?,
+) {
+    val retry = execution.retry ?: return
     val seconds =
         ceil(((retry.nextAttemptAt ?: now) - now).toDouble() / 1000).toLong().coerceAtLeast(0)
     val countdown =
         if (seconds >= 60) "${seconds / 60}:${(seconds % 60).toString().padStart(2, '0')}"
         else "${seconds}s"
-    var details by rememberSaveable(run.id) { mutableStateOf(false) }
+    var details by rememberSaveable(execution.chatId) { mutableStateOf(false) }
     val accent = MaterialTheme.colorScheme.primary
     Surface(
         Modifier.fillMaxWidth()

@@ -74,7 +74,7 @@ test('OpenCode connects a Zen key, selects native models and runs a conversation
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   const slug = new URL(page.url()).pathname.split('/').at(-1)!
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.status, { timeout: 30000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await expect(page.getByText(/I checked the workspace and prepared a compact status panel/).last()).toBeVisible()
   for (const [width, colorScheme] of [[1440, 'light'], [390, 'dark']] as const) {
     await page.setViewportSize({ width, height: 900 })
@@ -87,10 +87,10 @@ test('OpenCode connects a Zen key, selects native models and runs a conversation
   const previous = await workspace.api(`/api/chats/${slug}`)
   await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Now add the project status.')
   await page.getByRole('button', { name: 'Send', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.summary, { timeout: 30000 }).toContain('compact status panel')
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run.resumeCount, { timeout: 30000 }).toBeGreaterThan(previous.run.resumeCount ?? 0)
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run.status, { timeout: 30000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${slug}`)).run.sessionId).toBe(previous.run.sessionId)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.summary, { timeout: 30000 }).toContain('compact status panel')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution.resumeCount, { timeout: 30000 }).toBeGreaterThan(previous.execution.resumeCount ?? 0)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution.status, { timeout: 30000 }).toBe('succeeded')
+  expect((await workspace.api(`/api/chats/${slug}`)).execution.sessionId).toBe(previous.execution.sessionId)
   expect(errors).toEqual([])
 })
 
@@ -126,8 +126,8 @@ test('OpenCode answers common questionnaires, steers a busy session and replaces
     throw new Error(JSON.stringify({
       paused: detail.paused,
       error: detail.error,
-      eventKinds: detail.run ? (await workspace.api(`/api/runs/${detail.run.id}/events`)).map((e: { type: string }) => e.type) : [],
-      run: detail.run && { status: detail.run.status, error: detail.run.error, wait: detail.run.accountWaitReason },
+      eventKinds: detail.execution ? workspace.service.store.events(chat.id).map(e => e.type) : [],
+      execution: detail.execution && { status: detail.execution.status, error: detail.execution.error, wait: detail.execution.accountWaitReason },
       messages: detail.messages.map((m: { status: string, provider: string, model: string }) => ({ status: m.status, provider: m.provider, model: m.model })),
     }), { cause: error })
   }
@@ -140,8 +140,8 @@ test('OpenCode answers common questionnaires, steers a busy session and replaces
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     const response = detail.questions.find((item: { id: string }) => item.id === question.id)
     return {
-      runStatus: detail.run?.status,
-      summary: detail.run?.summary,
+      runStatus: detail.execution?.status,
+      summary: detail.execution?.summary,
       questionStatus: response?.status,
       answerMessageId: response?.messageId,
     }
@@ -156,15 +156,15 @@ test('OpenCode answers common questionnaires, steers a busy session and replaces
     const detail = await workspace.api(`/api/chats/${chat.id}`)
     if (detail.error)
       throw new Error(detail.error)
-    return detail.run?.status
+    return detail.execution?.status
   }, { timeout: 30000 }).toBe('running')
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Finish with the compact status panel', mode: 'steer' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
 
-  // The worker releases the account's credential lease after publishing the run result.
+  // The worker releases the account's credential lease after publishing the execution result.
   await expect.poll(async () => {
     const { accounts }: CodingAgentAccounts = await workspace.api('/api/accounts')
-    return accounts.find(item => item.id === account.id)?.activeRunIds
+    return accounts.find(item => item.id === account.id)?.activeChatIds
   }, { timeout: 15000 }).toEqual([])
 
   const replaced = await workspace.api(`/api/accounts/${account.id}/api-key`, 'POST', { modelProvider: 'opencode', apiKey: 'synthetic-browser-replacement-key' })
@@ -228,21 +228,21 @@ test('OpenCode Auto runs a model on the first connection, then the next one at i
     text: 'fixture:opencode-limit Prepare a compact workspace status panel.',
   })
   await expect.poll(async () => {
-    const { run } = await workspace.api(`/api/chats/${chat.id}`)
-    if (run?.status === 'failed') {
-      const events = await workspace.api(`/api/runs/${run.id}/events`)
-      throw new Error(JSON.stringify({ error: run.error, events: events.map((e: { type: string, text: string }) => `${e.type}: ${e.text}`.slice(0, 200)) }))
+    const { execution } = await workspace.api(`/api/chats/${chat.id}`)
+    if (execution?.status === 'failed') {
+      const events = workspace.service.store.events(chat.id)
+      throw new Error(JSON.stringify({ error: execution.error, events: events.map(e => `${e.type}: ${e.text}`.slice(0, 200)) }))
     }
 
-    return run?.status
+    return execution?.status
   }, { timeout: 60000 }).toBe('succeeded')
   const detail = await workspace.api(`/api/chats/${chat.id}`)
-  const statuses = (await workspace.api(`/api/runs/${detail.run.id}/events`)).filter((e: { type: string }) => e.type === 'status').map((e: { text: string }) => e.text)
-  expect(statuses.filter((status: string) => status.startsWith('Ling 3.1 Flash Free via '))).toEqual([
+  const statuses = workspace.service.store.events(chat.id).filter(e => e.type === 'status').map(e => e.text)
+  expect(statuses.filter(status => status.startsWith('Ling 3.1 Flash Free via '))).toEqual([
     'Ling 3.1 Flash Free via OpenCode Go',
     'Ling 3.1 Flash Free via OpenCode Zen',
   ])
-  expect(detail.run.accountId).toBe(zen.id)
+  expect(detail.execution.accountId).toBe(zen.id)
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
   // The reply names the connection that wrote it.
@@ -293,7 +293,7 @@ test('OpenCode keeps an explicitly selected model and reasoning after opening an
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   await expect(page).toHaveURL(/\/chats\/[a-z]+-[a-z]+-[a-f0-9]{8}$/)
   const slug = new URL(page.url()).pathname.split('/').at(-1)!
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.status, { timeout: 30000 }).toBe('succeeded')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
   await expect(picker).toHaveAccessibleName(/OpenCode · Cat Jam Free · High reasoning$/)
   await page.reload()
   await expect(picker).toHaveAccessibleName(/OpenCode · Cat Jam Free · High reasoning$/)
@@ -310,8 +310,8 @@ test('OpenCode keeps an explicitly selected model and reasoning after opening an
   await page.getByRole('button', { name: 'Send', exact: true }).click()
   // A follow-up inherits the displayed selection without pinning future defaults.
   await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).messages.at(-1)).toMatchObject({ provider: 'opencode', model: '', reasoning: '' })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).run?.status, { timeout: 30000 }).toBe('succeeded')
-  expect((await workspace.api(`/api/chats/${slug}`)).run.snapshot.agent).toMatchObject({ model: 'auto/cat-jam-free', reasoning: 'high' })
+  await expect.poll(async () => (await workspace.api(`/api/chats/${slug}`)).execution?.status, { timeout: 30000 }).toBe('succeeded')
+  expect((await workspace.api(`/api/chats/${slug}`)).execution.snapshot.agent).toMatchObject({ model: 'auto/cat-jam-free', reasoning: 'high' })
 })
 
 test('OpenCode explains a regional Privacy refusal and offers retry or a new conversation', async ({ page, workspace }, testInfo) => {
@@ -331,7 +331,7 @@ test('OpenCode explains a regional Privacy refusal and offers retry or a new con
     model: 'opencode-go/ling-3.1-flash-free',
     text: 'fixture:opencode-region Check the workspace status.',
   })
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('failed')
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('failed')
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await signIn(page)
   const notice = page.getByRole('alert').filter({ hasText: 'This model needs a Privacy change' })
@@ -346,15 +346,15 @@ test('OpenCode explains a regional Privacy refusal and offers retry or a new con
     await page.screenshot({ path: testInfo.outputPath(`opencode-privacy-${width}.png`), animations: 'disabled' })
   }
 
-  const previous = (await workspace.api(`/api/chats/${chat.id}`)).run
+  const previous = (await workspace.api(`/api/chats/${chat.id}`)).execution
   await notice.getByRole('button', { name: 'Retry response', exact: true }).click()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.resumeCount, { timeout: 30000 }).toBeGreaterThan(previous.resumeCount ?? 0)
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.status, { timeout: 30000 }).toBe('failed')
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.sessionId).toBe(previous.sessionId)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.resumeCount, { timeout: 30000 }).toBeGreaterThan(previous.resumeCount ?? 0)
+  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.status, { timeout: 30000 }).toBe('failed')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution.sessionId).toBe(previous.sessionId)
   await notice.getByRole('link', { name: 'choose another model in a new conversation', exact: true }).click()
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible()
   await expect(page).toHaveURL(/\/chats(?:\?|$)/)
-  expect((await workspace.api(`/api/chats/${chat.id}`)).run.status).toBe('failed')
+  expect((await workspace.api(`/api/chats/${chat.id}`)).execution.status).toBe('failed')
 })
 
 test('OpenCode Go displays three quotas, reset times and the provider balance setting', async ({ page, workspace }, testInfo) => {
@@ -420,7 +420,7 @@ test('OpenCode explains an unavailable connection without claiming its quota is 
       model,
       text: 'Check the connection before starting.',
     })
-    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).run?.accountWaitReason).toContain(`No enabled OpenCode account supports model ${model}`)
+    await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).execution?.accountWaitReason).toContain(`No enabled OpenCode account supports model ${model}`)
     await page.goto(workspacePath(`/chats/${chat.id}`))
     await signIn(page)
     for (const width of [1440, 390]) {

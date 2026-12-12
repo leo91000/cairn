@@ -148,27 +148,8 @@ fun AtelierScreen(vm: CairnViewModel, state: Workspace, navigate: (String) -> Un
                         subtitle = "Autoriser un assistant, jetons, audit",
                         icon = CairnIcons.Shield,
                         tone = SettingsTone.WARNING,
-                        position = SettingsRowPosition.MIDDLE,
-                        onClick = { navigate("settings/access") },
-                    )
-                    SettingsRow(
-                        title = "Journal des exécutions",
-                        subtitle = "Historique complet des tours",
-                        icon = CairnIcons.History,
-                        tone = SettingsTone.ANSWER,
                         position = SettingsRowPosition.LAST,
-                        onClick = { navigate("runs") },
-                    )
-                }
-            } else {
-                SettingsSection("Activité") {
-                    SettingsRow(
-                        title = "Journal des exécutions",
-                        subtitle = "Historique complet des tours",
-                        icon = CairnIcons.History,
-                        tone = SettingsTone.ANSWER,
-                        position = SettingsRowPosition.SINGLE,
-                        onClick = { navigate("runs") },
+                        onClick = { navigate("settings/access") },
                     )
                 }
             }

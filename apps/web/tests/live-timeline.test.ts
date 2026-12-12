@@ -1,12 +1,12 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { expect, it } from 'vitest'
 import { LiveTimeline } from '../src/live-timeline'
 
-function event(id: number): RunEvent {
+function event(id: number): ChatEvent {
   return {
     id,
-    runId: 'r',
+    chatId: 'r',
     createdAt: id,
     type: 'turn.started',
     text: '',
@@ -17,7 +17,7 @@ function event(id: number): RunEvent {
 function reply(position: number, revision: number, text: string): TimelineEntry {
   return {
     id: `message:1:${position}`,
-    runId: 'r',
+    chatId: 'r',
     position,
     revision,
     source: revision,

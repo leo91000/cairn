@@ -2,24 +2,35 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "definitions": {
+    "QualificationError": {
+      "additionalProperties": false,
+      "properties": {
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "type": "object"
+    },
     "QualificationResult": {
       "oneOf": [
         {
           "additionalProperties": false,
           "properties": {
-            "kind": {
-              "const": "resumed",
+            "chatId": {
+              "format": "uuid",
               "type": "string"
             },
-            "runId": {
-              "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
-              "format": "uuid",
+            "kind": {
+              "const": "resumed",
               "type": "string"
             }
           },
           "required": [
             "kind",
-            "runId"
+            "chatId"
           ],
           "type": "object"
         },
@@ -31,7 +42,7 @@
               "type": "string"
             },
             "response": {
-              "$ref": "#/definitions/ResumeRunError"
+              "$ref": "#/definitions/QualificationError"
             }
           },
           "required": [
@@ -41,18 +52,6 @@
           "type": "object"
         }
       ]
-    },
-    "ResumeRunError": {
-      "additionalProperties": false,
-      "properties": {
-        "error": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "error"
-      ],
-      "type": "object"
     }
   },
   "properties": {
@@ -67,7 +66,6 @@
       "type": "boolean"
     },
     "id": {
-      "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
       "format": "uuid",
       "type": "string"
     },

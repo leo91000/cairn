@@ -2,7 +2,7 @@
 import type { Provider } from '../../../../packages/contracts/accounts'
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import type { ChatWakeup } from '../../../../packages/contracts/chats'
-import type { RunEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
+import type { ChatEvent, TaskOutcome } from '../../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../../packages/contracts/live'
 import type { ActivityEntry } from '../activity'
 import type { SendingMessage } from '../chat-delivery'
@@ -59,7 +59,7 @@ import UiButton from './UiButton.vue'
 import WorkingIndicator from './WorkingIndicator.vue'
 
 const props = defineProps<{
-  events: RunEvent[]
+  events: ChatEvent[]
   /** Timeline cards the server interpreted: messages, the run cycle, errors and retries. */
   timeline: TimelineEntry[]
   active: boolean
@@ -123,7 +123,7 @@ const messageTimes = new MessageTimes()
 onBeforeMount(() => messageTimes.beginRender())
 onBeforeUpdate(() => messageTimes.beginRender())
 const activityGroups = shallowRef(new ActivityGroups())
-watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.runId], () => {
+watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.chatId], () => {
   activityGroups.value = new ActivityGroups()
 }, { flush: 'sync' })
 // Keeps its identity while the wakeup does, so a new conversation snapshot does not rebuild the feed.
@@ -672,7 +672,7 @@ defineExpose({
       </dialog>
     </Teleport>
     <Teleport :to="fullscreenHost || 'body'" :disabled="!fullscreen">
-      <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Run conversation">
+      <section class="activity-feed flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden bg-transparent" :class="{ 'is-fullscreen': fullscreen }" aria-label="Conversation">
         <slot name="announcements" />
         <header v-if="!compactToolbar || fullscreen" :class="chat ? ['py-0! phone:py-0!', { 'phone:hidden!': !fullscreen }] : ''" class="activity-toolbar flex justify-between items-center gap-4.5 bg-transparent shrink-0 phone:gap-2.5 phone:flex-wrap px-6 py-[17px] phone:px-[15px] phone:py-[13px]">
           <div v-if="!chat" class="activity-toolbar-title flex items-center gap-[11px] font-semibold text-sm min-w-0 phone:[flex:1_1_160px]">

@@ -81,13 +81,12 @@ impl App {
     }
 
     /// Records a run that finished now, with the agent's final message.
-    async fn finished_run(&self, task: &str, status: RunStatus) -> String {
+    async fn finished_run(&self, chat_id: &str, status: RunStatus) {
         // Finish strictly after any read mark taken in the same millisecond.
         tokio::time::sleep(Duration::from_millis(5)).await;
-        let run = id();
+        let chat_id = chat_id.to_owned();
         let record = json!({
-            "id": run,
-            "taskId": task,
+            "chatId": chat_id,
             "status": status,
             "createdAt": now(),
             "finishedAt": now(),
@@ -96,12 +95,15 @@ impl App {
         self.service
             .store
             .transaction(move |db| {
-                db.add_run_fixture(&record)?;
+                if db.run(&chat_id)?.is_some() {
+                    db.update_run_boundary_fixture(&chat_id, &record)?;
+                } else {
+                    db.add_run_fixture(&record)?;
+                }
                 Ok(())
             })
             .await
             .unwrap();
-        run
     }
 
     /// A conversation whose agent just finished a turn.
@@ -109,20 +111,8 @@ impl App {
         let (_, chat) = self
             .request(&self.owner, "POST", "/api/chats", json!({}))
             .await;
-        let run = self
-            .finished_run(text(&chat, "id"), RunStatus::Succeeded)
+        self.finished_run(text(&chat, "id"), RunStatus::Succeeded)
             .await;
-        let mut stored = self
-            .service
-            .conversation_boundary(text(&chat, "id"))
-            .await
-            .unwrap();
-        stored["runId"] = run.into();
-        self.service
-            .store
-            .save_conversation_boundary(stored)
-            .await
-            .unwrap();
         chat
     }
 }
@@ -172,14 +162,7 @@ async fn finished_conversations_stay_unread_for_each_account_until_opened() {
     assert_eq!(find(&member, "id", chat_id)["unread"], true);
 
     // The agent's next turn is new again.
-    let run = app.finished_run(chat_id, RunStatus::Succeeded).await;
-    let mut stored = app.service.conversation_boundary(chat_id).await.unwrap();
-    stored["runId"] = run.into();
-    app.service
-        .store
-        .save_conversation_boundary(stored)
-        .await
-        .unwrap();
+    app.finished_run(chat_id, RunStatus::Succeeded).await;
     let owner = app.get(&app.owner, "/api/chats").await;
     assert_eq!(find(&owner, "id", chat_id)["unread"], true);
 }
@@ -221,12 +204,12 @@ async fn a_waiting_conversation_only_notifies_after_it_finishes() {
     assert!(waiting["preview"].is_null());
 
     stored["wakeup"] = Value::Null;
-    stored["runId"] = app.finished_run(chat_id, RunStatus::Succeeded).await.into();
     app.service
         .store
         .save_conversation_boundary(stored)
         .await
         .unwrap();
+    app.finished_run(chat_id, RunStatus::Succeeded).await;
     let listed = app.get(&app.owner, "/api/chats").await;
     let finished = find(&listed, "id", chat_id);
     assert_eq!(finished["unread"], true, "{finished}");
@@ -287,7 +270,7 @@ async fn plugin_conversations_answer_in_their_channel_and_surface_reminders_and_
     app.service
         .store
         .change_run_fixture(
-            text(reminder, "runId"),
+            chat_id,
             json!({
                 "finishedAt": now(),
                 "outcome": { "status": "blocked", "reason": "Needs a person." },
@@ -309,18 +292,7 @@ async fn errors_can_be_read_without_changing_their_status() {
         .request(&app.owner, "POST", "/api/chats", json!({}))
         .await;
     for status in [RunStatus::Failed, RunStatus::Cancelled] {
-        let run = app.finished_run(text(&chat, "id"), status).await;
-        let mut stored = app
-            .service
-            .conversation_boundary(text(&chat, "id"))
-            .await
-            .unwrap();
-        stored["runId"] = run.into();
-        app.service
-            .store
-            .save_conversation_boundary(stored)
-            .await
-            .unwrap();
+        app.finished_run(text(&chat, "id"), status).await;
         let listed = app.get(&app.owner, "/api/chats").await;
         let item = find(&listed, "id", text(&chat, "id"));
         assert_eq!(item["unread"], status == RunStatus::Failed);
@@ -372,14 +344,7 @@ async fn reading_an_observed_completion_does_not_consume_newer_work() {
     let chat_id = text(&chat, "id");
     let listed = app.get(&app.owner, "/api/chats").await;
     let first_at = find(&listed, "id", chat_id)["finishedAt"].as_i64().unwrap();
-    let run = app.finished_run(chat_id, RunStatus::Succeeded).await;
-    let mut stored = app.service.conversation_boundary(chat_id).await.unwrap();
-    stored["runId"] = run.into();
-    app.service
-        .store
-        .save_conversation_boundary(stored)
-        .await
-        .unwrap();
+    app.finished_run(chat_id, RunStatus::Succeeded).await;
 
     let read = |at: i64| json!({ "items": [chat_read(chat_id, &json!(at))] });
     let (status, _) = app
@@ -463,15 +428,11 @@ async fn conversations_can_be_snoozed_restored_and_cleared_by_mark_read() {
     app.get(&app.member, "/api/chats").await;
     let chat = app.finished_chat().await;
     let chat_id = text(&chat, "id");
-    let run_id = app.service.conversation_boundary(chat_id).await.unwrap()["runId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     let stored = app
         .service
         .store
         .change_run_fixture(
-            &run_id,
+            chat_id,
             json!({ "outcome": { "status": "blocked", "reason": "Waiting on deployment approval." } }),
         )
         .await
@@ -683,7 +644,7 @@ async fn a_withdrawn_question_cannot_restore_an_older_snooze() {
     let chat_id = text(&chat, "id");
     let listed = app.get(&app.owner, "/api/chats").await;
     let previous = find(&listed, "id", chat_id);
-    let run = text(previous, "runId").to_owned();
+    let run = chat_id.to_owned();
     let observed_at = previous["readAt"].as_i64().unwrap();
 
     app.service
@@ -709,7 +670,7 @@ async fn a_withdrawn_question_cannot_restore_an_older_snooze() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let question_id = id();
     let question = json!({
-        "id": question_id, "chatId": chat_id, "runId": run, "blocking": false,
+        "id": question_id, "chatId": chat_id, "blocking": false,
         "source": "cairn", "status": "pending", "createdAt": now(),
         "fields": [{ "id": "response", "title": "What should I do next?", "mode": "single", "options": [] }],
     });
@@ -796,7 +757,6 @@ async fn preparation_failure_surfaces_after_an_acknowledged_and_snoozed_turn() {
     app.service.chat_tick(&HashSet::new()).await.unwrap();
     let listed = app.get(&app.owner, "/api/chats").await;
     let failed = find(&listed, "id", chat_id);
-    assert_eq!(failed["runId"], previous["runId"]);
     assert_eq!(failed["finishedAt"], previous["finishedAt"]);
     assert!(failed["readAt"].as_i64().unwrap() > previous_at.as_i64().unwrap());
     assert!(failed["error"].is_string(), "{failed}");
@@ -864,12 +824,11 @@ async fn snoozing_a_previous_observation_leaves_a_new_turn_unread() {
     let chat_id = text(&chat, "id");
     let listed = app.get(&app.owner, "/api/chats").await;
     let observed = find(&listed, "id", chat_id);
-    let run_id = text(observed, "runId");
     let previous = observed["readAt"].as_i64().unwrap();
     tokio::time::sleep(Duration::from_millis(5)).await;
     app.service
         .store
-        .change_run_fixture(run_id, json!({ "finishedAt": now() }))
+        .change_run_fixture(chat_id, json!({ "finishedAt": now() }))
         .await
         .unwrap();
 
@@ -936,14 +895,10 @@ async fn rule_started_conversations_stay_quiet_unless_blocked_or_a_person_writes
     );
 
     // Surfaces when blocked waiting on user.
-    let run_id = app.service.conversation_boundary(&chat_id).await.unwrap()["runId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     app.service
         .store
         .change_run_fixture(
-            &run_id,
+            &chat_id,
             json!({ "outcome": { "status": "blocked", "reason": "Needs review." } }),
         )
         .await
@@ -959,7 +914,7 @@ async fn rule_started_conversations_stay_quiet_unless_blocked_or_a_person_writes
     app.service
         .store
         .change_run_fixture(
-            &run_id,
+            &chat_id,
             json!({ "outcome": { "status": "blocked", "reason": "CI running", "waitingOn": "external" } }),
         )
         .await
@@ -971,7 +926,7 @@ async fn rule_started_conversations_stay_quiet_unless_blocked_or_a_person_writes
     app.service
         .store
         .change_run_fixture(
-            &run_id,
+            &chat_id,
             json!({ "outcome": { "status": "completed", "reason": "Done." } }),
         )
         .await
@@ -1043,7 +998,7 @@ async fn installation_token(s: &Arc<Service>) -> String {
         .unwrap();
     s.store
         .change_run(
-            text(&run, "id"),
+            text(&run, "chatId"),
             cairn_installation::runs::RunChanges {
                 status: Some(RunStatus::Running),
                 ..Default::default()
@@ -1051,7 +1006,7 @@ async fn installation_token(s: &Arc<Service>) -> String {
         )
         .await
         .unwrap();
-    let run = s.store.run(text(&run, "id")).await.unwrap();
+    let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let config = s.mcps.run_configuration(s, &run).await.unwrap();
     config["env"]["CAIRN_MCP_RUN_TOKEN"]
         .as_str()
@@ -1197,9 +1152,9 @@ async fn reading_a_pending_question_does_not_answer_it_and_new_questions_notify_
         let chat_id = chat_id.clone();
         app.service.store.transaction(move |db| {
             let chat = db.conversation(&chat_id)?.unwrap();
-            db.update_run_boundary_fixture(chat.run_id.as_deref().unwrap(), &json!({ "status": "running", "finishedAt": null }))?;
+            db.update_run_boundary_fixture(&chat.id, &json!({ "status": "running", "finishedAt": null }))?;
             db.save_question(&serde_json::from_value(json!({
-                "id": format!("question-{index}"), "chatId": chat_id, "runId": chat.run_id,
+                "id": format!("question-{index}"), "chatId": chat_id,
                 "source": "cairn", "status": "pending", "blocking": false, "createdAt": now(),
                 "fields": [{ "id": "field", "title": "Pick one", "mode": "single", "secret": false, "options": [] }],
             }))?)?;
@@ -1241,9 +1196,8 @@ async fn delegated_replies_and_failures_stay_quiet_until_they_report_a_block() {
         .conversation_boundary(text(&child, "id"))
         .await
         .unwrap();
-    let child_run = text(&stored, "runId").to_owned();
-    stored["requestedBy"] =
-        json!({ "chatId": parent["id"], "runId": parent["runId"], "requestId": null });
+    let child_run = text(&stored, "id").to_owned();
+    stored["requestedBy"] = json!({ "chatId": parent["id"], "requestId": null });
     app.service
         .store
         .save_conversation_boundary(stored)

@@ -44,11 +44,11 @@ fn main() {
     let root = Path::new(&root);
     fs::create_dir_all(root).unwrap();
     let mut generator = SchemaSettings::draft07().for_serialize().into_generator();
-    export::<ListRunArtifactsInput>(root, &mut generator, Contract::Deserialize);
-    export::<ListRunArtifactsOutput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunArtifactInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunArtifactOutput>(root, &mut generator, Contract::Deserialize);
-    export::<SetRunArtifactVisibilityInput>(root, &mut generator, Contract::Deserialize);
+    export::<ListChatArtifactsInput>(root, &mut generator, Contract::Deserialize);
+    export::<ListChatArtifactsOutput>(root, &mut generator, Contract::Deserialize);
+    export::<ReadChatArtifactInput>(root, &mut generator, Contract::Deserialize);
+    export::<ReadChatArtifactOutput>(root, &mut generator, Contract::Deserialize);
+    export::<SetChatArtifactVisibilityInput>(root, &mut generator, Contract::Deserialize);
     export::<Deliverable>(root, &mut generator, Contract::Deserialize);
     export::<ReadSkillInput>(root, &mut generator, Contract::Deserialize);
     export::<SkillInput>(root, &mut generator, Contract::Deserialize);
@@ -462,9 +462,17 @@ fn main() {
             {
                 "name": "resumeChat",
                 "input": "ResumeChatInput",
-                "output": "Run",
+                "output": "ConversationExecution",
                 "method": "POST",
                 "path": "/chats/{chatId}/resume"
+            },
+            {
+                "name": "readChatHistory",
+                "input": "ReadChatHistoryInput",
+                "output": "HistoryPage",
+                "method": "GET",
+                "path": "/chats/{chatId}/history",
+                "query": ["before", "history"]
             },
             {
                 "name": "resumeChatWait",
@@ -501,9 +509,9 @@ fn main() {
     export::<ExclusiveReservation>(root, &mut generator, Contract::Serialize);
     export::<ExclusiveStatusOutput>(root, &mut generator, Contract::Serialize);
     let node_clients = serde_json::json!([
-        {"name":"getConversationPlacement", "input":"GetPlacementInput", "output":"ConversationPlacement", "method":"GET", "path":"/nodes/placement/{runId}"},
-        {"name":"configureConversationPlacement", "input":"ConfigurePlacementInput", "output":"ConversationPlacement", "method":"PUT", "path":"/nodes/placement/{runId}"},
-        {"name":"moveConversationToNode", "input":"MoveToNodeInput", "output":"MoveToNodeOutput", "method":"POST", "path":"/nodes/placement/{runId}/move"},
+        {"name":"getConversationPlacement", "input":"GetPlacementInput", "output":"ConversationPlacement", "method":"GET", "path":"/nodes/placement/{chatId}"},
+        {"name":"configureConversationPlacement", "input":"ConfigurePlacementInput", "output":"ConversationPlacement", "method":"PUT", "path":"/nodes/placement/{chatId}"},
+        {"name":"moveConversationToNode", "input":"MoveToNodeInput", "output":"MoveToNodeOutput", "method":"POST", "path":"/nodes/placement/{chatId}/move"},
         {"name":"releaseNodeReservation", "input":"ReleaseExclusiveInput", "output":"ExclusiveReservation", "method":"POST", "path":"/nodes/reservations/exclusive/{reservationId}/release"},
 
         {"name":"createNodeEnrollment", "input":"CreateNodeEnrollmentInput", "output":"NodeEnrollment", "method":"POST", "path":"/nodes/enrollments"},
@@ -515,63 +523,32 @@ fn main() {
         serde_json::to_string_pretty(&node_clients).unwrap() + "\n",
     )
     .unwrap();
-    let run_clients = serde_json::json!([
-        {
-            "name": "readRunHistory", "input": "ReadRunHistoryInput", "output": "HistoryPage",
-            "method": "GET", "path": "/runs/{runId}/history", "query": ["before", "history"],
-        },
-        {
-            "name": "cancelRun", "input": "RunInput", "output": "CancelRunOutput",
-            "method": "POST", "path": "/runs/{runId}/cancel",
-        },
-        {
-            "name": "cleanupRun", "input": "RunInput", "output": "CleanupRunOutput",
-            "method": "POST", "path": "/runs/{runId}/cleanup",
-        },
-    ]);
-    fs::write(
-        root.join("run-clients.json"),
-        serde_json::to_string_pretty(&run_clients).unwrap() + "\n",
-    )
-    .unwrap();
     let corpus: serde_json::Value =
         serde_json::from_str(include_str!("../../../tests/fixtures/run-contracts.json")).unwrap();
-    let states: Vec<RunState> = serde_json::from_value(corpus["states"].clone()).unwrap();
+    let states: Vec<ExecutionState> = serde_json::from_value(corpus["states"].clone()).unwrap();
     let retries: Vec<Retry> = serde_json::from_value(corpus["retries"].clone()).unwrap();
-    let lists: Vec<ListRunsInput> = serde_json::from_value(corpus["lists"].clone()).unwrap();
     fs::write(
         root.join("run-wire.json"),
-        serde_json::to_string_pretty(
-            &serde_json::json!({"states": states, "retries": retries, "lists": lists}),
-        )
-        .unwrap()
+        serde_json::to_string_pretty(&serde_json::json!({"states": states, "retries": retries}))
+            .unwrap()
             + "\n",
     )
     .unwrap();
-    export::<ListRunsInput>(root, &mut generator, Contract::Deserialize);
-    export::<GetRunInput>(root, &mut generator, Contract::Deserialize);
-    export::<ReadRunContentInput>(root, &mut generator, Contract::Deserialize);
-    export::<RunContentOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunEvent>(root, &mut generator, Contract::Deserialize);
-    export::<RunHistoryWindowOutput>(root, &mut generator, Contract::Serialize);
-    export::<ReadRunHistoryInput>(root, &mut generator, Contract::Deserialize);
+    export::<ChatEvent>(root, &mut generator, Contract::Deserialize);
+    export::<ChatHistoryWindowOutput>(root, &mut generator, Contract::Serialize);
+    export::<ReadChatHistoryInput>(root, &mut generator, Contract::Deserialize);
     export::<HistoryPage>(root, &mut generator, Contract::Deserialize);
     export::<TimelineEntry>(root, &mut generator, Contract::Serialize);
     export::<LargeTimelineReference>(root, &mut generator, Contract::Serialize);
     export::<ReadLargeTimelineInput>(root, &mut generator, Contract::Deserialize);
     export::<TimelineChange>(root, &mut generator, Contract::Serialize);
-    export::<ReadRunTimelineInput>(root, &mut generator, Contract::Deserialize);
-    export::<RunTimelineOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunHistoryOutput>(root, &mut generator, Contract::Serialize);
-    export::<Run>(root, &mut generator, Contract::Serialize);
-    export::<RunState>(root, &mut generator, Contract::Serialize);
+    export::<ReadChatTimelineInput>(root, &mut generator, Contract::Deserialize);
+    export::<ChatTimelineOutput>(root, &mut generator, Contract::Serialize);
+    export::<ConversationExecution>(root, &mut generator, Contract::Serialize);
+    export::<ExecutionState>(root, &mut generator, Contract::Serialize);
     export::<Retry>(root, &mut generator, Contract::Serialize);
-    export::<RunInput>(root, &mut generator, Contract::Deserialize);
-    export::<CancelRunOutput>(root, &mut generator, Contract::Serialize);
-    export::<CleanupRunOutput>(root, &mut generator, Contract::Serialize);
+    export::<CancelChatOutput>(root, &mut generator, Contract::Serialize);
     export::<ResumeExecutionSelection>(root, &mut generator, Contract::Deserialize);
-    export::<ResumeRunInput>(root, &mut generator, Contract::Deserialize);
-    export::<ResumeRunOutput>(root, &mut generator, Contract::Serialize);
     export::<QualificationFixture>(root, &mut generator, Contract::Serialize);
     export::<CreateProjectInput>(root, &mut generator, Contract::Deserialize);
     export::<ReplaceProjectInput>(root, &mut generator, Contract::Deserialize);
@@ -624,7 +601,7 @@ fn main() {
     export::<InstallHookRuleTemplateOutput>(root, &mut generator, Contract::Serialize);
     export::<SchedulePreviewInput>(root, &mut generator, Contract::Deserialize);
     export::<SchedulePreviewOutput>(root, &mut generator, Contract::Serialize);
-    export::<RunTaskSnapshot>(root, &mut generator, Contract::Serialize);
+    export::<ConversationTaskSnapshot>(root, &mut generator, Contract::Serialize);
     fs::write(root.join("rule-clients.json"), serde_json::to_string_pretty(&serde_json::json!([
         { "name": "listHookRules", "input": "ListHookRulesInput", "output": "ListHookRulesOutput", "method": "GET", "path": "/hook-rules", "query": ["agentId", "instanceId"], "optionalQuery": ["agentId", "instanceId"] },
         { "name": "getHookRuleCatalog", "input": "GetHookRuleCatalogInput", "output": "HookRuleCatalog", "method": "GET", "path": "/hook-rules/catalog", "query": ["agentId"], "optionalQuery": ["agentId"] },
@@ -1120,17 +1097,6 @@ fn main() {
         serde_json::to_string_pretty(&wire).unwrap() + "\n",
     )
     .unwrap();
-    let descriptor = serde_json::json!({
-        "id": RESUME_RUN_ID,
-        "scope": RESUME_RUN_SCOPE,
-        "path": RESUME_RUN_PATH,
-        "description": RESUME_RUN_DESCRIPTION,
-    });
-    fs::write(
-        root.join("resume-run.json"),
-        serde_json::to_string_pretty(&descriptor).unwrap() + "\n",
-    )
-    .unwrap();
     export::<ReadTarget>(root, &mut generator, Contract::Deserialize);
     export::<ReadMark>(root, &mut generator, Contract::Deserialize);
     export::<MarkReadInput>(root, &mut generator, Contract::Deserialize);
@@ -1221,18 +1187,17 @@ fn main() {
     for (name, schema) in node_decoder.take_definitions(true) {
         definitions.insert(name, schema);
     }
-    let mut run_decoder = SchemaSettings::draft07().for_deserialize().into_generator();
-    run_decoder.subschema_for::<Run>();
-    for (name, schema) in run_decoder.take_definitions(true) {
+    let mut execution_decoder = SchemaSettings::draft07().for_deserialize().into_generator();
+    execution_decoder.subschema_for::<ConversationExecution>();
+    for (name, schema) in execution_decoder.take_definitions(true) {
         if matches!(
             name.as_str(),
-            "Run"
-                | "RunState"
-                | "RunSnapshot"
-                | "RunSkill"
-                | "RunWorkspace"
-                | "RunRequester"
-                | "RunTaskSnapshot"
+            "ConversationExecution"
+                | "ExecutionState"
+                | "ConversationSnapshot"
+                | "ConversationSkill"
+                | "ConversationWorkspace"
+                | "ConversationTaskSnapshot"
                 | "Retry"
                 | "Cause"
         ) {

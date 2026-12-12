@@ -28,15 +28,15 @@ data class ReadingPosition(
     val firstEvent: Long? = null,
 )
 
-// Schema 3 captures conversation deletion and expiration in their current shapes.
-private const val SAVED_HISTORY_SHAPE = 3
+// Schema 4 merges runs into conversations (`LiveState.execution` and `ChatEvent`).
+private const val SAVED_HISTORY_SHAPE = 4
 
 @Serializable
 data class CachedHistory(
     val cursor: Long,
     val history: String,
     val state: LiveState,
-    val events: List<RunEvent>,
+    val events: List<ChatEvent>,
     /** Timeline cards the server interpreted; never derived from the events. */
     val entries: List<TimelineCard> = emptyList(),
     val savedAt: Long = System.currentTimeMillis(),
@@ -81,14 +81,8 @@ class HistoryCache(
     private val maxTotal = 20L * 1024 * 1024
     private val ttl = 7L * 24 * 60 * 60 * 1000
 
-    fun key(origin: String, session: String, path: String): String {
-        val digest = digest("$origin\n$session\n$path")
-        // Run logs are named apart, so they can be dropped without reading them.
-        return if (path.startsWith("/runs/")) runLogPrefix(origin, session) + digest else digest
-    }
-
-    private fun runLogPrefix(origin: String, session: String) =
-        "run-" + digest("$origin\n$session").take(16) + "-"
+    fun key(origin: String, session: String, path: String): String =
+        digest("$origin\n$session\n$path")
 
     private fun digest(value: String) =
         MessageDigest.getInstance("SHA-256").digest(value.toByteArray()).joinToString("") {
@@ -122,7 +116,7 @@ class HistoryCache(
                                     .decodeFromString<CachedHistory>(
                                         String(unseal(key, file.readBytes()), Charsets.UTF_8)
                                     )
-                                    .let { it.copy(state = it.state.withChatRun()) }
+                                    .let { it.copy(state = it.state.withChatExecution()) }
                             }
                                 .getOrNull()
                     if (value == null || !valid(value)) {
@@ -257,28 +251,6 @@ class HistoryCache(
             }
         }
 
-    /**
-     * Drops every saved run log of a session, by name. A run does not name its conversation, so a
-     * deleted conversation's earlier runs cannot be told apart; a run log opens from its stream
-     * again, as on the web.
-     */
-    suspend fun removeRunLogs(origin: String, session: String) =
-        withContext(Dispatchers.IO) {
-            val prefix = runLogPrefix(origin, session)
-            lock.withLock {
-                val keys =
-                    memory.keys.filter { it.startsWith(prefix) } +
-                        synchronized(pendingLock) {
-                            pending.keys.filter { it.startsWith(prefix) }
-                        } +
-                        root.list().orEmpty().filter { it.startsWith(prefix) }
-                for (key in keys.toSet()) {
-                    synchronized(pendingLock) { pending.remove(key) }
-                    removeLocked(key)
-                }
-            }
-        }
-
     suspend fun clear() =
         withContext(Dispatchers.IO) {
             lock.withLock {
@@ -336,9 +308,11 @@ class HistoryCache(
         if (key !in dirty) return
         val value = memory[key]?.value ?: return
         runCatching {
-            // The chat's run is the state's own `run`, restored when the file is read.
+            // The chat's execution is the state's own `execution`, restored when the file is read.
             val stored =
-                value.copy(state = value.state.copy(chat = value.state.chat?.copy(run = null)))
+                value.copy(
+                    state = value.state.copy(chat = value.state.chat?.copy(execution = null))
+                )
             val bytes = wireJson.encodeToString(stored).toByteArray()
             if (bytes.size > maxEntry) {
                 removeLocked(key)

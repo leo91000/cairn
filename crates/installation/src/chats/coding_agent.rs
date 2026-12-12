@@ -33,10 +33,7 @@ pub(crate) fn progress(
 
 pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     // A turn whose message went back to its author is over: the next message picks the agent.
-    if run["environmentExpired"] == true
-        || !run["workspaceCleanedAt"].is_null()
-        || super::turn_returned(db, text(run, "id"))?
-    {
+    if run["environmentExpired"] == true || super::turn_returned(db, text(run, "chatId"))? {
         return Ok(false);
     }
     if is_compaction(run)
@@ -73,7 +70,7 @@ pub(crate) fn provider_blocked(db: &Db<'_>, run: &Value) -> Result<bool> {
     }
     // Inspect the same bounded recent history as the conversation card. A new
     // turn or recovery boundary prevents an old structured quota from resurfacing.
-    let (events, _) = db.events_before(text(run, "id"), i64::MAX)?;
+    let (events, _) = db.events_before(text(run, "chatId"), i64::MAX)?;
     for event in events.into_iter().rev() {
         let kind = event.kind.as_str();
         let turn_boundary = matches!(kind, "chat.user" | "turn.started" | "turn.completed");
@@ -251,7 +248,7 @@ pub(crate) async fn options_live(
             authorize.authorize(db)?;
             let chat = chat(db, &id)?;
             super::require_active(&chat)?;
-            let run = db.run(text(&chat, "runId"))?.unwrap_or(Value::Null);
+            let run = db.run(&id)?.unwrap_or(Value::Null);
             let eligible = provider_blocked(db, &run)?;
             Ok((run, progress(db, &id)?, eligible))
         })
@@ -275,7 +272,6 @@ pub(crate) async fn options_live(
         .collect::<Vec<_>>();
     proof.recheck().await?;
     Ok(json!({
-        "runId": run["id"],
         "turnId": run["chatExecution"]["messageId"],
         "provider": run["snapshot"]["agent"]["provider"],
         "choices": available,
@@ -308,8 +304,8 @@ impl Service {
             .store
             .read(move |db| {
                 check.authorize(db)?;
-                let chat = chat(db, &chat_id)?;
-                let run = required(db.run(text(&chat, "runId"))?, "Run not found")?;
+                let _chat = chat(db, &chat_id)?;
+                let run = required(db.run(&chat_id)?, "Execution not found")?;
                 Ok(run["snapshot"]["agent"].clone())
             })
             .await?;
@@ -328,7 +324,6 @@ impl Service {
                 let receipt = db.engine_switch_receipt(id, text(&saved, "requestId"))?;
                 if let Some(previous) = receipt {
                     if previous.provider != text(&saved, "provider")
-                        || previous.run_id != text(&saved, "runId")
                         || previous.turn_id != text(&saved, "turnId")
                     {
                         return Err(Error::conflict("This switch identity was already used."));
@@ -346,9 +341,8 @@ impl Service {
                         "This coding agent is unavailable for this conversation. Choose another or manage accounts.",
                     ));
                 };
-                let run = required(db.run(text(&chat, "runId"))?, "Run not found")?;
-                if run["id"] != saved["runId"]
-                    || run["chatExecution"]["messageId"] != saved["turnId"]
+                let run = required(db.run(id)?, "Execution not found")?;
+                if run["chatExecution"]["messageId"] != saved["turnId"]
                     || !saved["turnId"].is_string()
                     || !provider_blocked(db, &run)?
                 {
@@ -368,7 +362,6 @@ impl Service {
                 let pending = super::engine_switch::EngineSwitch {
                     chat_id: id.to_owned(),
                     request_id: text(&saved, "requestId").to_owned(),
-                    run_id: text(&saved, "runId").to_owned(),
                     turn_id: text(&saved, "turnId").to_owned(),
                     provider: target.as_str().to_owned(),
                     model: choice.model.clone(),
@@ -383,14 +376,14 @@ impl Service {
                 // Retain that entry with acceptance, before recovery can retry or crash.
                 crate::conversation_writers::record_entry(db, id, &writer)?;
                 db.change_run(
-                    text(&run, "id"),
+                    id,
                     crate::runs::RunChanges {
                         cancel_requested_at: Some(Some(now())),
                         ..Default::default()
                     },
                 )?;
                 db.event(
-                    text(&run, "id"),
+                    id,
                     &EventKind::Status,
                     &format!("Switching coding agent to {}", target.label()),
                     None,
@@ -399,7 +392,7 @@ impl Service {
             })
             .await?;
         if result.1
-            && let Some(cancel) = active.get(text(&input, "runId"))
+            && let Some(cancel) = active.get(text(&input, "chatId"))
         {
             cancel.cancel();
         }
@@ -427,20 +420,17 @@ pub(crate) async fn tick(s: &Arc<Service>, active: &HashSet<String>) -> Result<(
         else {
             continue;
         };
-        let run = &pending.run_id;
-        if active.contains(run) || pending.retry_at.is_some_and(|at| at > now()) {
+        if active.contains(id) || pending.retry_at.is_some_and(|at| at > now()) {
             continue;
         }
-        let lock = s.worker.run_preparation_lock(run).await;
+        let lock = s.worker.run_preparation_lock(id).await;
         let Ok(guard) = lock.try_lock_owned() else {
             continue;
         };
         let (s, id) = (s.clone(), id.to_owned());
         s.worker.clone().spawn_recovery(async move {
             let _guard = guard;
-            if s.shutdown.is_cancelled()
-                || s.worker.active.lock().await.contains_key(&pending.run_id)
-            {
+            if s.shutdown.is_cancelled() || s.worker.active.lock().await.contains_key(&id) {
                 return;
             }
             let result = advance(&s, &id, &pending).await;
@@ -499,19 +489,17 @@ async fn advance(
             };
             let chat = chat(db, &id)?;
             super::require_active(&chat)?;
-            if chat["runId"].as_str() != Some(pending.run_id.as_str())
-                || chat["cancelledByDeletion"] == true
-            {
+            if chat["cancelledByDeletion"] == true {
                 return Err(Error::conflict("The conversation changed while switching."));
             }
-            let run = required(db.run(&pending.run_id)?, "Run not found")?;
+            let run = required(db.run(&id)?, "Execution not found")?;
             if run["chatExecution"]["messageId"].as_str() != Some(pending.turn_id.as_str()) {
                 return Err(Error::conflict("The pending turn changed."));
             }
             if RunCheckpoint::antigravity_replay_refused_in(db, &run)?
                 || RunCheckpoint::wait_launch_claimed_in(db, &run)?
             {
-                return cancel_in(db, &pending.run_id);
+                return cancel_in(db, &id);
             }
             let target = Provider::parse(&pending.provider)?;
             let mut snapshot = run.clone();
@@ -535,7 +523,7 @@ async fn advance(
                     "Agent access changed. Review its permissions before resuming.",
                 ));
             }
-            let run_id = text(&run, "id");
+            let run_id = text(&run, "chatId");
             let mut checkpoint = RunCheckpoint::load_in(db, run_id)?.unwrap_or_default();
             checkpoint.retry_cause = Some(None);
             checkpoint.last_error = Some(None);
@@ -582,19 +570,14 @@ async fn advance(
         .await
 }
 
-pub(crate) fn pending_for_run(db: &Db<'_>, run: &str) -> Result<bool> {
-    let Some(chat) = db.conversation_for_run(run)? else {
-        return Ok(false);
-    };
+pub(crate) fn pending_for_run(db: &Db<'_>, chat_id: &str) -> Result<bool> {
     Ok(db
-        .engine_switch(&chat.id)?
+        .engine_switch(chat_id)?
         .is_some_and(|state| state.pending))
 }
 
-pub(crate) fn cancel_in(db: &Db<'_>, run: &str) -> Result<()> {
-    if let Some(chat) = db.conversation_for_run(run)?
-        && let Some(mut state) = db.engine_switch(&chat.id)?
-    {
+pub(crate) fn cancel_in(db: &Db<'_>, chat_id: &str) -> Result<()> {
+    if let Some(mut state) = db.engine_switch(chat_id)? {
         state.pending = false;
         state.error = None;
         state.current_expires_at = Some(now() + RECEIPT_TTL_MS);
@@ -619,13 +602,10 @@ async fn pending_run(
             };
             let chat = chat(db, &id)?;
             super::require_active(&chat)?;
-            if chat["runId"].as_str() != Some(current.run_id.as_str())
-                || chat["cancelledByDeletion"] == true
-            {
+            if chat["cancelledByDeletion"] == true {
                 return Err(Error::conflict("The conversation changed while switching."));
             }
-            let run = required(db.run(&current.run_id)?, "Run not found")?;
-            super::require_workspace_not_cleaned(&run)?;
+            let run = required(db.run(&id)?, "Execution not found")?;
             if run["chatExecution"]["messageId"].as_str() != Some(current.turn_id.as_str()) {
                 return Err(Error::conflict("The pending turn changed."));
             }
@@ -640,7 +620,6 @@ fn same_pending_request(
 ) -> bool {
     current.pending
         && current.request_id == expected.request_id
-        && current.run_id == expected.run_id
         && current.turn_id == expected.turn_id
         && current.provider == expected.provider
 }

@@ -20,7 +20,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -46,7 +45,6 @@ private const val NEW_CHAT_FOCUS_REQUEST = "new-chat-focus-request"
 private fun focusedRoute(route: String) =
     route.startsWith("chat/") ||
         route.startsWith("new-chat") ||
-        route.startsWith("run/") ||
         route.startsWith("agents/") ||
         route.startsWith("mcps/") ||
         route.startsWith("coding-agent-configuration/") ||
@@ -382,7 +380,7 @@ private fun WorkspaceApp(
             nav.navigate(notificationRoute(targetChat)) {
                 // A pager may now display a different page from its route's starting id.
                 val pager = nav.currentDestination?.route
-                if (pager == "chat/{id}" || pager == "fil/run/{id}") {
+                if (pager == "chat/{id}") {
                     popUpTo(pager) { inclusive = true }
                 }
                 launchSingleTop = true
@@ -551,7 +549,6 @@ private fun WorkspaceApp(
                                     state,
                                     entry.arguments?.getString("id"),
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    openRun = { nav.navigate("run/$it") },
                                     back = { nav.popBackStack() },
                                     create = { nav.navigate("new-chat") },
                                     openConnections = ::openConnections,
@@ -575,7 +572,6 @@ private fun WorkspaceApp(
                                         entry.arguments?.getString("project").orEmpty(),
                                     composerFocusRequest = composerFocusRequest,
                                     openChat = { nav.navigate("chat/$it") { popUpTo("fil") } },
-                                    openRun = { nav.navigate("run/$it") },
                                     back = { nav.popBackStack() },
                                     create = { nav.navigate("new-chat") },
                                     openConnections = ::openConnections,
@@ -638,20 +634,6 @@ private fun WorkspaceApp(
                                     },
                                     back = { nav.popBackStack() },
                                 )
-                            }
-                            composable("runs") { RunsScreen(vm) { nav.navigate("run/$it") } }
-                            composable("run/{id}") { entry ->
-                                RunScreen(
-                                    vm,
-                                    state,
-                                    entry.arguments?.getString("id").orEmpty(),
-                                    openChat = { nav.navigate("chat/$it") },
-                                    back = { nav.popBackStack() },
-                                ) {
-                                    nav.navigate("run/$it") {
-                                        popUpTo("run/{id}") { inclusive = true }
-                                    }
-                                }
                             }
                             composable("atelier") {
                                 AtelierScreen(vm, state) { nav.navigate(it) }
@@ -734,7 +716,7 @@ private fun WorkspaceApp(
                             composable("skills") { SkillsScreen(vm, state) }
                             if (state.isOwner)
                                 composable("connections") {
-                                    ConnectionsScreen(vm, state) { nav.navigate("run/$it") }
+                                    ConnectionsScreen(vm, state) { nav.navigate("chat/$it") }
                                 }
                             if (state.isOwner)
                                 composable("plugins") {
@@ -760,7 +742,7 @@ private fun WorkspaceApp(
                                     NodesScreen(
                                         vm,
                                         state,
-                                        openRun = { nav.navigate("run/$it") },
+                                        openChat = { nav.navigate("chat/$it") },
                                         openAgents = { nav.navigate("agents") },
                                     )
                                 }
@@ -993,69 +975,5 @@ private fun LoginScreen(vm: CairnViewModel, state: Workspace) {
                 )
             }
         }
-    }
-}
-
-@Composable
-fun RunCard(run: Run, open: (String) -> Unit) {
-    SignalCard(
-        Modifier.fillMaxWidth(),
-        onClick = { open(run.id) },
-        padding = PaddingValues(14.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RunStatusTile(runPresentationStatus(run))
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    run.title,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 2,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                )
-                Text(
-                    "${date(run.createdAt)} · ${duration(run)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Spacer(Modifier.width(8.dp))
-            Status(runPresentationStatus(run))
-        }
-    }
-}
-
-/** Square status mark shared by run history rows. */
-@Composable
-internal fun RunStatusTile(status: String, size: androidx.compose.ui.unit.Dp = 34.dp) {
-    val tint =
-        when (status) {
-            "succeeded" -> signal.success
-            "failed",
-            "interrupted" -> signal.attention
-            "suspended-exclusive" -> signal.warning
-            "running",
-            "queued" -> MaterialTheme.colorScheme.primary
-            else -> MaterialTheme.colorScheme.onSurfaceVariant
-        }
-    Box(
-        Modifier.size(size)
-            .clip(androidx.compose.foundation.shape.RoundedCornerShape(10.dp))
-            .background(tint.copy(alpha = 0.14f)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Icon(
-            when (status) {
-                "succeeded" -> CairnIcons.Check
-                "failed",
-                "interrupted" -> CairnIcons.Close
-                "running",
-                "queued" -> CairnIcons.Play
-                else -> CairnIcons.Pause
-            },
-            null,
-            Modifier.size(size * 0.45f),
-            tint = tint,
-        )
     }
 }

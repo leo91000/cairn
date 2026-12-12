@@ -120,9 +120,9 @@ class CairnApiTest {
                 )
                 val file = java.io.File.createTempFile("cairn-fixture", ".txt")
                 try {
-                    api.download("/runs/run/artifacts/file", file)
+                    api.download("/chats/chat/artifacts/file", file)
                     assertEquals(
-                        "/api/installations/shared/api/runs/run/artifacts/file",
+                        "/api/installations/shared/api/chats/chat/artifacts/file",
                         server.takeRequest().path,
                     )
                 } finally {
@@ -372,24 +372,24 @@ class CairnApiTest {
     }
 
     @Test
-    fun `models accept list and detail wire formats and preserve task controls`() {
-        val run =
-            wireJson.decodeFromString<Run>(
-                """{"id":"r","taskId":"task","status":"running","taskName":"Review","agentName":"Agent","usage":null,"startedAt":null}"""
+    fun `models accept conversation execution wire formats and preserve controls`() {
+        val execution =
+            wireJson.decodeFromString<ConversationExecution>(
+                """{"chatId":"chat","status":"running","accountName":"Primary","usage":null,"startedAt":null}"""
             )
-        assertEquals("Review", run.title)
-        assertTrue(run.active)
+        assertEquals("Primary", execution.accountName)
+        assertTrue(execution.active)
     }
 
     @Test
     fun `current server null project and skill selections preserve inherited access`() {
-        val run =
-            wireJson.decodeFromString<Run>(
-                """{"id":"run","taskId":"task","status":"interrupted","projectId":null,"snapshot":{"task":{"id":"00000000-0000-4000-8000-000000000003","agentId":"00000000-0000-4000-8000-000000000001","name":"Fixture","prompt":"Fixture"},"agent":{"id":"00000000-0000-4000-8000-000000000001","name":"Fixture","createdAt":0,"revision":"fixture","access":{"mcpTools":{}},"exclusiveNodes":[],"plugins":[]},"project":null,"projects":[{"id":"46d045dd-9bce-51e3-8a99-65aa9384efc9","name":"Cairn","path":"/workspace/cairn","origin":"","revision":"fixture","createdAt":0}]},"resumeAvailable":true}"""
+        val execution =
+            wireJson.decodeFromString<ConversationExecution>(
+                """{"chatId":"chat","status":"interrupted","projectId":null,"snapshot":{"task":{"id":"00000000-0000-4000-8000-000000000003","agentId":"00000000-0000-4000-8000-000000000001","name":"Fixture","prompt":"Fixture"},"agent":{"id":"00000000-0000-4000-8000-000000000001","name":"Fixture","createdAt":0,"revision":"fixture","access":{"mcpTools":{}},"exclusiveNodes":[],"plugins":[]},"project":null,"projects":[{"id":"46d045dd-9bce-51e3-8a99-65aa9384efc9","name":"Cairn","path":"/workspace/cairn","origin":"","revision":"fixture","createdAt":0}]},"resumeAvailable":true}"""
             )
-        assertNull(requireNotNull(run.snapshot).project)
-        assertEquals("Cairn", requireNotNull(run.snapshot).projects.single().name)
-        assertTrue(run.resumeAvailable)
+        assertNull(requireNotNull(execution.snapshot).project)
+        assertEquals("Cairn", requireNotNull(execution.snapshot).projects.single().name)
+        assertTrue(execution.resumeAvailable)
         val agent =
             wireJson.decodeFromString<Agent>(
                 """{"access":{"backend":"firecracker","delegation":false,"installation":true,"mcpTools":{"mcp":["read"]},"mcps":["mcp"],"nodes":["00000000-0000-4000-8000-000000000002"],"projects":[],"sandbox":"read-only","skills":null},"createdAt":0,"description":"","exclusiveNodes":[],"id":"d3153f9f-724b-59c3-9614-ab78f231c4d3","instructions":"","model":"","name":"Restricted","plugins":[],"provider":"codex","reasoning":"high","revision":"fixture-revision","timeoutMinutes":0}"""
@@ -429,25 +429,26 @@ class CairnApiTest {
     @Test
     fun `Markdown file links resolve only known artifacts on the connected origin`() {
         val origin = "https://cairn.example/".toHttpUrl()
-        val file = Deliverable(id = "file", runId = "run", key = "report")
+        val file = Deliverable(id = "file", chatId = "chat", key = "report")
         assertEquals(
             file,
-            artifactForLink("/api/runs/run/artifacts/file?download=1", origin, listOf(file)),
+            artifactForLink("/api/chats/chat/artifacts/file?download=1", origin, listOf(file)),
         )
         assertEquals(
             file,
             artifactForLink(
-                "https://cairn.example/api/runs/run/artifacts/file",
+                "https://cairn.example/api/chats/chat/artifacts/file",
                 origin,
                 listOf(file),
             ),
         )
         listOf(
-                "//other.example/api/runs/run/artifacts/file",
-                "https://user@cairn.example/api/runs/run/artifacts/file",
-                "https://cairn.example:444/api/runs/run/artifacts/file",
-                "/api/runs/other/artifacts/file",
-                "file:///api/runs/run/artifacts/file",
+                "//other.example/api/chats/chat/artifacts/file",
+                "https://user@cairn.example/api/chats/chat/artifacts/file",
+                "https://cairn.example:444/api/chats/chat/artifacts/file",
+                "/api/chats/other/artifacts/file",
+                "/api/runs/chat/artifacts/file",
+                "file:///api/chats/chat/artifacts/file",
                 "javascript:alert(1)",
             )
             .forEach { link ->
@@ -456,19 +457,20 @@ class CairnApiTest {
     }
 
     @Test
-    fun `artifact links can locate an older run without trusting external URLs`() {
+    fun `artifact links can locate another conversation without trusting external URLs`() {
         val origin = "https://cairn.example/".toHttpUrl()
         assertEquals(
-            "/runs/older/artifacts/file",
-            artifactPathForLink("/api/runs/older/artifacts/file?download=1#top", origin),
+            "/chats/older/artifacts/file",
+            artifactPathForLink("/api/chats/older/artifacts/file?download=1#top", origin),
         )
         for (link in
             listOf(
-                "//other.example/api/runs/run/artifacts/file",
-                "https://user@cairn.example/api/runs/run/artifacts/file",
-                "/api/runs/run/artifacts/file/preview",
+                "//other.example/api/chats/chat/artifacts/file",
+                "https://user@cairn.example/api/chats/chat/artifacts/file",
+                "/api/chats/chat/artifacts/file/preview",
+                "/api/runs/older/artifacts/file",
                 "javascript:alert(1)",
-                "file:///api/runs/run/artifacts/file",
+                "file:///api/chats/chat/artifacts/file",
             )) {
             assertNull(artifactPathForLink(link, origin))
         }

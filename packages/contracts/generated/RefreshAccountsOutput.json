@@ -246,7 +246,7 @@
     },
     "CodingAgentAccount": {
       "properties": {
-        "activeRunIds": {
+        "activeChatIds": {
           "default": [],
           "items": {
             "type": "string"

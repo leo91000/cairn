@@ -282,11 +282,11 @@ test('selects installations, remembers the last one and honours deep workspace U
     expect(file.status()).toBe(200)
     expect(await file.text()).toBe('A relayed file')
     const chat = seed.store.list('chats').find(item => page.url().endsWith(item.slug || item.id))!
-    const run = seed.chatRun(chat.id, 'Relayed files')
-    seed.store.updateRun(run.id, { status: 'succeeded', finishedAt: Date.now() })
+    seed.chatRun(chat.id, 'Relayed files')
+    seed.store.updateRun(chat.id, { status: 'succeeded', finishedAt: Date.now() })
     const artifact = {
       id: randomUUID(),
-      runId: run.id,
+      chatId: chat.id,
       messageId: null,
       key: 'notes',
       version: 1,
@@ -303,21 +303,20 @@ test('selects installations, remembers the last one and honours deep workspace U
     await mkdir(join(root, 'data', 'artifacts'), { recursive: true })
     await writeFile(join(root, 'data', 'artifacts', artifact.id), '# Notes from my machine')
     seed.store.insertArtifact(artifact)
-    seed.store.event(run.id, 'item.completed', 'Notes', {
+    seed.store.event(chat.id, 'item.completed', 'Notes', {
       item: {
         id: 'notes-reply',
         type: 'agent_message',
-        text: `[Read the notes](/api/runs/${run.id}/artifacts/${artifact.id})`,
+        text: `[Read the notes](/api/chats/${chat.id}/artifacts/${artifact.id})`,
       },
     })
-    seed.store.put('chats', { ...chat, runId: run.id })
     await page.reload()
     const notesLink = page.getByRole('link', { name: 'Read the notes', exact: true })
-    await expect(notesLink).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/runs\//)
+    await expect(notesLink).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/chats\/[^/]+\/artifacts\//)
     await notesLink.click()
     await expect(page.getByRole('heading', { name: 'Notes from my machine', exact: true })).toBeVisible()
     const notesDownload = page.getByRole('link', { name: 'Download original', exact: true })
-    await expect(notesDownload).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/runs\//)
+    await expect(notesDownload).toHaveAttribute('href', /\/api\/installations\/[^/]+\/api\/chats\/[^/]+\/artifacts\//)
     const notesResponse = await page.request.get(new URL((await notesDownload.getAttribute('href'))!, url).href)
     expect(notesResponse.status()).toBe(200)
     expect(await notesResponse.text()).toBe('# Notes from my machine')

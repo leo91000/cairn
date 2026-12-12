@@ -251,11 +251,11 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
         .map(|attempt| json!({ "id": attempt.id, "runId": attempt.run_id }))
         .collect::<Vec<_>>();
     reservations.sort_by(|left, right| text(left, "id").cmp(text(right, "id")));
-    for run in db.runs(None, None, i64::MAX, 0, true)? {
-        let checkpoint = super::db_checkpoint(db, text(&run, "id"))?;
+    for run in db.all_executions()? {
+        let checkpoint = super::db_checkpoint(db, text(&run, "chatId"))?;
         let reserved = reservations
             .iter()
-            .filter(|attempt| attempt["runId"] == run["id"])
+            .filter(|attempt| attempt["runId"] == run["chatId"])
             .map(|attempt| attempt["id"].clone())
             .collect::<Vec<_>>();
         let already_associated = run["nodeId"] == node_id
@@ -281,7 +281,7 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
             && (already_associated || unplaced_candidate)
         {
             conversations.push(serde_json::from_value::<ReviewConversation>(json!({
-                "id": run["id"], "agentId": super::run_agent(&run),
+                "id": run["chatId"], "agentId": super::run_agent(&run),
                 "name": run["snapshot"]["task"]["name"], "status": run["status"],
                 "nativePrincipals": run["nativePrincipals"],
                 "nodeId": run["nodeId"], "checkpointNodeId": checkpoint["nodeId"],

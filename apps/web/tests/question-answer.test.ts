@@ -12,7 +12,7 @@ const text = `My answers to your questions:\n\n${JSON.stringify([{
 it('presents selected labels and multiline comments in history while preserving ordinary messages', () => {
   const entries = fixtureEntries([{
     id: 1,
-    runId: 'run',
+    chatId: 'run',
     createdAt: 1,
     type: 'chat.user',
     text,

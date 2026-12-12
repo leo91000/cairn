@@ -265,11 +265,10 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
     const seeded = await relay('POST', `/${chatId}/messages`, { id: randomUUID(), text: seedText })
     expect(seeded.status()).toBe(200)
     const seededChat = fixture.seed.store.list('chats').find(chat => chat.id === chatId)!
-    const run = fixture.seed.chatRun(seededChat.id, 'Synthetic cursor qualification')
-    fixture.seed.store.updateRun(run.id, { status: 'succeeded', finishedAt: Date.now() })
-    fixture.seed.store.put('chats', { ...seededChat, runId: run.id })
+    fixture.seed.chatRun(seededChat.id, 'Synthetic cursor qualification')
+    fixture.seed.store.updateRun(seededChat.id, { status: 'succeeded', finishedAt: Date.now() })
     for (const value of [1, 2, 3])
-      fixture.seed.store.event(run.id, 'item.completed', `Initial synthetic event ${value}`, {})
+      fixture.seed.store.event(seededChat.id, 'item.completed', `Initial synthetic event ${value}`, {})
 
     // The exact same first-application starvation plan serves both contracts.
     for (const mode of ['starve', 'headers-only']) {
@@ -381,7 +380,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       const initialChats = (await (await relay('GET')).json()).length
       await arm('starve', false, false)
       for (const value of [4, 5])
-        fixture.seed.store.event(run.id, 'item.completed', `Resumed synthetic event ${value}`, {})
+        fixture.seed.store.event(chatId, 'item.completed', `Resumed synthetic event ${value}`, {})
       const id = randomUUID()
       const text = 'Established traffic idempotent send'
       await request(page, 'send', `/chats/${chatId}/messages`, 'POST', { id, text })
@@ -396,7 +395,7 @@ test('bounded DATA loss delivers directly and precise starvation recovers safely
       expect((await (await relay('GET')).json()).length).toBe(initialChats + 1)
       expect(resumes[0]).toEqual({ cursor: acceptedCursor, history: acceptedBeforeLoss.history })
       const acceptedIds = await page.evaluate(() => window.ci4.accepted.flatMap(batch => batch.ids))
-      expect(acceptedIds).toEqual(fixture.seed.store.events(run.id).map(event => event.id))
+      expect(acceptedIds).toEqual(fixture.seed.store.events(chatId).map(event => event.id))
       expect(new Set(acceptedIds).size).toBe(acceptedIds.length)
       expect(await page.evaluate(id => window.ci4.accepted.at(-1)!.messages.filter(value => value === id).length, id)).toBe(1)
       const observations = await page.evaluate(() => window.qualificationObservations)

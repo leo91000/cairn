@@ -25,7 +25,7 @@ class ActivityViewsTest {
     @get:Rule val compose = createComposeRule()
 
     private fun item(id: Long, json: String) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = 1789375200000,
             type = "item.completed",
@@ -40,25 +40,25 @@ class ActivityViewsTest {
     fun `chat problems expose details without expanding a session group`() {
         val events =
             listOf(
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1000,
                     type = "turn.started",
                     text = "",
                 ),
-                RunEvent(
+                ChatEvent(
                     id = 2,
                     createdAt = 2000,
                     type = "error",
                     text = "Permission denied",
                 ),
-                RunEvent(
+                ChatEvent(
                     id = 3,
                     createdAt = 3000,
                     type = "status",
                     text = "interrupted",
                 ),
-                RunEvent(
+                ChatEvent(
                     id = 4,
                     createdAt = 4000,
                     type = "status",
@@ -88,19 +88,19 @@ class ActivityViewsTest {
     fun `session notices are readable and JSON is only shown on request`() {
         val events =
             listOf(
-                RunEvent(
+                ChatEvent(
                     id = 1,
                     createdAt = 1000,
                     type = "turn.completed",
                     text = """{"type":"turn.completed"}""",
                 ),
-                RunEvent(
+                ChatEvent(
                     id = 2,
                     createdAt = 1000,
                     type = "status",
                     text = "succeeded",
                 ),
-                RunEvent(
+                ChatEvent(
                     id = 3,
                     createdAt = 1000,
                     type = "status",

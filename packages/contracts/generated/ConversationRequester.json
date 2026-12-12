@@ -10,13 +10,9 @@
         "string",
         "null"
       ]
-    },
-    "runId": {
-      "type": "string"
     }
   },
   "required": [
-    "runId",
     "chatId"
   ],
   "title": "ConversationRequester",

@@ -19,8 +19,8 @@ mod performance;
 
 type Job = Box<dyn FnOnce(&mut Connection) -> performance::Completed + Send>;
 
+pub use cairn_contracts::ChatEvent as Event;
 use cairn_contracts::EventKind;
-pub use cairn_contracts::RunEvent as Event;
 
 #[derive(Clone)]
 pub struct Store(Arc<Pool>);
@@ -36,7 +36,7 @@ struct Pool {
 /// cover the live streams of several open tabs without queueing behind one page.
 const READERS: usize = 4;
 
-pub(crate) const DATABASE_VERSION: i64 = 43;
+pub(crate) const DATABASE_VERSION: i64 = 44;
 
 /// Connections that take their next job from one queue. A slow read occupies
 /// only its own connection: the next job goes to whichever is free.
@@ -116,7 +116,7 @@ impl Store {
         if version != DATABASE_VERSION {
             // Rebuilding tables requires foreign keys to be off on this connection.
             // Check the resulting database before committing the upgrade.
-            writer.pragma_update(None, "foreign_keys", !matches!(version, 39..=41))?;
+            writer.pragma_update(None, "foreign_keys", !matches!(version, 39..=43))?;
             let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
             let empty = fresh
@@ -128,26 +128,13 @@ impl Store {
                 tx.execute_batch(
                 "CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,kind TEXT NOT NULL,data TEXT NOT NULL,updated_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS records_kind ON records(kind,updated_at DESC);
-CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
-CREATE TABLE run_checkpoints(run_id TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
-CREATE INDEX IF NOT EXISTS events_run ON events(run_id,id);
 CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY,data TEXT NOT NULL,expires INTEGER);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,created_at INTEGER NOT NULL,action TEXT NOT NULL,detail TEXT NOT NULL);",
             )?;
                 tx.pragma_update(None, "user_version", DATABASE_VERSION)?;
-                // Backwards history excludes superseded text snapshots. These small keys
-                // bound both the next-turn lookup and the same-message revision lookup.
-                tx.execute_batch("CREATE INDEX IF NOT EXISTS events_turns ON events(run_id,id) WHERE type='turn.started';
-CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(run_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
-CREATE INDEX IF NOT EXISTS events_user_input ON events(run_id,id) WHERE type='chat.user';
-CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';")?;
-                tx.execute_batch(crate::runs::SCHEMA)?;
-                tx.execute_batch(crate::worker::progress::SCHEMA)?;
                 tx.execute_batch(crate::accounts::sql::SCHEMA)?;
                 tx.execute_batch(crate::projects::SCHEMA)?;
                 tx.execute_batch(crate::nodes::inventory::SCHEMA)?;
-                tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
-                tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
                 tx.execute_batch(crate::agents::SCHEMA)?;
                 tx.execute_batch(crate::agent_access::SCHEMA)?;
                 tx.execute_batch(crate::coding_agent_configuration::SCHEMA)?;
@@ -161,8 +148,21 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::plugins::grants::SCHEMA)?;
                 tx.execute_batch(crate::rules::SCHEMA)?;
                 tx.execute_batch(crate::rules::engine::SCHEMA)?;
-                tx.execute_batch(crate::conversation_writers::SCHEMA)?;
                 tx.execute_batch(crate::chats::storage::SCHEMA)?;
+                tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,created_at INTEGER NOT NULL CHECK(created_at BETWEEN 0 AND 9007199254740991),type TEXT NOT NULL CHECK(length(type)>0),text TEXT NOT NULL,payload TEXT CHECK(payload IS NULL OR json_valid(payload)));
+CREATE TABLE conversation_checkpoints(chat_id TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,state TEXT NOT NULL CHECK(json_valid(state) AND json_type(state)='object'));
+CREATE INDEX IF NOT EXISTS events_chat ON events(chat_id,id);
+CREATE INDEX IF NOT EXISTS events_turns ON events(chat_id,id) WHERE type='turn.started';
+CREATE INDEX IF NOT EXISTS events_turn_boundaries ON events(chat_id,id) WHERE (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true'));
+CREATE INDEX IF NOT EXISTS events_user_input ON events(chat_id,id) WHERE type='chat.user';
+CREATE INDEX IF NOT EXISTS events_messages ON events(chat_id,json_extract(payload,'$.item.id'),id) WHERE json_extract(payload,'$.item.type')='agent_message';",
+            )?;
+                tx.execute_batch(crate::runs::SCHEMA)?;
+                tx.execute_batch(crate::worker::progress::SCHEMA)?;
+                tx.execute_batch(crate::nodes::attempts::SCHEMA)?;
+                tx.execute_batch(crate::nodes::exclusive_state::SCHEMA)?;
+                tx.execute_batch(crate::conversation_writers::SCHEMA)?;
                 tx.execute_batch(crate::chats::question_storage::SCHEMA)?;
                 tx.execute_batch(crate::rules::engine::conversations::SCHEMA)?;
                 tx.execute_batch(crate::attachments::sql::SCHEMA)?;
@@ -173,8 +173,8 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 tx.execute_batch(crate::worker::jobs::SCHEMA)?;
                 tx.execute_batch(crate::chats::engine_switch::SCHEMA)?;
                 tx.execute_batch(crate::timeline::SCHEMA)?;
-                tx.execute_batch(include_str!("schema_v43.sql"))?;
-            } else if matches!(version, 39..=42) {
+                tx.execute_batch(crate::chats::wait_activity::SCHEMA)?;
+            } else if matches!(version, 39..=43) {
                 if version == 39 {
                     tx.execute_batch(include_str!("schema_v40.sql"))?;
                 }
@@ -184,8 +184,14 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
                 if version <= 41 {
                     tx.execute_batch(include_str!("schema_v42.sql"))?;
                 }
-                tx.execute_batch(include_str!("schema_v43.sql"))?;
-                crate::chats::wait_activity::backfill(&Db(&tx))?;
+                if version <= 42 {
+                    tx.execute_batch(include_str!("schema_v43.sql"))?;
+                }
+                crate::store_v44::prepare(&Db(&tx))?;
+                tx.execute_batch(include_str!("schema_v44.sql"))?;
+                if version <= 42 {
+                    crate::chats::wait_activity::backfill(&Db(&tx))?;
+                }
                 if tx.prepare("PRAGMA foreign_key_check")?.exists([])? {
                     return Err(Error::bad(
                         "Installation database upgrade failed its foreign key check.",
@@ -459,10 +465,6 @@ CREATE INDEX IF NOT EXISTS events_messages ON events(run_id,json_extract(payload
     }
 }
 
-/// Run list projection: drops the heavy snapshot and summary, keeps display names and the
-/// explicit coding agent saved in the snapshot.
-pub const RUN_SUMMARY: &str = "summary_data";
-
 // Database transactions and statement caches stay on their owning database thread.
 pub struct Db<'a>(pub &'a Connection);
 
@@ -661,15 +663,6 @@ impl Db<'_> {
             .transpose()
     }
 
-    pub(crate) fn hydrate_run_wakeups(&self, rows: &mut [Value]) -> Result<()> {
-        let mut wakeups = self.wakeups(false, None)?;
-        for row in rows {
-            row["wakeup"] =
-                serde_json::to_value(wakeups.remove(crate::validation::text(row, "id")))?;
-        }
-        Ok(())
-    }
-
     pub fn active(&self) -> Result<Vec<Value>> {
         if self.0.is_autocommit() {
             let tx = rusqlite::Transaction::new_unchecked(
@@ -680,129 +673,49 @@ impl Db<'_> {
             tx.commit()?;
             return Ok(result);
         }
-        let mut rows=self.json_rows(
-            "SELECT data FROM run_views AS runs WHERE status IN ('queued','running','waiting') ORDER BY created_at",
-            [],
-        )?;
-        self.hydrate_run_wakeups(&mut rows)?;
+        let ids: Vec<String> = self
+            .0
+            .prepare_cached(
+                "SELECT chat_id FROM conversation_executions WHERE status IN ('queued','running','waiting') ORDER BY created_at",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for chat_id in ids {
+            if let Some(run) = self.run(&chat_id)? {
+                rows.push(run);
+            }
+        }
         Ok(rows)
     }
 
-    pub fn runs(
-        &self,
-        status: Option<&str>,
-        task: Option<&str>,
-        limit: i64,
-        offset: i64,
-        full: bool,
-    ) -> Result<Vec<Value>> {
+    pub fn all_executions(&self) -> Result<Vec<Value>> {
         if self.0.is_autocommit() {
             let tx = rusqlite::Transaction::new_unchecked(
                 self.0,
                 rusqlite::TransactionBehavior::Deferred,
             )?;
-            let result = Db(&tx).runs(status, task, limit, offset, full)?;
+            let result = Db(&tx).all_executions()?;
             tx.commit()?;
             return Ok(result);
         }
-        let (query, values) = Self::run_query(status, task, limit, offset, full);
-        let mut rows = self.json_rows(&query, rusqlite::params_from_iter(values))?;
-        self.hydrate_run_wakeups(&mut rows)?;
+        let ids: Vec<String> = self
+            .0
+            .prepare_cached(
+                "SELECT e.chat_id FROM conversation_executions e
+                 JOIN conversations c ON c.id=e.chat_id
+                 WHERE c.lifecycle='active'
+                 ORDER BY e.created_at DESC, e.chat_id DESC",
+            )?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut rows = Vec::with_capacity(ids.len());
+        for chat_id in ids {
+            if let Some(run) = self.run(&chat_id)? {
+                rows.push(run);
+            }
+        }
         Ok(rows)
-    }
-
-    pub fn run_page(
-        &self,
-        status: Option<&str>,
-        task: Option<&str>,
-        limit: i64,
-        offset: i64,
-    ) -> Result<Vec<Box<serde_json::value::RawValue>>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).run_page(status, task, limit, offset)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let (query, values) = Self::run_query(status, task, limit, offset, false);
-        let query = query.replacen(
-            "SELECT ",
-            "SELECT runs.id, json_type(runs.boundary,'$.environmentExpired') IS 'true',",
-            1,
-        );
-        let mut wakeups = self.wakeups(false, None)?;
-        let mut statement = self.0.prepare_cached(&query)?;
-        statement
-            .query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, bool>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?
-            .map(|row| {
-                let (id, expired, mut data) = row?;
-                let wakeup = wakeups.remove(&id);
-                if wakeup
-                    .as_ref()
-                    .is_some_and(|wait| expired || wait.condition.is_some())
-                {
-                    let mut run: Value = serde_json::from_str(&data)?;
-                    run["wakeup"] = serde_json::to_value(wakeup)?;
-                    crate::chats::continuation::project_run_wait(
-                        self,
-                        &mut run,
-                        crate::chats::continuation::RetiredWaitRead::Summary,
-                    )?;
-                    return Ok(serde_json::value::to_raw_value(&run)?);
-                }
-                // The SQL projection is an object. Append its typed continuation
-                // without decoding/re-encoding the unrelated run boundary.
-                data.pop();
-                data.push_str(",\"wakeup\":");
-                data.push_str(&serde_json::to_string(&wakeup)?);
-                data.push('}');
-                Ok(serde_json::value::RawValue::from_string(data)?)
-            })
-            .collect()
-    }
-
-    fn run_query(
-        status: Option<&str>,
-        task: Option<&str>,
-        limit: i64,
-        offset: i64,
-        full: bool,
-    ) -> (String, Vec<rusqlite::types::Value>) {
-        let fields = if full { "data" } else { RUN_SUMMARY };
-        let mut filters = vec![
-            "NOT EXISTS (
-               SELECT 1 FROM conversations c WHERE c.run_id=runs.id AND c.lifecycle<>'active'
-             )",
-        ];
-        let mut values: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(status) = status {
-            filters.push("status=?");
-            values.push(status.to_owned().into());
-        }
-        if let Some(task) = task {
-            filters.push("chat_id=?");
-            values.push(task.to_owned().into());
-        }
-        values.push(limit.into());
-        values.push(offset.into());
-        let clause = filters.join(" AND ");
-        // Pagination values are already i64. An explicit integer expression
-        // prevents SQLite from reparsing the projection for each LIMIT binding.
-        (
-            format!(
-                "SELECT {fields} FROM run_views AS runs WHERE {clause} ORDER BY created_at DESC,id DESC LIMIT CAST(? AS INTEGER) OFFSET CAST(? AS INTEGER)"
-            ),
-            values,
-        )
     }
 
     pub fn event(
@@ -851,7 +764,7 @@ impl Db<'_> {
             let payload = stop_payload.as_ref().or(payload);
             self.0
                 .prepare_cached(
-                    "INSERT INTO events(run_id,created_at,type,text,payload) VALUES(?,?,?,?,?)",
+                    "INSERT INTO events(chat_id,created_at,type,text,payload) VALUES(?,?,?,?,?)",
                 )?
                 .execute(params![
                     run,
@@ -920,16 +833,15 @@ impl Db<'_> {
             finished_at: Option<i64>,
         }
         let mut query = self.0.prepare_cached(
-            "SELECT r.id,r.summary,r.finished_at FROM runs r
+            "SELECT r.chat_id,r.summary,r.finished_at FROM conversation_executions r
+             JOIN conversations c ON c.id=r.chat_id
              WHERE r.status='succeeded'
-               AND (?1 IS NULL OR r.id=?1)
-               AND NOT EXISTS (
-                 SELECT 1 FROM conversations c WHERE c.run_id=r.id AND c.lifecycle!='active'
-               )
+               AND (?1 IS NULL OR r.chat_id=?1)
+               AND c.lifecycle='active'
                AND length(trim(COALESCE(r.summary,''),char(9)||char(10)||char(13)||' '))>0
                AND NOT EXISTS (
-                 SELECT 1 FROM events e WHERE e.run_id=r.id
-                   AND e.id>COALESCE((SELECT MAX(u.id) FROM events u WHERE u.run_id=r.id AND u.type='chat.user'),0)
+                 SELECT 1 FROM events e WHERE e.chat_id=r.chat_id
+                   AND e.id>COALESCE((SELECT MAX(u.id) FROM events u WHERE u.chat_id=r.chat_id AND u.type='chat.user'),0)
                    AND (json_extract(e.payload,'$.item.type')='agent_message'
                      OR (e.type='item.completed' AND json_extract(e.payload,'$.item.type') IS NULL))
                    AND trim(substr(COALESCE(json_extract(e.payload,'$.item.text'),e.text),1,100000),char(9)||char(10)||char(13)||' ')
@@ -994,7 +906,7 @@ impl Db<'_> {
             )?;
             return Db(&tx).event_batch(run, after, limit, max_bytes);
         }
-        let sql = "SELECT id,run_id,created_at,type,text,payload,NULL FROM events WHERE run_id=? \
+        let sql = "SELECT id,chat_id,created_at,type,text,payload,NULL FROM events WHERE chat_id=? \
             AND id>? ORDER BY id LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
         let rows = stmt.query_map(params![run, after, limit], event_row)?;
@@ -1051,22 +963,22 @@ impl Db<'_> {
             )?;
             return Db(&tx).history_events(run, after, before, limit, budget);
         }
-        let sql = "SELECT e.id,e.run_id,e.created_at,e.type,e.text,e.payload,
+        let sql = "SELECT e.id,e.chat_id,e.created_at,e.type,e.text,e.payload,
 CASE WHEN json_extract(e.payload,'$.item.type')='agent_message'
  AND COALESCE(json_extract(e.payload,'$.item.id'),'')!='' THEN (
- SELECT MIN(a.id) FROM events a WHERE a.run_id=e.run_id AND a.id<=e.id
-  AND a.id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0)
+ SELECT MIN(a.id) FROM events a WHERE a.chat_id=e.chat_id AND a.id<=e.id
+  AND a.id>COALESCE((SELECT MAX(t.id) FROM events t WHERE t.chat_id=e.chat_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0)
   AND json_extract(a.payload,'$.item.type')='agent_message'
   AND json_extract(a.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
 ) ELSE NULL END FROM events e
-WHERE e.run_id=? AND e.id>? AND e.id<? AND (
+WHERE e.chat_id=? AND e.id>? AND e.id<? AND (
  json_extract(e.payload,'$.item.type') IS NOT 'agent_message'
  OR COALESCE(json_extract(e.payload,'$.item.id'),'')=''
  OR NOT EXISTS (
-  SELECT 1 FROM events n WHERE n.run_id=e.run_id
+  SELECT 1 FROM events n WHERE n.chat_id=e.chat_id
    AND json_extract(n.payload,'$.item.type')='agent_message'
    AND json_extract(n.payload,'$.item.id')=json_extract(e.payload,'$.item.id')
-   AND n.id>e.id AND n.id<COALESCE((SELECT t.id FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>e.id ORDER BY t.id LIMIT 1),9223372036854775807)
+   AND n.id>e.id AND n.id<COALESCE((SELECT t.id FROM events t WHERE t.chat_id=e.chat_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>e.id ORDER BY t.id LIMIT 1),9223372036854775807)
  )) ORDER BY e.id DESC LIMIT ?";
         let mut stmt = self.0.prepare_cached(sql)?;
         let mut rows = stmt.query_map(params![run, after, before, limit + 1], event_row)?;
@@ -1080,13 +992,13 @@ WHERE e.run_id=? AND e.id>? AND e.id<? AND (
     pub fn has_run(&self, id: &str) -> Result<bool> {
         Ok(self
             .0
-            .prepare_cached("SELECT 1 FROM runs WHERE id=?")?
+            .prepare_cached("SELECT 1 FROM conversation_executions WHERE chat_id=?")?
             .exists([id])?)
     }
 
     pub fn require_run(&self, id: &str) -> Result<()> {
         if !self.has_run(id)? {
-            return Err(Error::not_found("Run not found."));
+            return Err(Error::not_found("Conversation execution not found."));
         }
         Ok(())
     }
@@ -1159,7 +1071,7 @@ fn within_budget(
         }
         let event = Event {
             id,
-            run_id: run,
+            chat_id: run,
             created_at: created,
             kind: EventKind::from_adapter(&kind),
             text,
@@ -1429,7 +1341,7 @@ mod schema_tests {
         );
         for direction in ["id>? ORDER BY id", "id<? ORDER BY id DESC"] {
             let sql = format!(
-                "EXPLAIN QUERY PLAN SELECT id FROM events WHERE run_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true')) AND {direction} LIMIT 1"
+                "EXPLAIN QUERY PLAN SELECT id FROM events WHERE chat_id=? AND (type IN ('turn.started','turn.completed','turn.failed') OR (type='status' AND json_type(payload,'$.attempt')='true')) AND {direction} LIMIT 1"
             );
             let plan: String = db
                 .query_row(&sql, params!["run", 10], |row| row.get(3))
@@ -1440,82 +1352,45 @@ mod schema_tests {
 
     #[tokio::test]
     async fn v42_upgrade_preserves_waits_and_indexes_their_open_tools() {
-        use crate::run_fixture::DbRunFixture;
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path()).unwrap();
-        store
-            .transaction(|db| {
-                db.add_run_fixture(&json!({
-                    "id": "run", "taskId": "chat", "status": "running",
-                    "chatExecution": { "messageId": "turn", "text": "Finish" },
-                }))?;
-                db.event(
-                    "run",
-                    &EventKind::ItemStarted,
-                    "",
-                    Some(&json!({ "item": { "id": "tool", "type": "command_execution" } })),
-                )?;
-                db.save_conversation_boundary(&json!({
-                    "id": "chat", "runId": "run",
-                    "wakeup": {
-                        "id": "wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
-                        "createdAt": 1, "wakeAt": 1001,
-                    },
-                }))?;
-                db.add_run_fixture(&json!({
-                    "id": "masked-run", "taskId": "masked-chat", "status": "running",
-                    "chatExecution": { "messageId": "turn", "text": "Finish" },
-                }))?;
-                db.event(
-                    "masked-run",
-                    &EventKind::ItemStarted,
-                    "",
-                    Some(&json!({ "item": { "id": "tool", "type": "[redacted]" } })),
-                )?;
-                db.save_conversation_boundary(&json!({
-                    "id": "masked-chat", "runId": "masked-run",
-                    "wakeup": {
-                        "id": "masked-wait", "messageId": "turn", "reason": "Wait", "seconds": 1,
-                        "createdAt": 1, "wakeAt": 1001,
-                    },
-                }))?;
-                Ok(())
-            })
-            .await
-            .unwrap();
-        drop(store);
-
-        let old = Connection::open(root.path().join("manager.db")).unwrap();
-        let history_triggers = old
-            .prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB 'wait_history_*'")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .unwrap();
-        for trigger in history_triggers {
-            old.execute_batch(&format!("DROP TRIGGER \"{trigger}\""))
+        let path = root.path().join("manager.db");
+        {
+            let mut db = Connection::open(&path).unwrap();
+            db.execute_batch(include_str!("../tests/fixtures/v39-schema.sql"))
                 .unwrap();
+            db.pragma_update(None, "foreign_keys", false).unwrap();
+            let tx = db.transaction().unwrap();
+            tx.execute_batch(include_str!("schema_v40.sql")).unwrap();
+            tx.execute_batch(include_str!("schema_v41.sql")).unwrap();
+            tx.execute_batch(include_str!("schema_v42.sql")).unwrap();
+            tx.execute_batch(
+                r#"
+                INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,boundary)
+                VALUES ('chat','chat','running',1,0,0,0,'{"chatExecution":{"messageId":"turn","text":"Finish"}}'),
+                       ('masked-chat','masked-chat','running',1,0,0,0,'{"chatExecution":{"messageId":"turn","text":"Finish"}}');
+                INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,cancelled_by_deletion,environment_expired,persisted_at)
+                VALUES ('chat','chat','Chat','agent','chat',0,'active',1,1,'r1',0,0,1),
+                       ('masked-chat','masked-chat','Masked','agent','masked-chat',0,'active',1,1,'r1',0,0,1);
+                INSERT INTO events(run_id,created_at,type,text,payload)
+                VALUES ('chat',1,'item.started','','{"item":{"id":"tool","type":"command_execution"}}'),
+                       ('masked-chat',1,'item.started','','{"item":{"id":"tool","type":"[redacted]"}}');
+                INSERT INTO durable_wakeups(chat_id,id,message_id,reason,seconds,created_at,wake_at)
+                VALUES ('chat','wait','turn','Wait',1,1,1001),
+                       ('masked-chat','masked-wait','turn','Wait',1,1,1001);
+                "#,
+            )
+            .unwrap();
+            tx.commit().unwrap();
         }
-        old.execute_batch(
-            "DROP TABLE wait_turn_items; DROP TABLE wait_turn_activity;
-             DROP TABLE wait_observation_sources; DROP TABLE wait_dependency_changes;
-             DROP TABLE stopped_turn_events;
-             DROP INDEX wait_conditions_target_run; DROP INDEX wait_conditions_target_chat;
-             DROP INDEX events_wait_history;
-             PRAGMA user_version=42;",
-        )
-        .unwrap();
-        drop(old);
         let upgraded = Store::open(root.path()).unwrap();
         upgraded
             .read(|db| {
-                assert_eq!(db.wakeup(true, "chat")?.unwrap().id, "wait");
+                assert_eq!(db.wakeup("chat")?.unwrap().id, "wait");
                 assert!(db.0.prepare(
-                    "SELECT 1 FROM wait_turn_items WHERE run_id='run' AND item_id='tool' AND open=1",
+                    "SELECT 1 FROM wait_turn_items WHERE chat_id='chat' AND item_id='tool' AND open=1",
                 )?.exists([])?);
                 assert!(db.0.prepare(
-                    "SELECT 1 FROM wait_turn_activity WHERE run_id='masked-run' AND tool_structure_lost=1",
+                    "SELECT 1 FROM wait_turn_activity WHERE chat_id='masked-chat' AND tool_structure_lost=1",
                 )?.exists([])?);
                 assert!(db.0.prepare(
                     "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='wait_dependency_changes'",
@@ -1527,56 +1402,6 @@ mod schema_tests {
             })
             .await
             .unwrap();
-    }
-
-    #[test]
-    fn run_pagination_reuses_its_plan_and_preserves_integer_boundaries() {
-        let root = tempfile::tempdir().unwrap();
-        drop(Store::open(root.path()).unwrap());
-        let connection = Connection::open(root.path().join("manager.db")).unwrap();
-        let db = Db(&connection);
-        for (id, created_at) in [("run-a", 1), ("run-b", 2), ("run-c", 3)] {
-            let state = serde_json::from_value(json!({
-                "id": id, "taskId": "task", "status": "succeeded", "createdAt": created_at,
-            }))
-            .unwrap();
-            db.admit_run(&state, None, &json!({})).unwrap();
-        }
-        for full in [false, true] {
-            for (status, task) in [
-                (None, None),
-                (Some("succeeded"), None),
-                (None, Some("task")),
-            ] {
-                for (limit, offset, expected) in [
-                    (10, 0, "run-c,run-b,run-a"),
-                    (-1, 0, "run-c,run-b,run-a"),
-                    (0, 0, ""),
-                    (1, 1, "run-b"),
-                    (i64::MAX, 2, "run-a"),
-                    (2, -1, "run-c,run-b"),
-                ] {
-                    let (query, values) = Db::run_query(status, task, limit, offset, full);
-                    let mut statement = connection.prepare_cached(&query).unwrap();
-                    let ids = statement
-                        .query_map(rusqlite::params_from_iter(values), |row| {
-                            row.get::<_, String>(0)
-                        })
-                        .unwrap()
-                        .map(|row| {
-                            let row: Value = serde_json::from_str(&row.unwrap()).unwrap();
-                            row["id"].as_str().unwrap().to_owned()
-                        })
-                        .collect::<Vec<_>>();
-                    assert_eq!(ids.join(","), expected);
-                    assert_eq!(
-                        statement.reset_status(rusqlite::StatementStatus::RePrepare),
-                        0,
-                        "Integer pagination must not recompile the wire projection"
-                    );
-                }
-            }
-        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import Ajv from 'ajv'
 import { expect, it } from 'vitest'
-import windowSchema from '../../../packages/contracts/generated/RunTimelineOutput.json'
+import windowSchema from '../../../packages/contracts/generated/ChatTimelineOutput.json'
 import changeSchema from '../../../packages/contracts/generated/TimelineChange.json'
 import entrySchema from '../../../packages/contracts/generated/TimelineEntry.json'
 import corpus from '../../../tests/fixtures/timeline-contracts.json'

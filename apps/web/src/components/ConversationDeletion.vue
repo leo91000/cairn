@@ -3,7 +3,7 @@ import type { ChatView } from '../../../../packages/contracts/chats'
 import { ref } from 'vue'
 import { deleteChat } from '../../../../packages/contracts/generated/deleteChat'
 import { api, state } from '../api'
-import { cacheScope, forgetHistory, removeRunLogs } from '../history-cache'
+import { cacheScope, forgetHistory } from '../history-cache'
 import { cacheSession } from '../use-live-run'
 import { forgetConversationDrafts } from '../workspace-drafts'
 import Modal from './Modal.vue'
@@ -31,9 +31,6 @@ async function remove() {
       if (scope)
         void forgetHistory(scope, `/chats/${key}/stream`)
     }
-
-    if (scope)
-      void removeRunLogs(scope)
 
     emit('deleted', id)
   }

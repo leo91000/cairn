@@ -8,6 +8,6 @@ import kotlinx.serialization.json.encodeToJsonElement
 suspend fun CairnApi.moveConversationToNode(input: MoveToNodeInput): MoveToNodeOutput =
     send(
         "POST",
-        "/nodes/placement/${segment(input.runId)}/move",
+        "/nodes/placement/${segment(input.chatId)}/move",
         contractJson.encodeToJsonElement(input),
     )

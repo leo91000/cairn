@@ -13,19 +13,19 @@ import {
   workspacePath,
 } from './fixtures'
 
-/** Completes a conversation turn and seeds deliverables directly into its run. */
-async function deliverableRun(workspace: Workspace) {
+/** Completes a conversation turn and seeds deliverables directly into its execution. */
+async function deliverableChat(workspace: Workspace) {
   const fixtureStartedAt = performance.now()
   initializeRepository(workspace.projectPath)
   const chat = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Prepare a mobile review with screenshots and a short walkthrough.' })
   let detail: any
-  const readRun = async () => {
+  const readExecution = async () => {
     detail = await workspace.api(`/api/chats/${chat.id}`)
-    const run = detail.run
-    if (['failed', 'cancelled', 'interrupted'].includes(run?.status))
-      throw new Error(`Deliverable fixture run ${run.id} ${run.status}: ${run.error ?? 'No further details.'}`)
-    return run
+    const execution = detail.execution
+    if (['failed', 'cancelled', 'interrupted'].includes(execution?.status))
+      throw new Error(`Deliverable fixture conversation ${chat.id} ${execution.status}: ${execution.error ?? 'No further details.'}`)
+    return execution
   }
 
   // Preparation belongs to the fixture's existing case budget. Reserve the
@@ -33,21 +33,21 @@ async function deliverableRun(workspace: Workspace) {
   const completionTimeout = 7000
   const preparationTimeout = test.info().timeout - (performance.now() - fixtureStartedAt) - completionTimeout
   if (preparationTimeout <= 0)
-    throw new Error('No case budget remains to prepare the deliverable fixture run.')
+    throw new Error('No case budget remains to prepare the deliverable fixture conversation.')
 
   await expect.poll(async () => {
-    const run = await readRun()
-    return run?.status === 'succeeded' || (typeof run?.sessionId === 'string' && run.sessionId.length > 0)
+    const execution = await readExecution()
+    return execution?.status === 'succeeded' || (typeof execution?.sessionId === 'string' && execution.sessionId.length > 0)
   }, { timeout: preparationTimeout, message: 'Prepare the deliverable fixture provider session within the case budget' }).toBe(true)
-  await expect.poll(async () => (await readRun())?.status, { timeout: completionTimeout }).toBe('succeeded')
-  const runId: string = detail.run.id
+  await expect.poll(async () => (await readExecution())?.status, { timeout: completionTimeout }).toBe('succeeded')
+  const chatId: string = chat.id
   const directory = path.join(workspace.service.config.dataDir, 'artifacts')
   await mkdir(directory, { recursive: true })
   const files: Deliverable[] = []
   const publish = async (title: string, name: string, kind: Deliverable['kind'], bytes: Uint8Array, key = title, version = 1) => {
     const item: Deliverable = {
       id: randomUUID(),
-      runId,
+      chatId,
       messageId: null,
       key,
       version,
@@ -75,13 +75,13 @@ async function deliverableRun(workspace: Workspace) {
     files.push(item)
     await writeFile(path.join(directory, item.id), bytes)
     workspace.service.store.insertArtifact(item)
-    workspace.service.store.event(runId, 'artifact', title, { ...item })
+    workspace.service.store.event(chatId, 'artifact', title, { ...item })
     return item
   }
 
   return {
     chat,
-    runId,
+    chatId,
     files,
     publish,
   }
@@ -91,10 +91,10 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   test.setTimeout(60000)
   const {
     chat,
-    runId,
+    chatId,
     files,
     publish,
-  } = await deliverableRun(workspace)
+  } = await deliverableChat(workspace)
   const image = await readFile('docs/screenshots/model-selectors/chat-mobile-dark.png')
   await publish('Mobile · before', 'mobile-before.png', 'image', image, 'mobile', 1)
   const second = await publish('Mobile · refined', 'mobile.png', 'image', await readFile('docs/screenshots/chat-questions/questions-mobile-dark.png'), 'mobile', 2)
@@ -104,8 +104,8 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await publish('Audio notes', 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
   await publish('Printable review', 'review.pdf', 'pdf', await readFile('tests/fixtures/artifacts/review.pdf'))
   const notes = files.find(item => item.kind === 'markdown')!
-  const answer = `The review is ready. [Read the report](/api/runs/${runId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/runs/${runId}/artifacts/missing)`
-  workspace.service.store.event(runId, 'item.completed', answer, { type: 'item.completed', item: { id: 'deliverable-answer', type: 'agent_message', text: answer } })
+  const answer = `The review is ready. [Read the report](/api/chats/${chatId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/chats/${chatId}/artifacts/missing)`
+  workspace.service.store.event(chatId, 'item.completed', answer, { type: 'item.completed', item: { id: 'deliverable-answer', type: 'agent_message', text: answer } })
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
   await expect(page.getByRole('heading', { name: 'Fil', exact: true })).toBeVisible()
@@ -134,7 +134,7 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
     const response = await guest.request.get(publicUrl)
     expect(response.status()).toBe(200)
     expect(await response.text()).toContain('Mobile review')
-    expect((await guest.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${notes.id}`)).status()).toBe(401)
+    expect((await guest.request.get(`${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${notes.id}`)).status()).toBe(401)
     await sharing.getByRole('button', { name: 'Disable public link', exact: true }).click()
     await expect(sharing.getByText('Private file', { exact: true })).toBeVisible()
     expect((await guest.request.get(publicUrl)).status()).toBe(404)
@@ -202,27 +202,16 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await page.reload()
   await expect(page.getByRole('button', { name: 'Files: 6', exact: true })).toBeVisible()
-  const content = await page.request.get(`/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${video.id}`, { headers: { Range: 'bytes=0-31' } })
+  const content = await page.request.get(`/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${video.id}`, { headers: { Range: 'bytes=0-31' } })
   expect(content.status()).toBe(206)
   expect((await content.body()).length).toBe(32)
-  const download = await page.request.get(`/api/installations/${workspace.installationId}/api/runs/${runId}/artifacts/${second.id}?download=1`)
+  const download = await page.request.get(`/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}?download=1`)
   expect(download.headers()['content-disposition']).toContain('attachment;')
-  await page.goto(workspacePath(`/runs/${runId}`))
-  await page.getByRole('button', { name: /^Conversation/ }).click()
-  await page.getByRole('link', { name: 'Read the report', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'Mobile review', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
-  await page.getByRole('button', { name: 'Result', exact: true }).click()
-  await page.setViewportSize({ width: 1440, height: 1000 })
-  await expect(page.getByRole('button', { name: 'Open Mobile · refined', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Open Mobile · refined', exact: true }).click()
-  await expect(page.getByRole('dialog', { name: 'Deliverables viewer' })).toBeVisible()
-  await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
 })
 
 test('structured documents preview as tables, formatted data, inert pages, and vector images', async ({ page, workspace }) => {
   test.setTimeout(60000)
-  const { chat, publish } = await deliverableRun(workspace)
+  const { chat, publish } = await deliverableChat(workspace)
   const encode = (text: string) => new TextEncoder().encode(text)
   await publish('Quarterly figures', 'figures.csv', 'code', encode('Region,Revenue,Notes\nNorth,"1,200","Steady, ""strong"""\nSouth,950,"New\nstores"\n'))
   await publish('Launch page', 'launch.html', 'code', encode([
@@ -292,7 +281,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
 
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
   test.setTimeout(60000)
-  const { chat, publish } = await deliverableRun(workspace)
+  const { chat, publish } = await deliverableChat(workspace)
   await publish('Report draft', 'draft.txt', 'file', new TextEncoder().encode('First draft'), 'report', 1)
   await publish('Report final', 'final.txt', 'file', new TextEncoder().encode('Final report'), 'report', 2)
   await page.goto(workspacePath('/'))

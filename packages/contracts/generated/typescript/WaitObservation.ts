@@ -7,7 +7,6 @@ export interface WaitObservation {
   state: string
   type?: string
   message?: string
-  runId?: string
   chatId?: string
   jobId?: string
   jobResult?: PluginWaitData

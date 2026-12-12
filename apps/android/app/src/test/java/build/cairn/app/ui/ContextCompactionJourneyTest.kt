@@ -71,8 +71,7 @@ class ContextCompactionJourneyTest {
                     agentName = "Cairn",
                     status = "succeeded",
                     provider = "claude",
-                    runId = "run",
-                    run = Run(id = "run", taskId = chatId, status = "succeeded"),
+                    execution = ConversationExecution(chatId = chatId, status = "succeeded"),
                     contextUsage =
                         ContextUsage(
                             contextTokens = 150_000,
@@ -85,13 +84,13 @@ class ContextCompactionJourneyTest {
                 )
             val events =
                 listOf(
-                    RunEvent(
+                    ChatEvent(
                         id = 1,
                         createdAt = 1789315189000,
                         type = "chat.user",
                         text = "Refactorise le module de paiement",
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 2,
                         createdAt = 1789315190000,
                         type = "context.usage",
@@ -101,7 +100,7 @@ class ContextCompactionJourneyTest {
                                 mapOf("usage" to item("contextTokens" to 150_000))
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 3,
                         createdAt = 1789315190100,
                         type = "item.started",
@@ -118,7 +117,7 @@ class ContextCompactionJourneyTest {
                                 )
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 4,
                         createdAt = 1789315190200,
                         type = "item.completed",
@@ -138,7 +137,7 @@ class ContextCompactionJourneyTest {
                                 )
                             ),
                     ),
-                    RunEvent(
+                    ChatEvent(
                         id = 5,
                         createdAt = 1789315190300,
                         type = "item.completed",
@@ -156,7 +155,7 @@ class ContextCompactionJourneyTest {
                             ),
                     ),
                 )
-            fun stream(state: LiveState, events: List<RunEvent> = emptyList()): MockResponse {
+            fun stream(state: LiveState, events: List<ChatEvent> = emptyList()): MockResponse {
                 val body =
                     "event: batch\nid: ${events.lastOrNull()?.id ?: 0}\ndata: ${wireJson.encodeToString(timelineBatch(events, state, false, false))}\n\n"
                 return MockResponse()
@@ -253,7 +252,10 @@ class ContextCompactionJourneyTest {
                                 "/api/installations/fixture/api/chats/stream" ->
                                     return stream(LiveState(chats = listOf(chat)))
                                 "/api/installations/fixture/api/chats/$chatId/stream" ->
-                                    return stream(LiveState(chat = chat, run = chat.run), events)
+                                    return stream(
+                                        LiveState(chat = chat, execution = chat.execution),
+                                        events,
+                                    )
                                 "/api/installations/fixture/api/chats/$chatId/compact" ->
                                     wireJson.encodeToString(
                                         chat.copy(
@@ -305,7 +307,6 @@ class ContextCompactionJourneyTest {
                                 ),
                                 chatId,
                                 openChat = {},
-                                openRun = {},
                             )
                         }
                     }

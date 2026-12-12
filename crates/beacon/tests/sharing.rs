@@ -358,8 +358,8 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
         .json()
         .await
         .unwrap();
-        let run_id = detail["runId"].as_str().unwrap().to_owned();
-        let run_path = format!("{api}/runs/{run_id}/stream");
+        let run_id = detail["id"].as_str().unwrap().to_owned();
+        let run_path = format!("{api}/chats/{run_id}/stream");
         let mut run_stream = request(&relay, &cookie, &session, Method::GET, &run_path)
             .send()
             .await
@@ -477,7 +477,7 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
                 .is_some()
         );
         let run: Value = relay
-            .get(&format!("/runs/{run_id}"))
+            .get(&format!("/chats/{run_id}"))
             .send()
             .await
             .unwrap()
@@ -1461,7 +1461,7 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         .await
         .unwrap();
     let detail = relay.installation.chat_detail(chat_id).await.unwrap();
-    let run_id = detail["runId"].as_str().unwrap().to_owned();
+    let run_id = detail["id"].as_str().unwrap().to_owned();
 
     let removed = request(
         &relay,
@@ -1504,7 +1504,7 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         relay.session["account"]["id"]
     );
     let admitted: Value = relay
-        .get(&format!("/runs/{run_id}"))
+        .get(&format!("/chats/{run_id}"))
         .send()
         .await
         .unwrap()

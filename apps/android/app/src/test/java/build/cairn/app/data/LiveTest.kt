@@ -12,7 +12,7 @@ import org.junit.Test
 
 class LiveTest {
     private fun message(id: Long, text: String, delta: Boolean = false, itemId: String = "answer") =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = id * 10,
             type = "item.updated",
@@ -28,7 +28,7 @@ class LiveTest {
                             }
                     )
                 ),
-            runId = "r1",
+            chatId = "c1",
         )
 
     private fun reply(revision: Long, text: String, position: Long = 1, item: String = "answer") =
@@ -45,7 +45,7 @@ class LiveTest {
                 id = "message:1:$item",
                 position = position,
                 revision = revision,
-                runId = "r1",
+                chatId = "c1",
                 source = revision,
                 turn = 1,
                 updatedAt = revision * 10,
@@ -74,11 +74,10 @@ class LiveTest {
                 val history = "v2:r1:1"
                 val state =
                     LiveState(
-                        run =
-                            Run(
-                                id = "r1",
+                        execution =
+                            ConversationExecution(
+                                chatId = "c1",
                                 status = "running",
-                                taskId = "",
                             )
                     )
                 fun response(id: Long) =
@@ -108,7 +107,7 @@ class LiveTest {
                 var reconnect: LiveSnapshot? = null
                 val final =
                     withTimeout(10000) {
-                        api.live("/runs/r1/stream", session)
+                        api.live("/chats/c1/stream", session)
                             .map { snapshot ->
                                 // A prepend taking this mutex cannot run until collection stops.
                                 assertFalse(session.mutex.tryLock())
@@ -161,15 +160,14 @@ class LiveTest {
             MockWebServer().use { server ->
                 val state =
                     LiveState(
-                        run =
-                            Run(
-                                id = "r1",
+                        execution =
+                            ConversationExecution(
+                                chatId = "c1",
                                 status = "running",
-                                taskId = "",
                             )
                     )
                 fun item(id: Long, body: JsonObjectBuilder.() -> Unit) =
-                    RunEvent(
+                    ChatEvent(
                         id = id,
                         createdAt = id,
                         type = "item.completed",
@@ -178,7 +176,7 @@ class LiveTest {
                             kotlinx.serialization.json.JsonObject(
                                 mapOf("item" to buildJsonObject(body))
                             ),
-                        runId = "r1",
+                        chatId = "c1",
                     )
                 val spawn =
                     item(1) {
@@ -224,7 +222,7 @@ class LiveTest {
                     }
                 server.start()
                 val api = CairnApi(server.url("/"), MemoryVault())
-                val route = "/runs/r1/stream"
+                val route = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(value, route, api.streamGeneration.get())
                 val final = withTimeout(10000) { api.live(route, session).first { it.synced } }
@@ -237,7 +235,7 @@ class LiveTest {
                     build.cairn.app.ui.fixtureEntries(final.events).single().agents.single()
                 assertEquals(build.cairn.app.ui.SubagentState.DONE, worker.state)
                 assertEquals(1, worker.steps.size)
-                assertTrue(final.events.all { it.runId == "r1" })
+                assertTrue(final.events.all { it.chatId == "c1" })
             }
         }
     }
@@ -249,11 +247,10 @@ class LiveTest {
                 val revision = "v2:r1:1"
                 val state =
                     LiveState(
-                        run =
-                            Run(
-                                id = "r1",
+                        execution =
+                            ConversationExecution(
+                                chatId = "c1",
                                 status = "running",
-                                taskId = "",
                             )
                     )
                 server.enqueue(
@@ -276,7 +273,7 @@ class LiveTest {
                 )
                 server.start()
                 val api = CairnApi(server.url("/"), MemoryVault())
-                val path = "/runs/r1/stream"
+                val path = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(
                     CachedHistory(
@@ -306,11 +303,10 @@ class LiveTest {
                 val revision = "v2:r1:1"
                 val state =
                     LiveState(
-                        run =
-                            Run(
-                                id = "r1",
+                        execution =
+                            ConversationExecution(
+                                chatId = "c1",
                                 status = "succeeded",
-                                taskId = "",
                             )
                     )
                 // The installation answers `recent=1` with its recent window as a history reset.
@@ -383,11 +379,10 @@ class LiveTest {
                             LiveBatch(
                                 emptyList(),
                                 LiveState(
-                                    run =
-                                        Run(
-                                            id = "r1",
+                                    execution =
+                                        ConversationExecution(
+                                            chatId = "c1",
                                             status = "running",
-                                            taskId = "",
                                         )
                                 ),
                                 false,
@@ -417,7 +412,7 @@ class LiveTest {
                 val session = LiveSession()
                 val final =
                     withTimeout(15000) {
-                        api.live("/runs/r1/stream", session)
+                        api.live("/chats/c1/stream", session)
                             .onEach {
                                 // Simulate a display stalled while the producer keeps decoding.
                                 while (session.cursor < 101) delay(10)
@@ -436,7 +431,7 @@ class LiveTest {
 
     @Test
     fun `backwards pages keep the newer revision of a card and every event`() {
-        val tool = RunEvent(id = 2, createdAt = 2, type = "output", text = "tool")
+        val tool = ChatEvent(id = 2, createdAt = 2, type = "output", text = "tool")
         assertEquals(
             listOf(1L, 2L),
             mergeHistory(listOf(message(1, "old"), tool), listOf(tool)).map { it.id },
@@ -490,7 +485,7 @@ class LiveTest {
             )
         accumulator.append(
             listOf(
-                RunEvent(id = 3, createdAt = 30, type = "turn.started", text = "", timeline = true)
+                ChatEvent(id = 3, createdAt = 30, type = "turn.started", text = "", timeline = true)
             ),
             listOf(next),
             4,
@@ -509,7 +504,7 @@ class LiveTest {
         accumulator.append(listOf(message(1, "baseline")), emptyList(), 1)
         assertThrows(IllegalArgumentException::class.java) {
             accumulator.append(
-                listOf(RunEvent(id = 2, createdAt = 20, type = "turn.started", text = "")),
+                listOf(ChatEvent(id = 2, createdAt = 20, type = "turn.started", text = "")),
                 listOf(appended(3, "delta")),
                 3,
             )
@@ -532,11 +527,10 @@ class LiveTest {
                                 LiveBatch(
                                     emptyList(),
                                     LiveState(
-                                        run =
-                                            Run(
-                                                id = "r1",
+                                        execution =
+                                            ConversationExecution(
+                                                chatId = "c1",
                                                 status = "succeeded",
-                                                taskId = "",
                                             )
                                     ),
                                     false,
@@ -548,18 +542,17 @@ class LiveTest {
                 )
                 server.start()
                 val api = CairnApi(server.url("/"), MemoryVault())
-                val path = "/runs/r1/stream"
+                val path = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(
                     CachedHistory(
                         1,
                         revision,
                         LiveState(
-                            run =
-                                Run(
-                                    id = "r1",
+                            execution =
+                                ConversationExecution(
+                                    chatId = "c1",
                                     status = "running",
-                                    taskId = "",
                                 )
                         ),
                         listOf(message(1, "saved")),
@@ -574,7 +567,7 @@ class LiveTest {
                     }
                 assertTrue(resumed.synced)
                 assertFalse(resumed.catchingUp)
-                assertEquals("succeeded", resumed.state?.run?.status)
+                assertEquals("succeeded", resumed.state?.execution?.status)
                 assertEquals(1, resumed.events.size)
             }
         }
@@ -583,26 +576,26 @@ class LiveTest {
     fun `compact streams keep their list and apply only the conversations that changed`() =
         runBlocking {
             fun chat(id: String, title: String = id) = Chat(id = id, title = title)
-            val run = Run(id = "r1", status = "succeeded", taskId = "")
+            val execution = ConversationExecution(chatId = "a", status = "succeeded")
             val first =
                 LiveBatch(
                     emptyList(),
                     LiveState(
-                        run = run,
+                        execution = execution,
                         chat = Chat(id = "a"),
                         chats = listOf(chat("a"), chat("b"), chat("c")),
                     ),
                     false,
                     false,
-                    history = "v2:r1:1",
+                    history = "v2:a:1",
                 )
             val paused =
                 LiveBatch(
                     emptyList(),
-                    LiveState(run = run, chat = Chat(id = "a", paused = true)),
+                    LiveState(execution = execution, chat = Chat(id = "a", paused = true)),
                     false,
                     false,
-                    history = "v2:r1:1",
+                    history = "v2:a:1",
                 )
             val moved =
                 LiveBatch(
@@ -615,7 +608,7 @@ class LiveTest {
                         ),
                     reset = false,
                     more = false,
-                    history = "v2:r1:1",
+                    history = "v2:a:1",
                 )
             MockWebServer().use { server ->
                 server.enqueue(
@@ -639,14 +632,14 @@ class LiveTest {
                 )
                 assertEquals("Later", last.state?.chats?.first()?.title)
                 assertEquals(true, last.state?.chat?.paused)
-                assertEquals(run, last.state?.chat?.run)
+                assertEquals(execution, last.state?.chat?.execution)
             }
         }
 
     @Test
     fun `conversations that leave the list name the saved copies to forget`() {
         // One list stream only moves forward: even the newest conversation is gone once unlisted.
-        val list = listOf(Chat(id = "a"), Chat(id = "b c", runId = "r1"), Chat(id = "newest"))
+        val list = listOf(Chat(id = "a"), Chat(id = "b c"), Chat(id = "newest"))
         assertEquals(
             listOf("/chats/b%20c/stream", "/chats/newest/stream"),
             leftChatPaths(list, listOf(Chat(id = "a"))),
@@ -657,19 +650,27 @@ class LiveTest {
     }
 
     @Test
-    fun `a compact state keeps the previous list and restores the chat run`() {
-        val run = Run(id = "r1", status = "succeeded", taskId = "")
+    fun `a compact state keeps the previous list and restores the chat execution`() {
+        val execution = ConversationExecution(chatId = "a", status = "succeeded")
         val first =
             nextLiveState(
                 null,
-                LiveState(run = run, chat = Chat(id = "a"), chats = listOf(Chat(id = "a"))),
+                LiveState(
+                    execution = execution,
+                    chat = Chat(id = "a"),
+                    chats = listOf(Chat(id = "a")),
+                ),
                 null,
             )!!
-        assertEquals(run, first.chat?.run)
+        assertEquals(execution, first.chat?.execution)
         val paused =
-            nextLiveState(first, LiveState(run = run, chat = Chat(id = "a", paused = true)), null)!!
+            nextLiveState(
+                first,
+                LiveState(execution = execution, chat = Chat(id = "a", paused = true)),
+                null,
+            )!!
         assertEquals(listOf("a"), paused.chats?.map { it.id })
-        assertEquals(run, paused.chat?.run)
+        assertEquals(execution, paused.chat?.execution)
         val added = nextLiveState(paused, null, ChatChanges(upserts = listOf(Chat(id = "b"))))!!
         assertEquals(listOf("b", "a"), added.chats?.map { it.id })
         assertSame(paused.chat, added.chat)
@@ -683,11 +684,10 @@ class LiveTest {
                     LiveBatch(
                         listOf(message(1, "premier")),
                         LiveState(
-                            run =
-                                Run(
-                                    id = "r1",
+                            execution =
+                                ConversationExecution(
+                                    chatId = "c1",
                                     status = "running",
-                                    taskId = "",
                                 )
                         ),
                         false,
@@ -695,13 +695,12 @@ class LiveTest {
                     )
                 val second =
                     LiveBatch(
-                        listOf(message(1, "autre run")),
+                        listOf(message(1, "autre exécution")),
                         LiveState(
-                            run =
-                                Run(
-                                    id = "r2",
+                            execution =
+                                ConversationExecution(
+                                    chatId = "c2",
                                     status = "running",
-                                    taskId = "",
                                 )
                         ),
                         true,
@@ -723,7 +722,7 @@ class LiveTest {
                     withTimeout(10000) {
                         api.live("/chats/chat/stream")
                             .filter { it.events.isNotEmpty() }
-                            .distinctUntilChangedBy { it.state?.run?.id }
+                            .distinctUntilChangedBy { it.state?.execution?.chatId }
                             .take(2)
                             .toList()
                     }
@@ -735,7 +734,7 @@ class LiveTest {
                     "/api/chats/chat/stream?after=1&window=1&recent=1",
                     server.takeRequest().path,
                 )
-                assertEquals("r2", snapshots.last().state?.run?.id)
+                assertEquals("c2", snapshots.last().state?.execution?.chatId)
                 assertEquals(1, snapshots.last().events.size)
                 assertTrue(api.streamCalls.isEmpty())
             }
@@ -754,11 +753,10 @@ class LiveTest {
                                 LiveBatch(
                                     emptyList(),
                                     LiveState(
-                                        run =
-                                            Run(
-                                                id = "r1",
+                                        execution =
+                                            ConversationExecution(
+                                                chatId = "c1",
                                                 status = "running",
-                                                taskId = "",
                                             )
                                     ),
                                     false,
@@ -838,18 +836,18 @@ class LiveTest {
 
     @Test
     fun `artifact identity is origin scoped and only the latest version of each key is selected`() {
-        val older = Deliverable(id = "old", runId = "run", key = "report", version = 1)
+        val older = Deliverable(id = "old", chatId = "chat", key = "report", version = 1)
         val latest = older.copy(id = "new", version = 2)
-        val anotherRun = older.copy(runId = "other")
+        val anotherChat = older.copy(chatId = "other")
         assertEquals(
-            setOf(latest, anotherRun),
-            latestArtifacts(listOf(latest, older, anotherRun)).toSet(),
+            setOf(latest, anotherChat),
+            latestArtifacts(listOf(latest, older, anotherChat)).toSet(),
         )
         val fromWire =
             wireJson.decodeFromString<Deliverable>(
-                """{"id":"a","runId":"r","key":"k","url":"https://hostile.example/steal"}"""
+                """{"id":"a","chatId":"c","key":"k","url":"https://hostile.example/steal"}"""
             )
-        assertEquals("/runs/r/artifacts/a?download=1", fromWire.path())
+        assertEquals("/chats/c/artifacts/a?download=1", fromWire.path())
     }
 
     @Test
@@ -879,7 +877,7 @@ class LiveTest {
                     assertEquals("fixture-csrf", upload.getHeader("X-CSRF-Token"))
                     server.enqueue(MockResponse().setBody("123456789"))
                     try {
-                        api.download("/runs/run/artifacts/file?download=1", file, 4)
+                        api.download("/chats/chat/artifacts/file?download=1", file, 4)
                         fail("Oversized file accepted")
                     } catch (_: IllegalArgumentException) {}
                     assertFalse(file.exists())

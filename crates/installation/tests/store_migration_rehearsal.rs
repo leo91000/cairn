@@ -52,6 +52,11 @@ fn database_at(version: i64) -> tempfile::TempDir {
         tx.execute_batch(include_str!("../src/schema_v42.sql"))
             .unwrap();
     }
+    if version >= 43 {
+        tx.execute_batch(include_str!("../src/schema_v43.sql"))
+            .unwrap();
+        tx.pragma_update(None, "user_version", 43).unwrap();
+    }
     tx.commit().unwrap();
     directory
 }
@@ -62,11 +67,11 @@ fn fresh_schema() -> Vec<(String, String, String)> {
     schema(&Connection::open(fresh.path().join("manager.db")).unwrap())
 }
 
-/// Rows rewritten by the v42 step, whatever the starting version.
-const V42_REWRITES: &[(&str, &str)] = &[
+/// Rows rewritten by the v42..v44 steps, whatever the starting version.
+const V44_REWRITES: &[(&str, &str)] = &[
     (
         "SELECT group_concat(kind) FROM (SELECT kind FROM records ORDER BY kind)",
-        "environment-retirements,native-capacity-retirement-baselines,node-volumes,node-volumes",
+        "environment-retirements,environment-retirements,native-capacity-retirement-baselines,node-volumes,node-volumes",
     ),
     (
         "SELECT group_concat(id || '=' || (data ->> '$.storageMode'), ' ') FROM (SELECT id,data FROM records WHERE kind='node-volumes' ORDER BY id)",
@@ -89,16 +94,8 @@ const V42_REWRITES: &[(&str, &str)] = &[
         "scheduled:1,trashed:0",
     ),
     (
-        "SELECT group_concat(id || '=' || boundary, ' ') FROM (SELECT id,boundary FROM runs ORDER BY id)",
-        r#"mission-run={"storage":{"mode":"native"},"environmentExpired":false} run={"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
-    ),
-    (
-        "SELECT group_concat(id || ':' || chat_id || ':' || chat_title, ' ') FROM (SELECT * FROM runs ORDER BY id)",
-        "mission-run:mission:Mission run:00000000-0000-4000-8000-000000000001:",
-    ),
-    (
-        "SELECT json_object('taskId',data ->> '$.taskId','taskName',summary_data ->> '$.taskName','name',data ->> '$.snapshot.task.name') FROM run_views WHERE id='mission-run'",
-        r#"{"taskId":"mission","taskName":"Mission","name":"Mission"}"#,
+        "SELECT chat_id || ':' || (boundary ->> '$.chatExecution.messageId') || ':' || (boundary ->> '$.environmentExpired') || ':' || (boundary ->> '$.environmentExpirationCause') FROM conversation_executions",
+        "00000000-0000-4000-8000-000000000001:turn:1:inactivity",
     ),
 ];
 
@@ -124,7 +121,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
         upgraded,
         json!({
             "versionBefore": 39,
-            "versionAfter": 43,
+            "versionAfter": 44,
             "quickCheck": "ok",
             "foreignKeyCheck": "ok",
         })
@@ -138,7 +135,7 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     for (sql, expected) in [
         ("SELECT data FROM kv", "true"),
         (
-            "SELECT data FROM records WHERE kind='environment-retirements'",
+            "SELECT data FROM records WHERE kind='environment-retirements' AND id='retirement'",
             r#"{"id":"retirement","runId":"run","nodes":[]}"#,
         ),
         (
@@ -151,7 +148,10 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "SELECT text FROM question_answer_deliveries WHERE private=1",
             "Original private delivery text",
         ),
-        ("SELECT kind FROM wait_conditions", "run_finished"),
+        (
+            "SELECT kind || ':' || target_chat_id FROM wait_conditions",
+            "task_finished:00000000-0000-4000-8000-000000000001",
+        ),
         ("SELECT source FROM hook_rule_versions", "app"),
         (
             "SELECT CAST(next_run AS TEXT) FROM hook_rule_schedules",
@@ -162,32 +162,20 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
             "1",
         ),
         (
-            "SELECT boundary FROM runs WHERE id='run'",
-            r#"{"chatExecution":{"messageId":"turn"},"environmentExpiredAt":130,"environmentExpirationCause":"inactivity","storage":{"mode":"vm-image","localBytes":4096},"environmentExpired":true}"#,
-        ),
-        (
-            "SELECT snapshot FROM runs WHERE id='mission-run'",
-            r#"{"task":{"id":"mission","name":"Mission"},"agent":{"id":"agent","name":"Agent","provider":"codex"}}"#,
-        ),
-        (
-            "SELECT chat_title || '/' || agent_name || '/' || provider FROM runs WHERE id='mission-run'",
-            "Mission/Agent/codex",
-        ),
-        (
-            "SELECT CAST(count(*) AS TEXT) FROM runs WHERE placement_node_state IS NOT NULL",
+            "SELECT CAST(count(*) AS TEXT) FROM conversation_executions WHERE placement_node_state IS NOT NULL",
             "0",
         ),
         (
-            "SELECT group_concat(id) FROM (SELECT id FROM runs ORDER BY id)",
-            "mission-run,run",
+            "SELECT group_concat(chat_id) FROM (SELECT chat_id FROM conversation_executions ORDER BY chat_id)",
+            "00000000-0000-4000-8000-000000000001",
         ),
         (
-            "SELECT json_object('runs',(SELECT count(*) FROM run_views),'events',(SELECT count(*) FROM pragma_foreign_key_list('events') WHERE \"table\"='runs'))",
-            r#"{"runs":2,"events":1}"#,
+            "SELECT json_object('executions',(SELECT count(*) FROM conversation_executions),'events',(SELECT count(*) FROM pragma_foreign_key_list('events') WHERE \"table\"='conversations'))",
+            r#"{"executions":1,"events":1}"#,
         ),
         (
-            "SELECT state FROM run_checkpoints",
-            r#"{"remainingMs":100}"#,
+            "SELECT state FROM conversation_checkpoints",
+            r#"{"completed":true}"#,
         ),
         (
             "SELECT origin FROM hook_rule_conversations",
@@ -227,36 +215,36 @@ fn rehearsal_upgrades_only_the_copy_and_is_stable_on_reopen() {
     );
 
     let reopened = store_migration::upgrade_copy(copy.path()).unwrap();
-    assert_eq!(reopened["versionBefore"], 43);
-    assert_eq!(reopened["versionAfter"], 43);
+    assert_eq!(reopened["versionBefore"], 44);
+    assert_eq!(reopened["versionAfter"], 44);
 }
 
 #[test]
 fn every_supported_version_upgrades_to_the_fresh_schema() {
     let fresh = fresh_schema();
-    for version in [39, 40, 41, 42] {
+    for version in [39, 40, 41, 42, 43] {
         let directory = database_at(version);
 
         let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
         assert_eq!(upgraded["versionBefore"], version);
-        assert_eq!(upgraded["versionAfter"], 43);
+        assert_eq!(upgraded["versionAfter"], 44);
 
         let migrated = Connection::open(directory.path().join("manager.db")).unwrap();
         assert_eq!(schema(&migrated), fresh, "from v{version}");
         for (sql, expected) in [
             (
-                "SELECT state FROM run_checkpoints",
-                r#"{"remainingMs":100}"#,
+                "SELECT state FROM conversation_checkpoints",
+                r#"{"completed":true}"#,
             ),
             ("SELECT group_concat(id) FROM placements", "execution"),
-            ("SELECT CAST(count(*) AS TEXT) FROM records", "4"),
+            ("SELECT CAST(count(*) AS TEXT) FROM records", "5"),
             (
-                "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements'",
+                "SELECT CAST(json_type(data,'$.diskAttempts') IS NULL AS TEXT) FROM records WHERE kind='environment-retirements' AND id='retirement'",
                 "1",
             ),
         ]
         .into_iter()
-        .chain(V42_REWRITES.iter().copied())
+        .chain(V44_REWRITES.iter().copied())
         {
             assert_eq!(read(&migrated, sql), expected, "from v{version}: {sql}");
         }
@@ -381,7 +369,7 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
     assert!(!database.exists());
 
     let db = Connection::open(&database).unwrap();
-    for version in [36, 37, 38, 44] {
+    for version in [36, 37, 38, 45] {
         db.pragma_update(None, "user_version", version).unwrap();
         let error = store_migration::upgrade_copy(root.path()).unwrap_err();
         assert_eq!(error.message, MESSAGE);
@@ -391,4 +379,94 @@ fn rehearsal_refuses_missing_or_unsupported_databases_with_private_diagnostics()
             version
         );
     }
+}
+
+#[test]
+fn upgrade_to_v44_retires_legacy_environments_and_rewrites_artifact_urls() {
+    let directory = database_at(43);
+    let path = directory.path().join("manager.db");
+    let db = Connection::open(&path).unwrap();
+    let chat_id = "00000000-0000-4000-8000-0000000000a1";
+    let old_run = "00000000-0000-4000-8000-0000000000b1";
+    let artifact_id = "00000000-0000-4000-8000-0000000000c1";
+    db.execute_batch(&format!(
+        r#"
+        INSERT INTO runs(id,chat_id,status,created_at,recovery_pending,resume_available,resume_count,workspace,session_id,boundary,placement_node_id)
+        VALUES ('{old_run}','{chat_id}','running',200,0,1,0,'/legacy/workspace','legacy-session',
+                '{{"isolated":true,"environmentExpired":false}}','00000000-0000-4000-8000-000000000004');
+        INSERT INTO conversations(id,slug,title,agent_id,run_id,paused,lifecycle,created_at,updated_at,revision,
+                                  cancelled_by_deletion,environment_expired,persisted_at,native_parent_run_id)
+        VALUES ('{chat_id}','legacy-live','Legacy live','agent','{old_run}',0,'active',200,200,'rev',0,0,200,'run');
+        INSERT INTO artifacts(run_id,key) VALUES ('{old_run}','report');
+        INSERT INTO artifact_versions(id,run_id,key,version,title,name,group_name,kind,media_type,size,created_at,url,preview_status)
+        VALUES ('{artifact_id}','{old_run}','report',1,'Report','report.md','','markdown','text/markdown',12,200,
+                '/api/runs/{old_run}/artifacts/{artifact_id}','none');
+        INSERT INTO events(run_id,created_at,type,text,payload)
+        VALUES ('{old_run}',200,'item.completed','See /api/runs/{old_run}/artifacts/{artifact_id}',
+                '{{"url":"/api/runs/{old_run}/artifacts/{artifact_id}"}}');
+        INSERT INTO chat_messages(id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at)
+        VALUES ('msg-legacy','{chat_id}','rev','Check /api/runs/{old_run}/artifacts/{artifact_id}','','','','','queue','delivered',200);
+        "#,
+    ))
+    .unwrap();
+    drop(db);
+
+    let upgraded = store_migration::upgrade_copy(directory.path()).unwrap();
+    assert_eq!(upgraded["versionBefore"], 43);
+    assert_eq!(upgraded["versionAfter"], 44);
+
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(schema(&db), fresh_schema());
+    assert_eq!(
+        read(
+            &db,
+            &format!("SELECT url FROM artifact_versions WHERE id='{artifact_id}'")
+        ),
+        format!("/api/chats/{chat_id}/artifacts/{artifact_id}")
+    );
+    assert_eq!(
+        read(
+            &db,
+            &format!("SELECT text FROM events WHERE chat_id='{chat_id}'")
+        ),
+        format!("See /api/chats/{chat_id}/artifacts/{artifact_id}")
+    );
+    assert_eq!(
+        read(&db, "SELECT text FROM chat_messages WHERE id='msg-legacy'"),
+        format!("Check /api/chats/{chat_id}/artifacts/{artifact_id}")
+    );
+    assert_eq!(
+        read(
+            &db,
+            &format!("SELECT native_parent_chat_id FROM conversations WHERE id='{chat_id}'")
+        ),
+        "00000000-0000-4000-8000-000000000001"
+    );
+    assert_eq!(
+        read(
+            &db,
+            &format!(
+                "SELECT CAST(environment_expired AS TEXT) FROM conversations WHERE id='{chat_id}'"
+            )
+        ),
+        "1"
+    );
+    assert_eq!(
+        read(
+            &db,
+            &format!(
+                "SELECT status || ':' || COALESCE(workspace,'null') || ':' || COALESCE(session_id,'null') FROM conversation_executions WHERE chat_id='{chat_id}'"
+            )
+        ),
+        "cancelled:null:null"
+    );
+    assert_eq!(
+        read(
+            &db,
+            &format!(
+                "SELECT CAST(count(*) AS TEXT) FROM records WHERE kind='environment-retirements' AND json_extract(data,'$.runId')='{old_run}'"
+            )
+        ),
+        "1"
+    );
 }

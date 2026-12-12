@@ -61,7 +61,7 @@ pub(super) async fn execute(
     existing: bool,
     sensitive: &History,
 ) -> Result<()> {
-    let span = tracing::info_span!(target: "cairn_performance", "agent_execution", run_id = text(run, "id"));
+    let span = tracing::info_span!(target: "cairn_performance", "agent_execution", run_id = text(run, "chatId"));
     Box::pin(execute_inner(
         s, run, admission, cancel, checkpoint, existing, sensitive,
     ))
@@ -78,7 +78,7 @@ async fn execute_inner(
     existing: bool,
     sensitive: &History,
 ) -> Result<()> {
-    let id = text(run, "id").to_owned();
+    let id = text(run, "chatId").to_owned();
     if !run["environmentExpiredAt"].is_null() {
         crate::conversation_deletion::retired::mark_manager_namespace(s, &id).await?;
     }
@@ -1345,10 +1345,8 @@ impl Execution<'_> {
                     .run(&id)?
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 let owner = crate::waits::Owner::for_run(db, &record)?;
-                let owner_id = db.conversation_for_run(&id)?.map(|chat| chat.id);
                 if owner.resumable(&record)
-                    && let Some(owner_id) = owner_id
-                    && crate::waits::observation(db, &owner_id, &record, now())?.is_some()
+                    && crate::waits::observation(db, &id, &record, now())?.is_some()
                 {
                     // Completion can become visible before the scheduler queues
                     // its continuation. Keep its original environment for that handoff.

@@ -6,16 +6,16 @@ async fn a_vm_coordinator_can_delegate_only_its_traced_native_authority() {
     let (parent, response) = delegate(&f, true).await;
     assert_ne!(response["result"]["isError"], true, "{response}");
     let public_child = &response["result"]["structuredContent"]["result"];
-    assert!(public_child.get("nativeParentRunId").is_none());
+    assert!(public_child.get("nativeParentChatId").is_none());
     let child = f
         .service
         .conversation_boundary(text(public_child, "id"))
         .await
         .unwrap();
-    assert_eq!(child["nativeParentRunId"], parent["id"], "{response}");
+    assert_eq!(child["nativeParentChatId"], parent["chatId"], "{response}");
     assert_eq!(child["nativeAuthorityNodes"], json!([f.node["id"]]));
     let mut run = f.run();
-    run["nativeParentRunId"] = parent["id"].clone();
+    run["nativeParentChatId"] = parent["chatId"].clone();
     let node = f.node.clone();
     let valid = run.clone();
     assert!(
@@ -28,7 +28,7 @@ async fn a_vm_coordinator_can_delegate_only_its_traced_native_authority() {
     f.service
         .store
         .change_run(
-            parent["id"].as_str().unwrap(),
+            parent["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges {
                 cancel_requested_at: Some(Some(now())),
                 ..Default::default()
@@ -110,10 +110,10 @@ async fn parent_node_grant_reductions_revoke_existing_native_delegation() {
     let child = f
         .service
         .store
-        .run(chat["runId"].as_str().unwrap())
+        .run(chat["id"].as_str().unwrap())
         .await
         .unwrap();
-    assert_eq!(child["nativeParentRunId"], parent["id"]);
+    assert_eq!(child["nativeParentChatId"], parent["chatId"]);
 
     for (nodes, retains_grant) in [
         (json!(vm_nodes), true),
@@ -151,8 +151,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
         .await
         .unwrap();
     let mut parent_b = parent_a.clone();
-    parent_b["id"] = id().into();
-    parent_b["taskId"] = id().into();
+    parent_b["chatId"] = id().into();
     parent_b["snapshot"]["agent"] = parent_b_agent.clone();
     add_conversation_run_fixture(&f.service.store, &mut parent_b).await;
     let coordinator = f
@@ -205,14 +204,14 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
     let coordinator_run = f
         .service
         .store
-        .run(chat["runId"].as_str().unwrap())
+        .run(chat["id"].as_str().unwrap())
         .await
         .unwrap();
     let coordinator_run = f
         .service
         .store
         .change_run(
-            coordinator_run["id"].as_str().unwrap(),
+            coordinator_run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 ..Default::default()
@@ -220,7 +219,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
         )
         .await
         .unwrap();
-    let coordinator_run = f.service.store.run(&coordinator_run.id).await.unwrap();
+    let coordinator_run = f.service.store.run(&coordinator_run.chat_id).await.unwrap();
     let c = f
         .service
         .mcps
@@ -249,10 +248,13 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
     let existing_native = f
         .service
         .store
-        .run(child_chat["runId"].as_str().unwrap())
+        .run(child_chat["id"].as_str().unwrap())
         .await
         .unwrap();
-    assert_eq!(existing_native["nativeParentRunId"], coordinator_run["id"]);
+    assert_eq!(
+        existing_native["nativeParentChatId"],
+        coordinator_run["chatId"]
+    );
     let valid = existing_native.clone();
     let node = f.node.clone();
     assert!(
@@ -276,7 +278,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
     let updated = f
         .service
         .store
-        .run(chat["runId"].as_str().unwrap())
+        .run(chat["id"].as_str().unwrap())
         .await
         .unwrap();
     assert_eq!(updated["nativeProvenanceUnknown"], true);
@@ -287,7 +289,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
     ] {
         f.service
             .store
-            .change_run_fixture(parent_b["id"].as_str().unwrap(), reduction)
+            .change_run_fixture(parent_b["chatId"].as_str().unwrap(), reduction)
             .await
             .unwrap();
         let run = existing_native.clone();
@@ -327,11 +329,11 @@ async fn changing_the_parent_permission_or_node_ceiling_revokes_descendants() {
     let f = Fixture::new().await;
     let (parent, _) = delegate(&f, true).await;
     let mut child = f.run();
-    child["nativeParentRunId"] = parent["id"].clone();
+    child["nativeParentChatId"] = parent["chatId"].clone();
     f.service
         .store
         .update_run_boundary_fixture(
-            parent["id"].as_str().unwrap(),
+            parent["chatId"].as_str().unwrap(),
             json!({ "nativeAuthorityNodes": [] }),
         )
         .await
@@ -347,7 +349,7 @@ async fn changing_the_parent_permission_or_node_ceiling_revokes_descendants() {
     f.service
         .store
         .update_run_boundary_fixture(
-            parent["id"].as_str().unwrap(),
+            parent["chatId"].as_str().unwrap(),
             json!({ "nativeAuthorityNodes": [f.node["id"]] }),
         )
         .await
@@ -412,7 +414,7 @@ async fn scheduled_native_conversations_recheck_the_rule_creators_node_access() 
     let chats = f.service.chat_list().await.unwrap();
     assert_eq!(chats.len(), 1, "{chats:?}");
     assert_eq!(chats[0]["originRule"]["schedule"], true);
-    let run = f.service.store.run(text(&chats[0], "runId")).await.unwrap();
+    let run = f.service.store.run(text(&chats[0], "id")).await.unwrap();
     assert_eq!(run["nativePrincipals"], json!([TRUSTED]));
     placement::check(&f.service, &run).await.unwrap();
 

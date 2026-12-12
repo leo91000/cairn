@@ -1,14 +1,14 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import { actionSentence, agentSteps } from '../src/agent-steps'
 import { fixtureEntries } from './timeline-fixture'
 
 let id = 0
 
-function command(command: string, exit: number | null, type = 'item.completed'): RunEvent {
+function command(command: string, exit: number | null, type = 'item.completed'): ChatEvent {
   return {
     id: ++id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: id,
     type,
     text: '',
@@ -25,10 +25,10 @@ function command(command: string, exit: number | null, type = 'item.completed'):
   }
 }
 
-function edit(...paths: string[]): RunEvent {
+function edit(...paths: string[]): ChatEvent {
   return {
     id: ++id,
-    runId: 'chat',
+    chatId: 'chat',
     createdAt: id,
     type: 'item.completed',
     text: '',
@@ -43,7 +43,7 @@ function edit(...paths: string[]): RunEvent {
   }
 }
 
-function artifacts(events: RunEvent[], chat = true) {
+function artifacts(events: ChatEvent[], chat = true) {
   return fixtureEntries(events, chat).flatMap(entry => entry.kind === 'group' ? entry.artifacts : [])
 }
 
@@ -102,7 +102,7 @@ describe('agent steps', () => {
   it('names a failed session notice of a run by its message', () => {
     const [step] = agentSteps(artifacts([{
       id: ++id,
-      runId: 'run',
+      chatId: 'run',
       createdAt: id,
       type: 'error',
       text: 'Validation needs attention.',

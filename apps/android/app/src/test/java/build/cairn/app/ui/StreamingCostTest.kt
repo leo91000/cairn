@@ -71,7 +71,7 @@ class StreamingCostTest {
                             id = "message:1:stream-message",
                             position = cursor,
                             revision = revision,
-                            runId = "",
+                            chatId = "",
                             source = revision,
                             turn = 1,
                             updatedAt = revision,
@@ -79,7 +79,7 @@ class StreamingCostTest {
                     )
                 accumulator.append(
                     (1..count).map {
-                        RunEvent(
+                        ChatEvent(
                             id = it.toLong(),
                             createdAt = it.toLong(),
                             type = "output",

@@ -1049,9 +1049,9 @@ async fn runs_install_the_files_frozen_when_they_were_created() {
         std::fs::read_to_string(canonical.join("scripts/check.sh")).unwrap(),
         "#!/bin/sh\necho v2\n"
     );
-    assert!(installed.starts_with(s.config.data_dir.join("runs").join(text(&next, "id"))));
+    assert!(installed.starts_with(s.config.data_dir.join("runs").join(text(&next, "chatId"))));
     let mut another_run = next.clone();
-    another_run["id"] = cairn_installation::config::id().into();
+    another_run["chatId"] = cairn_installation::config::id().into();
     for run in [&another_run, &next] {
         let restarted = cairn_installation::execution::prepare(
             run,

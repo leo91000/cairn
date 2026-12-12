@@ -234,4 +234,4 @@ answer or authorizes implementation. Questions answered in ordinary chat or made
 unnecessary by exploration should be withdrawn. Delegation and tools with external
 effects remain unavailable.
 
-Oversized proposed-plan events are sent as bounded source references on app streams and history pages. Web and Android hydrate the complete redacted event through checksum-bound `event-content` chunks before presenting it or committing the cursor; public MCP and `cairn_installation` use the same `read_run_content` implementation. Content, completion identity, authored request and parent attribution remain intact.
+Oversized proposed-plan events are sent as bounded source references on app streams and history pages. Web and Android hydrate the complete redacted event through checksum-bound `event-content` chunks before presenting it or committing the cursor; public MCP and `cairn_installation` use the same `read_chat_content` implementation. Content, completion identity, authored request and parent attribution remain intact.

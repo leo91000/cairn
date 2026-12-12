@@ -3,7 +3,7 @@ mod common;
 use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
     auth::{InstallationIdentity, InstallationRole},
-    config::{MAIN_AGENT_ID, id, now},
+    config::{MAIN_AGENT_ID, now},
     service::Service,
 };
 use cairn_protocol::{NotificationEvent, NotificationKind, NotificationMember};
@@ -16,26 +16,17 @@ async fn pending_question(s: &Arc<Service>) -> (String, String) {
         .chat_create(json!({ "agentId": MAIN_AGENT_ID }))
         .await
         .unwrap();
-    let run = id();
+    let chat_id = chat["id"].as_str().unwrap().to_owned();
     common::add_run(
         &s.store,
         &json!({
-            "id": run, "taskId": chat["id"], "status": "running", "createdAt": now(),
+            "chatId": chat_id, "status": "running", "createdAt": now(),
         }),
     )
     .await;
-    let mut chat = s
-        .conversation_boundary(chat["id"].as_str().unwrap())
-        .await
-        .unwrap();
-    chat["runId"] = run.clone().into();
-    s.store
-        .save_conversation_boundary(chat.clone())
-        .await
-        .unwrap();
     let question = "a".repeat(64);
     s.question_receive(
-        &run,
+        &chat_id,
         json!({
             "id": question,
             "blocking": true,
@@ -47,7 +38,7 @@ async fn pending_question(s: &Arc<Service>) -> (String, String) {
     )
     .await
     .unwrap();
-    (chat["id"].as_str().unwrap().to_owned(), question)
+    (chat_id, question)
 }
 
 async fn recipients(

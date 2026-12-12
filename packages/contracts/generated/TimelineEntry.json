@@ -516,6 +516,9 @@
       "minimum": 0,
       "type": "integer"
     },
+    "chatId": {
+      "type": "string"
+    },
     "content": {
       "$ref": "#/definitions/TimelineContent"
     },
@@ -542,11 +545,8 @@
       "minimum": 1,
       "type": "integer"
     },
-    "runId": {
-      "type": "string"
-    },
     "source": {
-      "description": "The event holding the card's current content; read it whole with read_run_content.",
+      "description": "The event holding the card's current content; read it whole with read_chat_content.",
       "format": "int64",
       "maximum": 9007199254740991,
       "minimum": 1,
@@ -568,7 +568,7 @@
   },
   "required": [
     "id",
-    "runId",
+    "chatId",
     "position",
     "revision",
     "source",

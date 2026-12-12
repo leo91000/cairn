@@ -164,7 +164,6 @@ abstract class ConversationLifecycleCases {
                                 state,
                                 selected,
                                 openChat = { selected = it },
-                                openRun = {},
                                 back = { selected = null },
                             )
                     }

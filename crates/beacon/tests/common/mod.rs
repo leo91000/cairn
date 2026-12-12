@@ -557,15 +557,11 @@ pub async fn chat_run_fixture(
         .await
         .unwrap();
     let detail = installation.chat_detail(&chat_id).await.unwrap();
-    let run = installation
-        .store
-        .run(detail["runId"].as_str().unwrap())
-        .await
-        .unwrap();
+    let run = installation.store.run(&chat_id).await.unwrap();
     (detail, run)
 }
 
-/// A private run deliverable stored directly in the installation, with no preview.
+/// A private conversation deliverable stored directly in the installation, with no preview.
 pub async fn seeded_artifact(
     relay: &RelayedInstallation,
     bytes: &[u8],
@@ -582,7 +578,7 @@ pub async fn seeded_conversation_artifact(
 ) -> (Value, String, String) {
     let installation = &relay.installation;
     let (conversation, run) = chat_run_fixture(installation, "Make a report").await;
-    let run = run["id"].as_str().unwrap().to_owned();
+    let chat = run["chatId"].as_str().unwrap().to_owned();
     let artifact = uuid::Uuid::new_v4().to_string();
     let directory = installation.config.data_dir.join("artifacts");
     tokio::fs::create_dir_all(&directory).await.unwrap();
@@ -590,18 +586,18 @@ pub async fn seeded_conversation_artifact(
         .await
         .unwrap();
     let record: cairn_contracts::Deliverable = serde_json::from_value(json!({
-        "id": artifact, "runId": run, "messageId": null,
+        "id": artifact, "chatId": chat, "messageId": null,
         "key": "report", "version": 1, "group": "", "kind": "file", "size": bytes.len(), "createdAt": 1,
         "name": "report.html", "title": "Report", "mediaType": media_type,
         "visibility": "private", "previewStatus": "none",
-        "url": format!("/api/runs/{run}/artifacts/{artifact}"),
+        "url": format!("/api/chats/{chat}/artifacts/{artifact}"),
     })).unwrap();
     installation
         .store
         .transaction(move |db| db.insert_artifact(&record))
         .await
         .unwrap();
-    (conversation, run, artifact)
+    (conversation, chat, artifact)
 }
 
 /// Three independent accounts can fill all 24 installation stream slots while

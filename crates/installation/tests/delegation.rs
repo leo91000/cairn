@@ -38,7 +38,7 @@ impl Fixture {
             .read(move |db| {
                 let observation: String = db.0.query_row(
                     "SELECT json_extract(payload,'$.observation') FROM events
-                 WHERE run_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
+                 WHERE chat_id=? AND type='chat.wakeup' ORDER BY id DESC LIMIT 1",
                     [run],
                     |row| row.get(0),
                 )?;
@@ -77,8 +77,8 @@ impl Fixture {
     async fn running(&self, chat: &str) -> Turn {
         self.s.chat_tick(&HashSet::new()).await.unwrap();
         let detail = self.s.chat_detail(chat).await.unwrap();
-        let run = detail["run"].clone();
-        let run_id = text(&run, "id").to_owned();
+        let run = detail["execution"].clone();
+        let run_id = text(&run, "chatId").to_owned();
         self.s
             .store
             .change_run(
@@ -462,7 +462,6 @@ async fn a_delegated_conversation_remembers_its_requester_and_runs_on_the_chosen
 
     let detail = f.s.chat_detail(&child).await.unwrap();
     assert_eq!(detail["requestedBy"]["chatId"], turn.chat.as_str());
-    assert_eq!(detail["requestedBy"]["runId"], turn.run.as_str());
     assert_eq!(detail["requestedBy"]["requestId"], request.as_str());
     let requester = f.s.chat_detail(&turn.chat).await.unwrap();
     assert_eq!(detail["requester"]["chatId"], turn.chat.as_str());
@@ -847,7 +846,7 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
 
     let delegated_turn = f.running(&child).await;
     let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
-    assert_eq!(resumed["run"]["status"], "succeeded", "Still waiting");
+    assert_eq!(resumed["execution"]["status"], "succeeded", "Still waiting");
 
     f.s.store
         .change_run(&delegated_turn.run,cairn_installation::runs::RunChanges {
@@ -861,7 +860,7 @@ async fn the_requester_waits_for_its_task_and_reads_the_report() {
         .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
-    assert_eq!(resumed["run"]["status"], "queued");
+    assert_eq!(resumed["execution"]["status"], "queued");
     let observation = f.resumed_observation(&turn.run).await;
     assert_eq!(observation["chatId"], child);
     assert_eq!(observation["type"], "task_finished");
@@ -934,7 +933,7 @@ async fn a_requester_waits_for_its_childs_recovery_to_settle() {
         .unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
     let waiting = f.s.chat_detail(&requester.chat).await.unwrap();
-    assert_eq!(waiting["run"]["status"], "succeeded");
+    assert_eq!(waiting["execution"]["status"], "succeeded");
     assert!(waiting["wakeup"]["observation"].is_null());
 
     f.s.store
@@ -1005,14 +1004,14 @@ async fn verify_paused_requester_task_wait(change: PausedTaskChange) {
             .await
             .unwrap();
         assert_eq!(
-            f.s.chat_detail(child).await.unwrap()["run"]["status"],
+            f.s.chat_detail(child).await.unwrap()["execution"]["status"],
             "succeeded"
         );
     } else if change == PausedTaskChange::Resumes {
         f.s.chat_pause(child, false).await.unwrap();
         let resumed = f.s.chat_detail(child).await.unwrap();
         assert_eq!(resumed["paused"], false);
-        assert_eq!(resumed["run"]["status"], "running");
+        assert_eq!(resumed["execution"]["status"], "running");
     }
     f.s.chat_pause(&requester.chat, false).await.unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
@@ -1080,14 +1079,14 @@ async fn delegated_tasks_can_be_waited_on_as_all_or_any_without_installation_acc
         f.s.chat_tick(&HashSet::new()).await.unwrap();
         if mode == "all" {
             assert_eq!(
-                f.s.chat_detail(&turn.chat).await.unwrap()["run"]["status"],
+                f.s.chat_detail(&turn.chat).await.unwrap()["execution"]["status"],
                 "succeeded"
             );
             f.finish(&second_turn).await;
             f.s.chat_tick(&HashSet::new()).await.unwrap();
         }
         let resumed = f.s.chat_detail(&turn.chat).await.unwrap();
-        assert_eq!(resumed["run"]["status"], "queued");
+        assert_eq!(resumed["execution"]["status"], "queued");
         let observation = f.resumed_observation(&turn.run).await;
         assert_eq!(observation["members"][0]["condition"]["chatId"], first_chat);
         assert_eq!(
@@ -1173,7 +1172,7 @@ async fn withdrawing_the_first_message_finishes_an_unstarted_task_and_releases_i
     }
     let child = &children[0];
     let detail = f.s.chat_detail(child).await.unwrap();
-    assert!(detail["run"].is_null());
+    assert!(detail["execution"].is_null());
     assert_eq!(detail["status"], "queued");
     let message = text(&detail["messages"][0], "id");
     f.s.chat_edit(child, message, None).await.unwrap();
@@ -1240,7 +1239,7 @@ async fn preparation_failures_reach_the_requester_and_are_redacted_after_deletio
     let detail = f.s.chat_detail(child).await.unwrap();
     let error = detail["error"].clone();
     assert!(!error.as_str().unwrap().is_empty());
-    assert!(detail["run"].is_null());
+    assert!(detail["execution"].is_null());
 
     let status = delegation::status(&f.s, &turn.token, &json!({ "chatId": child }))
         .await
@@ -1418,7 +1417,7 @@ async fn deleting_a_task_redacts_recorded_group_progress_and_final_results() {
         }
         f.s.chat_tick(&HashSet::new()).await.unwrap();
         let resumed = f.s.chat_detail(&parent.chat).await.unwrap();
-        assert_eq!(resumed["run"]["status"], "queued");
+        assert_eq!(resumed["execution"]["status"], "queued");
         let observation = f.resumed_observation(&parent.run).await;
         let deleted = &observation["members"][0]["result"];
         assert_eq!(deleted["status"], "deleted");
@@ -1664,7 +1663,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     f.s.store.transaction(move |db| {
         for index in 0..63 {
             db.0.execute(
-                "INSERT INTO background_jobs(request_id,run_id,attempt_id,payload_hash) VALUES(?,?,?,'fixture')",
+                "INSERT INTO background_jobs(request_id,chat_id,attempt_id,payload_hash) VALUES(?,?,?,'fixture')",
                 rusqlite::params![format!("snapshot-quota-{index}"), parent, runner_attempt],
             )?;
         }
@@ -1679,7 +1678,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
     f.s.store
         .transaction(move |db| {
             let count = db.0.query_row(
-                "SELECT count(*) FROM background_jobs WHERE run_id=?",
+                "SELECT count(*) FROM background_jobs WHERE chat_id=?",
                 [&parent],
                 |row| row.get::<_, i64>(0),
             )?;
@@ -1687,7 +1686,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
                 count, 63,
                 "compound admission leaves no partial reservation"
             );
-            db.0.execute("DELETE FROM background_jobs WHERE run_id=?", [&parent])?;
+            db.0.execute("DELETE FROM background_jobs WHERE chat_id=?", [&parent])?;
             Ok(())
         })
         .await
@@ -1742,8 +1741,10 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
 
     fs::write(live.join("work"), "more parent edits").unwrap();
     f.s.chat_tick(&HashSet::new()).await.unwrap();
-    let child_run = f.s.chat_detail(child.as_str().unwrap()).await.unwrap()["run"]["id"].clone();
-    let normal_run = f.s.chat_detail(text(&ordinary, "chatId")).await.unwrap()["run"]["id"].clone();
+    let child_run =
+        f.s.chat_detail(child.as_str().unwrap()).await.unwrap()["execution"]["chatId"].clone();
+    let normal_run =
+        f.s.chat_detail(text(&ordinary, "chatId")).await.unwrap()["execution"]["chatId"].clone();
     let credentials = cairn_installation::plugins::run_credentials::RunCredentials::default();
     let mut workspaces = Vec::new();
     for run in [child_run, normal_run] {
@@ -1751,7 +1752,7 @@ async fn delegates_private_checkout_once_and_refuses_unopened_unauthorized_or_co
         if let Some(marker) = run.get("delegatedProject") {
             assert_eq!(marker, &json!({ "project": project }));
             assert!(!run.to_string().contains("fixture ' chosen"));
-            let chat = text(&run, "taskId");
+            let chat = text(&run, "chatId");
             run["delegatedProject"] =
                 f.s.store
                     .kv(&format!("delegated-project:{chat}"))

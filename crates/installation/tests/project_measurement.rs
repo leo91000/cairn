@@ -457,7 +457,7 @@ async fn plugin_storage_layouts() {
                                 "00000000-0000-4000-8000-000000000002".into(),
                             ],
                             native_provenance_unknown: false,
-                            native_parent_run_id: None,
+                            native_parent_chat_id: None,
                             native_parent_access: None,
                             native_plugin_grants: None,
                             plugin_owner_account_id: "owner-account".into(),
@@ -839,7 +839,7 @@ fn mcp_storage_layouts() {
 struct MeasuredRun(Value);
 
 impl MeasuredRun {
-    fn state(&self) -> cairn_contracts::RunState {
+    fn state(&self) -> cairn_contracts::ExecutionState {
         serde_json::from_value(self.0.clone()).unwrap()
     }
 }
@@ -849,7 +849,7 @@ impl StorageEntity for MeasuredRun {
     const SAVE: &'static str = "run.saved";
 
     fn encoded_bytes(db: &Db<'_>) -> Option<i64> {
-        Some(db.0.query_row("SELECT sum(payload) FROM dbstat WHERE name='runs' OR name LIKE 'runs_%' OR name LIKE 'sqlite_autoindex_runs_%'", [], |row| row.get(0)).unwrap())
+        Some(db.0.query_row("SELECT sum(payload) FROM dbstat WHERE name='conversation_executions' OR name LIKE 'conversation_executions_%' OR name LIKE 'sqlite_autoindex_conversation_executions_%'", [], |row| row.get(0)).unwrap())
     }
 
     fn admission_state(db: &Db<'_>, id: &str, reference: bool) -> Option<String> {
@@ -869,7 +869,7 @@ impl StorageEntity for MeasuredRun {
     }
 
     fn id(&self) -> String {
-        self.0["id"].as_str().unwrap().to_owned()
+        self.0["chatId"].as_str().unwrap().to_owned()
     }
 
     fn read(db: &Db<'_>, id: &str) -> Self {
@@ -877,7 +877,7 @@ impl StorageEntity for MeasuredRun {
     }
 
     fn list(db: &Db<'_>) -> usize {
-        db.runs(None, None, 1000, 0, false).unwrap().len()
+        db.conversations().unwrap().len()
     }
 
     fn write(&self, db: &Db<'_>, replacement: bool) {
@@ -897,8 +897,9 @@ impl StorageEntity for MeasuredRun {
             )
             .unwrap();
         } else {
+            db.save_conversation_boundary(&json!({"id": id})).unwrap();
             let state = self.state();
-            let snapshot: cairn_contracts::RunSnapshot =
+            let snapshot: cairn_contracts::ConversationSnapshot =
                 serde_json::from_value(self.0["snapshot"].clone()).unwrap();
             let mut boundary = self.0.clone();
             for field in cairn_installation::runs::RUN_FIELDS {
@@ -969,16 +970,15 @@ CREATE UNIQUE INDEX runs_active_task ON runs(task_id) WHERE status IN ('queued',
 async fn run_storage_layouts() {
     let corpus: Vec<_> = (0..1000).map(|n| {
         let id = uuid::Uuid::from_u128((4_u128 << 76) | (2_u128 << 62) | n).to_string();
-        let state: cairn_contracts::RunState = serde_json::from_value(json!({
-            "id": id, "taskId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
+        let state: cairn_contracts::ExecutionState = serde_json::from_value(json!({
+            "chatId": id, "status": if n % 3 == 0 { "failed" } else { "succeeded" },
             "projectId": "00000000-0000-4000-8000-000000000005",
             "createdAt": 1700000000000_i64 + n as i64, "startedAt": 1700000000001_i64 + n as i64,
             "finishedAt": 1700000000100_i64 + n as i64, "sessionId": format!("session-{n}"),
             "summary": "Completed local task with preserved conversation context. ".repeat(12),
             "resumeAvailable": true,
-            "requestedBy": if n % 2 == 0 { json!({"runId":"parent","chatId":"chat"}) } else { Value::Null },
         })).unwrap();
-        let snapshot: cairn_contracts::RunSnapshot = serde_json::from_value(json!({
+        let snapshot: cairn_contracts::ConversationSnapshot = serde_json::from_value(json!({
             "task": {"id":id,"agentId":"00000000-0000-4000-8000-000000000001", "name":format!("Mission {n}"), "prompt":"Inspect the repository and preserve authorization. ".repeat(20)},
             "agent": {"id":"00000000-0000-4000-8000-000000000001", "name":"Agent", "revision":"fixture", "createdAt":0, "instructions":"Inspect callers and validate behavior. ".repeat(20),"access":cairn_contracts::AccessPolicy::default(),"exclusiveNodes":[],"plugins":[]},
             "project":null, "skills":[{"name":"review","path":"global/review","content":"Review changes independently. ".repeat(30)}],

@@ -1,31 +1,11 @@
-//! Commands and wire views for conversation runs.
+//! Execution state and wire views owned by a conversation.
 use crate::*;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunInput {
-    pub run_id: RunId,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CancelRunOutput {
-    pub cancelled: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CleanupRunOutput {
-    pub cleaned: bool,
-}
-
-/// Lifecycle fields have one SQL authority. Engine/node/chat payloads are adapted
-/// separately at their domain boundaries, never merged into this state.
+/// Lifecycle fields have one SQL authority (`conversation_executions`). Engine,
+/// node and chat payloads stay separate at their domain boundaries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunState {
-    pub id: String,
-    #[serde(rename = "taskId")]
+pub struct ExecutionState {
     pub chat_id: String,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -53,10 +33,6 @@ pub struct RunState {
     #[serde(default)]
     pub workspace: Option<String>,
     #[serde(default)]
-    #[ts(type = "number | null")]
-    #[ts(optional = nullable)]
-    pub workspace_cleaned_at: Option<i64>,
-    #[serde(default)]
     pub recovery_pending: bool,
     #[serde(default)]
     pub resume_available: bool,
@@ -83,6 +59,13 @@ pub struct RunState {
     #[ts(optional = nullable)]
     pub account_required: Option<AgentProvider>,
     #[serde(default)]
+    #[schemars(
+        with = "Option<String>",
+        pattern("^(codex|claude|opencode|antigravity)$")
+    )]
+    #[ts(optional = nullable)]
+    pub provider: Option<AgentProvider>,
+    #[serde(default)]
     #[ts(type = "number | null")]
     #[ts(optional = nullable)]
     pub capacity_wait_until: Option<i64>,
@@ -91,22 +74,13 @@ pub struct RunState {
     pub retry: Option<Retry>,
     #[serde(default)]
     #[ts(optional = nullable)]
-    pub requested_by: Option<RunRequester>,
+    pub requested_by: Option<ConversationRequester>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct RunRequester {
-    pub run_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional = nullable)]
-    pub chat_id: Option<String>,
-}
-
-/// Frozen conversation prompt and identity metadata captured in a run snapshot.
+/// Frozen conversation prompt and identity metadata captured in a conversation snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunTaskSnapshot {
+pub struct ConversationTaskSnapshot {
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -120,11 +94,11 @@ pub struct RunTaskSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunSnapshot {
+pub struct ConversationSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub native_configuration: Option<NativeConfigurationSnapshot>,
-    pub task: RunTaskSnapshot,
+    pub task: ConversationTaskSnapshot,
     pub agent: Agent,
     pub project: Option<Project>,
     #[serde(default)]
@@ -132,14 +106,14 @@ pub struct RunSnapshot {
     #[serde(default)]
     pub available_projects: Vec<Project>,
     #[serde(default)]
-    pub skills: Vec<RunSkill>,
+    pub skills: Vec<ConversationSkill>,
     #[serde(default)]
     pub delegation: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunSkill {
+pub struct ConversationSkill {
     pub name: String,
     pub path: String,
     pub content: String,
@@ -149,17 +123,15 @@ pub struct RunSkill {
     pub bundle: Option<String>,
 }
 
-/// The full wire view shares its lifecycle fields with SQL. Payloads owned by
-/// unconverted domains use explicit client type references at this boundary;
-/// they do not define or decide run admission/transitions (A6-A13/A18).
+/// Execution detail embedded on a conversation once it has started its first turn.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct Run {
+pub struct ConversationExecution {
     #[serde(flatten)]
     #[ts(flatten)]
-    pub state: RunState,
+    pub state: ExecutionState,
     #[serde(default)]
-    pub snapshot: Option<RunSnapshot>,
+    pub snapshot: Option<ConversationSnapshot>,
     #[serde(default)]
     pub isolated: bool,
     /// A completed chat can still be stopped while its native attempt closes.
@@ -167,24 +139,7 @@ pub struct Run {
     #[ts(optional)]
     pub native_cleanup_pending: Option<bool>,
     #[serde(default)]
-    pub workspaces: Vec<RunWorkspace>,
-    #[serde(default)]
-    #[serde(rename = "taskName")]
-    pub chat_title: String,
-    #[serde(default)]
-    pub agent_name: String,
-    #[serde(default)]
-    #[schemars(
-        with = "Option<String>",
-        pattern("^(codex|claude|opencode|antigravity)$")
-    )]
-    #[ts(optional = nullable)]
-    pub provider: Option<AgentProvider>,
-    #[serde(default)]
-    pub unread: bool,
-    #[serde(default)]
-    #[ts(optional = nullable)]
-    pub preview: Option<String>,
+    pub workspaces: Vec<ConversationWorkspace>,
     #[serde(default)]
     #[ts(type = "Record<string, number> | null")]
     #[ts(optional = nullable)]
@@ -215,9 +170,7 @@ pub struct Run {
     #[serde(default)]
     #[ts(optional = nullable)]
     pub suspended_by_exclusive: Option<crate::ExclusiveReservation>,
-    /// The node's report on the run's local disk. Its `mode` is `vm-image` (a
-    /// Firecracker VM's local ext4 image) or `native` (a native node's
-    /// retained directory).
+    /// The node's report on the conversation's local disk (`vm-image` or `native`).
     #[serde(default)]
     #[schemars(with = "Option<std::collections::BTreeMap<String, serde_json::Value>>", extend("x-kotlin-type" = "RunStorage"))]
     #[ts(optional = nullable)]
@@ -257,7 +210,7 @@ pub struct Run {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-pub struct RunWorkspace {
+pub struct ConversationWorkspace {
     pub project_id: String,
     pub path: String,
     #[serde(default)]
@@ -266,181 +219,20 @@ pub struct RunWorkspace {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ListRunsInput {
-    #[serde(default = "run_limit")]
-    #[schemars(range(min = 1, max = 100))]
-    pub limit: u16,
-    #[serde(default, deserialize_with = "wire_integer")]
-    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
-    #[ts(type = "number")]
-    pub offset: i64,
-    #[serde(default)]
-    #[schemars(
-        with = "Option<String>",
-        pattern("^(queued|running|waiting|succeeded|failed|cancelled|interrupted)$")
-    )]
-    pub status: Option<RunStatus>,
-    #[serde(default)]
-    #[serde(rename = "taskId")]
-    pub chat_id: Option<ConversationId>,
-}
-
-fn run_limit() -> u16 {
-    20
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GetRunInput {
-    pub run_id: RunId,
-    #[serde(default, deserialize_with = "wire_integer")]
-    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
-    #[ts(type = "number")]
-    pub after: i64,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ReadRunContentInput {
-    pub run_id: RunId,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
-    #[ts(type = "number | null")]
-    pub event_id: Option<i64>,
-    /// Read a complete interpreted timeline card instead of a raw event.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(length(min = 1, max = 1024))]
-    pub entry_id: Option<String>,
-    /// Immutable card reference returned with a truncated timeline preview.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeline_snapshot: Option<Box<crate::TimelineEntry>>,
-    #[serde(default, deserialize_with = "wire_integer")]
-    #[schemars(range(min = 0_i64, max = 9007199254740991_i64))]
-    #[ts(type = "number")]
-    pub offset: i64,
-    #[serde(default)]
-    #[schemars(pattern("^[0-9a-f]{64}$"))]
-    pub sha256: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct RunHistoryOutput {
-    /// Existing byte-bounded preview; full metadata is read through read_run_content.
-    pub run: RunMetadataPage,
-    pub events: Vec<RunEventPage>,
-    /// Retained-history revision for read_run_history windows.
-    pub history: String,
-    #[ts(type = "number")]
-    pub next_after: i64,
-    pub has_more: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct RunContentOutput {
-    pub run_id: String,
-    #[ts(type = "number | null")]
-    pub event_id: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub entry_id: Option<String>,
-    pub encoding: String,
-    pub format: String,
-    #[ts(type = "number")]
-    pub offset: u64,
-    #[ts(type = "number")]
-    pub total_bytes: u64,
-    pub sha256: String,
-    pub data: String,
-    #[ts(type = "number | null")]
-    pub next_offset: Option<u64>,
-}
-
-/// A byte-bounded metadata page is either complete or an explicit preview. The
-/// full record remains available through read_run_content in either case.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(
-    tag = "kind",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase"
-)]
-pub enum RunMetadataPage {
-    Complete {
-        run: Box<Run>,
-    },
-    Truncated {
-        preview: RunPreview,
-        #[ts(type = "number")]
-        total_bytes: u64,
-    },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct RunPreview {
-    pub id: String,
-    #[serde(rename = "taskId")]
-    pub chat_id: String,
-    pub project_id: Option<String>,
-    #[schemars(
-        with = "String",
-        pattern("^(queued|running|waiting|succeeded|failed|cancelled|interrupted)$")
-    )]
-    pub status: RunStatus,
-    #[ts(type = "number")]
-    pub created_at: i64,
-    #[ts(type = "number | null")]
-    pub started_at: Option<i64>,
-    #[ts(type = "number | null")]
-    pub finished_at: Option<i64>,
-}
-
-impl ListRunsInput {
-    pub fn validate(&self) -> Result<(), String> {
-        if !(1..=100).contains(&self.limit) || self.offset < 0 {
-            return Err("Invalid run page.".into());
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn run_corpus_preserves_defaults_and_rejects_invalid_commands() {
+    fn execution_corpus_preserves_defaults() {
         let corpus: serde_json::Value =
             serde_json::from_str(include_str!("../../../tests/fixtures/run-contracts.json"))
                 .unwrap();
-        for value in corpus["commands"].as_array().unwrap() {
-            assert!(serde_json::from_value::<RunInput>(value.clone()).is_ok());
-        }
-        for value in corpus["invalidCommands"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<RunInput>(value.clone()).is_err(),
-                "{value}"
-            );
-        }
-        for value in corpus["lists"].as_array().unwrap() {
-            serde_json::from_value::<ListRunsInput>(value.clone())
-                .unwrap()
-                .validate()
-                .unwrap();
-        }
-        for value in corpus["invalidLists"].as_array().unwrap() {
-            assert!(
-                serde_json::from_value::<ListRunsInput>(value.clone())
-                    .map_or(true, |input| input.validate().is_err()),
-                "{value}"
-            );
-        }
         for value in corpus["states"].as_array().unwrap() {
-            let state: RunState = serde_json::from_value(value.clone()).unwrap();
+            let state: ExecutionState = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(
-                serde_json::from_value::<RunState>(serde_json::to_value(&state).unwrap()).unwrap(),
+                serde_json::from_value::<ExecutionState>(serde_json::to_value(&state).unwrap())
+                    .unwrap(),
                 state
             );
         }

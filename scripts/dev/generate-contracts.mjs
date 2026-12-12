@@ -18,7 +18,6 @@ const CLIENT_GROUPS = [
   'rule-clients.json',
   'mcp-clients.json',
   'plugin-clients.json',
-  'run-clients.json',
   'node-clients.json',
   'settings-clients.json',
 ]
@@ -126,19 +125,7 @@ ${sideQuestionCases}
 }
 `)
 
-const resumeDefinition = JSON.parse(readFileSync(path.join(generated, 'resume-run.json'), 'utf8'))
-const clients = [
-  {
-    name: 'resumeRun',
-    tsFile: 'resume-run.ts',
-    method: 'POST',
-    path: resumeDefinition.path,
-    input: 'ResumeRunInput',
-    output: 'ResumeRunOutput',
-    idConst: { name: 'resumeRunId', value: resumeDefinition.id },
-  },
-  ...CLIENT_GROUPS.flatMap(file => JSON.parse(readFileSync(path.join(generated, file), 'utf8'))),
-]
+const clients = CLIENT_GROUPS.flatMap(file => JSON.parse(readFileSync(path.join(generated, file), 'utf8')))
 for (const client of clients)
   writeInstallationClient(client)
 

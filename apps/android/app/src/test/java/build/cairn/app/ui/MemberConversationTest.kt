@@ -109,7 +109,7 @@ class MemberConversationTest {
                     val state by vm.state.collectAsState()
                     CairnTheme {
                         if (state.installation != null)
-                            ChatScreen(vm, state, chat.id, openChat = {}, openRun = {})
+                            ChatScreen(vm, state, chat.id, openChat = {})
                     }
                 }
 

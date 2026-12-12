@@ -16,9 +16,9 @@ data class ExclusiveReservation(
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val minimumAvailableMemoryMiB: Long = 0,
     val nodeId: String,
-    val ownerRunId: String,
+    val ownerChatId: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
-    val pausedRunIds: List<String> = listOf(),
+    val pausedChatIds: List<String> = listOf(),
     val reason: String,
     @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
     val renewalPending: Boolean = false,

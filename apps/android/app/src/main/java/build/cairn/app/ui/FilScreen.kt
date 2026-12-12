@@ -216,7 +216,7 @@ internal fun buildFeed(
                     agent,
                     chat.agentId,
                     chat.updatedAt,
-                    chat.run?.startedAt,
+                    chat.execution?.startedAt,
                     chatId = chat.id,
                     // A delegated conversation names the conversation that delegated it.
                     requester =
@@ -246,11 +246,11 @@ internal fun buildFeed(
                     snoozeAt = maxOf(activityAt, chat.lastActivityAt ?: 0),
                     unread = unread,
                 )
-            val wait = chatWaitNotice(chat.run)
+            val wait = chatWaitNotice(chat.execution)
             val requiredAccount =
                 if (chat.status in setOf("running", "queued")) {
                     wait?.account
-                        ?: (chat.accountRequired ?: chat.run?.accountRequired)
+                        ?: (chat.accountRequired ?: chat.execution?.accountRequired)
                             ?.ifBlank { null }
                             ?.let(::providerLabel)
                 } else null
@@ -296,8 +296,8 @@ internal fun buildFeed(
                     !chat.exclusiveSuspended &&
                     isQuotaWait(
                         chat.status,
-                        chat.accountWaitReason ?: chat.run?.accountWaitReason,
-                        chat.accountRequired ?: chat.run?.accountRequired,
+                        chat.accountWaitReason ?: chat.execution?.accountWaitReason,
+                        chat.accountRequired ?: chat.execution?.accountRequired,
                     ) -> waiting += item(FeedKind.WAITING_CHAT, "En attente de quota")
                 !chat.paused && chat.status in setOf("running", "queued") ->
                     running +=

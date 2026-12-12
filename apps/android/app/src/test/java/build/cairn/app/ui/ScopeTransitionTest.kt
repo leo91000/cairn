@@ -180,7 +180,7 @@ class ScopeTransitionTest {
                     "v2:r:1",
                     LiveState(),
                     listOf(
-                        RunEvent(
+                        ChatEvent(
                             id = 1,
                             createdAt = 1,
                             type = "chat.user",

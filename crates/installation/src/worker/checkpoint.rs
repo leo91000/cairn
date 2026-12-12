@@ -28,7 +28,7 @@ type Nullable<T> = Option<Option<T>>;
 pub(super) fn antigravity_execution_id(run: &Value) -> Option<&str> {
     crate::waits::execution_id(run)
         .as_str()
-        .or_else(|| run["id"].as_str())
+        .or_else(|| run["chatId"].as_str())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,7 +369,7 @@ impl Settled {
     }
 
     /// Captures the outcome already recorded by a typed lifecycle transition.
-    pub fn from_state(run: &cairn_contracts::RunState) -> Self {
+    pub fn from_state(run: &cairn_contracts::ExecutionState) -> Self {
         Self {
             status: run.status,
             summary: Some(run.summary.clone()),
@@ -427,7 +427,7 @@ impl RunCheckpoint {
         {
             return Ok(false);
         }
-        if let Some(chat) = db.conversation_for_run(run_id)?
+        if let Some(chat) = db.conversation(run_id)?
             && chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
             && let Some(wake) = chat.wakeup
             && wake.message_id.as_deref() == run["chatExecution"]["messageId"].as_str()
@@ -490,7 +490,7 @@ impl RunCheckpoint {
 
     pub(super) fn restore_capacity_rejection(
         &mut self,
-        state: &cairn_contracts::RunState,
+        state: &cairn_contracts::ExecutionState,
     ) -> Option<crate::run_retry::Retry> {
         self.restore_rejected_manual_antigravity_resume();
         if self.start_rejected != Some(true) {
@@ -589,7 +589,7 @@ impl RunCheckpoint {
 
     pub fn load_in(db: &Db<'_>, run_id: &str) -> Result<Option<Self>> {
         let encoded: Option<String> =
-            db.0.prepare_cached("SELECT state FROM run_checkpoints WHERE run_id=?")?
+            db.0.prepare_cached("SELECT state FROM conversation_checkpoints WHERE chat_id=?")?
                 .query_row([run_id], |row| row.get(0))
                 .optional()?;
         let Some(encoded) = encoded else {
@@ -597,7 +597,7 @@ impl RunCheckpoint {
         };
         let mut saved: Self = serde_json::from_str(&encoded)?;
         let progress: Option<String> =
-            db.0.prepare_cached("SELECT state FROM run_progress WHERE run_id=?")?
+            db.0.prepare_cached("SELECT state FROM conversation_progress WHERE chat_id=?")?
                 .query_row([run_id], |row| row.get(0))
                 .optional()?;
         saved.progress = progress
@@ -639,7 +639,7 @@ impl RunCheckpoint {
         let deadline: Option<Option<i64>> = db
             .0
             .prepare_cached(
-                "SELECT json_extract(state,'$.heldEnvironment.expiresAt') FROM run_checkpoints WHERE run_id=?",
+                "SELECT json_extract(state,'$.heldEnvironment.expiresAt') FROM conversation_checkpoints WHERE chat_id=?",
             )?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
@@ -658,7 +658,7 @@ impl RunCheckpoint {
               OR (
                 json_extract(state,'$.nativeRecoveryTurn') IS NOT NULL
                 AND COALESCE(json_extract(state,'$.nativeSteeringReady'), 0) = 0
-              ), 0) FROM run_checkpoints WHERE run_id=?1",
+              ), 0) FROM conversation_checkpoints WHERE chat_id=?1",
             )?
             .query_row(rusqlite::params![run_id, at], |row| row.get::<_, bool>(0))
             .optional()?;
@@ -674,7 +674,7 @@ impl RunCheckpoint {
                 AND json_extract(state,'$.heldEnvironment.attempt') = json_extract(state,'$.runnerId')
                 AND json_extract(state,'$.closingHeldGeneration') IS NOT json_extract(state,'$.heldEnvironment.generation'),
                 0
-            ) FROM run_checkpoints WHERE run_id=?1",
+            ) FROM conversation_checkpoints WHERE chat_id=?1",
         )?.query_row(rusqlite::params![run_id, at], |row| row.get::<_, bool>(0)).optional()?;
         Ok(owns_wait.unwrap_or(false))
     }
@@ -687,7 +687,7 @@ impl RunCheckpoint {
                     CASE WHEN json_extract(state,'$.heldEnvironment.attempt') = json_extract(state,'$.runnerId')
                          THEN json_extract(state,'$.heldEnvironment.expiresAt') END,
                     json_extract(state,'$.retiredEnvironmentDeadline')
-                ) FROM run_checkpoints WHERE run_id=?",
+                ) FROM conversation_checkpoints WHERE chat_id=?",
             )?
             .query_row([run_id], |row| row.get(0))
             .optional()?;
@@ -701,7 +701,7 @@ impl RunCheckpoint {
 
     pub fn store_in(&self, db: &Db<'_>, run_id: &str) -> Result<()> {
         db.0.prepare_cached(
-            "INSERT INTO run_checkpoints(run_id,state) VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET state=excluded.state"
+            "INSERT INTO conversation_checkpoints(chat_id,state) VALUES(?,?) ON CONFLICT(chat_id) DO UPDATE SET state=excluded.state"
         )?.execute(params![run_id, serde_json::to_string(self)?])?;
         if let Some(progress) = &self.progress {
             progress.store_in(db, run_id)?;
@@ -725,7 +725,7 @@ impl RunCheckpoint {
 
     pub(crate) fn wait_launch_claimed_in(db: &Db<'_>, run: &Value) -> Result<bool> {
         Ok(run["waitInputId"].is_string()
-            && Self::load_in(db, crate::validation::text(run, "id"))?
+            && Self::load_in(db, crate::validation::text(run, "chatId"))?
                 .is_some_and(|saved| saved.wait_launch_claimed(run)))
     }
 
@@ -1036,7 +1036,7 @@ impl RunCheckpoint {
         let Some(turn) = run["chatExecution"]["messageId"].as_str() else {
             return Ok(false);
         };
-        let id = crate::validation::text(run, "id");
+        let id = crate::validation::text(run, "chatId");
         Ok(
             Self::load_in(db, id)?
                 .is_some_and(|saved| saved.antigravity_replay_refused(Some(turn))),
@@ -1287,7 +1287,7 @@ impl RunCheckpoint {
                  OR (?2 AND json_extract(state,'$.heldEnvironment') IS NULL
                         AND json_extract(state,'$.prepared.backend')='native'
                         AND json_extract(state,'$.settled.status')='succeeded')
-             FROM run_checkpoints WHERE run_id=?1",
+             FROM conversation_checkpoints WHERE chat_id=?1",
             )?
             .query_row(params![run_id, completing_chat], |row| {
                 row.get::<_, Option<bool>>(0)
@@ -1363,7 +1363,7 @@ impl RunCheckpoint {
 
     pub(crate) fn awaiting_native_retirement_in(db: &Db<'_>, run_id: &str) -> Result<bool> {
         Ok(db.0.prepare_cached(
-            "SELECT 1 FROM run_checkpoints WHERE run_id=?
+            "SELECT 1 FROM conversation_checkpoints WHERE chat_id=?
               AND json_extract(state,'$.pendingNativeCleanup.attempt')=json_extract(state,'$.runnerId')
               AND json_extract(state,'$.pendingNativeCleanup.state')='awaitingRetirement'",
         )?.exists([run_id])?)
@@ -1601,7 +1601,7 @@ impl RunCheckpoint {
             return Ok(false);
         }
         let environment_since = run.boundary["environmentExpiredAt"].as_i64().unwrap_or(0);
-        Ok(!db.run_attempts(&run.state.id)?.iter().any(|attempt| {
+        Ok(!db.run_attempts(&run.state.chat_id)?.iter().any(|attempt| {
             crate::nodes::is_active_attempt(attempt)
                 || attempt.disk_materialized && attempt.created_at >= environment_since
         }))
@@ -1657,7 +1657,7 @@ impl RunCheckpoint {
 
     /// Transfer a paid authorization to a candidate attempt, without allowing
     /// it to be reused until an explicit capacity rejection proves no start.
-    pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::RunState) {
+    pub fn bind_paid_admission(&mut self, runner: &str, state: &cairn_contracts::ExecutionState) {
         if self.runner_id() != Some(runner) {
             if self.native_preparation_refused_at.take().is_some() {
                 self.start_rejected = None;
@@ -2234,8 +2234,10 @@ impl Db<'_> {
     }
 
     pub fn delete_checkpoint(&self, run_id: &str) -> Result<()> {
-        self.0
-            .execute("DELETE FROM run_checkpoints WHERE run_id=?", [run_id])?;
+        self.0.execute(
+            "DELETE FROM conversation_checkpoints WHERE chat_id=?",
+            [run_id],
+        )?;
         Ok(())
     }
 }

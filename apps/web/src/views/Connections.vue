@@ -31,7 +31,7 @@ const groups = computed(() => (Object.keys(providers) as Provider[]).map((provid
     provider,
     items,
     available: items.filter(a => ['next', 'low', 'ready'].includes(a.status)).length,
-    running: items.reduce((total, a) => total + a.activeRunIds.length, 0),
+    running: items.reduce((total, a) => total + a.activeChatIds.length, 0),
   }
 }))
 // A sign-in that is still pending or failed reopens its window, including after a reload.

@@ -9,7 +9,7 @@ async fn visibility(relay: &RelayedInstallation, run: &str, artifact: &str, valu
         .app
         .client
         .put(format!(
-            "{}/runs/{run}/artifacts/{artifact}/visibility",
+            "{}/chats/{run}/artifacts/{artifact}/visibility",
             relay.base
         ))
         .header("cookie", &relay.cookie)
@@ -277,7 +277,7 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
 #[tokio::test]
 async fn admitted_artifact_reads_recheck_public_authorization() {
     use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
-    for operation in ["list_run_artifacts", "read_run_artifact"] {
+    for operation in ["list_chat_artifacts", "read_chat_artifact"] {
         for invalidation in ["none", "revoke", "expire"] {
             let relay = RelayedInstallation::new(axum::Router::new()).await;
             let (run, artifact) =
@@ -315,13 +315,13 @@ async fn admitted_artifact_reads_recheck_public_authorization() {
             .unwrap();
             std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
             relay.installation.code_mode.use_worker(wrapper);
-            let input = if operation == "list_run_artifacts" {
+            let input = if operation == "list_chat_artifacts" {
                 json!({
-                    "runId": run,
+                    "chatId": run,
                 })
             } else {
                 json!({
-                    "runId": run,
+                    "chatId": run,
                     "artifactId": artifact,
                 })
             };
@@ -342,7 +342,7 @@ async fn admitted_artifact_reads_recheck_public_authorization() {
             if invalidation == "none" {
                 assert_ne!(response["result"]["isError"], true, "{response}");
                 let value = &response["result"]["structuredContent"]["result"];
-                if operation == "list_run_artifacts" {
+                if operation == "list_chat_artifacts" {
                     assert_eq!(value["artifacts"][0]["id"], artifact, "{response}");
                 } else {
                     use base64::Engine;
@@ -417,7 +417,7 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
         Json(allowed)
     }
 
-    for operation in ["list_run_artifacts", "read_run_artifact"] {
+    for operation in ["list_chat_artifacts", "read_chat_artifact"] {
         for invalidation in ["none", "revoke", "expire", "delete", "purge"] {
             let relay = RelayedInstallation::new(Router::new()).await;
             let (chat, run, artifact) =
@@ -465,13 +465,13 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
             tokio::fs::write(&identity, serde_json::to_vec(&redirected).unwrap())
                 .await
                 .unwrap();
-            let input = if operation == "list_run_artifacts" {
+            let input = if operation == "list_chat_artifacts" {
                 json!({
-                    "runId": run,
+                    "chatId": run,
                 })
             } else {
                 json!({
-                    "runId": run,
+                    "chatId": run,
                     "artifactId": artifact,
                 })
             };
@@ -588,7 +588,7 @@ async fn public_file_is_an_beacon_read_only_link_with_security_headers_revocatio
         relay
             .app
             .client
-            .get(format!("{}/runs/{run}/artifacts", relay.base))
+            .get(format!("{}/chats/{run}/artifacts", relay.base))
             .send()
             .await
             .unwrap()
@@ -717,7 +717,7 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
         .map(|index| (index % 251) as u8)
         .collect::<Vec<_>>();
     let (run, artifact) = seeded_artifact(&relay, &bytes, "video/mp4").await;
-    let file = format!("/runs/{run}/artifacts/{artifact}");
+    let file = format!("/chats/{run}/artifacts/{artifact}");
 
     for route in [file.clone(), format!("{file}?download=1")] {
         let response = relay.get(&route).send().await.unwrap();
@@ -780,7 +780,7 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     // A private file that fits one frame stays a finite response.
     let (small_run, small) = seeded_artifact(&relay, b"small", "image/png").await;
     let response = relay
-        .get(&format!("/runs/{small_run}/artifacts/{small}"))
+        .get(&format!("/chats/{small_run}/artifacts/{small}"))
         .send()
         .await
         .unwrap();
@@ -790,14 +790,14 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
 
     // Errors on a file route stay finite as well.
     let response = relay
-        .get(&format!("/runs/{run}/artifacts/{}", uuid::Uuid::new_v4()))
+        .get(&format!("/chats/{run}/artifacts/{}", uuid::Uuid::new_v4()))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     assert!(!response.headers().contains_key("x-accel-buffering"));
     let response = relay
-        .get(&format!("/runs/{small_run}/artifacts/{small}"))
+        .get(&format!("/chats/{small_run}/artifacts/{small}"))
         .header("range", "bytes=100-")
         .send()
         .await
@@ -811,7 +811,7 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     let report = "<tr><td>row</td></tr>\n".repeat(20_000).into_bytes();
     let (report_run, report_id) = seeded_artifact(&relay, &report, "text/html").await;
     let response = relay
-        .get(&format!("/runs/{report_run}/artifacts/{report_id}"))
+        .get(&format!("/chats/{report_run}/artifacts/{report_id}"))
         .header("accept-encoding", "gzip")
         .send()
         .await
@@ -892,7 +892,7 @@ async fn private_files_queue_for_their_own_capacity_and_expire_when_idle() {
     // Larger than loopback socket buffers, so unread transfers stay in flight.
     let bytes = vec![b'x'; 100_000_000];
     let (run, artifact) = seeded_artifact(&relay, &bytes, "image/svg+xml").await;
-    let file = format!("/runs/{run}/artifacts/{artifact}");
+    let file = format!("/chats/{run}/artifacts/{artifact}");
 
     // Fill the account's four concurrent file transfers on the Beacon.
     let mut downloads = Vec::new();
@@ -1119,7 +1119,7 @@ async fn only_owner_controls_public_links_and_member_removal_preserves_them() {
         .await
         .unwrap();
     let (run, artifact) = seeded_artifact(&relay, b"Report", "text/plain").await;
-    let path = format!("{}/runs/{run}/artifacts/{artifact}/visibility", relay.base);
+    let path = format!("{}/chats/{run}/artifacts/{artifact}/visibility", relay.base);
     for value in ["public", "private"] {
         let response = relay
             .app

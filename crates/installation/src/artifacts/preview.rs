@@ -170,7 +170,7 @@ pub async fn prepare(s: Service, mut artifact: Deliverable) -> Result<()> {
         return Ok(());
     }
     let _permit = JOBS.acquire().await.map_err(Error::internal)?;
-    let run = artifact.run_id.clone();
+    let run = artifact.chat_id.clone();
     let active = s
         .store
         .read(move |db| crate::conversation_lifecycle::require_active_run(db, &run))

@@ -247,7 +247,7 @@ impl Artifacts {
         let _permit = self.transfers.acquire().await.map_err(Error::internal)?;
         let run = crate::project_workspaces::authorize(s, bearer).await?;
         let publication = Publication::parse(args, visibility)?;
-        let run_id = text(&run, "id");
+        let run_id = text(&run, "chatId");
         let checkpoint = required(
             s.store.checkpoint_boundary(run_id).await?,
             "Workspace is not ready",
@@ -302,7 +302,7 @@ impl Artifacts {
         let artifact_id = id();
         let record = Deliverable {
             id: artifact_id.clone(),
-            run_id: run_id.to_owned(),
+            chat_id: run_id.to_owned(),
             message_id: message_id.as_str().map(str::to_owned),
             key: publication.key.to_owned(),
             version: next_version(&existing, publication.key),
@@ -314,7 +314,7 @@ impl Artifacts {
             size: download.size,
             digest: Some(download.digest),
             created_at: now(),
-            url: format!("/api/runs/{run_id}/artifacts/{artifact_id}"),
+            url: format!("/api/chats/{run_id}/artifacts/{artifact_id}"),
             preview_status: preview_status(kind, media_type).as_str().to_owned(),
             excerpt: excerpt(kind, &download.sample),
             visibility: None,
@@ -421,11 +421,11 @@ async fn commit(
     let expected_attempt = attempt.to_owned();
     s.store
         .transaction(move |db| {
-            let run = record.run_id.clone();
+            let run = record.chat_id.clone();
             crate::conversation_lifecycle::require_active_run(db, &run)?;
             let current = crate::project_workspaces::authorize_in(db, &token)?;
             let checkpoint = db.checkpoint_boundary(&run)?.unwrap_or_default();
-            if current["id"] != run
+            if current["chatId"] != run
                 || checkpoint["runnerId"] != expected_attempt
                 || crate::waits::execution_id(&current).as_str() != record.message_id.as_deref()
             {

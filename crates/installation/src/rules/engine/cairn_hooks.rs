@@ -29,9 +29,9 @@ const QUESTIONS_PER_PASS: usize = 100;
 pub(crate) fn record_question(db: &Db<'_>, question: &cairn_contracts::ChatQuestion) -> Result<()> {
     db.0.execute(
         "INSERT OR IGNORE INTO hook_rule_question_order(question_id,event_cursor) \
-         SELECT ?1,coalesce((SELECT max(id) FROM events WHERE run_id=?2),0) \
-         WHERE EXISTS(SELECT 1 FROM hook_rule_conversations WHERE chat_id=?3 AND key IS NOT NULL)",
-        params![question.id, question.run_id, question.chat_id],
+         SELECT ?1,coalesce((SELECT max(id) FROM events WHERE chat_id=?2),0) \
+         WHERE EXISTS(SELECT 1 FROM hook_rule_conversations WHERE chat_id=?2 AND key IS NOT NULL)",
+        params![question.id, question.chat_id],
     )?;
     Ok(())
 }
@@ -83,7 +83,6 @@ struct Bound {
     creator: String,
     key: String,
     agent: String,
-    run: Option<String>,
     cursor: i64,
     watch: Watch,
 }
@@ -97,7 +96,6 @@ struct Emission {
 }
 
 struct Advanced {
-    run: String,
     cursor: i64,
     watch: Watch,
     emissions: Vec<Emission>,
@@ -107,18 +105,17 @@ fn load(db: &Db<'_>, chat: &str) -> Result<Option<Bound>> {
     Ok(db
         .0
         .prepare_cached(
-            "SELECT chat_id,creator_account_id,key,agent_id,run_id,cursor,watch FROM hook_rule_conversations \
+            "SELECT chat_id,creator_account_id,key,agent_id,cursor,watch FROM hook_rule_conversations \
              WHERE chat_id=? AND key IS NOT NULL",
         )?
         .query_row([chat], |row| {
-            let watch: String = row.get(6)?;
+            let watch: String = row.get(5)?;
             Ok(Bound {
                 chat: row.get(0)?,
                 creator: row.get(1)?,
                 key: row.get(2)?,
                 agent: row.get(3)?,
-                run: row.get(4)?,
-                cursor: row.get(5)?,
+                cursor: row.get(4)?,
                 watch: serde_json::from_str(&watch).unwrap_or_default(),
             })
         })
@@ -169,14 +166,14 @@ fn listeners(db: &Db<'_>, creator: &str, hook: CairnHookKind) -> Result<Vec<Stri
 /// proposal takes precedence over surrounding commentary. Retries use their last attempt.
 fn reply(db: &Db<'_>, run: &str, started: i64, end: i64) -> Result<Json> {
     let answered: i64 = db.0.query_row(
-        "SELECT coalesce(max(id),?2) FROM events WHERE run_id=?1 AND type='retry.scheduled' AND id>?2 AND id<?3",
+        "SELECT coalesce(max(id),?2) FROM events WHERE chat_id=?1 AND type='retry.scheduled' AND id>?2 AND id<?3",
         params![run, started, end],
         |row| row.get(0),
     )?;
     let text: Option<String> = db
         .0
         .query_row(
-            "SELECT json_extract(payload,'$.item.text') FROM events WHERE run_id=?1 AND id>?2 AND id<?3 \
+            "SELECT json_extract(payload,'$.item.text') FROM events WHERE chat_id=?1 AND id>?2 AND id<?3 \
              AND json_extract(payload,'$.item.type') IN ('agent_message','proposed_plan') \
              AND coalesce(json_extract(payload,'$.item.parent_id'),'')='' \
              AND json_type(payload,'$.item.text')='text' AND length(json_extract(payload,'$.item.text'))>0 \
@@ -198,7 +195,7 @@ fn reply(db: &Db<'_>, run: &str, started: i64, end: i64) -> Result<Json> {
     let deliverables = db
         .0
         .prepare_cached(
-            "SELECT payload FROM events WHERE run_id=?1 AND type='artifact' AND id>?2 AND id<?3 ORDER BY id LIMIT ?4",
+            "SELECT payload FROM events WHERE chat_id=?1 AND type='artifact' AND id>?2 AND id<?3 ORDER BY id LIMIT ?4",
         )?
         .query_map(params![run, started, end, MAX_DELIVERABLES], |row| {
             row.get::<_, String>(0)
@@ -226,7 +223,7 @@ fn step(db: &Db<'_>, run: &str, started: i64) -> Result<String> {
     let latest: Option<String> = db
         .0
         .query_row(
-            "SELECT payload FROM events WHERE run_id=?1 AND id>?2 AND type IN ('item.started','item.completed') \
+            "SELECT payload FROM events WHERE chat_id=?1 AND id>?2 AND type IN ('item.started','item.completed') \
              ORDER BY id DESC LIMIT 1",
             params![run, started],
             |row| row.get(0),
@@ -394,18 +391,17 @@ impl Watch {
 fn pending_questions(
     db: &Db<'_>,
     chat: &str,
-    run: &str,
     until: Option<i64>,
     offset: usize,
     limit: usize,
 ) -> Result<Vec<(String, i64)>> {
     Ok(db.0.prepare_cached(
         "SELECT q.id,o.event_cursor FROM hook_rule_question_order o JOIN chat_questions q ON q.id=o.question_id \
-         WHERE q.chat_id=?1 AND q.run_id=?2 \
+         WHERE q.chat_id=?1 \
          AND NOT EXISTS(SELECT 1 FROM hook_rule_reported_questions r WHERE r.question_id=q.id) \
-         AND (?3 IS NULL OR o.event_cursor<?3) \
-         ORDER BY o.event_cursor,q.id LIMIT ?5 OFFSET ?4",
-    )?.query_map(params![chat,run,until,offset as i64,limit as i64], |row|Ok((row.get(0)?,row.get(1)?)))?
+         AND (?2 IS NULL OR o.event_cursor<?2) \
+         ORDER BY o.event_cursor,q.id LIMIT ?4 OFFSET ?3",
+    )?.query_map(params![chat,until,offset as i64,limit as i64], |row|Ok((row.get(0)?,row.get(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -423,23 +419,14 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
     {
         return Ok(None);
     }
-    let Some(run) = conversation.run_id.clone() else {
+    if !db.has_run(chat)? {
         return Ok(None);
-    };
-    let same_run = bound.run.as_deref() == Some(run.as_str());
-    let mut watch = if same_run {
-        bound.watch.clone()
-    } else {
-        // Another run starts afresh, in the chain the conversation stands in.
-        Watch {
-            depth: bound.watch.depth,
-            ..Watch::default()
-        }
-    };
-    let mut cursor = if same_run { bound.cursor } else { 0 };
+    }
+    let mut watch = bound.watch.clone();
+    let mut cursor = bound.cursor;
     let mut emissions = Vec::new();
     let mut questions = Vec::new();
-    for (id, after_event) in pending_questions(db, chat, &run, None, 0, QUESTIONS_PER_PASS)? {
+    for (id, after_event) in pending_questions(db, chat, None, 0, QUESTIONS_PER_PASS)? {
         if let Some(question) = db.question(chat, &id)? {
             questions.push(AskedQuestion {
                 definition: question,
@@ -453,14 +440,14 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
     let events = db
         .0
         .prepare_cached(
-            "SELECT id,type,text,payload FROM events WHERE run_id=?1 AND id>?2 AND (type IN \
+            "SELECT id,type,text,payload FROM events WHERE chat_id=?1 AND id>?2 AND (type IN \
              ('chat.user','chat.wakeup','turn.started','turn.completed','turn.failed','retry.scheduled') \
              OR (type='status' AND (text IN ('failed','cancelled','interrupted') \
              OR json_extract(payload,'$.chatOperation')='compact' \
              OR json_type(payload,'$.hookRuleTurn')='object' \
              OR json_type(payload,'$.hookRuleDepth')='integer'))) ORDER BY id LIMIT ?3",
         )?
-        .query_map(params![run, cursor, EVENTS], |row| {
+        .query_map(params![chat, cursor, EVENTS], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -480,7 +467,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
         // The page is ordered: a later page cannot precede this boundary
         // unless every element of this full page precedes it already.
         if included == QUESTIONS_PER_PASS
-            && !pending_questions(db, chat, &run, Some(id), included, 1)?.is_empty()
+            && !pending_questions(db, chat, Some(id), included, 1)?.is_empty()
         {
             complete = false;
             break;
@@ -517,7 +504,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
                             watch.emit(
                                 &mut emissions,
                                 CairnHookKind::ReplyReady,
-                                reply(db, &run, watch.started, id)?,
+                                reply(db, chat, watch.started, id)?,
                             );
                         } else if outcome == "failed" {
                             watch.error = failure(&previous["error"]);
@@ -583,7 +570,7 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
                     failure(&payload["error"]["message"]).or_else(|| failure(&text.into()));
             }
             "turn.completed" if watch.open && payload["afterStop"] != true => {
-                let reply = reply(db, &run, watch.started, id)?;
+                let reply = reply(db, chat, watch.started, id)?;
                 watch.emit(&mut emissions, CairnHookKind::ReplyReady, reply);
                 watch.end(&mut emissions, "completed");
             }
@@ -605,18 +592,18 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
     if complete {
         // Later events are not boundaries: the next pass need not read them again.
         let last: i64 = db.0.query_row(
-            "SELECT coalesce(max(id),?2) FROM events WHERE run_id=?1",
-            params![run, cursor],
+            "SELECT coalesce(max(id),?2) FROM events WHERE chat_id=?1",
+            params![chat, cursor],
             |row| row.get(0),
         )?;
         cursor = cursor.max(last);
     }
 
-    // Once every event is read and the run no longer works, a turn still open ends as
-    // its run did: a failure no retry continued, or a run stopped or failed without its
-    // turn reporting it, such as a queued wakeup cancelled before it started. A run that
+    // Once every event is read and the execution no longer works, a turn still open ends as
+    // it did: a failure no retry continued, or a conversation stopped or failed without its
+    // turn reporting it, such as a queued wakeup cancelled before it started. An execution that
     // succeeded still reports its turn's end.
-    let state = db.run(&run)?.unwrap_or(Json::Null);
+    let state = db.run(chat)?.unwrap_or(Json::Null);
     let status = RunStatus::of(&state);
     let working = status.is_some_and(RunStatus::is_active) || state["recoveryPending"] == true;
     if complete && watch.open && !working {
@@ -650,16 +637,15 @@ fn advance(db: &Db<'_>, chat: &str, at: i64) -> Result<Option<Advanced>> {
         && listened(db, &bound.creator, CairnHookKind::Progress)?
         && !progress_pending(db, watch.progress_event.as_deref())?
     {
-        let step = json!({ "step": step(db, &run, watch.started)? });
+        let step = json!({ "step": step(db, chat, watch.started)? });
         watch.emit(&mut emissions, CairnHookKind::Progress, step);
         watch.progress_at = at;
     }
 
-    if same_run && cursor == bound.cursor && watch == bound.watch && emissions.is_empty() {
+    if cursor == bound.cursor && watch == bound.watch && emissions.is_empty() {
         return Ok(None);
     }
     Ok(Some(Advanced {
-        run,
         cursor,
         watch,
         emissions,
@@ -746,7 +732,6 @@ fn fanout(
 
 fn apply(db: &Db<'_>, chat: &str, at: i64) -> Result<bool> {
     let Some(Advanced {
-        run,
         cursor,
         mut watch,
         emissions,
@@ -787,8 +772,8 @@ fn apply(db: &Db<'_>, chat: &str, at: i64) -> Result<bool> {
         delivered |= event.is_some();
     }
     db.0.execute(
-        "UPDATE hook_rule_conversations SET run_id=?2,cursor=?3,watch=?4 WHERE chat_id=?1",
-        params![chat, run, cursor, serde_json::to_string(&watch)?],
+        "UPDATE hook_rule_conversations SET cursor=?2,watch=?3 WHERE chat_id=?1",
+        params![chat, cursor, serde_json::to_string(&watch)?],
     )?;
     Ok(delivered)
 }
@@ -804,12 +789,13 @@ pub(super) async fn observe(s: &Service) -> Result<bool> {
                 .0
                 .prepare_cached(
                     "SELECT k.chat_id FROM hook_rule_conversations k JOIN conversations c ON c.id=k.chat_id \
-                     WHERE k.key IS NOT NULL AND c.lifecycle='active' AND c.run_id IS NOT NULL \
-                     AND c.agent_id=k.agent_id AND (k.run_id IS NOT c.run_id \
-                     OR json_extract(k.watch,'$.open')=1 OR json_extract(k.watch,'$.failed') IS NOT NULL \
-                     OR EXISTS(SELECT 1 FROM events e WHERE e.run_id=c.run_id AND e.id>k.cursor) \
+                     JOIN conversation_executions r ON r.chat_id=c.id \
+                     WHERE k.key IS NOT NULL AND c.lifecycle='active' \
+                     AND c.agent_id=k.agent_id AND ( \
+                     json_extract(k.watch,'$.open')=1 OR json_extract(k.watch,'$.failed') IS NOT NULL \
+                     OR EXISTS(SELECT 1 FROM events e WHERE e.chat_id=c.id AND e.id>k.cursor) \
                      OR EXISTS(SELECT 1 FROM hook_rule_question_order o JOIN chat_questions q ON q.id=o.question_id \
-                       WHERE q.chat_id=k.chat_id AND q.run_id=c.run_id \
+                       WHERE q.chat_id=k.chat_id \
                        AND NOT EXISTS(SELECT 1 FROM hook_rule_reported_questions r WHERE r.question_id=q.id))) \
                      ORDER BY k.chat_id",
                 )?

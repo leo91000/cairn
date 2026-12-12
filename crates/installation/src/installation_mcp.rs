@@ -184,23 +184,18 @@ async fn record_reading(s: &Service, run: &Value, name: &str, args: &Value) -> R
         name,
         "list_chat_side_questions" | "ask_chat_side_question" | "cancel_chat_side_question"
     );
-    let run_id = text(run, "id").to_owned();
-    let (chat, target_run) = (
-        args["chatId"].as_str().map(str::to_owned),
-        args["runId"].as_str().map(str::to_owned),
-    );
+    let run_id = text(run, "chatId").to_owned();
+    let chat = args["chatId"].as_str().map(str::to_owned);
     s.store
         .transaction(move |db| {
-            let Some(own) = db.conversation_for_run(&run_id)? else {
+            let Some(own) = db.conversation(&run_id)? else {
                 return Ok(());
             };
             // Side questions have no writer attestation, even in this conversation.
             // Listing, cancellation and idempotent asks can return retained text or
             // answers from another person or an agent.
-            let only_own = !unattested_side_questions
-                && (chat.is_some() || target_run.is_some())
-                && chat.as_ref().is_none_or(|chat| *chat == own.id)
-                && target_run.as_ref().is_none_or(|run| *run == run_id);
+            let only_own =
+                !unattested_side_questions && chat.as_ref().is_some_and(|chat| *chat == own.id);
             if !only_own {
                 crate::conversation_writers::record_entry(
                     db,
@@ -440,7 +435,7 @@ pub(crate) async fn operation(
         // Bound the shared RPC frame while placement can await nested node work.
         return crate::native::policy::PARENT
             .scope(
-                crate::validation::text(&run, "id").to_owned(),
+                crate::validation::text(&run, "chatId").to_owned(),
                 Box::pin(op.invoke(
                     s,
                     args,
@@ -467,28 +462,6 @@ pub(crate) async fn operation(
             )
             .await;
     }
-    if let Some(op) = crate::capabilities::run_operation(name) {
-        let origin = crate::validation::text(&run, "id").to_owned();
-        return crate::native::policy::PARENT
-            .scope(
-                origin,
-                op.invoke(
-                    s,
-                    args,
-                    crate::capabilities::ResumeContext::Installation(bearer.to_owned()),
-                    None,
-                ),
-            )
-            .await;
-    }
-    if name == cairn_contracts::RESUME_RUN_ID {
-        let input = crate::capabilities::RESUME_RUN.decode(args)?;
-        let context = crate::capabilities::ResumeContext::Installation(bearer.to_owned());
-        let output = crate::capabilities::RESUME_RUN
-            .invoke(s, input, context, None)
-            .await?;
-        return Ok(serde_json::to_value(output)?);
-    }
     let input = match name {
         "create_chat" => Some(&mut args),
         _ => None,
@@ -506,7 +479,7 @@ async fn invoke(s: &Arc<Service>, bearer: &str, name: &str, args: Value) -> Resu
     let run = authorize(s, bearer).await?;
     crate::native::policy::PARENT
         .scope(
-            text(&run, "id").to_owned(),
+            text(&run, "chatId").to_owned(),
             invoke_inner(s, bearer, name, args),
         )
         .await

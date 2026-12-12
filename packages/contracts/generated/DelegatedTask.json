@@ -77,12 +77,6 @@
         "null"
       ]
     },
-    "runId": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "status": {
       "pattern": "^(idle|queued|running|waiting|succeeded|failed|cancelled|interrupted)$",
       "type": "string"

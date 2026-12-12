@@ -622,7 +622,10 @@ async fn direct_private_files_larger_than_a_frame_stream_in_identity_encoding() 
     send_frame(
         channel.as_ref(),
         1,
-        &request("small", &format!("/api/runs/{small_run}/artifacts/{small}")),
+        &request(
+            "small",
+            &format!("/api/chats/{small_run}/artifacts/{small}"),
+        ),
     )
     .await;
     let Frame::Response(reply) = response(channel.as_ref()).await else {
@@ -631,7 +634,10 @@ async fn direct_private_files_larger_than_a_frame_stream_in_identity_encoding() 
     assert_eq!(reply.body, b"small file");
 
     // A client predating this route's stream classification still asks for gzip.
-    let mut download = request("download", &format!("/api/runs/{run}/artifacts/{artifact}"));
+    let mut download = request(
+        "download",
+        &format!("/api/chats/{run}/artifacts/{artifact}"),
+    );
     if let Frame::Request(request) = &mut download {
         request.headers = vec![("accept-encoding".into(), "gzip".into())];
     }

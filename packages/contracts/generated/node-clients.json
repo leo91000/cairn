@@ -4,21 +4,21 @@
     "method": "GET",
     "name": "getConversationPlacement",
     "output": "ConversationPlacement",
-    "path": "/nodes/placement/{runId}"
+    "path": "/nodes/placement/{chatId}"
   },
   {
     "input": "ConfigurePlacementInput",
     "method": "PUT",
     "name": "configureConversationPlacement",
     "output": "ConversationPlacement",
-    "path": "/nodes/placement/{runId}"
+    "path": "/nodes/placement/{chatId}"
   },
   {
     "input": "MoveToNodeInput",
     "method": "POST",
     "name": "moveConversationToNode",
     "output": "MoveToNodeOutput",
-    "path": "/nodes/placement/{runId}/move"
+    "path": "/nodes/placement/{chatId}/move"
   },
   {
     "input": "ReleaseExclusiveInput",

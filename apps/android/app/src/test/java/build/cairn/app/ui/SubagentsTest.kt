@@ -1,7 +1,7 @@
 package build.cairn.app.ui
 
 import build.cairn.app.data.Chat
-import build.cairn.app.data.RunEvent
+import build.cairn.app.data.ChatEvent
 import kotlinx.serialization.json.*
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -13,20 +13,20 @@ import org.junit.Test
 class SubagentsTest {
     private var serial = 0L
 
-    private fun event(type: String, payload: JsonObject, runId: String = "run"): RunEvent {
+    private fun event(type: String, payload: JsonObject, chatId: String = "run"): ChatEvent {
         val id = ++serial
-        return RunEvent(
+        return ChatEvent(
             id = id,
             createdAt = id * 1000,
             type = type,
             text = "",
             payload = (payload)?.let { kotlinx.serialization.json.JsonObject(it) },
-            runId = runId,
+            chatId = chatId,
         )
     }
 
-    private fun item(type: String, runId: String = "run", body: JsonObjectBuilder.() -> Unit) =
-        event(type, buildJsonObject { put("item", buildJsonObject(body)) }, runId)
+    private fun item(type: String, chatId: String = "run", body: JsonObjectBuilder.() -> Unit) =
+        event(type, buildJsonObject { put("item", buildJsonObject(body)) }, chatId)
 
     private fun user(text: String) =
         event(
@@ -40,10 +40,10 @@ class SubagentsTest {
     private fun subagent(
         type: String,
         id: String,
-        runId: String = "run",
+        chatId: String = "run",
         body: JsonObjectBuilder.() -> Unit = {},
     ) =
-        item(type, runId) {
+        item(type, chatId) {
             put("id", id)
             put("type", "subagent")
             put("name", id)
@@ -77,7 +77,7 @@ class SubagentsTest {
 
     private fun turn(type: String) = event(type, buildJsonObject { put("type", type) })
 
-    private fun teams(events: List<RunEvent>) =
+    private fun teams(events: List<ChatEvent>) =
         fixtureEntries(events, chat = true).filter { it.agents.isNotEmpty() }.map { it.agents }
 
     private fun Subagent.commands() = steps.map {
@@ -502,8 +502,8 @@ class SubagentsTest {
                         subagent("item.started", "Previous"),
                         command("unfinished", "pnpm test", parent = "Previous", running = true),
                         turn("turn.failed"),
-                        event("turn.started", buildJsonObject {}, runId = "next-run"),
-                        subagent("item.started", "Previous", runId = "next-run"),
+                        event("turn.started", buildJsonObject {}, chatId = "next-run"),
+                        subagent("item.started", "Previous", chatId = "next-run"),
                     )
                 )
                 .flatten()
@@ -764,15 +764,15 @@ class SubagentsTest {
         assertEquals(SubagentState.RUNNING, team.first().state(active = false))
 
         fun follow(chat: Chat?) = team.first().followed(chat).let { it.state to it.summary(false) }
-        val chat = Chat(id = "a", status = "running", runId = "child")
+        val chat = Chat(id = "a", status = "running")
         assertEquals(SubagentState.RUNNING to "En cours", follow(chat))
         assertEquals(
             SubagentState.RUNNING to "En attente d’un runner",
-            follow(chat.copy(status = "queued", runId = null)),
+            follow(chat.copy(status = "queued")),
         )
         assertEquals(
             SubagentState.STOPPED to "Arrêtée",
-            follow(chat.copy(status = "idle", runId = null)),
+            follow(chat.copy(status = "idle")),
         )
         assertEquals(
             SubagentState.RUNNING to "Pose une question",

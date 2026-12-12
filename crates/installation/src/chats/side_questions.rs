@@ -94,7 +94,7 @@ fn answers(run: Option<&Value>, open: &Open) -> bool {
     run.is_some_and(|run| {
         RunStatus::of(run) == Some(RunStatus::Running)
             && run["sideQuestionsClosed"] != true
-            && text(run, "id") == open.run_id
+            && text(run, "chatId") == open.run_id
             && turn(run) == open.turn
     })
 }
@@ -170,7 +170,7 @@ fn open_question(db: &Db<'_>, question: &ChatSideQuestion, turn: &str, about: &s
         return Ok(());
     }
     let open = Open {
-        run_id: question.run_id.clone(),
+        run_id: question.chat_id.clone(),
         turn: turn.to_owned(),
         about: about.to_owned(),
         status: question.status,
@@ -208,8 +208,8 @@ fn reply_start(
     let mut resolved = event_id;
     if event_id.is_none() {
         let turns: i64 = db.0.query_row(
-            "SELECT COUNT(DISTINCT COALESCE((SELECT MAX(t.id) FROM events t WHERE t.run_id=e.run_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0))
-             FROM events e WHERE e.run_id=?1 AND json_extract(e.payload,'$.item.type')='agent_message' AND json_extract(e.payload,'$.item.id')=?2",
+            "SELECT COUNT(DISTINCT COALESCE((SELECT MAX(t.id) FROM events t WHERE t.chat_id=e.chat_id AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id<e.id),0))
+             FROM events e WHERE e.chat_id=?1 AND json_extract(e.payload,'$.item.type')='agent_message' AND json_extract(e.payload,'$.item.id')=?2",
             rusqlite::params![run_id, item_id],
             |row| row.get(0),
         )?;
@@ -222,7 +222,7 @@ fn reply_start(
             ));
         }
         resolved = db.0.query_row(
-            "SELECT MIN(id) FROM events WHERE run_id=?1 AND json_extract(payload,'$.item.type')='agent_message' AND json_extract(payload,'$.item.id')=?2",
+            "SELECT MIN(id) FROM events WHERE chat_id=?1 AND json_extract(payload,'$.item.type')='agent_message' AND json_extract(payload,'$.item.id')=?2",
             rusqlite::params![run_id, item_id],
             |row| row.get(0),
         )?;
@@ -230,11 +230,11 @@ fn reply_start(
     let reply: Option<String> = if let Some(event_id) = event_id {
         db.0.prepare_cached(
             "SELECT COALESCE(json_extract(e.payload,'$.item.text'),e.text) FROM events e
-             WHERE e.run_id=?1 AND e.id>=?2
-               AND e.id<COALESCE((SELECT MIN(t.id) FROM events t WHERE t.run_id=?1 AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>?2),9223372036854775807)
+             WHERE e.chat_id=?1 AND e.id>=?2
+               AND e.id<COALESCE((SELECT MIN(t.id) FROM events t WHERE t.chat_id=?1 AND (t.type IN ('turn.started','turn.completed','turn.failed') OR (t.type='status' AND json_type(t.payload,'$.attempt')='true')) AND t.id>?2),9223372036854775807)
                AND json_extract(e.payload,'$.item.type')='agent_message' AND json_extract(e.payload,'$.item.id')=?3
                AND COALESCE(json_extract(e.payload,'$.item.text'),e.text)!=''
-               AND EXISTS (SELECT 1 FROM events a WHERE a.run_id=?1 AND a.id=?2 AND json_extract(a.payload,'$.item.type')='agent_message' AND json_extract(a.payload,'$.item.id')=?3)
+               AND EXISTS (SELECT 1 FROM events a WHERE a.chat_id=?1 AND a.id=?2 AND json_extract(a.payload,'$.item.type')='agent_message' AND json_extract(a.payload,'$.item.id')=?3)
              ORDER BY e.id DESC LIMIT 1",
         )?
         .query_row(rusqlite::params![run_id, event_id, item_id], |row| row.get(0))
@@ -244,7 +244,7 @@ fn reply_start(
         db
         .0
         .prepare_cached(
-            "SELECT COALESCE(json_extract(payload,'$.item.text'),text) FROM events WHERE run_id=?1 AND json_extract(payload,'$.item.type')='agent_message' AND json_extract(payload,'$.item.id')=?2 ORDER BY id DESC LIMIT 1",
+            "SELECT COALESCE(json_extract(payload,'$.item.text'),text) FROM events WHERE chat_id=?1 AND json_extract(payload,'$.item.type')='agent_message' AND json_extract(payload,'$.item.id')=?2 ORDER BY id DESC LIMIT 1",
         )?
         .query_row(rusqlite::params![run_id, item_id], |row| row.get(0))
         .optional()?
@@ -424,7 +424,7 @@ fn ask(
         ));
     }
 
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     if let Some(unavailable) = unavailable(run.as_ref()) {
         return Err(Error::conflict(reason(unavailable)));
     }
@@ -460,7 +460,6 @@ fn ask(
     let mut question = ChatSideQuestion {
         id: input.id,
         chat_id: chat_id.to_owned(),
-        run_id: text(&run, "id").to_owned(),
         text: input.text,
         quote: input.quote,
         item_id: input.item_id,
@@ -474,7 +473,7 @@ fn ask(
     };
     let (reply, resolved_event) = reply_start(
         db,
-        &question.run_id,
+        &question.chat_id,
         &question.item_id,
         question.reply_event_id.parse().ok(),
     )?;
@@ -571,7 +570,7 @@ fn settle(
     let Some(mut question) = find(db, text(&chat, "id"), id)? else {
         return Ok(());
     };
-    if question.status != SideQuestionStatus::Pending || question.run_id != run_id {
+    if question.status != SideQuestionStatus::Pending || question.chat_id != run_id {
         return Ok(());
     }
     // Only the turn it was asked during answers it; it expires otherwise.
@@ -606,7 +605,7 @@ pub(crate) fn open_chats(db: &Db<'_>) -> Result<HashSet<String>> {
 /// Whether some open side question's turn is not running any more.
 pub(crate) fn expiring(db: &Db<'_>, chat_id: &str) -> Result<bool> {
     let chat = conversation(db, chat_id)?;
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     Ok(open(db, chat_id)?
         .iter()
         .any(|(_, open)| !answers(run.as_ref(), open)))
@@ -616,7 +615,7 @@ pub(crate) fn expiring(db: &Db<'_>, chat_id: &str) -> Result<bool> {
 /// asked during is not running any more.
 pub(crate) fn expire(db: &Db<'_>, chat_id: &str) -> Result<()> {
     let chat = conversation(db, chat_id)?;
-    let run = db.run(chat.run_id.as_deref().unwrap_or(""))?;
+    let run = db.run(&chat.id)?;
     for (id, open) in open(db, chat_id)? {
         if answers(run.as_ref(), &open) {
             continue;
@@ -950,7 +949,6 @@ mod tests {
         ChatSideQuestion {
             id: "a".into(),
             chat_id: "c".into(),
-            run_id: "r".into(),
             text: "Why this order?".into(),
             quote: quote.into(),
             item_id: String::new(),
@@ -986,11 +984,11 @@ mod tests {
             db.add_run_fixture(&json!({ "id": "r", "taskId": "r", "createdAt": 0, "status": "running" }))?;
             for (id, text) in [(11, "First draft"), (12, "First reply"), (14, "Later reply")] {
                 db.0.execute(
-                    "INSERT INTO events(id,run_id,created_at,type,text,payload) VALUES(?1,'r',0,'item.completed','',?2)",
+                    "INSERT INTO events(id,chat_id,created_at,type,text,payload) VALUES(?1,'r',0,'item.completed','',?2)",
                     rusqlite::params![id, json!({ "item": { "type": "agent_message", "id": "reused", "text": text } }).to_string()],
                 )?;
             }
-            db.0.execute("INSERT INTO events(id,run_id,created_at,type,text) VALUES(13,'r',0,'turn.completed','')", [])?;
+            db.0.execute("INSERT INTO events(id,chat_id,created_at,type,text) VALUES(13,'r',0,'turn.completed','')", [])?;
             assert_eq!(reply_start(db, "r", "reused", Some(11))?, ("First reply".to_owned(), Some(11)));
             assert_eq!(reply_start(db, "r", "reused", Some(14))?, ("Later reply".to_owned(), Some(14)));
             assert!(reply_start(db, "r", "another", Some(11)).is_err());
@@ -1044,12 +1042,12 @@ mod tests {
         store
             .read(|db| {
                 let (first, last): (i64, i64) = db.0.query_row(
-                    "SELECT MIN(id),MAX(id) FROM events WHERE run_id='r' AND json_extract(payload,'$.item.id')='reused'",
+                    "SELECT MIN(id),MAX(id) FROM events WHERE chat_id='r' AND json_extract(payload,'$.item.id')='reused'",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )?;
                 let cards: i64 = db.0.query_row(
-                    "SELECT COUNT(*) FROM timeline_entries WHERE run_id='r' AND kind='agentMessage'",
+                    "SELECT COUNT(*) FROM timeline_entries WHERE chat_id='r' AND kind='agentMessage'",
                     [],
                     |row| row.get(0),
                 )?;
@@ -1206,7 +1204,7 @@ mod tests {
                     open_question(db, &entry, "turn", "")?;
                 }
                 let mut run = json!({
-                    "id": "r",
+                    "chatId": "c",
                     "status": "running",
                     "chatExecution": { "messageId": "turn" },
                     "snapshot": { "agent": { "provider": "claude" } },
@@ -1234,7 +1232,7 @@ mod tests {
                 open_question(db, &question(""), "turn", "")?;
                 let run = |provider: &str, announced: bool| {
                     json!({
-                        "id": "r",
+                        "chatId": "c",
                         "status": "running",
                         "chatExecution": { "messageId": "turn" },
                         "snapshot": { "agent": { "provider": provider } },
@@ -1261,30 +1259,29 @@ mod tests {
         let store = crate::store::Store::open(root.path()).unwrap();
         let chat = crate::chats::list_measurements::chat_id(0);
         let chat_for_assertions = chat.clone();
+        let chat_for_tx = chat.clone();
         store
             .transaction(move |db| {
+                let conversation: crate::chats::Conversation = serde_json::from_value(json!({
+                    "id": chat_for_tx, "slug": "test-chat", "title": "Test", "agentId": "agent",
+                    "createdAt": 0, "updatedAt": 0,
+                }))?;
+                db.save_conversation(&conversation)?;
                 db.add_run_fixture(
                     &json!({
-                        "id": "r", "taskId": "r", "createdAt": 0, "status": "running",
+                        "chatId": chat_for_tx, "createdAt": 0, "status": "running",
                         "snapshot": { "agent": { "provider": "claude" } },
                         "chatExecution": { "messageId": "same-turn" }, "sideQuestions": true, "sideQuestionsCompacting": false,
                     }),
                 )?;
-                let conversation: crate::chats::Conversation = serde_json::from_value(json!({
-                    "id": chat, "slug": "test-chat", "title": "Test", "agentId": "agent",
-                    "createdAt": 0, "updatedAt": 0, "runId": "r",
-                }))?;
-                db.save_conversation(&conversation)?;
-                for (id, run, status) in [
-                    ("pending", "r", SideQuestionStatus::Pending),
-                    ("withdrawn", "r", SideQuestionStatus::Cancelled),
-                    ("answered", "r", SideQuestionStatus::Answered),
-                    ("other-run", "other", SideQuestionStatus::Pending),
+                for (id, status) in [
+                    ("pending", SideQuestionStatus::Pending),
+                    ("withdrawn", SideQuestionStatus::Cancelled),
+                    ("answered", SideQuestionStatus::Answered),
                 ] {
                     let mut entry = question("");
                     entry.id = id.into();
-                    entry.chat_id = chat.clone();
-                    entry.run_id = run.into();
+                    entry.chat_id = chat_for_tx.clone();
                     entry.status = status;
                     open_question(db, &entry, "same-turn", "")?;
                 }
@@ -1296,7 +1293,7 @@ mod tests {
         std::fs::create_dir(&inbox).unwrap();
         let selected_chat = chat_for_assertions.clone();
         let old_delivery = store
-            .read(move |db| deliveries(db, &selected_chat, &db.run("r")?.unwrap()))
+            .read(move |db| deliveries(db, &selected_chat, &db.run(&selected_chat)?.unwrap()))
             .await
             .unwrap()
             .into_iter()
@@ -1314,13 +1311,13 @@ mod tests {
         // The inbox entry predates compaction, which must also be cleared when
         // a replacement attempt withdraws the old execution's announcement.
         store
-            .update_run_boundary("r", json!({ "sideQuestionsCompacting": true }))
+            .update_run_boundary(&chat, json!({ "sideQuestionsCompacting": true }))
             .await
             .unwrap();
-        withdraw_announcement(&store, "r", root.path())
+        withdraw_announcement(&store, &chat, root.path())
             .await
             .unwrap();
-        let run = store.run("r").await.unwrap();
+        let run = store.run(&chat).await.unwrap();
         assert!(run["sideQuestions"].is_null());
         assert!(run["sideQuestionsCompacting"].is_null());
         assert!(unavailable(Some(&run)).is_some());
@@ -1330,12 +1327,12 @@ mod tests {
         // A later adapter can announce again on the same run and turn, but cannot
         // receive or settle a question belonging to the exhausted attempt.
         store
-            .update_run_boundary("r", json!({ "sideQuestions": true }))
+            .update_run_boundary(&chat, json!({ "sideQuestions": true }))
             .await
             .unwrap();
         publish_inbox(
             &store,
-            "r",
+            &chat,
             "same-turn",
             &inbox,
             vec![old_delivery, json!({ "id": "steer", "text": "continue" })],
@@ -1359,10 +1356,15 @@ mod tests {
                     find(db, &chat_for_assertions, "answered")?.unwrap().status,
                     SideQuestionStatus::Answered
                 );
-                let remaining = open(db, &chat_for_assertions)?;
-                assert_eq!(remaining.len(), 1);
-                assert_eq!(remaining[0].0, "other-run");
-                assert!(deliveries(db, &chat_for_assertions, &db.run("r")?.unwrap())?.is_empty());
+                assert!(open(db, &chat_for_assertions)?.is_empty());
+                assert!(
+                    deliveries(
+                        db,
+                        &chat_for_assertions,
+                        &db.run(&chat_for_assertions)?.unwrap()
+                    )?
+                    .is_empty()
+                );
                 Ok(())
             })
             .await
@@ -1398,7 +1400,7 @@ mod tests {
             about: String::new(),
             status: SideQuestionStatus::Pending,
         };
-        let run = |status: &str, turn: &str| json!({ "id": "run", "status": status, "chatExecution": { "messageId": turn } });
+        let run = |status: &str, turn: &str| json!({ "chatId": "run", "status": status, "chatExecution": { "messageId": turn } });
         assert!(answers(Some(&run("running", "message-1")), &open));
         // Retrying later, waiting, finishing or another turn does not.
         assert!(!answers(Some(&run("queued", "message-1")), &open));
@@ -1421,7 +1423,6 @@ mod tests {
         let typical = |chat: usize, index: usize| ChatSideQuestion {
             id: format!("00000000-0000-4000-9000-{:06}{index:06}", chat),
             chat_id: chat_id(chat),
-            run_id: format!("run-{chat}"),
             text: "Why does the migration have to run before the new handler?".into(),
             quote: "Run the migration first, then deploy the handler.".repeat(4),
             item_id: format!("item-{index}"),

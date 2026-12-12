@@ -209,7 +209,7 @@ async fn expired_installation_authorization_cannot_publish_a_prepared_package() 
     .await;
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges {
                 status: Some(RunStatus::Succeeded),
                 ..Default::default()
@@ -261,11 +261,9 @@ async fn quota_coding_agent_switch_has_equivalent_public_and_builtin_tools() {
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
-        let detail = s.chat_detail(chat_id).await.unwrap();
-        let run_id = text(&detail, "runId");
         s.store
             .change_run(
-                run_id,
+                chat_id,
                 cairn_installation::runs::RunChanges {
                     account_wait_reason: Some(Some(
                         "Waiting for a Codex account with available usage.".into(),
@@ -293,7 +291,7 @@ async fn quota_coding_agent_switch_has_equivalent_public_and_builtin_tools() {
             result(&options)["choices"],
             json!([{"provider":"claude","label":"Claude Code"}])
         );
-        let input = json!({"chatId":chat_id,"runId":run_id,"turnId":message_id,"requestId":uuid::Uuid::new_v4(),"provider":"claude"});
+        let input = json!({"chatId":chat_id,"turnId":message_id,"requestId":uuid::Uuid::new_v4(),"provider":"claude"});
         let denied = public_call(&s, &["read"], "switch_chat_coding_agent", input.clone()).await;
         assert_eq!(denied["result"]["isError"], true);
         let switched = invoke("switch_chat_coding_agent", input.clone()).await;
@@ -1056,8 +1054,8 @@ async fn eventless_side_question_stays_on_its_reply_after_item_id_reuse() {
         .await
         .unwrap();
     let (run, _) = active_run(&s, &claude).await;
-    let run_id = run["id"].as_str().unwrap();
-    let chat_id = text(&run, "taskId").to_owned();
+    let run_id = run["chatId"].as_str().unwrap();
+    let chat_id = run_id.to_owned();
     s.side_questions_available(run_id, true).await.unwrap();
     let item = |text: &str| {
         json!({
@@ -1124,8 +1122,8 @@ async fn oversized_numeric_reply_identities_are_refused_on_http_and_both_tools()
         .await
         .unwrap();
     let (run, _) = active_run(&s, &claude).await;
-    let run_id = run["id"].as_str().unwrap();
-    let chat_id = text(&run, "taskId").to_owned();
+    let run_id = run["chatId"].as_str().unwrap();
+    let chat_id = run_id.to_owned();
     s.side_questions_available(run_id, true).await.unwrap();
     s.store
         .event(
@@ -1234,8 +1232,8 @@ async fn pruned_side_question_ids_cannot_be_replayed_or_reused() {
         .await
         .unwrap();
     let (run, _) = active_run(&s, &claude).await;
-    let run_id = run["id"].as_str().unwrap();
-    let chat_id = text(&run, "taskId").to_owned();
+    let run_id = run["chatId"].as_str().unwrap();
+    let chat_id = run_id.to_owned();
     s.side_questions_available(run_id, true).await.unwrap();
     let old_id = uuid::Uuid::new_v4().to_string();
     for index in 0..31 {
@@ -1248,7 +1246,7 @@ async fn pruned_side_question_ids_cannot_be_replayed_or_reused() {
             .set(
                 &format!("chat-side-question:{chat_id}:{question_id}"),
                 json!({
-                    "id": question_id, "chatId": chat_id, "runId": run_id, "text": "Old question",
+                    "id": question_id, "chatId": chat_id, "text": "Old question",
                     "quote": "", "itemId": "", "replyEventId": "", "provider": "claude",
                     "status": "answered", "answer": "Done", "error": null,
                     "createdAt": index, "settledAt": index + 1,
@@ -1294,8 +1292,8 @@ async fn automatic_compaction_closes_side_questions_on_http_and_both_mcp_surface
         .await
         .unwrap();
     let (target, _) = active_run(&s, &claude).await;
-    let run_id = target["id"].as_str().unwrap();
-    let chat_id = text(&target, "taskId").to_owned();
+    let run_id = target["chatId"].as_str().unwrap();
+    let chat_id = run_id.to_owned();
     s.side_questions_available(run_id, true).await.unwrap();
     let app = common::relay_fixture::router(s.clone()).await.unwrap();
     let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
@@ -1406,8 +1404,8 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
         .await
         .unwrap();
     let (target, _) = active_run(&s, &claude).await;
-    let run_id = target["id"].as_str().unwrap().to_owned();
-    let chat_id = text(&target, "taskId").to_owned();
+    let run_id = target["chatId"].as_str().unwrap().to_owned();
+    let chat_id = run_id.clone();
     s.store.event(
         &run_id,
         &cairn_contracts::EventKind::ItemCompleted,
@@ -1494,7 +1492,7 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     let first = ask("Why this order?");
     let asked = call(&s, &configuration, "ask_chat_side_question", first.clone()).await;
     assert_eq!(result(&asked)["status"], "pending");
-    assert_eq!(result(&asked)["runId"], run_id.as_str());
+    assert_eq!(result(&asked)["chatId"], chat_id.as_str());
     assert_eq!(result(&asked)["provider"], "claude");
     assert!(!result(&asked)["replyEventId"].as_str().unwrap().is_empty());
     let repeated = call(&s, &configuration, "ask_chat_side_question", first.clone()).await;
@@ -1834,9 +1832,9 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
     assert_eq!(late["result"]["isError"], true);
 
     // A Codex release before `thread/sample` declines them, and the reason names Codex.
-    let codex_id = codex["id"].as_str().unwrap();
+    let codex_id = codex["chatId"].as_str().unwrap();
     s.side_questions_available(codex_id, false).await.unwrap();
-    let codex_chat_id = text(&codex, "taskId");
+    let codex_chat_id = codex_id;
     let refused = call(
         &s,
         &configuration,
@@ -1884,8 +1882,8 @@ async fn side_questions_are_asked_withdrawn_and_answered_beside_the_running_repl
 
     // A deleted conversation fails the side questions its stopped turn left.
     let (deleted_run, _) = active_run(&s, &claude).await;
-    let deleted_run_id = deleted_run["id"].as_str().unwrap().to_owned();
-    let deleted_id = text(&deleted_run, "taskId");
+    let deleted_run_id = deleted_run["chatId"].as_str().unwrap().to_owned();
+    let deleted_id = deleted_run_id.as_str();
     s.side_questions_available(&deleted_run_id, true)
         .await
         .unwrap();

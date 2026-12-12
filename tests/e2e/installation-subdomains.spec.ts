@@ -513,7 +513,6 @@ async function runInstallationSubdomainJourney(
       const destinations = [
         ['r', '/rules', page.getByRole('heading', { name: 'Rules', exact: true, level: 1 })],
         ['f', '/', page.locator('.fil [data-responsive-nav="fil-filter"]:visible')],
-        ['u', '/runs', page.getByRole('heading', { name: 'Run history', exact: true, level: 1 })],
       ] as const
       for (const [key, path, focus] of destinations) {
         const draftId = await openAccountWithDraft(text, workspace)

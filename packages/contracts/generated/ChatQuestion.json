@@ -112,9 +112,6 @@
         "null"
       ]
     },
-    "runId": {
-      "type": "string"
-    },
     "source": {
       "default": "",
       "type": "string"
@@ -127,7 +124,6 @@
   "required": [
     "id",
     "chatId",
-    "runId",
     "blocking",
     "status",
     "fields"

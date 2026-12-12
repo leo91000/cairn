@@ -1454,7 +1454,7 @@ async fn queued_speed_is_kept_and_planned_as_asked() {
 
     service.chat_tick(&HashSet::new()).await.unwrap();
     let detail = service.chat_detail(chat_id).await.unwrap();
-    let run = detail["run"].clone();
+    let run = detail["execution"].clone();
     assert_eq!(run["snapshot"]["agent"]["speed"], "priority");
     assert_eq!(run["snapshot"]["agent"]["model"], "fixture-deep");
     let steer = json!({ "id": id(), "text": "Faster", "mode": "steer", "speed": "standard" });
@@ -1466,7 +1466,7 @@ async fn queued_speed_is_kept_and_planned_as_asked() {
     // Planning asks for the chosen tier; the turn checks it with the Codex process that runs
     // it. Without a chosen speed the turn asks for Standard: Codex's app server neither applies
     // the model's catalog default nor resets a thread that ran at another speed.
-    let run_id = run["id"].as_str().unwrap().to_owned();
+    let run_id = run["chatId"].as_str().unwrap().to_owned();
     let configure = async |model: &str, speed: &str| {
         let mut plan = json!({
             "runId": run_id,
@@ -1638,7 +1638,7 @@ async fn queued_reasoning_is_idempotent_editable_and_part_of_the_run_snapshot() 
     service.chat_tick(&HashSet::new()).await.unwrap();
     let detail = service.chat_detail(chat_id).await.unwrap();
     assert!(
-        detail["run"].is_object(),
+        detail["execution"].is_object(),
         "{:?}",
         service
             .store
@@ -1646,8 +1646,14 @@ async fn queued_reasoning_is_idempotent_editable_and_part_of_the_run_snapshot() 
             .await
             .unwrap()
     );
-    assert_eq!(detail["run"]["snapshot"]["agent"]["reasoning"], "medium");
-    assert_eq!(detail["run"]["snapshot"]["agent"]["model"], "fixture-deep");
+    assert_eq!(
+        detail["execution"]["snapshot"]["agent"]["reasoning"],
+        "medium"
+    );
+    assert_eq!(
+        detail["execution"]["snapshot"]["agent"]["model"],
+        "fixture-deep"
+    );
     let steer = json!({ "id": id(), "text": "More detail", "mode": "steer", "reasoning": "ultra" });
     assert_eq!(
         service.chat_send(chat_id, steer).await.unwrap_err().status,
@@ -1981,7 +1987,7 @@ async fn parallel_capacity_prefers_usage_and_lowering_limits_does_not_stop_runs(
     let view = common::account_fixture::update_account_fixture(&service, &ids[0], &limit(json!(1)))
         .await
         .unwrap();
-    assert_eq!(view["activeRunIds"].as_array().unwrap().len(), 2);
+    assert_eq!(view["activeChatIds"].as_array().unwrap().len(), 2);
     let third = acquire(&service, "33333333-3333-4333-8333-333333333333", "").await;
     assert_eq!(third.account_id, ids[1]);
     for invalid in [json!(0), json!(-1), json!(1.5), json!("2"), Value::Null] {

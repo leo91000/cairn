@@ -1,4 +1,4 @@
-import type { Run } from '../../../packages/contracts/contracts'
+import type { ConversationExecution } from '../../../packages/contracts/contracts'
 import type { TimelineEntry } from '../../../packages/contracts/live'
 import { providers } from '../../../packages/contracts/accounts'
 import { limitReset } from './engine-status'
@@ -35,11 +35,11 @@ export function isQuotaWait(run: { status: string, accountWaitReason?: string | 
 }
 
 /** Only a current failure or the manager's explicit capacity wait can promise recovery. */
-export function chatQuota(run: Run | null | undefined, cards: TimelineEntry[]): ChatQuota | null {
+export function chatQuota(run: ConversationExecution | null | undefined, cards: TimelineEntry[]): ChatQuota | null {
   if (!run)
     return null
   // The server marks the current turn's usage-limit failure, with the reset the engine gave.
-  const current = cards.findLast(card => card.runId === run.id && card.content.kind === 'notice' && card.content.notice.quota?.current)
+  const current = cards.findLast(card => card.chatId === run.chatId && card.content.kind === 'notice' && card.content.notice.quota?.current)
   const quota = current?.content.kind === 'notice' ? current.content.notice.quota : undefined
   const failureMessage = quota?.message ?? ''
   const failureReset = quota?.resetsAt ?? null

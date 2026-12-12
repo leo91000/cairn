@@ -183,14 +183,13 @@ test('edits supporting files and cancels work without losing history', async ({
     page.getByRole('heading', { name: 'Checks', exact: true }),
   ).toBeVisible()
   await page.keyboard.press('Escape')
-  const { run } = await startConversation(workspace, 'Keep prior runs', 'fixture:chat-hang')
-  await page.goto(workspacePath(`/runs/${run.id}`))
-  await expect(page.getByRole('button', { name: 'Stop run', exact: true })).toBeVisible()
-  await page.getByRole('button', { name: 'Stop run', exact: true }).click()
-  await page.getByRole('dialog').getByRole('button', { name: 'Stop run', exact: true }).click()
-  await expect.poll(() => workspace.service.store.run(run.id)?.status).toBe('cancelled')
-  await page.getByRole('link', { name: 'Back to runs' }).click()
-  await expect(page.locator(`a[href="${workspacePath(`/runs/${run.id}`)}"]`).first()).toBeVisible()
+  const { chat } = await startConversation(workspace, 'Keep prior conversations', 'fixture:chat-hang')
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await expect(page.getByRole('button', { name: 'Stop response', exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Stop response', exact: true }).click()
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('cancelled')
+  await page.goto(workspacePath('/'))
+  await expect(page.locator(`[data-fil-key="chat:${chat.id}"]`).first()).toBeVisible()
 })
 
 test('approves a scoped OAuth connector and revokes its grant', async ({

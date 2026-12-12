@@ -204,33 +204,25 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
 
     let (_, created_chat) = owner(&s, "POST", "/api/chats", json!({ "agentId": reviewer })).await;
     let chat = created_chat["id"].as_str().unwrap().to_owned();
-    // The current and earlier runs both follow this conversation's authority.
-    let chat_run = cairn_installation::config::id();
-    let earlier_run = cairn_installation::config::id();
-    for run in [&chat_run, &earlier_run] {
-        let record = json!({
-            "id": run,
-            "taskId": chat,
-            "createdAt": 0,
-            "status": "failed",
-            "nativeProvenanceUnknown": true,
-            "nativePrincipals": [],
-            "nativeAuthorityNodes": [],
-        });
-        s.store
-            .transaction(move |db| db.add_run_fixture(&record))
-            .await
-            .unwrap();
-    }
-    let mut record = s.conversation_boundary(&chat).await.unwrap();
-    record["runId"] = chat_run.clone().into();
-    let updated_chat = s.store.save_conversation_boundary(record).await.unwrap();
+    let record = json!({
+        "chatId": chat,
+        "createdAt": 0,
+        "status": "failed",
+        "nativeProvenanceUnknown": true,
+        "nativePrincipals": [],
+        "nativeAuthorityNodes": [],
+    });
+    s.store
+        .transaction(move |db| db.add_run_fixture(&record))
+        .await
+        .unwrap();
+    let updated_chat = s.conversation_boundary(&chat).await.unwrap();
     let chat_revision = updated_chat["revision"].as_str().unwrap().to_owned();
-    let (_run_chat, run) = s
+    let (run_chat, _run) = s
         .chat_run_fixture(&reviewer, None, "Review the changes")
         .await
         .unwrap();
-    let run = run["id"].as_str().unwrap().to_owned();
+    let run_chat = run_chat["id"].as_str().unwrap().to_owned();
     let unknown = cairn_installation::config::id();
     let routes = [
         (
@@ -267,10 +259,7 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
             format!("/api/chats/{chat}/wait/resume"),
             json!({ "wakeupId": "wait" }),
         ),
-        ("POST", format!("/api/runs/{run}/resume"), json!({})),
-        ("POST", format!("/api/runs/{run}/cleanup"), json!({})),
-        ("POST", format!("/api/runs/{chat_run}/resume"), json!({})),
-        ("POST", format!("/api/runs/{earlier_run}/resume"), json!({})),
+        ("POST", format!("/api/chats/{run_chat}/resume"), json!({})),
         (
             "PUT",
             format!("/api/chats/{chat}/attachments/{unknown}"),
@@ -309,7 +298,7 @@ async fn every_route_that_directs_an_agent_needs_access_to_it() {
 
     // Stopping and pausing stay open to everyone.
     let reductions = [
-        ("POST", format!("/api/runs/{run}/cancel"), json!({})),
+        ("POST", format!("/api/chats/{run_chat}/stop"), json!({})),
         (
             "POST",
             format!("/api/chats/{chat}/pause"),
@@ -370,16 +359,14 @@ async fn an_entry_from_an_ended_membership_is_dropped_before_it_allows_work() {
     let (status, chat) = member(&s, "POST", "/api/chats", json!({ "agentId": reviewer })).await;
     assert_eq!(status, StatusCode::OK, "{chat}");
     let chat_id = chat["id"].as_str().unwrap();
-    let run = cairn_installation::config::id();
     let time = cairn_installation::config::now();
     let mut waiting = s.conversation_boundary(chat_id).await.unwrap();
-    waiting["runId"] = run.clone().into();
     waiting["wakeup"] = json!({
         "id": "blocked", "messageId": "turn", "reason": "Wait", "seconds": 60,
         "createdAt": time - 11 * 60_000, "wakeAt": time - 10 * 60_000,
     });
     let running = json!({
-        "id": run, "taskId": chat_id, "status": "running",
+        "chatId": chat_id, "status": "running",
         "executionBackend": "firecracker",
         "chatExecution": { "messageId": "turn", "text": "Finish the job", "attachments": [] },
         "snapshot": { "agent": { "id": reviewer } },
@@ -402,7 +389,7 @@ async fn an_entry_from_an_ended_membership_is_dropped_before_it_allows_work() {
     relay_fixture::authority_unavailable(&s, true).await;
     let (status, refused) = member(&s, "POST", &resume, args.clone()).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
-    assert!(s.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+    assert!(s.store.run(chat_id).await.unwrap()["cancelRequestedAt"].is_null());
     relay_fixture::authority_unavailable(&s, false).await;
 
     // Removed and invited again while the installation missed both reconciliations.
@@ -410,7 +397,7 @@ async fn an_entry_from_an_ended_membership_is_dropped_before_it_allows_work() {
     relay_fixture::add_member(&s, MEMBER, "membership-2").await;
     let (status, refused) = member(&s, "POST", &resume, args).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
-    assert!(s.store.run(&run).await.unwrap()["cancelRequestedAt"].is_null());
+    assert!(s.store.run(chat_id).await.unwrap()["cancelRequestedAt"].is_null());
     let (status, _) = member(&s, "POST", "/api/chats", json!({ "agentId": reviewer })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(usable(&s).await, json!([]));
@@ -466,10 +453,8 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
         json!({ "agentId": MAIN_AGENT_ID }),
     )
     .await;
-    let delegated_run = cairn_installation::config::id();
     let run = json!({
-        "id": delegated_run,
-        "taskId": delegated["id"],
+        "chatId": delegated["id"],
         "createdAt": 0,
         "status": "failed",
         "snapshot": { "agent": { "id": MAIN_AGENT_ID } },
@@ -482,9 +467,7 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
         .conversation_boundary(delegated["id"].as_str().unwrap())
         .await
         .unwrap();
-    record["runId"] = delegated_run.clone().into();
     record["requestedBy"] = json!({
-        "runId": cairn_installation::config::id(),
         "chatId": requesting["id"],
     });
     s.store.save_conversation_boundary(record).await.unwrap();
@@ -501,10 +484,6 @@ async fn a_delegated_task_follows_its_requesting_conversation_until_it_is_delete
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
-
-    let cleanup = format!("/api/runs/{delegated_run}/cleanup");
-    let (status, _) = member(&s, "POST", &cleanup, json!({})).await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
 
     // Deleting it still needs its own agent.
     let detail = format!("/api/chats/{}", delegated["id"].as_str().unwrap());
@@ -560,7 +539,7 @@ async fn installation_token(s: &Arc<Service>) -> String {
         .unwrap();
     s.store
         .change_run(
-            run["id"].as_str().unwrap(),
+            run["chatId"].as_str().unwrap(),
             cairn_installation::runs::RunChanges {
                 status: Some(cairn_contracts::RunStatus::Running),
                 ..Default::default()
@@ -568,7 +547,7 @@ async fn installation_token(s: &Arc<Service>) -> String {
         )
         .await
         .unwrap();
-    let run = s.store.run(run["id"].as_str().unwrap()).await.unwrap();
+    let run = s.store.run(run["chatId"].as_str().unwrap()).await.unwrap();
     let config = s.mcps.run_configuration(s, &run).await.unwrap();
     config["env"]["CAIRN_MCP_RUN_TOKEN"]
         .as_str()

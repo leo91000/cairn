@@ -51,9 +51,6 @@
       "maxLength": 16,
       "type": "string"
     },
-    "runId": {
-      "type": "string"
-    },
     "settledAt": {
       "default": null,
       "format": "int64",
@@ -75,7 +72,6 @@
   "required": [
     "id",
     "chatId",
-    "runId",
     "text",
     "status",
     "createdAt"

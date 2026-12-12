@@ -79,6 +79,61 @@
       ],
       "type": "object"
     },
+    "ChatEvent": {
+      "description": "The event's ordering identity is distinct from a client's presentation identity.",
+      "properties": {
+        "chatId": {
+          "default": "",
+          "type": "string"
+        },
+        "createdAt": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": -9007199254740991,
+          "type": "integer"
+        },
+        "displayId": {
+          "description": "Stable presentation identity for a coalesced reply; not supplied by event writers.",
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": -9007199254740991,
+          "type": "integer"
+        },
+        "payload": {
+          "additionalProperties": true,
+          "description": "Redacted adapter JSON, retained without constructing a second object tree.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-cairn-json-object": true
+        },
+        "text": {
+          "type": "string"
+        },
+        "timeline": {
+          "description": "The timeline presents this event. Clients render it only through its\ncard and read it as a boundary of families that are not converted yet.",
+          "type": "boolean"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "createdAt",
+        "type",
+        "text"
+      ],
+      "type": "object"
+    },
     "EngineRetry": {
       "properties": {
         "attempt": {
@@ -165,61 +220,6 @@
       "required": [
         "message",
         "current"
-      ],
-      "type": "object"
-    },
-    "RunEvent": {
-      "description": "The event's ordering identity is distinct from a client's presentation identity.",
-      "properties": {
-        "createdAt": {
-          "format": "int64",
-          "maximum": 9007199254740991,
-          "minimum": -9007199254740991,
-          "type": "integer"
-        },
-        "displayId": {
-          "description": "Stable presentation identity for a coalesced reply; not supplied by event writers.",
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "id": {
-          "format": "int64",
-          "maximum": 9007199254740991,
-          "minimum": -9007199254740991,
-          "type": "integer"
-        },
-        "payload": {
-          "additionalProperties": true,
-          "description": "Redacted adapter JSON, retained without constructing a second object tree.",
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-cairn-json-object": true
-        },
-        "runId": {
-          "default": "",
-          "type": "string"
-        },
-        "text": {
-          "type": "string"
-        },
-        "timeline": {
-          "description": "The timeline presents this event. Clients render it only through its\ncard and read it as a boundary of families that are not converted yet.",
-          "type": "boolean"
-        },
-        "type": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "createdAt",
-        "type",
-        "text"
       ],
       "type": "object"
     },
@@ -338,6 +338,9 @@
           "minimum": 0,
           "type": "integer"
         },
+        "chatId": {
+          "type": "string"
+        },
         "content": {
           "$ref": "#/definitions/TimelineContent"
         },
@@ -364,11 +367,8 @@
           "minimum": 1,
           "type": "integer"
         },
-        "runId": {
-          "type": "string"
-        },
         "source": {
-          "description": "The event holding the card's current content; read it whole with read_run_content.",
+          "description": "The event holding the card's current content; read it whole with read_chat_content.",
           "format": "int64",
           "maximum": 9007199254740991,
           "minimum": 1,
@@ -390,7 +390,7 @@
       },
       "required": [
         "id",
-        "runId",
+        "chatId",
         "position",
         "revision",
         "source",
@@ -644,7 +644,7 @@
     },
     "events": {
       "items": {
-        "$ref": "#/definitions/RunEvent"
+        "$ref": "#/definitions/ChatEvent"
       },
       "type": "array"
     },

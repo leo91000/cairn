@@ -433,14 +433,6 @@ private val AllSettingsSearchEntries =
             keywords = "consentement oauth lien",
         ),
         SettingsSearchEntry(
-            title = "Journal des exécutions",
-            detail = "Activité · Historique des tours",
-            route = "runs",
-            icon = CairnIcons.History,
-            tone = SettingsTone.ANSWER,
-            keywords = "runs historique taches",
-        ),
-        SettingsSearchEntry(
             title = "Compte Cairn",
             detail = "Compte · E-mail, passkeys, Google, GitHub",
             route = "settings/account",

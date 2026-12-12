@@ -154,7 +154,7 @@ test('the phone Settings dock moves keyboard focus from Plugins into Settings', 
   await expect(page).toHaveURL(/\/settings$/)
   await expect(page.getByRole('heading', { name: 'Settings', exact: true, level: 1 })).toBeFocused()
   await page.keyboard.press('Tab')
-  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Runs', exact: true })).toBeFocused()
+  await expect(page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Agents', exact: true })).toBeFocused()
 })
 
 test('Settings keeps the focused navigation link across the phone breakpoint in both directions', async ({ page }) => {
@@ -212,10 +212,6 @@ test('workspace controls preserve focus across the phone breakpoint', async ({ p
     await page.setViewportSize({ width: 641, height: 844 })
     await expect(wideControl).toBeFocused()
   }
-
-  await desktop.getByRole('link', { name: 'Runs', exact: true }).focus()
-  await page.setViewportSize({ width: 640, height: 844 })
-  await expect(dock.getByRole('link', { name: 'Settings', exact: true })).toBeFocused()
 })
 
 test('widening from phone Account moves focus from Back to settings to the active Account link', async ({ page }) => {
@@ -641,7 +637,6 @@ test('an installation awaiting an update still permits account and installation 
     await expect(settingsSections.getByRole('link', { name: 'Installation', exact: true })).toBeVisible()
     await expect(settingsSections.getByRole('link', { name: 'Account', exact: true })).toBeVisible()
     await expect(settingsSections.getByRole('link', { name: 'Agents', exact: true })).toHaveCount(0)
-    await expect(settingsSections.getByRole('link', { name: 'Runs', exact: true })).toHaveCount(0)
   }
 
   await settingsSections.getByRole('link', { name: 'Installation', exact: true }).click()
@@ -881,7 +876,7 @@ test('phone Settings keeps keyboard focus when opening the list and returning fr
 
   const sections = page.getByRole('navigation', { name: 'Settings sections' })
   await page.keyboard.press('Tab')
-  await expect(sections.getByRole('link', { name: 'Runs', exact: true })).toBeFocused()
+  await expect(sections.getByRole('link', { name: 'Agents', exact: true })).toBeFocused()
 
   const account = sections.getByRole('link', { name: 'Account', exact: true })
   await account.focus()
@@ -956,7 +951,7 @@ isolatedWorkspaceTest('the active Integrations tab outline contrasts with its fi
   }
 })
 
-test('desktop Settings chords move focus into Rules, the Fil and Runs', async ({ page }) => {
+test('desktop Settings chords move focus into Rules and the Fil', async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.goto(workspacePath('/settings'))
   await signIn(page)
@@ -964,7 +959,6 @@ test('desktop Settings chords move focus into Rules, the Fil and Runs', async ({
   const destinations = [
     { key: 'r', path: '/rules', target: page.getByRole('heading', { name: 'Rules', exact: true, level: 1 }) },
     { key: 'f', path: '/', target: page.getByRole('button', { name: 'Filter the Fil', exact: true }) },
-    { key: 'u', path: '/runs', target: page.getByRole('heading', { name: 'Run history', exact: true }) },
   ]
 
   for (const { key, path, target } of destinations) {
@@ -1009,13 +1003,11 @@ test('keyboard activation of an already open sidebar destination moves focus int
 
   await page.getByRole('link', { name: 'Back to Cairn', exact: true }).click()
   const navigation = page.getByRole('navigation', { name: 'Workspace navigation' })
-  for (const [label, heading] of [['Rules', 'Rules'], ['Runs', 'Run history']] as const) {
-    const link = navigation.getByRole('link', { name: label, exact: true })
-    await link.click()
-    await expect(link).toHaveAttribute('aria-current', 'page')
-    await link.press('Enter')
-    await expect(page.getByRole('heading', { name: heading, level: 1, exact: true })).toBeFocused()
-  }
+  const rules = navigation.getByRole('link', { name: 'Rules', exact: true })
+  await rules.click()
+  await expect(rules).toHaveAttribute('aria-current', 'page')
+  await rules.press('Enter')
+  await expect(page.getByRole('heading', { name: 'Rules', level: 1, exact: true })).toBeFocused()
 })
 
 test('resizing bare settings across 640 px keeps the account panel mounted', async ({ page }) => {
@@ -1033,11 +1025,11 @@ test('resizing bare settings across 640 px keeps the account panel mounted', asy
   await expect(page.getByRole('heading', { name: 'Appearance', exact: true })).toBeVisible()
   await expect(report).toBeHidden()
   // Mobile Settings cards draw their keyboard focus ring inside the link so overflow-hidden cannot clip it.
-  const runsLink = settingsNav.getByRole('link', { name: 'Runs', exact: true })
+  const agentsLink = settingsNav.getByRole('link', { name: 'Agents', exact: true })
   await page.keyboard.press('Tab')
-  await runsLink.focus()
-  await expect(runsLink).toBeFocused()
-  expect(await runsLink.evaluate(el => getComputedStyle(el).outlineOffset)).toBe('-2px')
+  await agentsLink.focus()
+  await expect(agentsLink).toBeFocused()
+  expect(await agentsLink.evaluate(el => getComputedStyle(el).outlineOffset)).toBe('-2px')
 
   await page.setViewportSize({ width: 920, height: 800 })
   await expect(report).toBeVisible()
@@ -1333,7 +1325,7 @@ isolatedWorkspaceTest('a successful Send clears its Account snapshot after switc
   const first = await workspace.api('/api/chats', 'POST', {})
   const second = await workspace.api('/api/chats', 'POST', {})
   await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: crypto.randomUUID(), text: 'Open the second conversation' })
-  await expect.poll(() => workspace.service.chats.detail(second.id).run?.status).toBe('succeeded')
+  await expect.poll(() => workspace.service.chats.detail(second.id).execution?.status).toBe('succeeded')
   const firstPath = workspacePath(`/chats/${first.slug}`)
   const secondPath = workspacePath(`/chats/${second.slug}`)
   const text = 'Send from the first conversation'

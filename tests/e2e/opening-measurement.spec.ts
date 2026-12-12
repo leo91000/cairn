@@ -127,15 +127,14 @@ test('measure conversation opening', async ({ page, workspace }) => {
     const secondText = `Round ${round} second conversation`
     for (const [chat, text] of [[first, firstText], [second, secondText]] as const) {
       await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-      await expect.poll(() => workspace.service.chats.detail(chat.id).run?.status).toBe('succeeded')
+      await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
     }
 
     // The second conversation has a long history: tool calls and answers in many turns.
-    const run = workspace.service.chats.detail(second.id).run!
     for (let turn = 0; turn < 30; turn++) {
-      workspace.service.store.event(run.id, 'chat.user', `Question ${turn}`, { messageId: randomUUID(), text: `Question ${turn}` })
+      workspace.service.store.event(second.id, 'chat.user', `Question ${turn}`, { messageId: randomUUID(), text: `Question ${turn}` })
       for (let call = 0; call < 15; call++) {
-        workspace.service.store.event(run.id, 'item.completed', 'pnpm test', {
+        workspace.service.store.event(second.id, 'item.completed', 'pnpm test', {
           item: {
             id: `call-${turn}-${call}`,
             type: 'command_execution',
@@ -147,21 +146,20 @@ test('measure conversation opening', async ({ page, workspace }) => {
       }
 
       const answer = `Answer ${turn}. ${'A paragraph of the agent reply that wraps over several lines. '.repeat(6)}`
-      workspace.service.store.event(run.id, 'item.completed', answer, { item: { id: `answer-${turn}`, type: 'agent_message', text: answer } })
+      workspace.service.store.event(second.id, 'item.completed', answer, { item: { id: `answer-${turn}`, type: 'agent_message', text: answer } })
     }
 
     const latest = `Round ${round} latest answer`
-    workspace.service.store.event(run.id, 'item.completed', latest, { item: { id: 'latest', type: 'agent_message', text: latest } })
+    workspace.service.store.event(second.id, 'item.completed', latest, { item: { id: 'latest', type: 'agent_message', text: latest } })
 
     // A third conversation ends on hundreds of tool calls: its recent window folds into a
     // few rows, too short to fill the view.
     const tools = await workspace.api('/api/chats', 'POST', {})
     const toolsText = `Round ${round} tool conversation`
     await workspace.api(`/api/chats/${tools.id}/messages`, 'POST', { id: randomUUID(), text: toolsText })
-    await expect.poll(() => workspace.service.chats.detail(tools.id).run?.status).toBe('succeeded')
-    const toolsRun = workspace.service.chats.detail(tools.id).run!
+    await expect.poll(() => workspace.service.chats.detail(tools.id).execution?.status).toBe('succeeded')
     for (let call = 0; call < 320; call++) {
-      workspace.service.store.event(toolsRun.id, 'item.completed', 'cat README.md', {
+      workspace.service.store.event(tools.id, 'item.completed', 'cat README.md', {
         item: {
           id: `read-${call}`,
           type: 'command_execution',
@@ -172,7 +170,7 @@ test('measure conversation opening', async ({ page, workspace }) => {
     }
 
     const toolsLatest = `Round ${round} after the tools`
-    workspace.service.store.event(toolsRun.id, 'item.completed', toolsLatest, { item: { id: 'tools-latest', type: 'agent_message', text: toolsLatest } })
+    workspace.service.store.event(tools.id, 'item.completed', toolsLatest, { item: { id: 'tools-latest', type: 'agent_message', text: toolsLatest } })
 
     await page.goto(workspacePath(`/chats/${first.id}`))
     await authenticateWorkspace(page)
@@ -196,7 +194,7 @@ test('measure conversation opening', async ({ page, workspace }) => {
     const later = `Round ${round} later question`
     await workspace.api(`/api/chats/${second.id}/messages`, 'POST', { id: randomUUID(), text: later })
     await expect.poll(() => workspace.service.chats.detail(second.id).messages.some(message => message.text === later && message.status === 'delivered')).toBe(true)
-    await expect.poll(() => workspace.service.chats.detail(second.id).run?.status).toBe('succeeded')
+    await expect.poll(() => workspace.service.chats.detail(second.id).execution?.status).toBe('succeeded')
     await page.waitForTimeout(1000)
     results.push({ round, scenario: 'outdated saved conversation', ...await open(page, `chat:${second.id}`, firstText, later) })
   }

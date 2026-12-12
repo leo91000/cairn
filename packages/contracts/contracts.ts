@@ -10,8 +10,8 @@ export const serviceSpeed = z.string().max(40).regex(/^(?:[a-z][a-z0-9_-]*)?$/)
 export { MAIN_AGENT_ID } from './constants'
 export type { Agent } from './generated/typescript/Agent'
 export type { AgentAvatar } from './generated/typescript/AgentAvatar'
+export type { ChatEvent } from './generated/typescript/ChatEvent'
 export type { PluginProject } from './generated/typescript/PluginProject'
-export type { PluginProjectPage } from './generated/typescript/PluginProjectPage'
 /** Who must act next on blocked work; the user when absent. */
 export type OutcomeWaitingOn = 'user' | 'requester' | 'external'
 export interface TaskOutcome {
@@ -22,10 +22,10 @@ export interface TaskOutcome {
   reportedAt: number
   messageId?: string | null
 }
-/** Complete run details have a snapshot; list projections use RunListItem. */
-export type Run = import('./generated/typescript/Run').Run & { snapshot: import('./generated/typescript/RunSnapshot').RunSnapshot, summary: string }
+/** Complete execution details include the frozen snapshot. */
+export type ConversationExecution = import('./generated/typescript/ConversationExecution').ConversationExecution & { snapshot: import('./generated/typescript/ConversationSnapshot').ConversationSnapshot, summary: string }
+export type { PluginProjectPage } from './generated/typescript/PluginProjectPage'
 export type { Project } from './generated/typescript/Project'
-export type { RunEvent } from './generated/typescript/RunEvent'
 export type { RunStatus } from './generated/typescript/RunStatus'
 export type { Skill } from './generated/typescript/Skill'
 export type { SkillArchiveChunk } from './generated/typescript/SkillArchiveChunk'
@@ -38,8 +38,6 @@ export type { SkillImport } from './generated/typescript/SkillImport'
 export type { SkillLimits } from './generated/typescript/SkillLimits'
 
 export type { SkillSource } from './generated/typescript/SkillSource'
-
-export type RunListItem = Omit<import('./generated/typescript/Run').Run, 'snapshot' | 'summary'>
 
 export type { SkillSourceChange } from './generated/typescript/SkillSourceChange'
 export type { SkillSourceStatus } from './generated/typescript/SkillSourceStatus'

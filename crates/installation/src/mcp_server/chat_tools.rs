@@ -29,7 +29,6 @@ fn summary(chat: &Value) -> Result<Value> {
         "projectId",
         "projectName",
         "provider",
-        "runId",
         "paused",
         "status",
         "accountWaitReason",
@@ -126,7 +125,6 @@ fn wait_outcome_preview(outcome: &Value) -> Value {
         "status",
         "mode",
         "outcomeStatus",
-        "runId",
         "chatId",
         "jobId",
         "finishedAt",
@@ -194,6 +192,9 @@ fn readable(db: &Db<'_>, id: &str) -> Result<Value> {
     {
         chat["wakeup"] = wakeup;
     }
+    if detail["execution"].is_object() {
+        chat["execution"] = detail["execution"].clone();
+    }
     Ok(json!({
         "chat": chat,
         "messages": detail["messages"],
@@ -203,9 +204,21 @@ fn readable(db: &Db<'_>, id: &str) -> Result<Value> {
 
 fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     use cairn_contracts::{ChatMessagePage, ChatMessagePreview, GetChatOutput};
-    let mut detail = readable(db, text(args, "chatId"))?;
+    let chat_id = text(args, "chatId");
+    let mut detail = readable(db, chat_id)?;
+    if detail["chat"]["execution"].is_object()
+        && super::encoded_size(&detail["chat"]["execution"]).unwrap_or(PAGE_BYTES) > PAGE_BYTES / 2
+    {
+        detail["chat"]["execution"] = Value::Null;
+    }
     crate::reads::Reads::load_for(db, reader)?
         .chats(db, std::slice::from_mut(&mut detail["chat"]))?;
+    let history = if db.run_state(chat_id)?.is_some() {
+        let (first, _) = crate::live::event_bounds(db, chat_id)?;
+        Some(crate::live::history_token(db, chat_id, first)?)
+    } else {
+        None
+    };
     let offset = args["offset"].as_u64().unwrap() as usize;
     let limit = args["limit"].as_u64().unwrap() as usize;
     let values = detail["messages"].as_array().unwrap();
@@ -242,6 +255,7 @@ fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     Ok(serde_json::to_value(GetChatOutput {
         chat: serde_json::from_value(detail["chat"].clone())?,
         messages,
+        history,
         next_offset: (next < values.len()).then_some(next as u32),
         has_more: next < values.len(),
     })?)
@@ -331,7 +345,7 @@ pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
     for value in values.iter().skip(offset).take(limit) {
         let (value, size) = record_preview(
             value.clone(),
-            &["id", "chatId", "runId", "status", "createdAt", "blocking"],
+            &["id", "chatId", "status", "createdAt", "blocking"],
         )?;
         if !items.is_empty() && bytes + size > PAGE_BYTES {
             break;
@@ -349,30 +363,37 @@ pub(super) fn page(values: &[Value], args: &Value, key: &str) -> Result<Value> {
 }
 
 fn content(db: &Db<'_>, args: &Value) -> Result<Value> {
-    let data = readable(db, text(args, "chatId"))?.to_string();
-    let digest = crate::auth::hex_digest(&data);
-    let offset = args["offset"].as_u64().unwrap() as usize;
-    if (offset > 0 || args["sha256"].is_string()) && text(args, "sha256") != digest {
-        return Err(Error::conflict(
-            "Content changed or checksum missing. Restart at offset 0 and pass the returned sha256.",
-        ));
+    let input: cairn_contracts::ReadChatContentInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    if input.event_id.is_some() || input.entry_id.is_some() || input.timeline_snapshot.is_some() {
+        let chat_id = input.chat_id.to_string();
+        let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+        require_active(&chat)?;
+        return super::read_chat_event_content(db, &input);
     }
-    if offset > data.len() || !data.is_char_boundary(offset) {
-        return Err(Error::bad(
-            "Use the UTF-8 byte offset returned as nextOffset.",
-        ));
-    }
-    let end = data.floor_char_boundary((offset + PAGE_BYTES).min(data.len()));
-    Ok(json!({
-        "chatId": args["chatId"],
-        "encoding": "utf-8",
-        "format": "json",
-        "offset": offset,
-        "totalBytes": data.len(),
-        "sha256": digest,
-        "data": &data[offset..end],
-        "nextOffset": (end < data.len()).then_some(end),
-    }))
+    let data = readable(db, &input.chat_id.to_string())?.to_string();
+    super::chunk_chat_content(&data, &input)
+}
+
+fn history(db: &Db<'_>, args: &Value) -> Result<Value> {
+    let input: cairn_contracts::ReadChatHistoryInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    let chat_id = input.chat_id.to_string();
+    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+    require_active(&chat)?;
+    let page = crate::live::history_page(db, &chat_id, input.before, &input.history)?;
+    Ok(serde_json::to_value(super::bounded_history_window(page)?)?)
+}
+
+fn timeline(db: &Db<'_>, args: &Value) -> Result<Value> {
+    let input: cairn_contracts::ReadChatTimelineInput =
+        serde_json::from_value(args.clone()).map_err(|error| Error::bad(error.to_string()))?;
+    let chat_id = input.chat_id.to_string();
+    let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+    require_active(&chat)?;
+    Ok(serde_json::to_value(super::chat_timeline(
+        db, &chat_id, &input,
+    )?)?)
 }
 
 pub(crate) async fn invoke(
@@ -478,6 +499,8 @@ pub(crate) async fn invoke(
             | "get_chat"
             | "list_chat_questions"
             | "list_chat_side_questions"
+            | "read_chat_history"
+            | "read_chat_timeline"
             | "read_chat_content"
     ) {
         let operation = name.to_owned();
@@ -496,6 +519,8 @@ pub(crate) async fn invoke(
                 let result = match operation.as_str() {
                     "list_chats" => list(db, &args, reader.as_deref())?,
                     "get_chat" => detail(db, &args, reader.as_deref())?,
+                    "read_chat_history" => history(db, &args)?,
+                    "read_chat_timeline" => timeline(db, &args)?,
                     "read_chat_content" => content(db, &args)?,
                     "list_chat_side_questions" => {
                         let detail = chats::detail(db, text(&args, "chatId"))?;
@@ -525,24 +550,11 @@ pub(crate) async fn invoke(
                     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active {
                         return Err(Error::conflict("This conversation has been deleted."));
                     }
-                    let waiting = match chat
-                        .run_id
-                        .as_deref()
-                        .map(|run| db.run(run))
-                        .transpose()?
-                        .flatten()
-                    {
+                    let waiting = match db.run(&chat_id)? {
                         Some(run) => chats::skips_replay(db, &chat_id, &run)?,
                         None => false,
                     };
-                    Ok((
-                        chat.clone(),
-                        match chat.run_id.as_deref() {
-                            Some(run) => Some(required(db.run_state(run)?, "Run not found")?),
-                            None => None,
-                        },
-                        waiting,
-                    ))
+                    Ok((chat, db.run_state(&chat_id)?, waiting))
                 }
             })
             .await?;
@@ -553,7 +565,7 @@ pub(crate) async fn invoke(
             && let Some(run) = record.1.filter(|run| run.status.is_resumable())
         {
             s.worker
-                .resume_live(s, &run.id, commit_authority.clone())
+                .resume_live(s, &run.chat_id, commit_authority.clone())
                 .await?;
         }
         let result = s
@@ -572,7 +584,6 @@ pub(crate) async fn invoke(
             serde_json::from_value(args).map_err(|error| Error::bad(error.to_string()))?;
         let chat_id = input.chat_id.to_string();
         let commit_chat_id = chat_id.clone();
-        let expected_run_id = input.run_id.map(|expected| expected.to_string());
         let expected_turn_id = input.turn_id;
         let mut selection = input.selection;
         if expected_turn_id
@@ -581,37 +592,27 @@ pub(crate) async fn invoke(
         {
             return Err(Error::bad("Invalid turn identifier."));
         }
-        if selection.is_some() && expected_run_id.is_none() {
-            return Err(Error::bad(
-                "A run identifier is required when selecting a model for resume.",
-            ));
-        }
         if selection.is_some() && expected_turn_id.is_none() {
             return Err(Error::bad(
                 "A turn identifier is required when selecting a model for resume.",
             ));
         }
         let check = authorize.clone();
-        let run_id = s
-            .store
+        let check_chat_id = chat_id.clone();
+        s.store
             .read(move |db| {
                 check.authorize(db)?;
-                let chat = required(db.conversation_boundary(&chat_id)?, "Chat not found")?;
+                let chat = required(db.conversation_boundary(&check_chat_id)?, "Chat not found")?;
                 require_active(&chat)?;
-                let run_id = required(chat["runId"].as_str().map(str::to_owned), "Run not found")?;
-                if expected_run_id.as_ref().is_some_and(|expected| expected != &run_id) {
-                    return Err(Error::conflict(
-                        "This conversation's run changed before it could be resumed. Refresh the conversation.",
-                    ));
-                }
-                Ok(run_id)
+                required(db.run_state(&check_chat_id)?, "Run not found")?;
+                Ok(())
             })
             .await?;
         let selected_resume = selection.is_some();
-        let mut run = s.store.run(&run_id).await?;
+        let mut run = s.store.run(&chat_id).await?;
         let saved_auto_catalog =
             if !selected_resume && crate::resume_selection::has_saved_opencode_auto(&run) {
-                let preflight_id = run_id.clone();
+                let preflight_id = chat_id.clone();
                 let preflight_authority = authorize.clone();
                 run = s
                     .store
@@ -632,25 +633,16 @@ pub(crate) async fn invoke(
         } else {
             None
         };
-        let committed_run_id = run_id.clone();
         let resume_authority = commit_authority.with_publication(move |db| {
-            let chat = required(
-                db.conversation_boundary(&commit_chat_id)?,
-                "Chat not found",
-            )?;
+            let chat = required(db.conversation_boundary(&commit_chat_id)?, "Chat not found")?;
             require_active(&chat)?;
-            if chat["runId"] != committed_run_id {
-                return Err(Error::conflict(
-                    "This conversation's run changed before it could be resumed. Refresh the conversation.",
-                ));
-            }
             Ok(())
         });
         return s
             .worker
             .resume_selected_live(
                 s,
-                &run_id,
+                &chat_id,
                 crate::worker::ResumeSelectionContext {
                     expected_turn_id,
                     selection,

@@ -246,7 +246,7 @@ async fn launched(f: &Fixture, chat: &str) -> String {
         .await
         .unwrap();
     let detail = f.s.chat_detail(chat).await.unwrap();
-    text(&detail["run"], "id").to_owned()
+    text(&detail["execution"], "chatId").to_owned()
 }
 
 async fn event(f: &Fixture, run: &str, kind: &str, text: &str, payload: Option<Value>) {
@@ -254,10 +254,17 @@ async fn event(f: &Fixture, run: &str, kind: &str, text: &str, payload: Option<V
         && let Some(message) = payload.as_ref().and_then(|p| p["messageId"].as_str())
     {
         let (checked_run, checked_message) = (run.to_owned(), message.to_owned());
-        let recorded: bool = f.s.store.read(move |db| Ok(db.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM chat_messages m JOIN conversations c ON c.id=m.chat_id WHERE c.run_id=?1 AND m.id=?2)",
-            rusqlite::params![checked_run,checked_message], |row|row.get(0),
-        )?)).await.unwrap();
+        let recorded: bool =
+            f.s.store
+                .read(move |db| {
+                    Ok(db.0.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=?1 AND id=?2)",
+                        rusqlite::params![checked_run, checked_message],
+                        |row| row.get(0),
+                    )?)
+                })
+                .await
+                .unwrap();
         if recorded {
             // Real controller delivery records chat.user together with the
             // active causal frame; retain raw events only for unknown input.
@@ -882,7 +889,7 @@ async fn cancelling_by_key_stops_the_turn_and_reports_its_end() {
     assert!(state["cancelRequestedAt"].is_number(), "{state}");
     let checked = run.clone();
     let marker: u32 = f.s.store.read(move |db| Ok(db.0.query_row(
-        "SELECT json_extract(payload,'$.hookRuleDepth') FROM events WHERE run_id=? AND type='status' AND json_type(payload,'$.hookRuleDepth')='integer' ORDER BY id DESC LIMIT 1",
+        "SELECT json_extract(payload,'$.hookRuleDepth') FROM events WHERE chat_id=? AND type='status' AND json_type(payload,'$.hookRuleDepth')='integer' ORDER BY id DESC LIMIT 1",
         [checked], |row|row.get(0),
     )?)).await.unwrap();
     assert_eq!(marker, 1);
@@ -934,7 +941,10 @@ async fn cancelling_by_key_stops_a_held_environment_after_the_turn_finished() {
         stopped["steps"][0]["result"]["cancelled"], true,
         "{stopped}"
     );
-    assert_eq!(stopped["steps"][0]["result"]["runId"], run, "{stopped}");
+    assert_eq!(
+        stopped["steps"][0]["result"]["conversationId"], chat,
+        "{stopped}"
+    );
     let state = f.s.store.run(&run).await.unwrap();
     assert!(state["cancelRequestedAt"].is_number(), "{state}");
     assert!(cancellation.is_cancelled());
@@ -2318,7 +2328,11 @@ async fn queued_agent_input_cannot_lower_an_unobserved_rules_chain() {
     }
     set_status(&f, &run, cairn_contracts::RunStatus::Succeeded).await;
     let token = fixture::running_conversation(&f.s, &chat).await;
-    let run = text(&f.s.chat_detail(&chat).await.unwrap()["run"], "id").to_owned();
+    let run = text(
+        &f.s.chat_detail(&chat).await.unwrap()["execution"],
+        "chatId",
+    )
+    .to_owned();
     let next = uuid::Uuid::new_v4().to_string();
     let sent = f
         .mcp(
@@ -2694,7 +2708,7 @@ async fn question_origin_follows_event_order_even_with_identical_or_reversed_tim
         // replace the transactional order of the actual creation and turns.
         f.s.store
             .transaction(move |db| {
-                db.0.execute("UPDATE events SET created_at=1000 WHERE run_id=?", [&run])?;
+                db.0.execute("UPDATE events SET created_at=1000 WHERE chat_id=?", [&run])?;
                 db.0.execute(
                     "UPDATE chat_questions SET created_at=?2 WHERE chat_id=?1",
                     rusqlite::params![chat, question_at],
@@ -2933,7 +2947,7 @@ async fn a_first_turn_ending_before_delivery_reports_its_admitted_cause_once() {
         let run = launched(&f, &chat).await;
         let checked = run.clone();
         let delivered: u32 = f.s.store.read(move |db| Ok(db.0.query_row(
-            "SELECT count(*) FROM events WHERE run_id=? AND type IN ('chat.user','turn.started','chat.wakeup')",
+            "SELECT count(*) FROM events WHERE chat_id=? AND type IN ('chat.user','turn.started','chat.wakeup')",
             [checked], |row| row.get(0),
         )?)).await.unwrap();
         assert_eq!(delivered, 0);
@@ -3189,7 +3203,6 @@ async fn cancelling_an_inactive_turn_also_stops_its_pending_engine_switch() {
     let pending = cairn_installation::chats::engine_switch::EngineSwitch {
         chat_id: chat.clone(),
         request_id: request.clone(),
-        run_id: run.clone(),
         turn_id: text(&current["chatExecution"], "messageId").to_owned(),
         provider: "claude".into(),
         model: String::new(),
@@ -3401,7 +3414,11 @@ async fn queued_human_input_preserves_the_active_chain_until_its_own_turn_launch
     ];
     let fresh = bound(&f, OWNER, "chat:dave").await.unwrap();
     let mut token = fixture::running_conversation(&f.s, &source).await;
-    let mut run = text(&f.s.chat_detail(&source).await.unwrap()["run"], "id").to_owned();
+    let mut run = text(
+        &f.s.chat_detail(&source).await.unwrap()["execution"],
+        "chatId",
+    )
+    .to_owned();
     f.s.store
         .change_run_fixture(&run, json!({"sessionId":"source-session"}))
         .await
@@ -3436,7 +3453,11 @@ async fn queued_human_input_preserves_the_active_chain_until_its_own_turn_launch
         set_status(&f, &run, cairn_contracts::RunStatus::Succeeded).await;
         engine::tick(&f.s).await.unwrap();
         token = fixture::running_conversation(&f.s, &source).await;
-        run = text(&f.s.chat_detail(&source).await.unwrap()["run"], "id").to_owned();
+        run = text(
+            &f.s.chat_detail(&source).await.unwrap()["execution"],
+            "chatId",
+        )
+        .to_owned();
     }
     let created = f
         .mcp(
@@ -3795,7 +3816,7 @@ async fn a_turn_stopped_to_resume_its_wait_does_not_end_the_conversation() {
     f.s.store
         .transaction(move |db| {
             db.0.execute(
-                "UPDATE events SET created_at=? WHERE run_id=?",
+                "UPDATE events SET created_at=? WHERE chat_id=?",
                 rusqlite::params![now - 11 * 60_000, silent],
             )?;
             Ok(())

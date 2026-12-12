@@ -1081,12 +1081,13 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             }
         })
         .await?;
-    if let (RuleAction::CancelConversation { .. }, Some(result)) = (&action, &result) {
-        if let Some(chat) = result["conversationId"].as_str() {
-            s.accepted_jobs.revoke_chat(chat);
-        }
-        if let (Some(active), Some(run)) = (&active, result["runId"].as_str())
-            && let Some(cancel) = active.get(run)
+    if let (RuleAction::CancelConversation { .. }, Some(result)) = (&action, &result)
+        && let Some(chat) = result["conversationId"].as_str()
+    {
+        s.accepted_jobs.revoke_chat(chat);
+        if result["cancelled"] == true
+            && let Some(active) = &active
+            && let Some(cancel) = active.get(chat)
         {
             cancel.cancel();
         }
@@ -1372,15 +1373,15 @@ mod tests {
             };
             db.insert_hook_rule_version(&version, &[])?;
             let triggering = db.insert_rule_triggering(&rule, 1, "clock:1", "{}", now())?.unwrap();
-            let (earlier_run, earlier_chat) = (id(), id());
+            let earlier_chat = id();
+            db.save_conversation_boundary(&json!({ "id": earlier_chat }))?;
             db.add_run_fixture(&json!({
-                "id": earlier_run, "taskId": earlier_chat,                 "status": "succeeded", "createdAt": 1, "finishedAt": 2,
+                "chatId": earlier_chat, "status": "succeeded", "createdAt": 1, "finishedAt": 2,
             }))?;
-            db.save_conversation_boundary(&json!({ "id": earlier_chat, "runId": earlier_run }))?;
             db.0.execute(
-                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,run_id,created_at)
-                 VALUES(?1,'owner',?2,?3,'{}',?4,1)",
-                params![earlier_chat, crate::config::MAIN_AGENT_ID, rule, earlier_run],
+                "INSERT INTO hook_rule_conversations(chat_id,creator_account_id,agent_id,rule_id,origin,created_at)
+                 VALUES(?1,'owner',?2,?3,'{}',1)",
+                params![earlier_chat, crate::config::MAIN_AGENT_ID, rule],
             )?;
             assert!(!conversations::rule_has_working_conversation(db, &rule)?);
             let row = db.hook_rule(&rule)?.unwrap();
@@ -1393,7 +1394,7 @@ mod tests {
                 position: 0,
                 cursor: Cursor::default(),
                 input: json!({ "agentId": crate::config::MAIN_AGENT_ID, "prompt": "Check in." }),
-            }, earlier_run))
+            }, earlier_chat))
         }).await.unwrap();
         let rule = acting.row.id.clone();
         let triggering = acting.triggering.id.clone();

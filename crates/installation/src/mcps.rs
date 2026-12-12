@@ -1318,7 +1318,7 @@ impl Mcps {
         }
         configuration.env.insert(RUN_TOKEN_ENV, token.clone());
         let grant = RunGrant {
-            run_id: text(run, "id").to_owned(),
+            run_id: text(run, "chatId").to_owned(),
             message_id: crate::waits::execution_id(run).as_str().map(str::to_owned),
             servers,
             workspace: true,

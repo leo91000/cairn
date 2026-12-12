@@ -1,4 +1,6 @@
-use cairn_contracts::{AgentProvider, Retry, RunRequester, RunState, RunStatus};
+use cairn_contracts::{
+    AgentProvider, ConversationRequester, ConversationSnapshot, ExecutionState, Retry, RunStatus,
+};
 use serde_json::Value;
 
 /// Changes prepared by the named admission/control/settlement operations. Nullable
@@ -7,8 +9,7 @@ use serde_json::Value;
 #[derive(Default)]
 pub struct RunChanges {
     pub placement: Option<Box<crate::nodes::run_placement::PlacementChanges>>,
-    pub snapshot: Option<cairn_contracts::RunSnapshot>,
-    pub chat_id: Option<String>,
+    pub snapshot: Option<ConversationSnapshot>,
     pub project_id: Option<Option<String>>,
     pub status: Option<RunStatus>,
     pub created_at: Option<i64>,
@@ -18,7 +19,6 @@ pub struct RunChanges {
     pub error: Option<Option<String>>,
     pub session_id: Option<Option<String>>,
     pub workspace: Option<Option<String>>,
-    pub workspace_cleaned_at: Option<Option<i64>>,
     pub recovery_pending: Option<bool>,
     pub resume_available: Option<bool>,
     pub resume_count: Option<u32>,
@@ -27,21 +27,19 @@ pub struct RunChanges {
     pub account_name: Option<Option<String>>,
     pub account_wait_reason: Option<Option<String>>,
     pub account_required: Option<Option<AgentProvider>>,
+    pub provider: Option<Option<AgentProvider>>,
     pub capacity_wait_until: Option<Option<i64>>,
-    pub requested_by: Option<Option<RunRequester>>,
+    pub requested_by: Option<Option<ConversationRequester>>,
     pub retry: Option<Option<Retry>>,
-    /// Temporary payload adapter for unconverted domains only (A6-A13/A18).
+    /// Temporary payload adapter for unconverted domains only.
     pub boundary: Option<Value>,
 }
 
 impl RunChanges {
     pub fn apply(
         self,
-        state: &mut RunState,
-    ) -> (Option<cairn_contracts::RunSnapshot>, Option<Value>) {
-        if let Some(value) = self.chat_id {
-            state.chat_id = value;
-        }
+        state: &mut ExecutionState,
+    ) -> (Option<ConversationSnapshot>, Option<Value>) {
         if let Some(value) = self.project_id {
             state.project_id = value;
         }
@@ -69,9 +67,6 @@ impl RunChanges {
         if let Some(value) = self.workspace {
             state.workspace = value;
         }
-        if let Some(value) = self.workspace_cleaned_at {
-            state.workspace_cleaned_at = value;
-        }
         if let Some(value) = self.recovery_pending {
             state.recovery_pending = value;
         }
@@ -95,6 +90,12 @@ impl RunChanges {
         }
         if let Some(value) = self.account_required {
             state.account_required = value;
+        }
+        if let Some(value) = self.provider {
+            state.provider = value;
+        }
+        if let Some(snapshot) = &self.snapshot {
+            state.provider = Some(snapshot.agent.settings.provider);
         }
         if let Some(value) = self.capacity_wait_until {
             state.capacity_wait_until = value;

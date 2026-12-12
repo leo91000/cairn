@@ -37,14 +37,6 @@
       "format": "uuid",
       "type": "string"
     },
-    "runId": {
-      "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
-      "format": "uuid",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "selection": {
       "anyOf": [
         {

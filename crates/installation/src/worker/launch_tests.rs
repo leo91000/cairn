@@ -24,18 +24,12 @@ async fn preparation_fixture(root: &Path) -> (Arc<Service>, Value) {
         .unwrap();
     let id = crate::config::id();
     let record = json!({
-        "id": id, "taskId": id, "status": "running",
+        "chatId": id, "status": "running",
         "snapshot": { "agent": agent, "task": { "id": id }, "projects": [] },
     });
     let run = service
         .store
-        .transaction(move |db| {
-            let run = db.add_run_fixture(&record)?;
-            db.save_conversation_boundary(
-                &json!({ "id": record["taskId"], "runId": record["id"] }),
-            )?;
-            Ok(run)
-        })
+        .transaction(move |db| db.add_run_fixture(&record))
         .await
         .unwrap();
     (service, run)
@@ -50,7 +44,7 @@ async fn a_seed_prepared_before_placement_can_reopen_on_the_selected_native_back
     let codex_home = service.config.home.join(".codex");
     std::fs::create_dir_all(&codex_home).unwrap();
     std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let mut agent = service
         .agent_snapshot(crate::config::MAIN_AGENT_ID)
         .await
@@ -155,7 +149,7 @@ async fn cancellation_before_the_controller_future_is_polled_keeps_the_request_u
     let attempt = crate::config::id();
     let mut saved = RunCheckpoint::fresh(None);
     saved.runner_id = Some(Some(attempt.clone()));
-    let checkpoint = Checkpoint::new(service.store.clone(), text(&run, "id").into(), saved);
+    let checkpoint = Checkpoint::new(service.store.clone(), text(&run, "chatId").into(), saved);
     checkpoint.persist().await.unwrap();
 
     let request = Request::ResumeTurn {
@@ -242,7 +236,7 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let mut service = (*service).clone();
     service.config.runner_url = format!("http://{address}");
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let fixture_run = run_id.clone();
     service.store.transaction(move |db| {
         let run = &fixture_run;
@@ -494,7 +488,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                     let revoked = revoked.clone();
                     let requests = requests.clone();
                     let store = original.store.clone();
-                    let run_id = text(&run, "id").to_owned();
+                    let run_id = text(&run, "chatId").to_owned();
                     move |Json(request): Json<Request>| async move {
                         if native {
                             let Request::ResumeTurn {
@@ -592,7 +586,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             let pipe = std::ffi::CString::new(secret_path.as_os_str().as_bytes()).unwrap();
             assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
         }
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         run["chatExecution"] = json!({ "messageId": "message" });
         if native {
             run = service
@@ -977,7 +971,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
 async fn queued_turn_wins_over_an_idle_environment_close() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let mut saved = RunCheckpoint::fresh(None);
     saved.runner_id = Some(Some("attempt".into()));
     saved.completed = Some(true);
@@ -1010,7 +1004,7 @@ async fn queued_turn_wins_over_an_idle_environment_close() {
     let sensitive = History::default();
     let execution = Execution {
         s: &service,
-        id: text(&run, "id").into(),
+        id: text(&run, "chatId").into(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
         run: &mut run,
         account: &mut account,
@@ -1063,7 +1057,7 @@ async fn verify_native_foreground_diagnosis(fencing: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut service = (*original).clone();
     service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let attempt = crate::config::id();
     let notice = crate::config::id();
     let request_count = Arc::new(AtomicUsize::new(0));
@@ -1225,7 +1219,7 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
     let mut service = (*original).clone();
     service.config.public_url = format!("http://{}", listener.local_addr().unwrap());
     let service = Arc::new(service);
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     run["snapshot"]["agent"]["access"]["backend"] = "native".into();
     let native_snapshot = serde_json::from_value(run["snapshot"].clone()).unwrap();
     let attempt = crate::config::id();
@@ -1338,7 +1332,7 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
         .unwrap();
 
     if cancelling {
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         let mut current = service.store.run(&id).await.unwrap();
         let saved = RunCheckpoint::load(&service.store, &id)
             .await
@@ -1382,12 +1376,12 @@ async fn verify_native_job_receipt(case: NativeJobReceipt) {
         service.worker.initialize(&service).await.unwrap();
         if late {
             super::super::jobs::refresh_all(&service).await.unwrap();
-            let run = service.store.run(text(&run, "id")).await.unwrap();
+            let run = service.store.run(text(&run, "chatId")).await.unwrap();
             super::super::jobs::harvest_retiring_native_jobs(&service, &run, &retiring_attempt)
                 .await;
         }
         if startup_pending {
-            let id = text(&run, "id");
+            let id = text(&run, "chatId");
             let current = service.store.run(id).await.unwrap();
             let saved = RunCheckpoint::load(&service.store, id)
                 .await
@@ -1457,7 +1451,7 @@ async fn held_growth_requires_current_job_or_foreground_pressure() {
         .transaction(move |db| {
             use super::super::held::owns_held_work_for_growth;
 
-            let id = text(&run, "id");
+            let id = text(&run, "chatId");
             let at = now();
             db.change_run(
                 id,
@@ -1524,7 +1518,7 @@ async fn held_growth_requires_current_job_or_foreground_pressure() {
 async fn ready_job_wakeup_prevents_idle_close_before_scheduler_adoption() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     service.store.transaction({
         let id = id.clone();
         move |db| {
@@ -1610,7 +1604,7 @@ async fn held_deadline_failure_survives_successful_physical_close() {
     for credential_clear_failure in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (service, mut run) = preparation_fixture(root.path()).await;
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         let authority = crate::capabilities::plugin_packages::Authority::for_run(&service, &run)
             .await
             .unwrap();
@@ -1710,7 +1704,7 @@ async fn confirmed_turn_keeps_success_when_finish_crosses_the_budget() {
     for timed_out in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let (service, mut run) = preparation_fixture(root.path()).await;
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         let authority = Authority::for_run(&service, &run).await.unwrap();
         run["chatExecution"] = json!({ "messageId": "turn" });
         let workspace = Workspace {
@@ -1874,7 +1868,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
     let mut service = (*original).clone();
     service.config.runner_url = url.clone();
     let service = Arc::new(service);
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let attempt = crate::config::id();
     if case == NativeFence::LostReply {
         service
@@ -2049,7 +2043,7 @@ async fn check_ambiguous_native_relay_exit(case: NativeFence) {
 async fn stopping_a_live_wait_continuation_does_not_expose_a_replay() {
     let root = tempfile::tempdir().unwrap();
     let (service, run) = preparation_fixture(root.path()).await;
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     service
         .store
         .change_run(
@@ -2147,7 +2141,7 @@ async fn confirmed_native_failure_survives_diagnostic_wait_without_hiding_a_real
     ] {
         let root = tempfile::tempdir().unwrap();
         let (service, mut run) = preparation_fixture(root.path()).await;
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         let authority = Authority::for_run(&service, &run).await.unwrap();
         let workspace = Workspace {
             prepared: json!({}),
@@ -2235,13 +2229,13 @@ async fn unmanaged_account_selection_completes_without_a_lease() {
     let cancel = CancellationToken::new();
     let checkpoint = Checkpoint::new(
         service.store.clone(),
-        text(&run, "id").into(),
+        text(&run, "chatId").into(),
         RunCheckpoint::fresh(None),
     );
     let sensitive = History::default();
     let mut execution = Execution {
         s: &service,
-        id: text(&run, "id").into(),
+        id: text(&run, "chatId").into(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
         run: &mut run,
         account: &mut account,
@@ -2329,7 +2323,7 @@ async fn expiration_retires_materialized_admission_rejected_before_checkpoint_pu
     service.store.put_agent_fixture(agent).await.unwrap();
     let mut snapshot = run["snapshot"].clone();
     snapshot["agent"]["access"]["nodes"] = json!([node, replacement]);
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     service
         .store
         .change_run(
@@ -2438,7 +2432,7 @@ async fn expiration_retires_materialized_admission_rejected_before_checkpoint_pu
 async fn a_stale_preparation_cannot_overwrite_a_new_backend_selection() {
     let root = tempfile::tempdir().unwrap();
     let (service, mut run) = preparation_fixture(root.path()).await;
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     run["environmentAdmissionRevision"] = "old-selection".into();
     let mut snapshot = run["snapshot"].clone();
     snapshot["agent"]["access"]["backend"] = "native".into();
@@ -2498,7 +2492,7 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
     let revoked = service.clone();
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new()
@@ -2571,7 +2565,7 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
             .config
             .data_dir
             .join("runs")
-            .join(text(&run, "id"))
+            .join(text(&run, "chatId"))
             .join("workspace")
             .join(project)
             .exists()
@@ -2610,7 +2604,7 @@ async fn remote_native_preparation_queues_only_a_proven_staging_capacity_refusal
             }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let mut saved = RunCheckpoint::fresh(Some(60_000));
     saved.runner_id = Some(Some("attempt".into()));
     saved.node_id = Some(Some("remote".into()));
@@ -2700,7 +2694,7 @@ async fn remote_native_replacement_staging_stops_on_cancel_or_original_deadline(
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
     for stop in [true, false] {
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         let mut saved = RunCheckpoint::fresh(Some(60_000));
         saved.native_resume = Some(NativeResume::Preparing {
             deadline: now() + if stop { 60_000 } else { 2_000 },
@@ -2766,7 +2760,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
         &RunCredentials::default(),
     );
     let revoked = service.clone();
-    let run_id = text(&run, "id").to_owned();
+    let run_id = text(&run, "chatId").to_owned();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let app = Router::new().route(
@@ -2789,7 +2783,7 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let checkpoint = Checkpoint::new(
         service.store.clone(),
         id.clone(),
@@ -2976,7 +2970,7 @@ fn controller_messages_follow_the_execution_backend() {
 async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
     let root = tempfile::tempdir().unwrap();
     let (service, run) = preparation_fixture(root.path()).await;
-    let id = text(&run, "id").to_owned();
+    let id = text(&run, "chatId").to_owned();
     let retry = crate::run_retry::Retry::next(
         None,
         crate::run_retry::Cause {
@@ -3070,7 +3064,7 @@ async fn antigravity_recovery_preserves_a_saved_first_session_after_no_send() {
                 &RunCredentials::default(),
             ),
         };
-        let id = text(&run, "id").to_owned();
+        let id = text(&run, "chatId").to_owned();
         let mut saved = RunCheckpoint::fresh(None);
         if saved_after_open {
             saved.launched = Some(false);

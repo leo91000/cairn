@@ -548,13 +548,7 @@ pub(crate) fn operations() -> Vec<Value> {
             .iter()
             .map(crate::capabilities::AccountOperation::descriptor),
     );
-    operations.push(crate::capabilities::RESUME_RUN.descriptor());
     operations.push(crate::capabilities::MANAGE_PLUGIN.descriptor());
-    operations.extend(
-        crate::capabilities::RUN_OPERATIONS
-            .iter()
-            .map(crate::capabilities::RunOperation::descriptor),
-    );
     operations.extend(
         crate::capabilities::PLUGIN_PACKAGE_OPERATIONS
             .iter()
@@ -769,19 +763,6 @@ pub(crate) async fn operation(
             )
             .await;
     }
-    if let Some(op) = crate::capabilities::run_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-                None,
-            )
-            .await;
-    }
     if let Some(op) = crate::capabilities::personal_operation(name) {
         return op
             .invoke(
@@ -806,17 +787,6 @@ pub(crate) async fn operation(
             )
             .await;
     }
-    if name == cairn_contracts::RESUME_RUN_ID {
-        let input = crate::capabilities::RESUME_RUN.decode(args)?;
-        let context = crate::capabilities::ResumeContext::Public(
-            scopes.to_vec(),
-            credential.map(str::to_owned),
-        );
-        let output = crate::capabilities::RESUME_RUN
-            .invoke(s, input, context, None)
-            .await?;
-        return Ok(serde_json::to_value(output)?);
-    }
     let tool = CATALOG
         .iter()
         .find(|tool| tool.name == name)
@@ -829,27 +799,27 @@ pub(crate) async fn operation(
     invoke(s, name, args, None).await
 }
 
-fn event_preview(event: cairn_contracts::RunEvent) -> Result<cairn_contracts::RunEventPage> {
-    use cairn_contracts::{EventPreview, RunEventPage};
+fn event_preview(event: cairn_contracts::ChatEvent) -> Result<cairn_contracts::ChatEventPage> {
+    use cairn_contracts::{ChatEventPage, EventPreview};
     let total_bytes = encoded_size(&event)? as u64;
-    let complete = RunEventPage::Complete { event };
+    let complete = ChatEventPage::Complete { event };
     if encoded_size(&complete)? <= RUN_PAGE_BYTES - 2 {
         return Ok(complete);
     }
-    let RunEventPage::Complete { event } = complete else {
+    let ChatEventPage::Complete { event } = complete else {
         unreachable!()
     };
-    let mut preview = RunEventPage::Truncated {
+    let mut preview = ChatEventPage::Truncated {
         total_bytes,
         preview: EventPreview {
             id: event.id,
-            run_id: event.run_id,
+            chat_id: event.chat_id,
             created_at: event.created_at,
             kind: None,
             text: None,
         },
     };
-    if let RunEventPage::Truncated {
+    if let ChatEventPage::Truncated {
         preview: fields, ..
     } = &mut preview
     {
@@ -870,10 +840,10 @@ fn event_preview(event: cairn_contracts::RunEvent) -> Result<cairn_contracts::Ru
 }
 
 /// Keep the newest contiguous suffix of the UI window. A preview retains its
-/// event ID for read_run_content; trimming sets hasOlder and never skips a cursor.
+/// event ID for read_chat_content; trimming sets hasOlder and never skips a cursor.
 pub(crate) fn bounded_history_window(
     page: cairn_contracts::HistoryPage,
-) -> Result<cairn_contracts::RunHistoryWindowOutput> {
+) -> Result<cairn_contracts::ChatHistoryWindowOutput> {
     let mut events = Vec::new();
     let mut bytes = 2;
     let mut has_older = page.has_older;
@@ -891,7 +861,7 @@ pub(crate) fn bounded_history_window(
         events.push(preview);
     }
     events.reverse();
-    Ok(cairn_contracts::RunHistoryWindowOutput {
+    Ok(cairn_contracts::ChatHistoryWindowOutput {
         events,
         history: page.history,
         oldest,
@@ -900,16 +870,16 @@ pub(crate) fn bounded_history_window(
 }
 
 /// The newest cards before a position, as complete cards or explicit previews that
-/// keep the card's identity, cursor and source event for read_run_content.
-pub(crate) fn run_timeline(
+/// keep the card's identity, cursor and source event for read_chat_content.
+pub(crate) fn chat_timeline(
     db: &Db<'_>,
-    run: &str,
-    input: &cairn_contracts::ReadRunTimelineInput,
-) -> Result<cairn_contracts::RunTimelineOutput> {
+    chat: &str,
+    input: &cairn_contracts::ReadChatTimelineInput,
+) -> Result<cairn_contracts::ChatTimelineOutput> {
     use cairn_contracts::{TimelineContent, TimelineCursor, TimelineEntryPage, TimelinePreview};
     const PREVIEW_BYTES: usize = 1024;
-    let (first, newest) = crate::live::event_bounds(db, run)?;
-    let history = crate::live::history_token(db, run, first)?;
+    let (first, newest) = crate::live::event_bounds(db, chat)?;
+    let history = crate::live::history_token(db, chat, first)?;
     let changes = input.changes.as_ref();
     if changes.is_some_and(|cursor| cursor.history != history || cursor.revision > newest) {
         return Err(Error::conflict(
@@ -927,12 +897,12 @@ pub(crate) fn run_timeline(
     }
     let (cards, mut has_older) = if let Some(cursor) = changes {
         let (mut cards, limited) =
-            crate::timeline::changes_after(db, run, cursor.revision, cursor.id.as_deref(), 101)?;
+            crate::timeline::changes_after(db, chat, cursor.revision, cursor.id.as_deref(), 101)?;
         let more = limited || cards.len() > 100;
         cards.truncate(100);
         (cards, more)
     } else {
-        let (mut cards, more) = crate::timeline::page(db, run, input.before, 100)?;
+        let (mut cards, more) = crate::timeline::page(db, chat, input.before, 100)?;
         cards.reverse();
         (cards, more)
     };
@@ -1008,7 +978,7 @@ pub(crate) fn run_timeline(
             history,
         }
     };
-    Ok(cairn_contracts::RunTimelineOutput {
+    Ok(cairn_contracts::ChatTimelineOutput {
         entries,
         oldest,
         has_older: changes.is_none() && has_older,
@@ -1017,59 +987,13 @@ pub(crate) fn run_timeline(
     })
 }
 
-pub(crate) fn run_history(db: &Db<'_>, id: &str, after: i64) -> Result<Value> {
-    let run = required(db.run_view(id)?, "Run not found")?;
-    let total_bytes = encoded_size(&run)? as u64;
-    let run = if total_bytes <= RUN_PAGE_BYTES as u64 {
-        cairn_contracts::RunMetadataPage::Complete { run: Box::new(run) }
-    } else {
-        let state = run.state;
-        cairn_contracts::RunMetadataPage::Truncated {
-            total_bytes,
-            preview: cairn_contracts::RunPreview {
-                id: state.id,
-                chat_id: state.chat_id,
-                project_id: state.project_id,
-                status: state.status,
-                created_at: state.created_at,
-                started_at: state.started_at,
-                finished_at: state.finished_at,
-            },
-        }
-    };
-    let mut events = Vec::new();
-    let mut bytes = 2;
-    let mut next = after;
-    for event in db.event_batch(id, after, 100, RUN_PAGE_BYTES)? {
-        let event_id = event.id;
-        let page = event_preview(event)?;
-        let size = encoded_size(&page)? + usize::from(!events.is_empty());
-        if !events.is_empty() && bytes + size > RUN_PAGE_BYTES {
-            break;
-        }
-        bytes += size;
-        events.push(page);
-        next = event_id;
-    }
-    let (first, newest) = crate::live::event_bounds(db, id)?;
-    let history = cairn_contracts::RunHistoryOutput {
-        run,
-        events,
-        history: crate::live::history_token(db, id, first)?,
-        next_after: next,
-        has_more: newest > next,
-    };
-    Ok(serde_json::to_value(history)?)
-}
-
-pub(crate) fn read_run_content(
+pub(crate) fn read_chat_event_content(
     db: &Db<'_>,
-    args: &cairn_contracts::ReadRunContentInput,
+    args: &cairn_contracts::ReadChatContentInput,
 ) -> Result<Value> {
-    let run_id = args.run_id.to_string();
-    let id = run_id.as_str();
+    let chat_id = args.chat_id.to_string();
+    let id = chat_id.as_str();
     let data = if let Some(snapshot) = &args.timeline_snapshot {
-        db.require_run(id)?;
         if args.entry_id.as_deref() != Some(snapshot.id.as_str())
             || args.event_id.is_some()
             || encoded_size(snapshot)? > RUN_PAGE_BYTES - 1024
@@ -1082,36 +1006,34 @@ pub(crate) fn read_run_content(
             (**snapshot).clone(),
         )?)?
     } else if let Some(entry_id) = &args.entry_id {
-        db.require_run(id)?;
         serde_json::to_string(&required(
             crate::timeline::entry(db, id, entry_id)?,
-            "Timeline entry not found in this run",
+            "Timeline entry not found in this conversation",
         )?)?
     } else if let Some(event_id) = args.event_id {
-        db.require_run(id)?;
         let event = db
             .event_batch(id, event_id - 1, 1, RUN_PAGE_BYTES)?
             .into_iter()
             .find(|event| event.id == event_id);
         // Keep the stored payload as RawValue: reading every chunk must not rebuild
         // a potentially huge nested JSON object just to serialize it again.
-        let event = required(event, "Event not found in this run")?;
+        let event = required(event, "Event not found in this conversation")?;
         if let Some(retired) = crate::chats::continuation::read_retired_receipts(db, id, &event)? {
             serde_json::to_string(&retired)?
         } else {
             serde_json::to_string(&event)?
         }
     } else {
-        serde_json::to_string(&required(db.run_view(id)?, "Run not found")?)?
+        return Err(Error::bad("Event or timeline reference required."));
     };
-    chunk_run_content(&data, args)
+    chunk_chat_content(&data, args)
 }
 
-pub(crate) fn chunk_run_content(
+pub(crate) fn chunk_chat_content(
     data: &str,
-    args: &cairn_contracts::ReadRunContentInput,
+    args: &cairn_contracts::ReadChatContentInput,
 ) -> Result<Value> {
-    let run_id = args.run_id.to_string();
+    let chat_id = args.chat_id.to_string();
     let digest = crate::auth::hex_digest(data);
     let offset = usize::try_from(args.offset).map_err(|_| Error::bad("Invalid content offset."))?;
     if (offset > 0 || args.sha256.is_some()) && args.sha256.as_deref() != Some(&digest) {
@@ -1132,17 +1054,17 @@ pub(crate) fn chunk_run_content(
     while serde_json::to_vec(&data[offset..end])?.len() > budget {
         end = data.floor_char_boundary(offset + (end - offset) / 2);
     }
-    let chunk = cairn_contracts::RunContentOutput {
-        run_id,
+    let chunk = cairn_contracts::ChatContentOutput {
+        chat_id,
         event_id: args.event_id,
         entry_id: args.entry_id.clone(),
         encoding: "utf-8".into(),
         format: "json".into(),
-        offset: offset as u64,
-        total_bytes: data.len() as u64,
+        offset: offset as i64,
+        total_bytes: data.len() as i64,
         sha256: digest,
         data: data[offset..end].to_owned(),
-        next_offset: (end < data.len()).then_some(end as u64),
+        next_offset: (end < data.len()).then_some(end as i64),
     };
     Ok(serde_json::to_value(chunk)?)
 }
@@ -1156,22 +1078,13 @@ pub(crate) async fn invoke(
     let authorize = crate::installation_mcp::management_authorization(s, bearer).await?;
     match name {
         "get_chat_backend_migration" => {
-            crate::backend_migration::preview_live(
-                s,
-                args["runId"]
-                    .as_str()
-                    .unwrap_or_else(|| text(&args, "chatId")),
-                authorize,
-            )
-            .await
+            crate::backend_migration::preview_live(s, text(&args, "chatId"), authorize).await
         }
         "migrate_chat_backend" => s.migrate_chat_backend_live(args, authorize).await,
 
-        "list_chat_artifacts"
-        | "read_chat_artifact"
-        | "set_chat_artifact_visibility"
-        | "list_chat_attachments"
-        | "read_chat_attachment" => chat_files::invoke(s, name, args, bearer).await,
+        "list_chat_attachments" | "read_chat_attachment" => {
+            chat_files::invoke(s, name, args, bearer).await
+        }
 
         _ => Err(Error::not_found("Unknown tool")),
     }

@@ -371,6 +371,17 @@
             "null"
           ]
         },
+        "execution": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConversationExecution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "finishedAt": {
           "default": null,
           "format": "int64",
@@ -538,24 +549,6 @@
         "revision": {
           "default": "",
           "type": "string"
-        },
-        "run": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Run"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "runId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
         },
         "sideQuestionReason": {
           "default": null,
@@ -987,9 +980,6 @@
             "null"
           ]
         },
-        "runId": {
-          "type": "string"
-        },
         "source": {
           "default": "",
           "type": "string"
@@ -1002,7 +992,6 @@
       "required": [
         "id",
         "chatId",
-        "runId",
         "blocking",
         "status",
         "fields"
@@ -1096,9 +1085,6 @@
           "maxLength": 16,
           "type": "string"
         },
-        "runId": {
-          "type": "string"
-        },
         "settledAt": {
           "default": null,
           "format": "int64",
@@ -1120,7 +1106,6 @@
       "required": [
         "id",
         "chatId",
-        "runId",
         "text",
         "status",
         "createdAt"
@@ -1359,6 +1344,344 @@
       },
       "type": "object"
     },
+    "ConversationExecution": {
+      "description": "Execution detail embedded on a conversation once it has started its first turn.",
+      "properties": {
+        "accountId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accountName": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accountRequired": {
+          "default": null,
+          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "accountWaitReason": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cancelRequestedAt": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "capacityWaitUntil": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "chatExecution": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatExecution"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "chatId": {
+          "type": "string"
+        },
+        "contextUsage": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ContextUsage"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "createdAt": {
+          "default": 0,
+          "format": "int64",
+          "type": "integer"
+        },
+        "environmentExpirationCause": {
+          "default": null,
+          "pattern": "^(inactivity|node-change|node-revocation)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "environmentExpired": {
+          "default": false,
+          "description": "The working environment expired; the next turn starts a fresh one.",
+          "type": "boolean"
+        },
+        "environmentExpiredAt": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "error": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "executionBackend": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "finishedAt": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "isolated": {
+          "default": false,
+          "type": "boolean"
+        },
+        "nativeCleanupPending": {
+          "description": "A completed chat can still be stopped while its native attempt closes.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "nativeMode": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NativeModeRequest"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "nodeId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nodeState": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outcome": {
+          "additionalProperties": true,
+          "default": null,
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-kotlin-type": "TaskOutcome"
+        },
+        "pinnedNodeId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "preferredNodeId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "projectId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "default": null,
+          "pattern": "^(codex|claude|opencode|antigravity)$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "recoveryPending": {
+          "default": false,
+          "type": "boolean"
+        },
+        "requestedBy": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConversationRequester"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resources": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExecutionResources"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "resumeAvailable": {
+          "default": false,
+          "type": "boolean"
+        },
+        "resumeCount": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Retry"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "sessionId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConversationSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "startedAt": {
+          "default": null,
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "pattern": "^(queued|running|waiting|succeeded|failed|cancelled|interrupted)$",
+          "type": "string"
+        },
+        "storage": {
+          "additionalProperties": true,
+          "default": null,
+          "description": "The node's report on the conversation's local disk (`vm-image` or `native`).",
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-kotlin-type": "RunStorage"
+        },
+        "summary": {
+          "default": "",
+          "type": "string"
+        },
+        "suspendedByExclusive": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ExclusiveReservation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "usage": {
+          "additionalProperties": true,
+          "default": null,
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-kotlin-type": "RunUsage"
+        },
+        "wakeup": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ChatWakeup"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "workspace": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workspaces": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ConversationWorkspace"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "chatId",
+        "status"
+      ],
+      "type": "object"
+    },
     "ConversationRequester": {
       "properties": {
         "chatId": {
@@ -1370,14 +1693,160 @@
             "string",
             "null"
           ]
+        }
+      },
+      "required": [
+        "chatId"
+      ],
+      "type": "object"
+    },
+    "ConversationSkill": {
+      "properties": {
+        "bundle": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
         },
-        "runId": {
+        "content": {
+          "type": "string"
+        },
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
           "type": "string"
         }
       },
       "required": [
-        "runId",
-        "chatId"
+        "name",
+        "path",
+        "content"
+      ],
+      "type": "object"
+    },
+    "ConversationSnapshot": {
+      "properties": {
+        "agent": {
+          "$ref": "#/definitions/Agent"
+        },
+        "availableProjects": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Project"
+          },
+          "type": "array"
+        },
+        "delegation": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "nativeConfiguration": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/NativeConfigurationSnapshot"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Project"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "projects": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/Project"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/ConversationSkill"
+          },
+          "type": "array"
+        },
+        "task": {
+          "$ref": "#/definitions/ConversationTaskSnapshot"
+        }
+      },
+      "required": [
+        "task",
+        "agent"
+      ],
+      "type": "object"
+    },
+    "ConversationTaskSnapshot": {
+      "description": "Frozen conversation prompt and identity metadata captured in a conversation snapshot.",
+      "properties": {
+        "agentId": {
+          "default": "",
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "projectId": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "prompt": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ConversationWorkspace": {
+      "properties": {
+        "kind": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": "string"
+        },
+        "revision": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "projectId",
+        "path",
+        "kind"
       ],
       "type": "object"
     },
@@ -1414,10 +1883,10 @@
         "nodeId": {
           "type": "string"
         },
-        "ownerRunId": {
+        "ownerChatId": {
           "type": "string"
         },
-        "pausedRunIds": {
+        "pausedChatIds": {
           "default": [],
           "items": {
             "type": "string"
@@ -1444,7 +1913,7 @@
       "required": [
         "id",
         "nodeId",
-        "ownerRunId",
+        "ownerChatId",
         "reason",
         "state"
       ],
@@ -1758,543 +2227,6 @@
       ],
       "type": "object"
     },
-    "Run": {
-      "description": "The full wire view shares its lifecycle fields with SQL. Payloads owned by\nunconverted domains use explicit client type references at this boundary;\nthey do not define or decide run admission/transitions (A6-A13/A18).",
-      "properties": {
-        "accountId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "accountName": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "accountRequired": {
-          "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "accountWaitReason": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "agentName": {
-          "default": "",
-          "type": "string"
-        },
-        "cancelRequestedAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "capacityWaitUntil": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "chatExecution": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ChatExecution"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "contextUsage": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ContextUsage"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "createdAt": {
-          "default": 0,
-          "format": "int64",
-          "type": "integer"
-        },
-        "environmentExpirationCause": {
-          "default": null,
-          "pattern": "^(inactivity|node-change|node-revocation)$",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "environmentExpired": {
-          "default": false,
-          "description": "The working environment expired; the next turn starts a fresh one.",
-          "type": "boolean"
-        },
-        "environmentExpiredAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "error": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "executionBackend": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "finishedAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "id": {
-          "type": "string"
-        },
-        "isolated": {
-          "default": false,
-          "type": "boolean"
-        },
-        "nativeCleanupPending": {
-          "description": "A completed chat can still be stopped while its native attempt closes.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
-        "nativeMode": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/NativeModeRequest"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "nodeId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nodeState": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "outcome": {
-          "additionalProperties": true,
-          "default": null,
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-kotlin-type": "TaskOutcome"
-        },
-        "pinnedNodeId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "preferredNodeId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "preview": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "projectId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "provider": {
-          "default": null,
-          "pattern": "^(codex|claude|opencode|antigravity)$",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "recoveryPending": {
-          "default": false,
-          "type": "boolean"
-        },
-        "requestedBy": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/RunRequester"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "resources": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ExecutionResources"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "resumeAvailable": {
-          "default": false,
-          "type": "boolean"
-        },
-        "resumeCount": {
-          "default": 0,
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
-        "retry": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Retry"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "sessionId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "snapshot": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/RunSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "startedAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "status": {
-          "pattern": "^(queued|running|waiting|succeeded|failed|cancelled|interrupted)$",
-          "type": "string"
-        },
-        "storage": {
-          "additionalProperties": true,
-          "default": null,
-          "description": "The node's report on the run's local disk. Its `mode` is `vm-image` (a\nFirecracker VM's local ext4 image) or `native` (a native node's\nretained directory).",
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-kotlin-type": "RunStorage"
-        },
-        "summary": {
-          "default": "",
-          "type": "string"
-        },
-        "suspendedByExclusive": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ExclusiveReservation"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "taskId": {
-          "type": "string"
-        },
-        "taskName": {
-          "default": "",
-          "type": "string"
-        },
-        "unread": {
-          "default": false,
-          "type": "boolean"
-        },
-        "usage": {
-          "additionalProperties": true,
-          "default": null,
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-kotlin-type": "RunUsage"
-        },
-        "wakeup": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ChatWakeup"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "workspace": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "workspaceCleanedAt": {
-          "default": null,
-          "format": "int64",
-          "type": [
-            "integer",
-            "null"
-          ]
-        },
-        "workspaces": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/RunWorkspace"
-          },
-          "type": "array"
-        }
-      },
-      "required": [
-        "id",
-        "taskId",
-        "status"
-      ],
-      "type": "object"
-    },
-    "RunRequester": {
-      "additionalProperties": false,
-      "properties": {
-        "chatId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "runId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "runId"
-      ],
-      "type": "object"
-    },
-    "RunSkill": {
-      "properties": {
-        "bundle": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "content": {
-          "type": "string"
-        },
-        "description": {
-          "default": "",
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "path",
-        "content"
-      ],
-      "type": "object"
-    },
-    "RunSnapshot": {
-      "properties": {
-        "agent": {
-          "$ref": "#/definitions/Agent"
-        },
-        "availableProjects": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/Project"
-          },
-          "type": "array"
-        },
-        "delegation": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "nativeConfiguration": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/NativeConfigurationSnapshot"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "project": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/Project"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "projects": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/Project"
-          },
-          "type": "array"
-        },
-        "skills": {
-          "default": [],
-          "items": {
-            "$ref": "#/definitions/RunSkill"
-          },
-          "type": "array"
-        },
-        "task": {
-          "$ref": "#/definitions/RunTaskSnapshot"
-        }
-      },
-      "required": [
-        "task",
-        "agent"
-      ],
-      "type": "object"
-    },
-    "RunTaskSnapshot": {
-      "description": "Frozen conversation prompt and identity metadata captured in a run snapshot.",
-      "properties": {
-        "agentId": {
-          "default": "",
-          "type": "string"
-        },
-        "id": {
-          "type": "string"
-        },
-        "name": {
-          "default": "",
-          "type": "string"
-        },
-        "projectId": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "prompt": {
-          "default": "",
-          "type": "string"
-        }
-      },
-      "required": [
-        "id"
-      ],
-      "type": "object"
-    },
-    "RunWorkspace": {
-      "properties": {
-        "kind": {
-          "type": "string"
-        },
-        "path": {
-          "type": "string"
-        },
-        "projectId": {
-          "type": "string"
-        },
-        "revision": {
-          "default": null,
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "projectId",
-        "path",
-        "kind"
-      ],
-      "type": "object"
-    },
     "SideQuestionUnavailable": {
       "description": "Why the conversation's reply cannot take a side question now, for clients that word\nit themselves.",
       "enum": [
@@ -2349,22 +2281,6 @@
     },
     "WaitCondition": {
       "oneOf": [
-        {
-          "properties": {
-            "runId": {
-              "type": "string"
-            },
-            "type": {
-              "const": "run_finished",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "runId"
-          ],
-          "type": "object"
-        },
         {
           "properties": {
             "chatId": {
@@ -2509,22 +2425,6 @@
     },
     "WaitExternalCondition": {
       "oneOf": [
-        {
-          "properties": {
-            "runId": {
-              "type": "string"
-            },
-            "type": {
-              "const": "run_finished",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "runId"
-          ],
-          "type": "object"
-        },
         {
           "properties": {
             "chatId": {
@@ -2760,12 +2660,6 @@
             }
           ]
         },
-        "runId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "state": {
           "type": "string"
         },
@@ -2906,12 +2800,6 @@
             }
           ]
         },
-        "runId": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "state": {
           "type": "string"
         },
@@ -2972,6 +2860,13 @@
     },
     "hasMore": {
       "type": "boolean"
+    },
+    "history": {
+      "description": "Retained-history revision for read_chat_history windows when execution history exists.",
+      "type": [
+        "string",
+        "null"
+      ]
     },
     "messages": {
       "items": {

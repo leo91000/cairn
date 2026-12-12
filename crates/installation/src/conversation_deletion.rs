@@ -224,7 +224,7 @@ fn purge_nodes(db: &Db<'_>, run: &str) -> Result<Vec<String>> {
 
 /// Register all known native targets in the transaction that claims the purge.
 pub(crate) fn fence_purge_nodes(db: &Db<'_>, run: &Value) -> Result<()> {
-    let run_id = text(run, "id");
+    let run_id = text(run, "chatId");
     let mut nodes = purge_nodes(db, run_id)?;
     if nodes.is_empty() && run["environmentExpired"] != true {
         let checkpoint = crate::nodes::db_checkpoint(db, run_id)?;
@@ -248,7 +248,12 @@ async fn delete_disks(s: &Service, run: &str) -> Result<()> {
     let run_id = run.to_owned();
     let nodes = s.store.read(move |db| purge_nodes(db, &run_id)).await?;
     if nodes.is_empty() {
-        if s.store.run(run).await?["environmentExpired"] == true {
+        let cid = run.to_owned();
+        if s.store
+            .read(move |db| db.run(&cid))
+            .await?
+            .is_none_or(|run| run["environmentExpired"] == true)
+        {
             return Ok(());
         }
         return delete_disk_for_purge(s, run, None).await;
@@ -286,15 +291,18 @@ fn array(value: &Value) -> Vec<Value> {
 }
 
 async fn detach_worktrees(s: &Service, chat: &Value) -> Result<()> {
-    let run_id = text(chat, "runId");
-    let run = if run_id.is_empty() {
-        Value::Null
-    } else {
-        s.store.run(run_id).await?
-    };
+    let chat_id = text(chat, "id");
+    let run = s
+        .store
+        .read({
+            let id = chat_id.to_owned();
+            move |db| db.run(&id)
+        })
+        .await?
+        .unwrap_or(Value::Null);
     let workspaces = array(&run["workspaces"]);
     let projects = crate::service::run_projects(&run);
-    detach_retired_worktrees(s, run_id, &workspaces, &projects).await
+    detach_retired_worktrees(s, chat_id, &workspaces, &projects).await
 }
 
 /// Detaches the worktrees an environment used, from the identities captured with it.
@@ -333,28 +341,27 @@ pub(crate) async fn remove_run_files(s: &Service, run: &str) -> Result<()> {
 }
 
 async fn files(s: &Service, chat: &Value) -> Result<()> {
-    let run = text(chat, "runId");
+    let chat_id = text(chat, "id");
     detach_worktrees(s, chat).await?;
-    let run_id = run.to_owned();
+    let id_owned = chat_id.to_owned();
     for (workspaces, projects) in s
         .store
-        .read(move |db| crate::environment_expiration::detached_worktrees(db, &run_id))
+        .read(move |db| crate::environment_expiration::detached_worktrees(db, &id_owned))
         .await?
     {
-        detach_retired_worktrees(s, run, &workspaces, &projects).await?;
+        detach_retired_worktrees(s, chat_id, &workspaces, &projects).await?;
     }
-    remove_run_files(s, run).await?;
-    let chat_id = text(chat, "id");
+    remove_run_files(s, chat_id).await?;
     crate::validation::uuid(chat_id)?;
     remove(&crate::delegation::snapshot::directory(&s.config).join(chat_id)).await?;
     s.attachments
         .purge(
             &s.store,
             &s.config.data_dir.join("chat-attachments"),
-            text(chat, "id"),
+            chat_id,
         )
         .await?;
-    for artifact in s.store.artifacts(Some(run)).await? {
+    for artifact in s.store.artifacts(Some(chat_id)).await? {
         let id = &artifact.id;
         crate::validation::uuid(id)?;
         for name in [id.to_owned(), format!("{id}.jpg")] {
@@ -421,7 +428,6 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         [cid],
     )?;
     db.0.execute("DELETE FROM chat_messages WHERE chat_id=?", [cid])?;
-    db.0.execute("DELETE FROM runs WHERE id=?", [run])?;
     db.remove_conversation(cid)?;
     db.audit("chat.purged", &json!({ "id": cid }))
 }
@@ -433,14 +439,20 @@ pub async fn purge(s: &Service, chat: Value) -> Result<()> {
         .await
         .map_err(Error::internal)?;
     let cid = text(&chat, "id").to_owned();
-    let run = text(&chat, "runId").to_owned();
-    if !run.is_empty() {
-        s.accounts.recover_run(s, &s.store.run(&run).await?).await?;
+    if let Some(run) = s
+        .store
+        .read({
+            let cid = cid.clone();
+            move |db| db.run(&cid)
+        })
+        .await?
+    {
+        s.accounts.recover_run(s, &run).await?;
     }
-    delete_disks(s, &run).await?;
-    s.purge_retired_resources(&run).await?;
+    delete_disks(s, &cid).await?;
+    s.purge_retired_resources(&cid).await?;
     files(s, &chat).await?;
-    s.store.transaction(move |db| forget(db, &cid, &run)).await
+    s.store.transaction(move |db| forget(db, &cid, &cid)).await
 }
 
 #[cfg(test)]
@@ -453,11 +465,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();
         store.transaction(|db| {
-            db.add_run_fixture(&json!({ "id": "run", "taskId": "chat", "status": "succeeded", "createdAt": 0 }))?;
-            db.save_conversation_boundary(&json!({ "id": "chat", "runId": "run" }))?;
-            db.put_attempt_fixture(&json!({ "id": "unpublished", "runId": "run", "diskMaterialized": true, "released": false }))?;
-            forget(db, "chat", "run")?;
-            assert!(db.run("run")?.is_none());
+            db.save_conversation_boundary(&json!({ "id": "chat" }))?;
+            db.add_run_fixture(&json!({ "chatId": "chat", "status": "succeeded", "createdAt": 0 }))?;
+            db.put_attempt_fixture(&json!({ "id": "unpublished", "runId": "chat", "diskMaterialized": true, "released": false }))?;
+            forget(db, "chat", "chat")?;
+            assert!(db.run("chat")?.is_none());
             assert_eq!(db.attempt_fixture("unpublished")?.unwrap()["released"], true);
             Ok(())
         }).await.unwrap();

@@ -1,4 +1,4 @@
-import type { RunEvent } from '../../../packages/contracts/contracts'
+import type { ChatEvent } from '../../../packages/contracts/contracts'
 import type { HistoryPage, LiveState, TimelineEntry } from '../../../packages/contracts/live'
 import type { CachedHistory, ReadingPosition } from './history-cache'
 import type { LiveStatus } from './live-connection'
@@ -9,7 +9,6 @@ import {
   shallowRef,
   watch,
 } from 'vue'
-import { readRunHistory } from '../../../packages/contracts/generated/readRunHistory'
 import { api, ApiError, state } from './api'
 import {
   cacheScope,
@@ -64,7 +63,7 @@ export interface LiveRunOptions {
 // a saved conversation shows immediately and anything else waits for its first snapshot.
 export function useLiveRun(path: () => string | undefined, options: LiveRunOptions = {}) {
   const snapshot = ref<LiveState>()
-  const events = ref<RunEvent[]>([])
+  const events = ref<ChatEvent[]>([])
   /** Timeline cards, in the order they first appeared. */
   const timeline = ref<TimelineEntry[]>([])
   const status = ref<LiveStatus>('connecting')
@@ -193,10 +192,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       loadingOlder.value = true
       olderError.value = ''
       try {
-        const runId = /^\/runs\/([^/]+)\/stream$/.exec(value)?.[1]
-        const page = runId
-          ? await readRunHistory(api, { runId, before, history: expected })
-          : await api<HistoryPage>(`${value.replace(/\/stream$/, '')}/history?before=${before}&history=${encodeURIComponent(expected)}`)
+        const page = await api<HistoryPage>(`${value.replace(/\/stream$/, '')}/history?before=${before}&history=${encodeURIComponent(expected)}`)
         const large = await readLargeTimeline(value, page.largeEntries ?? [])
         const events = await readLargeEvents(value, page.events)
         if (disposed || current !== generation || history !== expected || page.history !== expected || replacements !== baseline)
@@ -246,7 +242,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         }
 
         const reset = batch.reset || (history && batch.history !== history)
-          || (batch.state && detail?.run?.id !== batch.state.run?.id)
+          || (batch.state && detail?.execution?.chatId !== batch.state.execution?.chatId)
         if (reset) {
           replacements++
           accumulator = new LiveTimeline()

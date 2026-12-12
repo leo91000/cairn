@@ -15,7 +15,6 @@ CREATE TABLE chat_questions(
     key INTEGER PRIMARY KEY,
     id TEXT NOT NULL UNIQUE CHECK(length(id)>0),
     chat_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
-    run_id TEXT NOT NULL,
     blocking INTEGER NOT NULL CHECK(blocking IN (0,1)),
     source TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending','answering','answered','cancelled')),
@@ -24,7 +23,6 @@ CREATE TABLE chat_questions(
     plan INTEGER NOT NULL DEFAULT 0 CHECK(plan IN (0,1))
 );
 CREATE INDEX chat_questions_chat ON chat_questions(chat_id,created_at,id);
-CREATE INDEX chat_questions_run ON chat_questions(run_id,status);
 CREATE TABLE question_fields(
     question_key INTEGER NOT NULL REFERENCES chat_questions(key) ON DELETE CASCADE,
     id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 200),
@@ -71,7 +69,7 @@ CREATE TABLE question_answer_deliveries(
 ";
 
 fn question_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatQuestion> {
-    let status: String = row.get(5)?;
+    let status: String = row.get(4)?;
     let status = match status.as_str() {
         "pending" => QuestionStatus::Pending,
         "answering" => QuestionStatus::Answering,
@@ -79,7 +77,7 @@ fn question_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatQuestion> {
         "cancelled" => QuestionStatus::Cancelled,
         _ => {
             return Err(rusqlite::Error::FromSqlConversionFailure(
-                5,
+                4,
                 rusqlite::types::Type::Text,
                 Box::new(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -91,12 +89,11 @@ fn question_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChatQuestion> {
     Ok(ChatQuestion {
         id: row.get(0)?,
         chat_id: row.get(1)?,
-        run_id: row.get(2)?,
-        blocking: row.get(3)?,
-        source: row.get(4)?,
+        blocking: row.get(2)?,
+        source: row.get(3)?,
         status,
-        created_at: row.get(6)?,
-        message_id: row.get(7)?,
+        created_at: row.get(5)?,
+        message_id: row.get(6)?,
         fields: Vec::new(),
     })
 }
@@ -155,8 +152,7 @@ impl Db<'_> {
     pub fn question(&self, chat: &str, id: &str) -> Result<Option<ChatQuestion>> {
         // A point read gets one atomic definition, including ordered children.
         // Internal integer keys keep the external digest out of every child key.
-        let query =
-            "SELECT q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status,q.created_at,q.message_id,
+        let query = "SELECT q.id,q.chat_id,q.blocking,q.source,q.status,q.created_at,q.message_id,
             f.id,f.position,f.title,f.secret,f.mode,f.min_choices,f.max_choices,
             o.position,o.id,o.label,o.description,o.recommended
             FROM chat_questions q
@@ -173,33 +169,33 @@ impl Db<'_> {
                 loaded = Some(question_row(row)?);
             }
             let question = loaded.as_mut().unwrap();
-            let position: Option<i64> = row.get(9)?;
+            let position: Option<i64> = row.get(8)?;
             if position.is_none() {
                 continue;
             }
             if position != field_position {
                 question.fields.push(QuestionField {
-                    id: row.get(8)?,
-                    title: row.get(10)?,
-                    secret: row.get(11)?,
-                    mode: row.get(12)?,
-                    min_choices: row.get::<_, Option<u32>>(13)?.map(|n| n as usize),
-                    max_choices: row.get::<_, Option<u32>>(14)?.map(|n| n as usize),
+                    id: row.get(7)?,
+                    title: row.get(9)?,
+                    secret: row.get(10)?,
+                    mode: row.get(11)?,
+                    min_choices: row.get::<_, Option<u32>>(12)?.map(|n| n as usize),
+                    max_choices: row.get::<_, Option<u32>>(13)?.map(|n| n as usize),
                     options: Vec::new(),
                 });
                 field_position = position;
             }
-            if row.get::<_, Option<i64>>(15)?.is_some() {
+            if row.get::<_, Option<i64>>(14)?.is_some() {
                 question
                     .fields
                     .last_mut()
                     .unwrap()
                     .options
                     .push(QuestionOption {
-                        id: row.get(16)?,
-                        label: row.get(17)?,
-                        description: row.get(18)?,
-                        recommended: row.get(19)?,
+                        id: row.get(15)?,
+                        label: row.get(16)?,
+                        description: row.get(17)?,
+                        recommended: row.get(18)?,
                     });
             }
         }
@@ -217,7 +213,7 @@ impl Db<'_> {
             return Ok(result);
         }
         let filter = "q.chat_id=?1";
-        let mut questions=self.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut questions=self.0.prepare_cached(&format!("SELECT q.id,q.chat_id,q.blocking,q.source,q.status,q.created_at,q.message_id FROM chat_questions q WHERE {filter} ORDER BY q.created_at,q.id"))?.query_map([chat],question_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
         if questions.is_empty() {
             return Ok(questions);
         }
@@ -299,11 +295,10 @@ impl Db<'_> {
         if existing.is_none() && validate_new {
             cairn_contracts::validate_question_fields(&q.fields).map_err(Error::bad)?;
         }
-        let question_key:i64=self.0.prepare_cached("INSERT INTO chat_questions(id,chat_id,run_id,blocking,source,status,created_at,message_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocking=excluded.blocking,status=excluded.status,message_id=excluded.message_id WHERE chat_questions.chat_id=excluded.chat_id AND chat_questions.run_id=excluded.run_id RETURNING key")?
-            .query_row(params![q.id,q.chat_id,q.run_id,q.blocking,q.source,q.status.as_str(),q.created_at,q.message_id],|row|row.get(0))?;
+        let question_key:i64=self.0.prepare_cached("INSERT INTO chat_questions(id,chat_id,blocking,source,status,created_at,message_id) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET blocking=excluded.blocking,status=excluded.status,message_id=excluded.message_id WHERE chat_questions.chat_id=excluded.chat_id RETURNING key")?
+            .query_row(params![q.id,q.chat_id,q.blocking,q.source,q.status.as_str(),q.created_at,q.message_id],|row|row.get(0))?;
         if let Some(existing) = existing {
             if existing.fields != q.fields
-                || existing.run_id != q.run_id
                 || existing.source != q.source
                 || existing.created_at != q.created_at
             {

@@ -39,7 +39,7 @@ async fn a_full_size_attachment_streams_without_the_buffered_response_limit() {
 #[tokio::test]
 async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() {
     let routes = Router::new().route(
-        "/api/runs/{run}/artifacts/{artifact}",
+        "/api/chats/{chat}/artifacts/{artifact}",
         get(|| async {
             let partial =
                 futures_util::stream::once(async { Ok::<_, std::io::Error>(b"partial".to_vec()) });
@@ -52,7 +52,7 @@ async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() 
     let relay = RelayedInstallation::new(routes).await;
     let run = uuid::Uuid::new_v4();
     let response = relay
-        .get(&format!("/runs/{run}/artifacts/{}", uuid::Uuid::new_v4()))
+        .get(&format!("/chats/{run}/artifacts/{}", uuid::Uuid::new_v4()))
         .send()
         .await
         .unwrap();
@@ -76,7 +76,7 @@ async fn a_stalled_file_without_a_length_ends_as_an_error_not_a_complete_body() 
 async fn private_files_queue_within_the_request_deadline_behind_progressing_transfers() {
     // A file of unknown length streams; this one makes progress forever.
     let routes = Router::new().route(
-        "/api/runs/{run}/artifacts/{artifact}",
+        "/api/chats/{chat}/artifacts/{artifact}",
         get(|| async {
             let progress = futures_util::stream::unfold((), |()| async {
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -87,7 +87,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
     );
     let relay = RelayedInstallation::new(routes).await;
     let file = format!(
-        "/runs/{}/artifacts/{}",
+        "/chats/{}/artifacts/{}",
         uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4()
     );
@@ -142,7 +142,7 @@ async fn private_files_queue_within_the_request_deadline_behind_progressing_tran
 async fn an_error_on_a_file_route_stays_finite_without_a_length() {
     // Compression removes an error body's Content-Length, as this body has none.
     let routes = Router::new().route(
-        "/api/runs/{run}/artifacts/{artifact}",
+        "/api/chats/{chat}/artifacts/{artifact}",
         get(|| async {
             let body = futures_util::stream::once(async {
                 Ok::<_, std::io::Error>(
@@ -155,7 +155,7 @@ async fn an_error_on_a_file_route_stays_finite_without_a_length() {
     let relay = RelayedInstallation::new(routes).await;
     let response = relay
         .get(&format!(
-            "/runs/{}/artifacts/{}",
+            "/chats/{}/artifacts/{}",
             uuid::Uuid::new_v4(),
             uuid::Uuid::new_v4()
         ))

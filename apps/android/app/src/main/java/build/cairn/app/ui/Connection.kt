@@ -173,7 +173,7 @@ private fun AccountButton(email: String, open: () -> Unit) {
 internal data class ConversationConnection(
     val agent: String,
     val project: String?,
-    val run: Run? = null,
+    val execution: ConversationExecution? = null,
 )
 
 /**
@@ -284,9 +284,9 @@ internal fun ConnectionSheet(
                 // Runner and synchronization come from the run's placement, owner only; the card
                 // stays hidden while the master runner is the only choice, so its spacing only
                 // applies when it shows.
-                val run = conversation?.run
-                if (state.isOwner && run != null)
-                    Layout(content = { NodePlacement(vm, run) }) { measurables, constraints ->
+                val execution = conversation?.execution
+                if (state.isOwner && execution != null)
+                    Layout(content = { NodePlacement(vm, execution) }) { measurables, constraints ->
                         val gap = 8.dp.roundToPx()
                         val placeables = measurables.map {
                             it.measure(constraints.copy(minHeight = 0))

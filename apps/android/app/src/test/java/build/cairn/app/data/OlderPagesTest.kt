@@ -5,12 +5,12 @@ import org.junit.Test
 
 class OlderPagesTest {
     private fun event(id: Long) =
-        RunEvent(
+        ChatEvent(
             id = id,
             createdAt = id,
             type = "chat.user",
             text = "Message $id",
-            runId = "r1",
+            chatId = "c1",
         )
 
     private fun snapshot() =

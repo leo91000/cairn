@@ -51,7 +51,7 @@ impl ExclusiveState {
 pub struct ExclusiveReservation {
     pub id: String,
     pub node_id: String,
-    pub owner_run_id: String,
+    pub owner_chat_id: String,
     pub reason: String,
     #[schemars(
         with = "String",
@@ -69,7 +69,7 @@ pub struct ExclusiveReservation {
     #[serde(default)]
     pub wait_until: i64,
     #[serde(default)]
-    pub paused_run_ids: Vec<String>,
+    pub paused_chat_ids: Vec<String>,
     #[ts(type = "number")]
     #[serde(default)]
     pub minimum_available_memory_mi_b: u64,
@@ -102,20 +102,20 @@ pub struct ConversationPlacement {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GetPlacementInput {
-    pub run_id: RunId,
+    pub chat_id: ConversationId,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ConfigurePlacementInput {
-    pub run_id: RunId,
+    pub chat_id: ConversationId,
     pub selection: PlacementSelection,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MoveToNodeInput {
-    pub run_id: RunId,
+    pub chat_id: ConversationId,
     pub node_id: NodeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     // Reject disallowed characters even when the string ends with a newline.
@@ -161,7 +161,7 @@ pub struct AcquireExclusiveInput {
     pub reason: String,
     #[serde(default)]
     #[schemars(length(max = 16), extend("uniqueItems" = true))]
-    pub member_run_ids: Vec<RunId>,
+    pub member_chat_ids: Vec<ConversationId>,
     #[serde(default)]
     #[schemars(range(min = 0, max = 1073741824_u64))]
     #[ts(type = "number")]
@@ -181,7 +181,7 @@ impl AcquireExclusiveInput {
     /// Keep the raw input limit at admission without truncating persisted masks.
     pub fn validate_stored(&self) -> Result<(), &'static str> {
         let unique = self
-            .member_run_ids
+            .member_chat_ids
             .iter()
             .map(ToString::to_string)
             .collect::<std::collections::HashSet<_>>()
@@ -190,8 +190,8 @@ impl AcquireExclusiveInput {
             || self.wait_seconds > 3600
             || !(1..=3600).contains(&self.acquisition_timeout_seconds)
             || self.reason.trim().is_empty()
-            || self.member_run_ids.len() > 16
-            || unique != self.member_run_ids.len()
+            || self.member_chat_ids.len() > 16
+            || unique != self.member_chat_ids.len()
             || self.minimum_available_memory_mi_b > 1_073_741_824
         {
             return Err("Invalid exclusive reservation request.");
@@ -279,12 +279,12 @@ mod tests {
         .unwrap();
         for value in corpus["allocations"].as_array().unwrap() {
             let resources: ExecutionResources = serde_json::from_value(value.clone()).unwrap();
-            let run: Run = serde_json::from_value(serde_json::json!({
-                "id": "allocation-run", "taskId": "mission", "status": "running",
+            let execution: ConversationExecution = serde_json::from_value(serde_json::json!({
+                "chatId": "allocation-chat", "status": "running",
                 "resources": value,
             }))
             .unwrap();
-            assert_eq!(run.resources, Some(resources));
+            assert_eq!(execution.resources, Some(resources));
             let budget: NodeResources = serde_json::from_value(value.clone()).unwrap();
             assert!(budget.validate().is_err());
             budget.validate_allocation().unwrap();

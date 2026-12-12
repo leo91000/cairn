@@ -68,11 +68,11 @@ it('releases list delivery when a conversation is terminally unavailable', async
 it('loads a referenced card before exposing a completed stream batch', async () => {
   const scope = effectScope()
   scopes.push(scope)
-  const live = scope.run(() => useLiveRun(() => '/runs/r/stream'))!
+  const live = scope.run(() => useLiveRun(() => '/chats/r/stream'))!
   await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
   const card = {
     id: 'message:1:a',
-    runId: 'r',
+    chatId: 'r',
     position: 1,
     revision: 2,
     source: 2,
@@ -104,7 +104,7 @@ it('loads a referenced card before exposing a completed stream batch', async () 
   expect(live.timeline.value).toHaveLength(0)
   resolve?.({
     entryId: card.id,
-    runId: card.runId,
+    chatId: card.chatId,
     offset: 0,
     totalBytes: new TextEncoder().encode(data).length,
     sha256: 'a'.repeat(64),
@@ -124,11 +124,11 @@ it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history whe
     history: 'v2:r:1',
     oldest: 20,
     hasOlder: true,
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [{
       id: 20,
-      runId: 'r',
+      chatId: 'a',
       createdAt: 1,
       type: 'output',
       text: 'Recent message',
@@ -190,20 +190,20 @@ it('keeps the list of a compact stream and applies its changes', async () => {
   const live = scope.run(() => useLiveRun(() => '/chats/a/stream', { list: true }))!
   await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
   const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
-  const run = { id: 'r', status: 'succeeded' }
+  const execution = { chatId: 'a', status: 'succeeded' }
   await accept({
     events: [],
     reset: false,
     more: false,
     history: 'v2:r:1',
     state: {
-      run,
+      execution,
       chat: { id: 'a', messages: [] },
       chats: [{ id: 'a' }, { id: 'b' }],
       artifacts: [],
     },
   } as never, 1)
-  expect(live.snapshot.value?.chat?.run).toEqual(run)
+  expect(live.snapshot.value?.chat?.execution).toEqual(execution)
   expect(live.carriesList.value).toBe(true)
 
   await accept({
@@ -224,7 +224,7 @@ it('treats a saved copy completed over several batches as the server list', asyn
     version: 2,
     cursor: 5,
     history: 'v2:r:1',
-    state: { run: null, chat: { id: 'a', messages: [] } as never, artifacts: [] },
+    state: { execution: null, chat: { id: 'a', messages: [] } as never, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),
@@ -242,7 +242,7 @@ it('treats a saved copy completed over several batches as the server list', asyn
     more: true,
     history: 'v2:r:1',
     state: {
-      run: null,
+      execution: null,
       chat: { id: 'a', messages: [] },
       chats: [{ id: 'a' }],
       artifacts: [],
@@ -272,7 +272,7 @@ it('saves nothing for a stream whose state is saved elsewhere', async () => {
     more: false,
     history: 'v2::0',
     state: {
-      run: null,
+      execution: null,
       chat: null,
       chats: [{ id: 'a' }],
       artifacts: [],
@@ -294,7 +294,7 @@ it('adopts a first history revision without clearing, and clears on a later chan
     version: 2,
     cursor: 0,
     history: 'v2:r:1',
-    state: { run: null, chat: null, artifacts: [] },
+    state: { execution: null, chat: null, artifacts: [] },
     entries: [],
     events: [],
     savedAt: Date.now(),
@@ -310,7 +310,7 @@ it('adopts a first history revision without clearing, and clears on a later chan
     more: false,
     history: 'v2:r:1',
     state: {
-      run: null,
+      execution: null,
       chat: null,
       artifacts: [],
       historyRevision,

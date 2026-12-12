@@ -2,14 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
-    "runId": {
-      "description": "Wire UUID for an existing run; distinct from its conversation identifier.",
+    "chatId": {
       "format": "uuid",
       "type": "string"
     }
   },
   "required": [
-    "runId"
+    "chatId"
   ],
   "title": "GetPlacementInput",
   "type": "object"

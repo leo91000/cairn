@@ -58,12 +58,12 @@ class RecentWindowResumeTest {
                             Chat(id = "aa61a476-87e5-5034-b813-8a63564107d7", title = "Diagnostic")
                     )
                 fun message(n: Int) =
-                    RunEvent(
+                    ChatEvent(
                         id = n.toLong(),
                         createdAt = n.toLong(),
                         type = "chat.user",
                         text = "Message %03d".format(n),
-                        runId = "fixture",
+                        chatId = "fixture",
                     )
                 fun stream(cursor: Int, batch: LiveBatch): MockResponse {
                     val frame =
@@ -180,7 +180,6 @@ class RecentWindowResumeTest {
                                         workspace,
                                         "aa61a476-87e5-5034-b813-8a63564107d7",
                                         openChat = {},
-                                        openRun = {},
                                     )
                                 }
                             }

@@ -14,7 +14,7 @@ async fn recheck_read(
     s: &Service,
     authority: Authority,
     credential: Option<&str>,
-    run: String,
+    chat: String,
 ) -> Result<()> {
     // External delegation coverage can change without a local revision change.
     authority.recheck(s).await?;
@@ -26,8 +26,8 @@ async fn recheck_read(
     s.store
         .read(move |db| {
             authority.authorize(db)?;
-            crate::conversation_lifecycle::require_active_run(db, &run)?;
-            db.require_run(&run)?;
+            crate::conversation_lifecycle::require_active_run(db, &chat)?;
+            required(db.conversation(&chat)?, "Chat not found")?;
             Ok(())
         })
         .await?;
@@ -42,19 +42,19 @@ pub(crate) struct ArtifactOperation {
 
 pub(crate) const ARTIFACT_OPERATIONS: &[ArtifactOperation] = &[
     ArtifactOperation {
-        name: "list_run_artifacts",
+        name: "list_chat_artifacts",
         scope: "read",
-        description: "List published file versions of a run. Paginated; files remain private unless explicitly shared.",
+        description: "List published file versions of a conversation. Paginated; files remain private unless explicitly shared.",
     },
     ArtifactOperation {
-        name: "read_run_artifact",
+        name: "read_chat_artifact",
         scope: "read",
-        description: "Read a run artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.",
+        description: "Read a conversation artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.",
     },
     ArtifactOperation {
-        name: "set_run_artifact_visibility",
+        name: "set_chat_artifact_visibility",
         scope: "manage",
-        description: "Enable or revoke a public link for one run artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.",
+        description: "Enable or revoke a public link for one conversation artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.",
     },
 ];
 
@@ -65,16 +65,16 @@ pub(crate) fn artifact_operation(name: &str) -> Option<&'static ArtifactOperatio
 impl ArtifactOperation {
     pub(crate) fn descriptor(&self) -> Value {
         let (input, output) = match self.name {
-            "list_run_artifacts" => (
-                schema_for::<ListRunArtifactsInput>(Contract::Deserialize),
-                schema_for::<ListRunArtifactsOutput>(Contract::Serialize),
+            "list_chat_artifacts" => (
+                schema_for::<ListChatArtifactsInput>(Contract::Deserialize),
+                schema_for::<ListChatArtifactsOutput>(Contract::Serialize),
             ),
-            "read_run_artifact" => (
-                schema_for::<ReadRunArtifactInput>(Contract::Deserialize),
-                schema_for::<ReadRunArtifactOutput>(Contract::Serialize),
+            "read_chat_artifact" => (
+                schema_for::<ReadChatArtifactInput>(Contract::Deserialize),
+                schema_for::<ReadChatArtifactOutput>(Contract::Serialize),
             ),
             _ => (
-                schema_for::<SetRunArtifactVisibilityInput>(Contract::Deserialize),
+                schema_for::<SetChatArtifactVisibilityInput>(Contract::Deserialize),
                 schema_for::<Deliverable>(Contract::Serialize),
             ),
         };
@@ -124,21 +124,21 @@ impl ArtifactOperation {
             crate::relay::authorize_read_mcp(s, credential).await?;
         }
         match self.name {
-            "list_run_artifacts" => {
-                let input: ListRunArtifactsInput = decode(input)?;
+            "list_chat_artifacts" => {
+                let input: ListChatArtifactsInput = decode(input)?;
                 if input.offset > 9007199254740991 || !(1..=100).contains(&input.limit) {
                     return Err(Error::bad("Invalid artifact page."));
                 }
-                let run = input.run_id.to_string();
+                let chat = input.chat_id.to_string();
                 let auth = authority.clone();
-                let selected_run = run.clone();
+                let selected_chat = chat.clone();
                 let items = s
                     .store
                     .read(move |db| {
                         auth.authorize(db)?;
-                        crate::conversation_lifecycle::require_active_run(db, &selected_run)?;
-                        db.require_run(&selected_run)?;
-                        db.artifacts(Some(&selected_run))
+                        crate::conversation_lifecycle::require_active_run(db, &selected_chat)?;
+                        required(db.conversation(&selected_chat)?, "Chat not found")?;
+                        db.artifacts(Some(&selected_chat))
                     })
                     .await?;
                 let offset =
@@ -157,28 +157,28 @@ impl ArtifactOperation {
                     artifacts.push(item.clone());
                 }
                 let next = offset + artifacts.len();
-                recheck_read(s, authority, credential.as_deref(), run).await?;
-                Ok(serde_json::to_value(ListRunArtifactsOutput {
+                recheck_read(s, authority, credential.as_deref(), chat).await?;
+                Ok(serde_json::to_value(ListChatArtifactsOutput {
                     artifacts,
                     next_offset: (next < items.len()).then_some(next as u64),
                     has_more: next < items.len(),
                 })?)
             }
-            "read_run_artifact" => {
-                let input: ReadRunArtifactInput = decode(input)?;
-                let run = input.run_id.to_string();
+            "read_chat_artifact" => {
+                let input: ReadChatArtifactInput = decode(input)?;
+                let chat = input.chat_id.to_string();
                 let id = input.artifact_id.to_string();
                 let auth = authority.clone();
-                let check_run = run.clone();
+                let check_chat = chat.clone();
                 let item = s
                     .store
                     .read(move |db| {
                         auth.authorize(db)?;
-                        crate::conversation_lifecycle::require_active_run(db, &check_run)?;
-                        db.require_run(&check_run)?;
+                        crate::conversation_lifecycle::require_active_run(db, &check_chat)?;
+                        required(db.conversation(&check_chat)?, "Chat not found")?;
                         required(
-                            db.artifact(&check_run, &id)?,
-                            "Artifact not found in this run",
+                            db.artifact(&check_chat, &id)?,
+                            "Artifact not found in this conversation",
                         )
                     })
                     .await?;
@@ -200,9 +200,9 @@ impl ArtifactOperation {
                 file.take(192 * 1024).read_to_end(&mut bytes).await?;
                 // Recheck both local execution access and the originating public
                 // authorization after file I/O, before releasing any bytes.
-                recheck_read(s, authority, credential.as_deref(), run).await?;
+                recheck_read(s, authority, credential.as_deref(), chat).await?;
                 let next = input.offset + bytes.len() as u64;
-                Ok(serde_json::to_value(ReadRunArtifactOutput {
+                Ok(serde_json::to_value(ReadChatArtifactOutput {
                     offset: input.offset,
                     total_bytes: item.size,
                     next_offset: (next < item.size).then_some(next),
@@ -212,10 +212,10 @@ impl ArtifactOperation {
                 })?)
             }
             _ => {
-                let input: SetRunArtifactVisibilityInput = decode(input)?;
+                let input: SetChatArtifactVisibilityInput = decode(input)?;
                 crate::artifacts::sharing::set_live(
                     s,
-                    &input.run_id.to_string(),
+                    &input.chat_id.to_string(),
                     &input.artifact_id.to_string(),
                     input.visibility.as_str(),
                     crate::authorization::Authorization::live(
@@ -256,16 +256,16 @@ mod tests {
         tokio::fs::write(directory.join(&id), bytes).await.unwrap();
 
         let mut exposed = Vec::new();
-        for name in ["list_run_artifacts", "read_run_artifact"] {
+        for name in ["list_chat_artifacts", "read_chat_artifact"] {
             f.moved_parent.store(false, Ordering::SeqCst);
             let operation = artifact_operation(name).unwrap();
-            let input = if name == "list_run_artifacts" {
+            let input = if name == "list_chat_artifacts" {
                 json!({
-                    "runId": f.run,
+                    "chatId": f.run,
                 })
             } else {
                 json!({
-                    "runId": f.run,
+                    "chatId": f.run,
                     "artifactId": id,
                 })
             };
@@ -274,7 +274,7 @@ mod tests {
                 .invoke(&f.s, input.clone(), context())
                 .await
                 .unwrap();
-            if name == "list_run_artifacts" {
+            if name == "list_chat_artifacts" {
                 assert_eq!(valid["artifacts"][0]["id"], id);
             } else {
                 assert_eq!(

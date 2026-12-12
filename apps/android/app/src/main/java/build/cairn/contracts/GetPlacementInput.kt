@@ -5,9 +5,9 @@ import kotlinx.serialization.Serializable
 
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
-data class GetPlacementInput(val runId: String) {
+data class GetPlacementInput(val chatId: String) {
 
     init {
-        java.util.UUID.fromString(runId)
+        java.util.UUID.fromString(chatId)
     }
 }

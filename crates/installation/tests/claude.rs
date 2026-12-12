@@ -2948,7 +2948,7 @@ async fn usage_is_sanitized_cached_and_preserved_on_failure_without_changing_con
     s.accounts.refresh(&s, &id).await.unwrap();
     let running = view(&s, &id).await;
     assert!(running["usage"]["error"].is_null());
-    assert_eq!(running["activeRunIds"], json!([FIRST_RUN]));
+    assert_eq!(running["activeChatIds"], json!([FIRST_RUN]));
     assert_eq!(requests(), 3);
     s.accounts.release(&s, &lease).await.unwrap();
 
@@ -3211,7 +3211,7 @@ async fn parallel_runs_are_validated_and_lowering_them_keeps_current_runs() {
     .unwrap();
     assert_eq!(updated["maxConcurrentRuns"], 1);
     assert_eq!(updated["status"], "full");
-    assert_eq!(updated["activeRunIds"].as_array().unwrap().len(), 2);
+    assert_eq!(updated["activeChatIds"].as_array().unwrap().len(), 2);
     assert!(
         acquire(&s, "33333333-3333-4333-8333-333333333333", "")
             .await
