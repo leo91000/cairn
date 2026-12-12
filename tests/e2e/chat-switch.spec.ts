@@ -330,6 +330,16 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await expect(scroller).toHaveJSProperty('scrollTop', 300)
   await expect.poll(paragraphTop).toBe(savedTop)
   await expect(page.getByRole('status').filter({ hasText: 'Loading conversation' })).toHaveCount(0)
+
+  // Switch again before the scroll settles, this time near the end of the feed.
+  await page.getByRole('button', { name: 'Latest messages', exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toHaveCount(0)
+  await scroller.evaluate(element => element.scrollTop -= 160)
+  await page.locator(`[data-fil-key="chat:${second.id}"]`).click()
+  await expect(previous).toHaveCount(0)
+  await page.locator(`[data-fil-key="chat:${first.id}"]`).click()
+  await expect(previous).toBeAttached()
+  await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
 })
 
 test('an outdated saved conversation shows at once and says it is updating', async ({ page, workspace }) => {

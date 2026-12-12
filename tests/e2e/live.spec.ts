@@ -744,7 +744,7 @@ test('following the latest output resumes a long backlog on the recent window, w
   // Pausing to read keeps the last rows in place as older entries acquire their real heights.
   await scroller.hover()
   await page.mouse.wheel(0, -160)
-  await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toHaveCSS('opacity', '1')
   await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
 
   // Older messages load from the window's boundary.

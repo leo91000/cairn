@@ -21,6 +21,7 @@ import {
   shallowRef,
   watch,
 } from 'vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { latestArtifacts } from '../../../../packages/contracts/artifacts'
 import { activityEntries, ActivityGroups, proposedPlanApproval } from '../activity'
 import { currentPlan } from '../agent-plan'
@@ -561,6 +562,19 @@ onBeforeUnmount(() => {
 })
 watch(() => props.canAsk, () => selectionChanged())
 
+function finishPause() {
+  if (!pausePending.value)
+    return
+  pausePending.value = false
+  if (!follow.value)
+    return retainReadingPosition('pause')
+}
+
+// A route change saves the reading offset synchronously. Finish measuring before
+// switching away even if the reader scrolled just before selecting another chat.
+onBeforeRouteUpdate(finishPause)
+onBeforeRouteLeave(finishPause)
+
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
 function scrolled() {
@@ -599,11 +613,7 @@ function scrolled() {
   // Wait for the gesture to finish before measuring and correcting its anchor.
   scrollEnd = setTimeout(() => {
     scrolling.value = false
-    if (pausePending.value) {
-      pausePending.value = false
-      if (!follow.value)
-        void retainReadingPosition('pause')
-    }
+    void finishPause()
   }, 150)
   schedulePaging()
   savePosition()
