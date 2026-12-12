@@ -3623,9 +3623,10 @@ async fn check_stale_admission(provider: bool) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let remote = service.clone();
+    let runner = crate::config::id();
     let router = axum::Router::new()
         .route(
-            "/prepare/staged",
+            &format!("/prepare/{runner}"),
             axum::routing::post(move || async move {
                 remote
                     .agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
@@ -3635,7 +3636,7 @@ async fn check_stale_admission(provider: bool) {
             }),
         )
         .route(
-            "/runs/staged",
+            &format!("/runs/{runner}"),
             axum::routing::delete(move || async move {
                 receipt.store(true, std::sync::atomic::Ordering::SeqCst);
                 axum::http::StatusCode::NO_CONTENT
@@ -3707,14 +3708,20 @@ async fn check_stale_admission(provider: bool) {
                     Some(super::super::execution::MAX_CONTROLLER_RECOVERIES);
                 saved.controller_recovery_reservation = Some("previous".into());
             }
-            saved.bind_paid_admission("staged", &state);
+            saved.bind_paid_admission(&runner, &state);
             assert!(saved.pending_paid_admission.is_some());
             saved.prepared = Some(Some(json!({ "backend": "firecracker", "isolated": true })));
         })
         .await
         .unwrap();
+    let plans = service.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    let plan = plans.join(format!("{runner}.json"));
+    let other = plans.join(format!("{}.json", crate::config::id()));
+    std::fs::write(&plan, b"{}").unwrap();
+    std::fs::write(&other, b"{}").unwrap();
     let error = execution
-        .prepare_remote(&url, "staged", "remote", &initial)
+        .prepare_remote(&url, &runner, "remote", &initial)
         .await
         .unwrap_err();
     assert!(matches!(
@@ -3725,6 +3732,8 @@ async fn check_stale_admission(provider: bool) {
         Attempt::Reprepare
     ));
     assert!(retired.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!plan.exists());
+    assert!(other.exists());
     server.abort();
 
     let mut saved = checkpoint.snapshot().await;
@@ -3930,6 +3939,7 @@ async fn agent_save_during_resume_acknowledgement_only_reauthorizes_the_relay() 
         "{denied}"
     );
     assert_eq!(submissions.load(Ordering::SeqCst), 1);
+    assert!(plans.join(format!("{runner}.json")).is_file());
     server.abort();
 }
 

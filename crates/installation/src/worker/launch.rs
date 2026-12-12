@@ -578,7 +578,8 @@ impl Execution<'_> {
             // Reusing its attempt ID would reuse that preparation.
             let current = self.s.store.run(&self.id).await?;
             self.checkpoint.fence(self.s, &current).await?;
-            self.checkpoint
+            let retired = self
+                .checkpoint
                 .decide(|saved, _| {
                     if saved.pending_native_cleanup().is_some()
                         || saved.finalization_failure_attempt.is_some()
@@ -600,9 +601,14 @@ impl Execution<'_> {
                             saved.provider_retry_reservation = Some(paid.attempt.clone());
                         }
                     }
-                    Ok(())
+                    saved
+                        .runner_id()
+                        .map(str::to_owned)
+                        .ok_or_else(|| Error::conflict("Missing retired preparation identity."))
                 })
                 .await?;
+            // Final cleanup sees only the replacement's runner ID.
+            crate::conversation_deletion::retired::erase_plans(self.s, &[retired]).await?;
         }
         Ok(Attempt::Reprepare)
     }
