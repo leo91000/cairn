@@ -381,6 +381,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         StopDuringNativeAntigravityRequest,
         ResumeAfterThaw,
         ResumeAfterQuotaGrowth,
+        SaveDuringQuotaWait,
         TimelyStartWithLateAcknowledgement,
         AcknowledgementLostAfterQuotaGrowth,
         FirstAcknowledgementLost,
@@ -403,6 +404,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::StopDuringNativeAntigravityRequest,
         Scenario::ResumeAfterThaw,
         Scenario::ResumeAfterQuotaGrowth,
+        Scenario::SaveDuringQuotaWait,
         Scenario::TimelyStartWithLateAcknowledgement,
         Scenario::AcknowledgementLostAfterQuotaGrowth,
         Scenario::FirstAcknowledgementLost,
@@ -434,6 +436,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::StopDuringNativeAntigravityRequest
                 | Scenario::ResumeAfterThaw
                 | Scenario::ResumeAfterQuotaGrowth
+                | Scenario::SaveDuringQuotaWait
                 | Scenario::TimelyStartWithLateAcknowledgement
                 | Scenario::AcknowledgementLostAfterQuotaGrowth
                 | Scenario::FirstAcknowledgementLost
@@ -462,12 +465,17 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let dispatches_wait = shutdown_during_wait_commit || wait_commit_after_deadline;
         let shutdown_during_commit = shutdown_during_wait_commit
             || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
-        let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
+        let late_ack = matches!(
+            scenario,
+            Scenario::TimelyStartWithLateAcknowledgement | Scenario::SaveDuringQuotaWait
+        );
         let acknowledgement_delay = late_ack.then_some(Duration::from_millis(2_550));
+        let save_during_quota = matches!(scenario, Scenario::SaveDuringQuotaWait);
         let quota_refusal = matches!(
             scenario,
             Scenario::ResumeAfterQuotaGrowth | Scenario::AcknowledgementLostAfterQuotaGrowth
-        ) || quota_shutdown
+        ) || save_during_quota
+            || quota_shutdown
             || authority_unavailable
             || hold_replaced
             || late_ack;
@@ -482,6 +490,8 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let node_boot_ms = 25_000u64;
         let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
         let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
+        let samples = Arc::new(AtomicUsize::new(0));
+        let clock_reads = samples.clone();
         let app = Router::new()
             .route(
                 "/runs/{attempt}/resume-clock",
@@ -489,12 +499,21 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                     let requested = requested.clone();
                     move || {
                         let requested = requested.clone();
+                        let clock_reads = clock_reads.clone();
                         async move {
                             if before_dispatch {
                                 requested.cancel();
                                 std::future::pending::<()>().await;
                             }
-                            Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
+                            // The initial response can spend longer in transit than a
+                            // later sample. Resampling would extend the node cutoff.
+                            let reads = clock_reads.fetch_add(1, Ordering::SeqCst);
+                            let boot_ms = if reads == 0 {
+                                node_boot_ms
+                            } else {
+                                node_boot_ms + 2_000
+                            };
+                            Json(json!({ "bootMs": boot_ms, "bootId": node_boot_id }))
                         }
                     }
                 }),
@@ -515,6 +534,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                     let revoked = revoked.clone();
                     let requests = requests.clone();
                     let store = original.store.clone();
+                    let saving = original.clone();
                     let run_id = text(&run, "chatId").to_owned();
                     move |Json(request): Json<Request>| async move {
                         if native {
@@ -540,6 +560,16 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                             if requests.fetch_add(1, Ordering::SeqCst) == 0 {
                                 if first_ack_lost {
                                     return StatusCode::BAD_GATEWAY.into_response();
+                                }
+                                if save_during_quota {
+                                    use crate::agent_fixture::AgentFixture;
+                                    saving
+                                        .agent_fixture(
+                                            json!({}),
+                                            Some(crate::config::MAIN_AGENT_ID),
+                                        )
+                                        .await
+                                        .unwrap();
                                 }
                                 if hold_replaced {
                                     store
@@ -577,8 +607,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                             );
                             if quota_refusal {
                                 assert!(
-                                    plan["resumeBeforeBootMs"].as_u64().unwrap()
-                                        <= node_boot_ms + 25_000
+                                    plan["resumeBeforeBootMs"].as_u64().unwrap() <= quota_cutoff
                                 );
                             }
                             if let Some(delay) = acknowledgement_delay {
@@ -773,6 +802,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 &RunCredentials::default(),
             ),
         };
+        if save_during_quota {
+            workspace.authorization = crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::for_run(&service, execution.run).await.unwrap(),
+                &RunCredentials::default(),
+            );
+        }
         let mut launch = Launch {
             native: None,
             binary: String::new(),
@@ -831,9 +867,10 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let test_budget = Duration::from_secs(if wait_commit_after_deadline { 6 } else { 3 });
         // Keep the mock acknowledgement delay outside the budget for fixture work.
         let watchdog = test_budget + acknowledgement_delay.unwrap_or_default();
+        let mut window = ResumeWindow::default();
         let (result, writer) = tokio::time::timeout(watchdog, async {
             tokio::join!(
-                execution.resume_environment(&mut workspace, json!({}), &mut launch),
+                execution.resume_environment(&mut workspace, json!({}), &mut launch, &mut window),
                 stop
             )
         })
@@ -841,6 +878,23 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         .unwrap_or_else(|_| panic!("{scenario:?} exceeded the {watchdog:?} test watchdog"));
 
         drop(writer);
+        let result = if save_during_quota {
+            assert!(result.unwrap_err().stale_agent_revision);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            workspace.authorization = crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::for_run(&service, execution.run).await.unwrap(),
+                &RunCredentials::default(),
+            );
+            execution.turn = crate::config::id();
+            let response = execution
+                .resume_environment(&mut workspace, json!({}), &mut launch, &mut window)
+                .await;
+            assert_eq!(samples.load(Ordering::SeqCst), 1);
+            response
+        } else {
+            result
+        };
         let saved = checkpoint.snapshot().await;
         if before_dispatch {
             assert_eq!(requests.load(Ordering::SeqCst), 0);
@@ -2585,6 +2639,24 @@ async fn a_stale_preparation_cannot_overwrite_a_new_backend_selection() {
 
 #[tokio::test]
 async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone() {
+    check_remote_lookup(Lookup::Cancel).await;
+}
+
+#[tokio::test]
+async fn stale_preparation_rechecks_failed_git_lookup_after_agent_save() {
+    check_remote_lookup(Lookup::Save).await;
+    check_remote_lookup(Lookup::Unchanged).await;
+}
+
+#[derive(Clone, Copy)]
+enum Lookup {
+    Cancel,
+    Save,
+    Unchanged,
+}
+
+async fn check_remote_lookup(case: Lookup) {
+    use crate::agent_fixture::AgentFixture;
     use axum::{Router, routing::get};
     use std::sync::atomic::{AtomicUsize, Ordering};
     let root = tempfile::tempdir().unwrap();
@@ -2610,6 +2682,14 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
                 let (s, id, count) = (revoked.clone(), run_id.clone(), count.clone());
                 async move {
                     count.fetch_add(1, Ordering::SeqCst);
+                    if !matches!(case, Lookup::Cancel) {
+                        if matches!(case, Lookup::Save) {
+                            s.agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
+                                .await
+                                .unwrap();
+                        }
+                        return (axum::http::StatusCode::FORBIDDEN, "");
+                    }
                     s.store
                         .change_run(
                             &id,
@@ -2620,7 +2700,10 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
                         )
                         .await
                         .unwrap();
-                    "0123456789012345678901234567890123456789\trefs/heads/main\n"
+                    (
+                        axum::http::StatusCode::OK,
+                        "0123456789012345678901234567890123456789\trefs/heads/main\n",
+                    )
                 }
             }),
         )
@@ -2659,10 +2742,18 @@ async fn initial_preparation_rechecks_revocation_between_remote_lookup_and_clone
         None,
         None,
         &authorization,
+        &mut execution::UnpublishedSeed::default(),
     )
     .await
     .unwrap_err();
-    assert_eq!(error.status, 403, "{error:?}");
+    match case {
+        Lookup::Cancel => assert_eq!(error.status, 403, "{error:?}"),
+        Lookup::Save => assert!(error.stale_agent_revision, "{error:?}"),
+        Lookup::Unchanged => {
+            assert!(!error.stale_agent_revision);
+            assert!(error.message.contains("Could not fetch the project branch"));
+        }
+    }
     assert_eq!(
         requests.load(Ordering::SeqCst),
         1,
@@ -3115,7 +3206,13 @@ async fn remote_preparation_revocation_blocks_publication_and_every_launch() {
             wait_input: None,
         };
         let error = execution
-            .supervise(&workspace, launch, &mut 0, false, false, false)
+            .supervise(
+                &workspace,
+                launch,
+                &mut 0,
+                &mut LaunchPhase::Preparing,
+                RelayOptions::default(),
+            )
             .await
             .err()
             .unwrap();
@@ -3279,7 +3376,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
     );
     let cancel = CancellationToken::new();
     let sensitive = History::default();
-    let execution = Execution {
+    let mut execution = Execution {
         s: &service,
         id: id.clone(),
         admission_revision: run["environmentAdmissionRevision"].clone(),
@@ -3292,7 +3389,7 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
         observation: None,
         provider: Provider::Antigravity,
         directory: root.path().join("run"),
-        attempt_id: String::new(),
+        attempt_id: crate::config::id(),
         reservation: None,
         retained: false,
         turn: String::new(),
@@ -3308,12 +3405,59 @@ async fn antigravity_preparation_preserves_retry_authorization_until_handoff() {
             .read(|saved| saved.antigravity_replay_refused(Some(&id)))
             .await
     );
-    execution.mark_paid_retry_started().await.unwrap();
+    let workspace = Workspace {
+        prepared: json!({}),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::default(),
+            &RunCredentials::default(),
+        ),
+    };
+    execution
+        .publish_launch(
+            &workspace,
+            None,
+            None,
+            None,
+            RelayOptions {
+                paid_retry: true,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
     let state = service.store.run_state(&id).await.unwrap();
     assert!(state.retry.unwrap().next_attempt_at.is_none());
     assert!(!state.resume_available);
     assert!(
         checkpoint
+            .read(|saved| saved.antigravity_replay_refused(Some(&id)))
+            .await
+    );
+    assert!(execution.mark_paid_retry_started().await.is_err());
+
+    // Stop wins while the supervisor is still idle. The automatic retry
+    // stays spent, but the owner may resume the saved session manually.
+    cancel.cancel();
+    execution
+        .record_unstarted_relay(
+            output::Attempt {
+                previously_launched: true,
+                antigravity_adapter: true,
+            },
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let state = service.store.run_state(&id).await.unwrap();
+    assert!(state.resume_available);
+    assert!(state.retry.unwrap().next_attempt_at.is_none());
+    assert!(
+        !checkpoint
             .read(|saved| saved.antigravity_replay_refused(Some(&id)))
             .await
     );
@@ -3467,4 +3611,925 @@ async fn mode_restart_before_first_session_preserves_available_sessions_and_othe
             .await
             .is_err()
     );
+}
+
+fn save_during_fetch(
+    service: Arc<Service>,
+    reduce: bool,
+) -> std::cell::Cell<Option<futures_util::future::BoxFuture<'static, ()>>> {
+    std::cell::Cell::new(Some(Box::pin(async move {
+        let mut profile = service
+            .store
+            .agent(crate::config::MAIN_AGENT_ID)
+            .await
+            .unwrap()
+            .unwrap();
+        if reduce {
+            profile.settings.access.sandbox = "read-only".into();
+        }
+        let saved = service
+            .save_profile(
+                crate::agents::SaveProfile::Replace(cairn_contracts::ReplaceAgentInput {
+                    agent_id: profile.id,
+                    revision: profile.revision.clone(),
+                    settings: profile.settings,
+                    review: cairn_contracts::AgentReview::default(),
+                }),
+                crate::service::AgentEditor::Owner,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+        assert_ne!(saved.revision, profile.revision);
+    })))
+}
+
+#[tokio::test]
+async fn agent_save_during_fetch_preserves_held_wait() {
+    check_held_wait_after_save(false).await;
+    check_held_wait_after_save(true).await;
+}
+
+async fn check_held_wait_after_save(shutdown: bool) {
+    use crate::background_jobs::protocol::{Event, Request};
+    use crate::plugins::run_credentials::AFTER_REVISION;
+    use axum::{Json, Router, routing::post};
+
+    let root = tempfile::tempdir().unwrap();
+    let (original, mut run) = preparation_fixture(root.path()).await;
+    let mut service = (*original).clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    let service = Arc::new(service);
+    let observed = Arc::new(tokio::sync::Notify::new());
+    let signal = observed.clone();
+    let router = Router::new().route(
+        "/runs/attempt/environment",
+        post(move |Json(request): Json<Request>| async move {
+            match request {
+                Request::JobStatus { request_id, job_id } => {
+                    signal.notify_one();
+                    Json(Event::JobStatus {
+                        request_id,
+                        job_id,
+                        outcome: crate::background_jobs::Outcome::Running,
+                    })
+                }
+                Request::Close { request_id } => Json(Event::Accepted { request_id }),
+                _ => panic!("unexpected observation"),
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let id = text(&run, "chatId").to_owned();
+    let fixture_id = id.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let id = &fixture_id;
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    status: Some(RunStatus::Succeeded),
+                    session_id: Some(Some("saved-session".into())),
+                    ..Default::default()
+                },
+            )?;
+            let mut chat = db.conversation(id)?.unwrap();
+            let job = crate::config::id();
+            chat.wakeup = Some(serde_json::from_value(json!({
+                "id": "wake",
+                "messageId": "previous",
+                "reason": "Wait",
+                "seconds": 60,
+                "createdAt": now(),
+                "wakeAt": now() + 60_000,
+                "condition": { "type": "job_finished", "jobId": job },
+            }))?);
+            db.save_conversation(&chat)?;
+            db.0.execute(
+                "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'hash',NULL)",
+                rusqlite::params![id, job],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service
+        .worker
+        .job_redactions
+        .lock()
+        .await
+        .insert(id.clone(), History::default());
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
+    saved.completed = Some(true);
+    saved.runner_id = Some(Some("attempt".into()));
+    saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+        attempt: "attempt".into(),
+        generation: "generation".into(),
+        expires_at: now() + 60_000,
+    });
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    checkpoint.persist().await.unwrap();
+    let mut workspace = Workspace {
+        prepared: json!({ "backend": "native" }),
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::default(),
+            &RunCredentials::default(),
+        ),
+    };
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Codex,
+        directory: root.path().join("run"),
+        attempt_id: "attempt".into(),
+        reservation: None,
+        retained: true,
+        turn: String::new(),
+        output_probe: None,
+    };
+    let mut slot = None;
+    let hook = save_during_fetch(service.clone(), false);
+    if shutdown {
+        let save = hook.take().unwrap();
+        let stopping = service.shutdown.clone();
+        hook.set(Some(Box::pin(async move {
+            save.await;
+            stopping.cancel();
+        })));
+    }
+    let wait = AFTER_REVISION.scope(
+        hook,
+        execution.wait_for_next_turn(&mut workspace, &mut slot),
+    );
+    tokio::select! {
+        result = wait => {
+            let saved = checkpoint.snapshot().await;
+            if shutdown {
+                assert!(!result.unwrap());
+                assert_eq!(saved.settled().unwrap().status, RunStatus::Succeeded);
+            } else {
+                let outcome = saved.settled().map(|s| (&s.status, &s.error));
+                panic!("lost held wait: {result:?}, outcome: {outcome:?}");
+            }
+        }
+        () = observed.notified() => assert!(!shutdown),
+        () = tokio::time::sleep(Duration::from_secs(5)) => panic!("job observation did not resume"),
+    }
+    server.abort();
+    let saved = RunCheckpoint::load(&service.store, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    if !shutdown {
+        assert_eq!(saved.held_environment.unwrap().generation, "generation");
+    } else {
+        assert!(saved.held_environment.is_none());
+    }
+    assert_eq!(
+        service.store.run(&id).await.unwrap()["sessionId"],
+        "saved-session"
+    );
+    assert_eq!(
+        service
+            .store
+            .conversation_boundary(&id)
+            .await
+            .unwrap()
+            .unwrap()["wakeup"]["id"],
+        "wake"
+    );
+}
+
+#[tokio::test]
+async fn agent_save_during_fetch_rebuilds_launch_authority_and_refuses_reduced_access() {
+    use crate::{agent_fixture::AgentFixture, plugins::run_credentials::AFTER_REVISION};
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let codex_home = service.config.home.join(".codex");
+    std::fs::create_dir_all(&codex_home).unwrap();
+    std::fs::write(codex_home.join("cairn-managed-auth"), b"1").unwrap();
+    let id = text(&run, "chatId").to_owned();
+    let requester = service
+        .agent_fixture(
+            json!({
+                "name": "Requester",
+                "access": { "delegation": true },
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let requester_id = text(&requester, "id").to_owned();
+    let child = id.clone();
+    service
+        .store
+        .transaction(move |db| {
+            let parent = crate::config::id();
+            db.save_conversation_boundary(&json!({ "id": parent, "agentId": requester_id }))?;
+            db.save_lineage(
+                &child,
+                Some(&cairn_contracts::ConversationRequester {
+                    chat_id: parent,
+                    request_id: None,
+                }),
+            )
+        })
+        .await
+        .unwrap();
+
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Codex,
+        directory: service.config.data_dir.join("runs").join(&id),
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+    execution.mark_running().await.unwrap();
+    let mut workspace = AFTER_REVISION
+        .scope(
+            save_during_fetch(service.clone(), false),
+            execution.prepare_workspace(false, &mut Operation::new("agent_prepare", &id, "access")),
+        )
+        .await
+        .unwrap();
+    workspace.authorization.recheck().await.unwrap();
+    let initial = workspace.authorization.clone();
+
+    // A save between the idle supervisor's preflight and its launch claim
+    // must roll back publication without spending a provider attempt.
+    service
+        .agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
+        .await
+        .unwrap();
+    let error = execution
+        .publish_launch(
+            &workspace,
+            None,
+            None,
+            None,
+            RelayOptions {
+                paid_retry: true,
+                ..RelayOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        execution
+            .preparation_failure(LaunchPhase::Preparing, error)
+            .await
+            .unwrap(),
+        Attempt::Reprepare
+    ));
+    let unstarted = checkpoint.snapshot().await;
+    assert!(!unstarted.launched());
+    assert!(unstarted.progress.is_none());
+    assert!(unstarted.antigravity_paid_turn.is_none());
+
+    checkpoint
+        .update(|saved| {
+            saved.runner_id = Some(Some("held".into()));
+            saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+                attempt: "held".into(),
+                generation: "generation".into(),
+                expires_at: now() + 60_000,
+            });
+        })
+        .await
+        .unwrap();
+    AFTER_REVISION
+        .scope(
+            save_during_fetch(service.clone(), false),
+            execution.prepare_retained_turn(&mut workspace),
+        )
+        .await
+        .unwrap();
+    assert!(initial.recheck().await.is_err());
+    workspace.authorization.recheck().await.unwrap();
+
+    // A requester save after preparation also invalidates the first
+    // pre-dispatch check. The provider must not receive the stale plan.
+    execution.retained = true;
+    service
+        .agent_fixture(json!({}), Some(text(&requester, "id")))
+        .await
+        .unwrap();
+    let attempt = Box::pin(execution.attempt(
+        &mut workspace,
+        Some("session"),
+        &mut 0,
+        false,
+        &mut ResumeWindow::default(),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(attempt, Attempt::Reprepare));
+    let stale = workspace.authorization.recheck().await.unwrap_err();
+    assert!(
+        execution
+            .preparation_failure(LaunchPhase::Submitted, stale)
+            .await
+            .is_err()
+    );
+    execution.discard_preparation().await.unwrap();
+    execution
+        .prepare_retained_workspace(&mut workspace)
+        .await
+        .unwrap();
+    workspace.authorization.recheck().await.unwrap();
+
+    // The local node is still allowed but another held node is not.
+    checkpoint
+        .update(|saved| saved.node_id = Some(Some(crate::config::id())))
+        .await
+        .unwrap();
+    let error = execution
+        .prepare_retained_workspace(&mut workspace)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.message,
+        "This agent cannot use the observed execution node."
+    );
+    checkpoint
+        .update(|saved| saved.node_id = None)
+        .await
+        .unwrap();
+
+    let error = AFTER_REVISION
+        .scope(
+            save_during_fetch(service.clone(), true),
+            execution.prepare_retained_turn(&mut workspace),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.message.contains("Agent access was reduced"),
+        "{error}"
+    );
+    assert!(workspace.authorization.recheck().await.is_err());
+}
+
+#[tokio::test]
+async fn agent_save_during_remote_staging_retires_the_unsubmitted_copy_before_retry() {
+    check_stale_admission(false).await;
+    check_stale_admission(true).await;
+}
+
+async fn check_stale_admission(provider: bool) {
+    use crate::agent_fixture::AgentFixture;
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    // A remote copy already belongs to its admission. A new preparation
+    // must fence that copy, even though no provider launch was attempted.
+    let retired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let receipt = retired.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let remote = service.clone();
+    let runner = crate::config::id();
+    let router = axum::Router::new()
+        .route(
+            &format!("/prepare/{runner}"),
+            axum::routing::post(move || async move {
+                remote
+                    .agent_fixture(json!({}), Some(crate::config::MAIN_AGENT_ID))
+                    .await
+                    .unwrap();
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
+        .route(
+            &format!("/runs/{runner}"),
+            axum::routing::delete(move || async move {
+                receipt.store(true, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut local = (*service).clone();
+    local.config.runner_url = url.clone();
+    let service = Arc::new(local);
+    let id = text(&run, "chatId").to_owned();
+    let checkpoint = Checkpoint::new(
+        service.store.clone(),
+        id.clone(),
+        RunCheckpoint::fresh(None),
+    );
+    let execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Codex,
+        directory: service.config.data_dir.join("runs").join(&id),
+        attempt_id: String::new(),
+        reservation: None,
+        retained: false,
+        turn: String::new(),
+        output_probe: None,
+    };
+
+    let authority = Authority::for_run(&service, execution.run).await.unwrap();
+    let initial = crate::plugins::run_credentials::Authorization::new(
+        &service,
+        authority,
+        &RunCredentials::default(),
+    );
+    let mut state = service.store.run_state(&id).await.unwrap();
+    let cause = crate::run_retry::Cause::classify(
+        &json!({ "code": "server_overloaded", "message": "busy" }),
+    )
+    .unwrap();
+    if provider {
+        state.retry = Some(crate::run_retry::Retry::next(None, cause.clone(), now()).unwrap());
+        service
+            .store
+            .change_run(
+                &id,
+                crate::runs::RunChanges {
+                    retry: Some(state.retry.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    checkpoint
+        .update(|saved| {
+            saved.runner_id = Some(Some("previous".into()));
+            if provider {
+                saved.retry_cause = Some(Some(cause));
+                saved.provider_retry_reservation = Some("previous".into());
+            } else {
+                saved.controller_recoveries =
+                    Some(super::super::execution::MAX_CONTROLLER_RECOVERIES);
+                saved.controller_recovery_reservation = Some("previous".into());
+            }
+            saved.bind_paid_admission(&runner, &state);
+            assert!(saved.pending_paid_admission.is_some());
+            saved.prepared = Some(Some(json!({ "backend": "firecracker", "isolated": true })));
+        })
+        .await
+        .unwrap();
+    let plans = service.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    let plan = plans.join(format!("{runner}.json"));
+    let other = plans.join(format!("{}.json", crate::config::id()));
+    std::fs::write(&plan, b"{}").unwrap();
+    std::fs::write(&other, b"{}").unwrap();
+    let error = execution
+        .prepare_remote(&url, &runner, "remote", &initial)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        execution
+            .preparation_failure(LaunchPhase::Admitted, error)
+            .await
+            .unwrap(),
+        Attempt::Reprepare
+    ));
+    assert!(retired.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(!plan.exists());
+    assert!(other.exists());
+    server.abort();
+
+    let mut saved = checkpoint.snapshot().await;
+    saved.bind_paid_admission("replacement", &state);
+    saved.start_rejected = Some(true);
+    let restored = saved.restore_capacity_rejection(&state);
+    assert_eq!(saved.has_controller_recovery_reservation(), !provider);
+    assert_eq!(saved.has_provider_retry_reservation(), provider);
+    assert_eq!(restored.is_some(), provider);
+}
+
+#[tokio::test]
+async fn stale_preparation_detaches_only_its_unpublished_worktree() {
+    let root = tempfile::tempdir().unwrap();
+    let (service, mut run) = preparation_fixture(root.path()).await;
+    let mut service = (*service).clone();
+    service.config.runner_url.clear();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .current_dir(&source)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "seed",
+    ]);
+    let before = git(&["worktree", "list", "--porcelain"]);
+    let id = crate::config::id();
+    run["snapshot"]["projects"] = json!([{
+        "id": id,
+        "name": "Local project",
+        "path": source,
+        "sourceMode": "local",
+        "baseBranch": "main",
+    }]);
+    let directory = service
+        .config
+        .data_dir
+        .join("runs")
+        .join(text(&run, "chatId"));
+    let pending = directory.join("workspace");
+    let target = pending.clone();
+    let authority = Authority::default().with_guard(move |_| {
+        if target.join(".git").is_file() {
+            return Err(Error::forbidden("Stale after checkout").with_stale_agent_revision());
+        }
+        Ok(())
+    });
+    let credentials = RunCredentials::default();
+    let authorization =
+        crate::plugins::run_credentials::Authorization::new(&service, authority, &credentials);
+    let mut seed = execution::UnpublishedSeed::default();
+    let error = execution::prepare_authorized(
+        &run,
+        &service.config,
+        &credentials,
+        None,
+        None,
+        &authorization,
+        &mut seed,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.stale_agent_revision, "{error}");
+    assert_ne!(git(&["worktree", "list", "--porcelain"]), before);
+
+    seed.discard(&service, &run).await.unwrap();
+    assert!(!pending.exists());
+    assert_eq!(git(&["worktree", "list", "--porcelain"]), before);
+}
+
+#[tokio::test]
+async fn agent_save_during_resume_acknowledgement_only_reauthorizes_the_relay() {
+    check_accepted_relay("firecracker").await;
+    check_accepted_relay("native").await;
+}
+
+async fn check_accepted_relay(backend: &str) {
+    use crate::{
+        agent_fixture::AgentFixture,
+        background_jobs::protocol::{Event, Request},
+        config::MAIN_AGENT_ID,
+    };
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let (original, mut run) = preparation_fixture(root.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = (*original).clone();
+    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    let service = Arc::new(service);
+    let id = text(&run, "chatId").to_owned();
+    let runner = crate::config::id();
+    let turn = crate::config::id();
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let count = submissions.clone();
+    let router = Router::new()
+        .route(
+            &format!("/runs/{runner}/resume-clock"),
+            get(|| async {
+                Json(json!({
+                    "bootMs": 25_000,
+                    "bootId": "8dd78a26-714b-4249-a29a-ce8a88995b93",
+                }))
+            }),
+        )
+        .route(
+            &format!("/runs/{runner}/environment"),
+            post(move |Json(request): Json<Request>| async move {
+                let Request::ResumeTurn { request_id, .. } = request else {
+                    panic!("expected one retained continuation");
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                original
+                    .agent_fixture(json!({}), Some(MAIN_AGENT_ID))
+                    .await
+                    .unwrap();
+                Json(Event::Accepted { request_id })
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.runner_id = Some(Some(runner.clone()));
+    saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+        attempt: runner.clone(),
+        generation: "held".into(),
+        expires_at: now() + 60_000,
+    });
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    checkpoint.persist().await.unwrap();
+    let prepared = json!({ "backend": backend, "isolated": true });
+    let plans = service.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(plans.join(format!("{runner}.json")), prepared.to_string()).unwrap();
+    let mut workspace = Workspace {
+        prepared,
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::default(),
+            &RunCredentials::default(),
+        ),
+    };
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Codex,
+        directory: service.config.data_dir.join("runs").join(&id),
+        attempt_id: crate::config::id(),
+        reservation: None,
+        retained: true,
+        turn: turn.clone(),
+        output_probe: None,
+    };
+    execution
+        .prepare_retained_turn(&mut workspace)
+        .await
+        .unwrap();
+    let mut launch = Launch {
+        native: None,
+        binary: String::new(),
+        args: vec![],
+        prompt: String::new(),
+        wait_input: None,
+    };
+    execution
+        .resume_environment(
+            &mut workspace,
+            json!({}),
+            &mut launch,
+            &mut ResumeWindow::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        workspace
+            .authorization
+            .recheck()
+            .await
+            .unwrap_err()
+            .stale_agent_revision
+    );
+    execution
+        .authorize_relay(&workspace, LaunchPhase::Submitted)
+        .await
+        .unwrap();
+    assert_eq!(launch.args, ["runner-client", &runner]);
+    assert_eq!(workspace.env["CAIRN_PROVIDER_TURN"], turn);
+
+    // Native maintenance must be able to attach a read-only relay for
+    // this same accepted turn even when shutdown overlaps the save.
+    if backend == "native" {
+        service.shutdown.cancel();
+        execution
+            .authorize_relay(&workspace, LaunchPhase::Submitted)
+            .await
+            .unwrap();
+    }
+
+    service
+        .agent_fixture(
+            json!({ "access": { "sandbox": "read-only" } }),
+            Some(MAIN_AGENT_ID),
+        )
+        .await
+        .unwrap();
+    let denied = execution
+        .authorize_relay(&workspace, LaunchPhase::Submitted)
+        .await
+        .unwrap_err();
+    assert!(
+        denied.message.contains("Agent access was reduced"),
+        "{denied}"
+    );
+    assert_eq!(submissions.load(Ordering::SeqCst), 1);
+    assert!(plans.join(format!("{runner}.json")).is_file());
+    server.abort();
+}
+
+#[tokio::test]
+async fn agent_save_during_oauth_rotation_does_not_repeat_the_exchange() {
+    check_rotated_credential(AfterRotation::Retry).await;
+    check_rotated_credential(AfterRotation::NewSignIn).await;
+    check_rotated_credential(AfterRotation::Disconnect).await;
+    check_rotated_credential(AfterRotation::ReduceThenDisconnect).await;
+}
+
+enum AfterRotation {
+    Retry,
+    NewSignIn,
+    Disconnect,
+    ReduceThenDisconnect,
+}
+
+async fn check_rotated_credential(next: AfterRotation) {
+    use crate::{
+        agent_fixture::AgentFixture,
+        plugins::{connections, management, oauth, registry},
+    };
+    use axum::{Json, Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let (service, run) = preparation_fixture(root.path()).await;
+    let package = registry::active(&service, "gmail").await.unwrap();
+    let mut connection = connections::Connection::draft(
+        &crate::config::id(),
+        "gmail",
+        json!({ "clientId": "fixture" }),
+        Vec::new(),
+    );
+    connection.enabled = true;
+    connection.name = "Fixture".into();
+    connection.revision = crate::config::id();
+    let saved = connection.clone();
+    service
+        .store
+        .transaction(move |db| db.save_plugin_instance(&saved))
+        .await
+        .unwrap();
+    let key = connections::credential_key(&connection.id);
+    let expired = json!({
+        "token": "expired",
+        "oauth": {
+            "tokenUrl": "https://oauth2.googleapis.com/token",
+            "clientId": "fixture",
+            "refreshToken": "first-use-only",
+            "expiresAt": 0,
+        },
+    });
+    service.vault.set(&key, &expired).await.unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let count = requests.clone();
+    let saving = service.clone();
+    let reduced = matches!(next, AfterRotation::ReduceThenDisconnect);
+    let (origin, server) = crate::common::serve_locally(
+        Router::new()
+            .route(
+                "/token",
+                post(move || async move {
+                    if count.fetch_add(1, Ordering::SeqCst) != 0 {
+                        return Json(json!({ "error": "invalid_grant" }));
+                    }
+                    let edit = if reduced {
+                        json!({ "access": { "sandbox": "read-only" } })
+                    } else {
+                        json!({})
+                    };
+                    saving
+                        .agent_fixture(edit, Some(crate::config::MAIN_AGENT_ID))
+                        .await
+                        .unwrap();
+                    Json(json!({
+                        "token_type": "Bearer",
+                        "access_token": "fixture-access",
+                        "refresh_token": "replacement",
+                        "expires_in": 3600,
+                    }))
+                }),
+            )
+            .route(
+                "/revoke",
+                post(|body: String| async move {
+                    if body == "token=replacement" {
+                        axum::http::StatusCode::OK
+                    } else {
+                        axum::http::StatusCode::BAD_REQUEST
+                    }
+                }),
+            ),
+    )
+    .await;
+    service.plugins.route_http_to(Some(origin));
+    let authority = async || {
+        management::Authority::host_fetch(
+            Authority::for_run(&service, &run).await.unwrap(),
+            connection.clone(),
+            &package,
+        )
+    };
+    let stale = authority().await;
+    let error = oauth::access_token_managed(&service, &connection, Some(&stale))
+        .await
+        .unwrap_err();
+    assert_eq!(error.stale_agent_revision, !reduced, "{error}");
+    assert_eq!(error.status, 403);
+    assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+
+    // A caller with only stale proof may neither consume nor publish the rotation.
+    let error = oauth::access_token_managed(&service, &connection, Some(&stale))
+        .await
+        .unwrap_err();
+    assert_eq!(error.stale_agent_revision, !reduced);
+    assert_eq!(error.status, 403);
+    assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+
+    if matches!(
+        next,
+        AfterRotation::Disconnect | AfterRotation::ReduceThenDisconnect
+    ) {
+        let result = oauth::disconnect(&service, "gmail", &connection.id, |_| Ok(()), None)
+            .await
+            .unwrap();
+        assert_eq!(result["revoked"], true);
+        assert!(service.vault.get(&key).await.unwrap().is_none());
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        server.abort();
+        return;
+    }
+
+    if matches!(next, AfterRotation::NewSignIn) {
+        // Even a new sign-in with identical metadata owns a different vault entry.
+        service.vault.set(&key, &expired).await.unwrap();
+        let current = authority().await;
+        let error = oauth::access_token_managed(&service, &connection, Some(&current))
+            .await
+            .unwrap_err();
+        assert!(error.is_unauthorized());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(service.vault.get(&key).await.unwrap().as_ref() == Some(&expired));
+        server.abort();
+        return;
+    }
+
+    let current = authority().await;
+    let token = oauth::access_token_managed(&service, &connection, Some(&current))
+        .await
+        .unwrap();
+    assert!(token.as_deref() == Some("fixture-access"));
+    let saved = service.vault.get(&key).await.unwrap().unwrap();
+    assert!(saved["oauth"]["refreshToken"] == "replacement");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    server.abort();
 }

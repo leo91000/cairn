@@ -717,9 +717,10 @@ impl Coverage {
     pub(crate) fn authorize(&self, db: &Db<'_>) -> Result<()> {
         for (agent, revision) in &self.profiles {
             if required(db.agent(agent)?, "Agent not found")?.revision != *revision {
-                return Err(Error::conflict(
-                    "Plugin grants changed during coverage resolution.",
-                ));
+                return Err(
+                    Error::conflict("Plugin grants changed during coverage resolution.")
+                        .with_stale_agent_revision(),
+                );
             }
         }
         for (instance, snapshot) in &self.resolved {
@@ -779,7 +780,8 @@ async fn check_coverage_inner(
         {
             return Err(Error::forbidden(
                 "Plugin grants changed during resource coverage resolution.",
-            ));
+            )
+            .with_stale_agent_revision());
         }
         Ok(())
     }));

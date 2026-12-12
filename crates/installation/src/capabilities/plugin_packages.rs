@@ -112,6 +112,29 @@ type LocalGuard = dyn Fn(&Db<'_>) -> Result<()> + Send + Sync;
 
 type RecheckGuard = dyn for<'a> Fn(&'a Service) -> BoxFuture<'a, Result<()>> + Send + Sync;
 
+pub(crate) struct ExecutionGrants {
+    grants: AgentPluginGrants,
+    plugins: Vec<ExecutionPlugin>,
+}
+
+impl ExecutionGrants {
+    /// A relay attaches to a turn that already has its credentials. Only the
+    /// profile revision may change in these proofs, never their authority.
+    pub(crate) fn relay_revision(&self, original: &Self) -> Result<&str> {
+        if self.grants.agent_id != original.grants.agent_id
+            || self.grants.grants != original.grants.grants
+            || self.grants.run_credential_instances != original.grants.run_credential_instances
+            || self.plugins != original.plugins
+        {
+            return Err(Error::forbidden(
+                "Plugin access changed while attaching the retained turn.",
+            ));
+        }
+        Ok(&self.grants.revision)
+    }
+}
+
+#[derive(PartialEq, Eq)]
 struct ExecutionPlugin {
     id: String,
     revision: String,
@@ -143,16 +166,25 @@ impl Authority {
     /// Freeze the complete plugin authority used to prepare and launch a turn,
     /// including disabled/inactive grants that must not become live mid-prepare.
     pub(crate) async fn for_run(s: &Service, run: &Value) -> Result<Self> {
+        Self::for_run_with_grants(s, run)
+            .await
+            .map(|(authority, _)| authority)
+    }
+
+    pub(crate) async fn for_run_with_grants(
+        s: &Service,
+        run: &Value,
+    ) -> Result<(Self, Arc<ExecutionGrants>)> {
         let authority = Self::for_execution(run);
         let agent = crate::validation::text(&run["snapshot"]["agent"], "id").to_owned();
         let captured = authority.clone();
-        let (agent, revision, plugins) = s
+        let (agent, captured_grants) = s
             .store
             .read(move |db| {
                 captured.authorize(db)?;
                 let grants = db.agent_plugin_grants(&agent)?;
                 let mut plugins = Vec::new();
-                for grant in grants.grants {
+                for grant in &grants.grants {
                     let instance = crate::error::required(
                         db.plugin_instance(&grant.instance_id.to_string())?,
                         "Plugin instance removed",
@@ -172,16 +204,20 @@ impl Authority {
                         digest,
                     });
                 }
-                Ok((agent, grants.revision, plugins))
+                Ok((agent, Arc::new(ExecutionGrants { grants, plugins })))
             })
             .await?;
+        let original = captured_grants.clone();
         let authority = authority.with_guard(move |db| {
-            if crate::error::required(db.agent(&agent)?, "Agent not found")?.revision != revision {
-                return Err(Error::forbidden(
-                    "Agent grants changed during execution preparation.",
-                ));
+            if crate::error::required(db.agent(&agent)?, "Agent not found")?.revision
+                != original.grants.revision
+            {
+                return Err(
+                    Error::forbidden("Agent grants changed during execution preparation.")
+                        .with_stale_agent_revision(),
+                );
             }
-            for expected in &plugins {
+            for expected in &original.plugins {
                 let current = crate::error::required(
                     db.plugin_instance(&expected.id)?,
                     "Plugin instance removed",
@@ -203,7 +239,8 @@ impl Authority {
             }
             Ok(())
         });
-        crate::delegation::authorize_async_with(s, run, authority).await
+        let authority = crate::delegation::authorize_async_with(s, run, authority).await?;
+        Ok((authority, captured_grants))
     }
 
     pub(crate) fn for_execution(run: &Value) -> Self {
@@ -221,9 +258,11 @@ impl Authority {
                 || !crate::run_status::RunStatus::of(&run)
                     .is_some_and(crate::run_status::RunStatus::is_active)
                 || crate::waits::Owner::for_run(db, &run)?.run_id() != id
-                || !crate::service::covers(&current, agent)
             {
                 return Err(Error::forbidden("The calling execution ended or changed."));
+            }
+            if !crate::service::covers(&current, agent) {
+                return Err(Error::forbidden(crate::agent_grants::ACCESS_REDUCED));
             }
             crate::delegation::authorize_run(db, &run)
         })
