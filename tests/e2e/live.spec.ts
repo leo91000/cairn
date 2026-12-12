@@ -741,11 +741,20 @@ test('following the latest output resumes a long backlog on the recent window, w
   await expect(line(39)).toHaveCount(0)
   await expectFollowing(page)
   const scroller = page.getByRole('region', { name: 'Activity output' })
+  // A run tab can unmount the feed before the first scroll has settled.
+  await scroller.evaluate(el => el.scrollTop -= 160)
+  await page.getByRole('button', { name: 'Result', exact: true }).click()
+  await page.getByRole('button', { name: /^Conversation/ }).click()
+  const distanceFromEnd = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(async () => Math.abs(await distanceFromEnd() - 160)).toBeLessThan(2)
+  await page.getByRole('button', { name: 'Latest activity', exact: true }).click()
+  await expectFollowing(page)
+
   // Pausing to read keeps the last rows in place as older entries acquire their real heights.
   await scroller.hover()
   await page.mouse.wheel(0, -160)
   await expect(page.getByRole('button', { name: 'Latest activity', exact: true })).toHaveCSS('opacity', '1')
-  await expect.poll(() => scroller.evaluate(el => Math.abs(el.scrollHeight - el.clientHeight - el.scrollTop - 160))).toBeLessThan(2)
+  await expect.poll(async () => Math.abs(await distanceFromEnd() - 160)).toBeLessThan(2)
 
   // Older messages load from the window's boundary.
   await expect.poll(async () => {

@@ -390,6 +390,7 @@ function observeArrivals(content: HTMLElement) {
 }
 
 onBeforeUnmount(() => {
+  void finishPause()
   savePosition()
   resizeObserver?.disconnect()
   arrivals?.disconnect()
@@ -464,7 +465,12 @@ async function retainReadingPosition(change: 'pause' | 'prepend') {
     }
   }
 
-  await nextTick()
+  // A tab switch can unmount the feed in this tick. Measure its rows while
+  // they are still connected. A prepend needs Vue to render the new rows first.
+  if (change === 'pause')
+    conversation.value?.classList.remove('defer-layout')
+  else
+    await nextTick()
   if (el && anchor && (change === 'pause' || !props.olderError)) {
     const top = anchor.element?.isConnected
       ? el.scrollTop + anchor.element.getBoundingClientRect().top - anchor.offset
@@ -574,6 +580,21 @@ function finishPause() {
 // switching away even if the reader scrolled just before selecting another chat.
 onBeforeRouteUpdate(finishPause)
 onBeforeRouteLeave(finishPause)
+
+// Capture before the live history listeners persist the position on page hide.
+function finishHiddenPause() {
+  if (document.hidden)
+    void finishPause()
+}
+
+onMounted(() => {
+  window.addEventListener('pagehide', finishPause, true)
+  document.addEventListener('visibilitychange', finishHiddenPause, true)
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('pagehide', finishPause, true)
+  document.removeEventListener('visibilitychange', finishHiddenPause, true)
+})
 
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
