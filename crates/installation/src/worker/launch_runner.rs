@@ -1151,6 +1151,23 @@ impl Execution<'_> {
         Ok(())
     }
 
+    pub(super) async fn authorize_relay(
+        &self,
+        workspace: &Workspace,
+        phase: LaunchPhase,
+    ) -> Result<()> {
+        let mut result = workspace.authorization.recheck().await;
+        while self.retained
+            && phase == LaunchPhase::Submitted
+            && result
+                .as_ref()
+                .is_err_and(|error| self.can_reprepare(error))
+        {
+            result = workspace.authorization.recheck_relay(self.run).await;
+        }
+        result
+    }
+
     /// Launches the supervised process and records its output until it exits.
     pub(super) async fn supervise(
         &mut self,
@@ -1200,7 +1217,7 @@ impl Execution<'_> {
         } else {
             None
         };
-        workspace.authorization.recheck().await?;
+        self.authorize_relay(workspace, *phase).await?;
         let mut relay_env = workspace.env.clone();
         relay_env.remove(crate::runner::MANAGED_CODEX_RUN_ENV);
         relay_env.remove(crate::runner::MANAGED_CODEX_RECOVERY_DIR_ENV);
@@ -1237,7 +1254,7 @@ impl Execution<'_> {
         // Recheck asynchronous grants while idle, then publish the launch
         // and its local authorization together. A stale revision rolls back
         // the entire claim before any paid or manual retry is consumed.
-        if let Err(error) = workspace.authorization.recheck().await {
+        if let Err(error) = self.authorize_relay(workspace, *phase).await {
             child.stop().await;
             return Err(error);
         }

@@ -1872,17 +1872,15 @@ impl Execution<'_> {
         let s = self.s;
         let owner = super::held::Observation::capture(self.run, &self.checkpoint.snapshot().await)
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
-        let revision = self.admission_revision.clone();
-        let authority = crate::capabilities::plugin_packages::Authority::for_run(s, self.run)
-            .await?
-            .with_guard(move |db| owner.authorize_current(db, Some(&revision)));
-        let credentials = crate::plugins::run_credentials::for_execution_authorized(
-            s,
-            self.run,
-            &crate::project_workspaces::catalog(self.run),
-            authority.clone(),
-        )
-        .await?;
+        let (authorization, credentials) =
+            crate::plugins::run_credentials::Authorization::for_retained_turn(
+                s,
+                self.run,
+                &crate::project_workspaces::catalog(self.run),
+                owner,
+                self.admission_revision.clone(),
+            )
+            .await?;
         self.sensitive.extend(credentials.secrets.iter().cloned());
         let previous_files = execution::credential_files(&self.directory).await;
         if workspace.prepared["backend"] == "native"
@@ -1897,8 +1895,7 @@ impl Execution<'_> {
         }
         execution::run_credentials(&self.directory.join("home"), &self.directory, &credentials)
             .await?;
-        workspace.authorization =
-            crate::plugins::run_credentials::Authorization::new(s, authority, &credentials);
+        workspace.authorization = authorization;
         let home = self.prepare_state_home(&workspace.prepared).await?;
         workspace.env = self.environment(true, &home).await?;
         workspace.state_home = home;

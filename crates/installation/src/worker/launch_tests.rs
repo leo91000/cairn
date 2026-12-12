@@ -3804,3 +3804,131 @@ async fn stale_preparation_detaches_only_its_unpublished_worktree() {
     assert!(!pending.exists());
     assert_eq!(git(&["worktree", "list", "--porcelain"]), before);
 }
+
+#[tokio::test]
+async fn agent_save_during_resume_acknowledgement_only_reauthorizes_the_relay() {
+    use crate::{
+        agent_fixture::AgentFixture,
+        background_jobs::protocol::{Event, Request},
+        config::MAIN_AGENT_ID,
+    };
+    use axum::{Json, Router, routing::post};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let root = tempfile::tempdir().unwrap();
+    let (original, mut run) = preparation_fixture(root.path()).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = (*original).clone();
+    service.config.runner_url = format!("http://{}", listener.local_addr().unwrap());
+    let service = Arc::new(service);
+    let id = text(&run, "id").to_owned();
+    let runner = crate::config::id();
+    let turn = crate::config::id();
+    let submissions = Arc::new(AtomicUsize::new(0));
+    let count = submissions.clone();
+    let router = Router::new().route(
+        &format!("/runs/{runner}/environment"),
+        post(move |Json(request): Json<Request>| async move {
+            let Request::ResumeTurn { request_id, .. } = request else {
+                panic!("expected one retained continuation");
+            };
+            count.fetch_add(1, Ordering::SeqCst);
+            original
+                .agent_fixture(json!({}), Some(MAIN_AGENT_ID))
+                .await
+                .unwrap();
+            Json(Event::Accepted { request_id })
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let mut saved = RunCheckpoint::fresh(None);
+    saved.runner_id = Some(Some(runner.clone()));
+    saved.held_environment = Some(super::super::checkpoint::HeldEnvironment {
+        attempt: runner.clone(),
+        generation: "held".into(),
+        expires_at: now() + 60_000,
+    });
+    let checkpoint = Checkpoint::new(service.store.clone(), id.clone(), saved);
+    checkpoint.persist().await.unwrap();
+    let prepared = json!({ "backend": "firecracker", "isolated": true });
+    let plans = service.config.data_dir.join("runner-plans");
+    std::fs::create_dir_all(&plans).unwrap();
+    std::fs::write(plans.join(format!("{runner}.json")), prepared.to_string()).unwrap();
+    let mut workspace = Workspace {
+        prepared,
+        state_home: root.path().into(),
+        env: Environment::new(),
+        mcp: json!({}),
+        authorization: crate::plugins::run_credentials::Authorization::new(
+            &service,
+            Authority::default(),
+            &RunCredentials::default(),
+        ),
+    };
+    let mut execution = Execution {
+        s: &service,
+        id: id.clone(),
+        admission_revision: run["environmentAdmissionRevision"].clone(),
+        run: &mut run,
+        account: &mut None,
+        preparation: None,
+        cancel: &CancellationToken::new(),
+        checkpoint: &checkpoint,
+        sensitive: &History::default(),
+        observation: None,
+        provider: Provider::Codex,
+        directory: service.config.data_dir.join("runs").join(&id),
+        attempt_id: crate::config::id(),
+        reservation: None,
+        retained: true,
+        turn: turn.clone(),
+        output_probe: None,
+    };
+    execution
+        .prepare_retained_turn(&mut workspace)
+        .await
+        .unwrap();
+    let mut launch = Launch {
+        binary: String::new(),
+        args: vec![],
+        prompt: String::new(),
+        wait_input: None,
+    };
+    execution
+        .resume_environment(&mut workspace, json!({}), &mut launch)
+        .await
+        .unwrap();
+    assert!(
+        workspace
+            .authorization
+            .recheck()
+            .await
+            .unwrap_err()
+            .stale_agent_revision
+    );
+    execution
+        .authorize_relay(&workspace, LaunchPhase::Submitted)
+        .await
+        .unwrap();
+    assert_eq!(launch.args, ["runner-client", &runner]);
+    assert_eq!(workspace.env["CAIRN_PROVIDER_TURN"], turn);
+
+    service
+        .agent_fixture(
+            json!({ "access": { "sandbox": "read-only" } }),
+            Some(MAIN_AGENT_ID),
+        )
+        .await
+        .unwrap();
+    let denied = execution
+        .authorize_relay(&workspace, LaunchPhase::Submitted)
+        .await
+        .unwrap_err();
+    assert!(
+        denied.message.contains("Agent access was reduced"),
+        "{denied}"
+    );
+    assert_eq!(submissions.load(Ordering::SeqCst), 1);
+    server.abort();
+}

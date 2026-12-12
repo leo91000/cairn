@@ -78,6 +78,9 @@ when the requesting agent of a delegated task is saved. The worker only retries
 before dispatch, while it can prove that no turn was submitted. While observing a
 background job, it retries on the next observation with the same `wait_for`,
 provider session, environment and deadline. This does not start the job again.
+If a retained turn has already been accepted, the worker can reconnect its
+output relay after verifying the same environment, live permissions, plugin
+grants and credential suppliers. It never submits that turn a second time.
 A policy reduction that no longer covers the run still blocks execution.
 
 ## Execution modes

@@ -375,7 +375,7 @@ impl Observation {
         self.authorize_current(db, None)
     }
 
-    pub(super) fn authorize_current(
+    pub(crate) fn authorize_current(
         &self,
         db: &Db<'_>,
         admission_revision: Option<&serde_json::Value>,
