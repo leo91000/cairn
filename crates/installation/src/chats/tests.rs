@@ -975,6 +975,52 @@ async fn a_dispatched_wait_cannot_replay_when_switching_coding_agents() {
 }
 
 #[tokio::test]
+async fn planned_native_pause_does_not_bind_a_provider_handoff_to_the_old_session() {
+    for provider in ["claude", "antigravity"] {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store.transaction(move |db| {
+            let run = db.add_run_fixture(&json!({
+                "id": "run", "taskId": "chat", "status": "queued",
+                "accountWaitReason": format!("Waiting for a {provider} account with available usage."),
+                "sessionId": "saved-session",
+                "chatExecution": { "messageId": "input", "text": "Continue", "attachments": [] },
+                "snapshot": { "agent": {
+                    "id": crate::config::MAIN_AGENT_ID, "provider": provider,
+                    "access": { "backend": "native" },
+                } },
+            }))?;
+            db.save_agent(&serde_json::from_value(run["snapshot"]["agent"].clone())?)?;
+            db.save_conversation_boundary(&json!({
+                "id": "chat", "runId": "run", "agentId": crate::config::MAIN_AGENT_ID,
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.save_checkpoint_boundary("run", &json!({
+                "launched": true, "launchedTurn": "input",
+                "prepared": { "cwd": "/saved", "backend": "native", "isolated": true },
+                "pausedNativeInput": { "messageId": "input", "awaitingDispatch": true },
+                "antigravityManualResume": (provider == "antigravity").then(|| json!({ "messageId": "input" })),
+            }))?;
+            let chat = db.conversation_boundary("chat")?.unwrap();
+            let mut replacement = run.clone();
+            replacement["snapshot"]["agent"]["provider"] = "codex".into();
+            assert!(super::coding_agent::provider_blocked(db, &run)?);
+            continue_run(db, &chat, &run, &replacement, serde_json::from_value(run["chatExecution"].clone())?)?;
+
+            let switched = db.run("run")?.unwrap();
+            assert_eq!(switched["snapshot"]["agent"]["provider"], "codex");
+            assert!(switched["sessionId"].is_null());
+            assert_eq!(switched["chatExecution"]["messageId"], "input");
+            let saved = RunCheckpoint::load_in(db, "run")?.unwrap();
+            assert_eq!(saved.launched_turn.as_deref(), Some("input"));
+            assert!(saved.paused_native_input.is_none());
+            assert!(saved.antigravity_manual_resume.is_none());
+            Ok(())
+        }).await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn switching_before_wait_dispatch_keeps_the_receipt_binding() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

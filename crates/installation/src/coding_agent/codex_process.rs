@@ -255,6 +255,7 @@ struct Chat<'a> {
     session: &'a mut Session,
     events: mpsc::Sender<Value>,
     cancel: CancellationToken,
+    native: bool,
     thread: String,
     /// The model Codex reports for the thread, which a plan without one runs.
     thread_model: String,
@@ -872,7 +873,18 @@ impl Chat<'_> {
         loop {
             let flush_at = self.text_flush_deadline();
             tokio::select! {
-                () = self.cancel.cancelled() => return Err(Error::conflict(STOPPED)),
+                () = self.cancel.cancelled() => {
+                    // Codex can persist the user item and notify chat.delivered
+                    // before replying to turn/start. Finish only that already
+                    // recorded request. A rejection or missing reply cannot
+                    // authorize a pause. On acceptance wait() drains the queue.
+                    if self.native && method == "turn/start" && self.turn_recorded {
+                        return tokio::time::timeout(Duration::from_secs(1), &mut request)
+                            .await
+                            .map_err(|_| Error::conflict(STOPPED))?;
+                    }
+                    return Err(Error::conflict(STOPPED));
+                }
                 result = &mut request => return result,
                 () = tokio::time::sleep_until(flush_at.unwrap_or_else(Instant::now)), if flush_at.is_some() => {
                     self.flush_text().await?;
@@ -1523,7 +1535,9 @@ impl Chat<'_> {
                 () = self.cancel.cancelled() => {
                     // A queued terminal notification wins over interruption.
                     // Never certify a closed or still backlogged RPC stream.
-                    for _ in 0..self.session.incoming.len() {
+                    // Include notifications arriving while we process the
+                    // first batch, bounded by one full channel of work.
+                    for _ in 0..self.session.incoming.max_capacity() {
                         let Ok(incoming) = self.session.incoming.try_recv() else { break };
                         self.incoming(incoming).await?;
                         if self.completed.is_some() {
@@ -1740,6 +1754,7 @@ async fn run_session(
         session,
         events,
         cancel,
+        native: plan["backend"] == "native",
         thread: String::new(),
         thread_model: String::new(),
         turn: String::new(),

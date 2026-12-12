@@ -832,7 +832,12 @@ async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
     };
     use serde_json::json;
 
-    for provider in ["codex", "claude"] {
+    for (provider, text, expected_code) in [
+        ("codex", "fixture:pause-before-start-reply", 76),
+        ("codex", "fixture:pause-before-start-reply reject-start", 1),
+        ("codex", "fixture:hang", 76),
+        ("claude", "fixture:hang", 76),
+    ] {
         let directory = tempfile::tempdir().unwrap();
         let home = directory.path();
         std::fs::create_dir(home.join(".codex")).unwrap();
@@ -843,7 +848,7 @@ async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
             "id": "attempt", "runId": "run", "cwd": home, "backend": "native",
             "chat": {
                 "provider": provider, "backend": "native", "cwd": home,
-                "execution": { "messageId": "original", "text": "fixture:hang", "attachments": [] },
+                "execution": { "messageId": "original", "text": text, "attachments": [] },
                 "instructions": "Follow the task scope",
                 "inputDirectory": home.join("inbox"), "output": home.join("result.md"),
                 "model": "sonnet", "reasoning": "high", "sandbox": "yolo",
@@ -929,6 +934,10 @@ async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
                                 matches!(reply, Event::Accepted { .. }),
                                 "{provider}: {reply:?}"
                             );
+                            if provider == "codex" {
+                                std::fs::write(home.join(".codex/fixture-pause-accepted"), "")
+                                    .unwrap();
+                            }
                         }
                     }
                     Event::Output { .. } => {}
@@ -939,7 +948,7 @@ async fn planned_native_pause_drains_the_running_provider_before_its_receipt() {
                     } => {
                         assert!(stopping, "{provider}: {}", String::from_utf8_lossy(&output));
                         assert!(!provider_never_started);
-                        assert_eq!(code, 76, "{provider}");
+                        assert_eq!(code, expected_code, "{provider} {text}");
                         break;
                     }
                     event => panic!("unexpected {provider} event {event:?}"),

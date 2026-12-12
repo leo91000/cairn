@@ -622,6 +622,11 @@ pub(super) fn continue_run(
             checkpoint.workspace_initialized = Some(true);
         }
         execution.context = Some(handoff_context(db, run_id)?);
+        // A handoff can reuse the message ID, but the new provider cannot
+        // resume the previous session or use its single-use authorization.
+        checkpoint.paused_native_input = None;
+        checkpoint.paused_native_turn = None;
+        checkpoint.antigravity_manual_resume = None;
         checkpoint.launched = Some(false);
         // The same turn relaunched with another coding agent keeps its earlier launch: the
         // first agent may already have its message.
