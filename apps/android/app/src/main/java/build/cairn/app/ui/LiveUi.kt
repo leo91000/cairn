@@ -24,7 +24,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -106,15 +105,7 @@ fun rememberLive(
             try {
                 owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                     try {
-                        // A preview settles on its first complete snapshot, then releases the
-                        // stream:
-                        // a restored session emits it before connecting, so a cached preview never
-                        // connects.
-                        api.live(path, session)
-                            .transformWhile {
-                                emit(it)
-                                streaming || (it.catchingUp && it.httpStatus == null)
-                            }
+                        api.live(path = path, session = session, stopAfterPreview = !streaming)
                             .collect {
                                 // The saved copy shows until the stream's own state replaces it.
                                 // Observe revisions only from the live stream.
