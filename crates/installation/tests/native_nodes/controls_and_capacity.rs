@@ -124,10 +124,7 @@ async fn task_delegation_has_its_own_revocable_native_authority() {
         .store
         .change_run(
             text(&parent, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -223,10 +220,9 @@ async fn side_questions_check_native_access_without_changing_execution_provenanc
         .store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_installation::run_status::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(
+                cairn_installation::run_status::RunStatus::Running,
+            ),
         )
         .await
         .unwrap();
@@ -519,10 +515,9 @@ async fn native_stop_controls_remain_available_without_host_admission() {
                 .store
                 .change_run(
                     &run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Succeeded),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Succeeded,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -619,10 +614,9 @@ async fn accepted_native_run_controls_retain_the_director_on_the_chat_and_run() 
                 .store
                 .change_run(
                     run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Cancelled),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Cancelled,
+                    ),
                 )
                 .await
                 .unwrap();
@@ -1026,10 +1020,9 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
             move |db| {
                 db.change_run(
                     &run_id,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Waiting),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Waiting,
+                    ),
                 )?;
                 db.0.execute(
                     "INSERT INTO background_jobs VALUES('request',?,?,?,'fixture',NULL)",
@@ -1084,10 +1077,7 @@ async fn reactive_native_disk_growth_respects_current_project_access() {
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(status),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(status),
             )
             .await
             .unwrap();

@@ -200,10 +200,7 @@ async fn accepted_cancellation_blocks_publication_of_deferred_cleanup() {
             )?;
             db.change_run(
                 "cancelled-cleanup",
-                crate::runs::RunChanges {
-                    cancel_requested_at: Some(Some(now())),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::cancel_requested_at(Some(now())),
             )?;
             saved.publish_cleanup_observation(
                 db,

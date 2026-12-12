@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use serde_json::json;
 
@@ -25,9 +27,8 @@ async fn removed_s3_settings_are_unavailable_through_the_beacon_relay() {
                 "accessKeyId": "fixture-key",
                 "secretAccessKey": "fixture-secret",
             }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path}");
         assert!(!response.text().await.unwrap().contains("fixture-secret"));
     }

@@ -128,47 +128,31 @@ fn lease_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Lease> {
 
 impl Db<'_> {
     pub fn coding_account(&self, id: &str) -> Result<Option<Account>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).coding_account(id)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut account = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM coding_agent_accounts WHERE id=?"
-            ))?
-            .query_row([id], account_row)
-            .optional()?;
-        if let Some(account) = &mut account {
-            self.hydrate_accounts(std::slice::from_mut(account), Some(id))?;
-        }
-        Ok(account)
+        self.read_consistent(|db| {
+            let mut account =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM coding_agent_accounts WHERE id=?"
+                ))?
+                .query_row([id], account_row)
+                .optional()?;
+            if let Some(account) = &mut account {
+                db.hydrate_accounts(std::slice::from_mut(account), Some(id))?;
+            }
+            Ok(account)
+        })
     }
 
     pub fn coding_accounts(&self) -> Result<Vec<Account>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).coding_accounts()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut accounts = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS} FROM coding_agent_accounts ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], account_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_accounts(&mut accounts, None)?;
-        Ok(accounts)
+        self.read_consistent(|db| {
+            let mut accounts =
+                db.0.prepare_cached(&format!(
+                    "SELECT {COLUMNS} FROM coding_agent_accounts ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], account_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_accounts(&mut accounts, None)?;
+            Ok(accounts)
+        })
     }
 
     fn hydrate_accounts(&self, accounts: &mut [Account], id: Option<&str>) -> Result<()> {

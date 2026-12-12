@@ -508,7 +508,12 @@ struct OperationDescriptor {
     annotations: ToolAnnotations,
 }
 
-pub(crate) fn operations() -> Vec<Value> {
+pub(crate) fn operations() -> &'static [Value] {
+    static OPERATIONS: LazyLock<Vec<Value>> = LazyLock::new(build_operations);
+    &OPERATIONS
+}
+
+fn build_operations() -> Vec<Value> {
     let mut operations: Vec<Value> = CATALOG
         .iter()
         .map(|tool| {
@@ -622,181 +627,78 @@ async fn call(
     .await
 }
 
+/// Both MCP transports reach the same typed handlers. Authentication, plan
+/// filtering and the execution's parent scope belong to the transport.
 pub(crate) async fn operation(
     s: &Arc<Service>,
-    scopes: &[String],
-    credential: Option<&str>,
+    context: crate::capabilities::ResumeContext,
     name: &str,
     args: Value,
 ) -> Result<Value> {
-    if let Some(op) = crate::capabilities::artifact_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    use crate::capabilities::*;
+
+    if let Some(op) = artifact_operation(name) {
+        return op.invoke(s, args, context).await;
     }
-    if let Some(operation) = crate::capabilities::plugin_package_operation(name) {
-        return operation
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
-    }
-    if name == "manage_plugin" {
-        return crate::capabilities::MANAGE_PLUGIN
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = plugin_package_operation(name) {
+        return op.invoke(s, args, context).await;
     }
     if let Some(op) = crate::rules::rule_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+        return op.invoke(s, args, context).await;
     }
-    if let Some(op) = crate::capabilities::mcp_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-                None,
-            )
-            .await;
+    if let Some(op) = mcp_operation(name) {
+        return op.invoke(s, args, context, None).await;
     }
-    if let Some(op) = crate::capabilities::agent_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = agent_operation(name) {
+        return op.invoke(s, args, context).await;
     }
-    if let Some(op) = crate::capabilities::account_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = account_operation(name) {
+        return op.invoke(s, args, context).await;
     }
-    if let Some(op) = crate::capabilities::chat_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-                None,
-            )
-            .await;
+    if let Some(op) = chat_operation(name) {
+        return op.invoke(s, args, context, None).await;
     }
-    if let Some(op) = crate::capabilities::node_operation(name) {
-        // Keep placement futures from inflating every public RPC stack frame.
-        return Box::pin(op.invoke(
-            s,
-            args,
-            crate::capabilities::ResumeContext::Public(
-                scopes.to_vec(),
-                credential.map(str::to_owned),
-            ),
-        ))
-        .await;
+    if let Some(op) = node_operation(name) {
+        // Keep placement futures off the shared RPC stack.
+        return Box::pin(op.invoke(s, args, context)).await;
     }
-    if let Some(op) = crate::capabilities::resource_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = resource_operation(name) {
+        return op.invoke(s, args, context).await;
     }
-    if let Some(op) = crate::capabilities::project_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = project_operation(name) {
+        return op.invoke(s, args, context).await;
     }
-    if let Some(op) = crate::capabilities::personal_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = personal_operation(name) {
+        return op.invoke(s, args, context).await;
     }
-    if let Some(op) = crate::capabilities::settings_operation(name) {
-        return op
-            .invoke(
-                s,
-                args,
-                crate::capabilities::ResumeContext::Public(
-                    scopes.to_vec(),
-                    credential.map(str::to_owned),
-                ),
-            )
-            .await;
+    if let Some(op) = settings_operation(name) {
+        return op.invoke(s, args, context).await;
     }
+    if name == "manage_plugin" {
+        return MANAGE_PLUGIN.invoke(s, args, context).await;
+    }
+    // Only the remaining untyped operations use the legacy parser.
     let tool = CATALOG
         .iter()
         .find(|tool| tool.name == name)
         .ok_or_else(|| Error::not_found("Unknown operation"))?;
-    let scope = tool.scope.as_str();
-    if !scopes.iter().any(|allowed| allowed == scope) {
-        return Err(Error::forbidden(format!("The {scope} scope is required.")));
+    match context {
+        ResumeContext::Public(scopes, _) => {
+            if !scopes.contains(&tool.scope) {
+                return Err(Error::forbidden(format!(
+                    "The {} scope is required.",
+                    tool.scope
+                )));
+            }
+            let args = parse(&format!("mcp:{name}"), args)?;
+            invoke(s, name, args, None).await
+        }
+        ResumeContext::Installation(bearer) => {
+            let args = parse(&format!("mcp:{name}"), args)?;
+            crate::installation_mcp::invoke(s, &bearer, name, args).await
+        }
+        ResumeContext::Human(_) => Err(Error::forbidden("An MCP grant is required.")),
     }
-    let args = parse(&format!("mcp:{name}"), args)?;
-    invoke(s, name, args, None).await
 }
 
 fn event_preview(event: cairn_contracts::ChatEvent) -> Result<cairn_contracts::ChatEventPage> {
@@ -1238,5 +1140,14 @@ pub async fn routes(s: &Arc<Service>, input: &Input) -> Result<Value> {
                 .invoke(s, body, context, binding)
                 .await
         }
+    }
+}
+
+#[test]
+fn management_operation_names_are_unique() {
+    let mut names = std::collections::HashSet::new();
+    for tool in operations() {
+        let name = tool["name"].as_str().unwrap();
+        assert!(names.insert(name), "duplicate operation {name}");
     }
 }

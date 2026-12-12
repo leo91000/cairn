@@ -2,48 +2,20 @@
 //! creates ordinary rules owned by the installer, with no link to the template.
 mod common;
 
-use axum::{body::Body, http::StatusCode};
-use cairn_installation::{
-    auth::{InstallationIdentity, InstallationRole},
-    config::MAIN_AGENT_ID,
-    validation::text,
-};
+use axum::http::StatusCode;
+use cairn_installation::{config::MAIN_AGENT_ID, validation::text};
 use common::AgentFixture;
 use serde_json::{Value, json};
 
 #[path = "fixtures/plugin_grants.rs"]
 mod fixture;
 
-use fixture::{Fixture, contribution, support};
+#[path = "fixtures/hook_rules.rs"]
+mod hooks;
 
-const OWNER: &str = "fixture-owner";
-const MEMBER: &str = "member-account";
+use hooks::{MEMBER, OWNER, mcp_result};
 
-async fn call(
-    f: &Fixture,
-    account: &str,
-    method: &str,
-    path: &str,
-    body: Value,
-) -> (StatusCode, Value) {
-    let app = cairn_installation::http::router(f.s.clone()).await.unwrap();
-    let role = if account == OWNER {
-        InstallationRole::Owner
-    } else {
-        InstallationRole::Member
-    };
-    let request = common::request(method, path)
-        .extension(InstallationIdentity::trusted(role, account))
-        .header("content-type", "application/json")
-        .body(Body::from(body.to_string()))
-        .unwrap();
-    let response = common::send(&app, request).await;
-    (response.status(), common::read_json(response).await)
-}
-
-fn mcp_result(response: &Value) -> &Value {
-    &response["result"]["structuredContent"]["result"]
-}
+use fixture::Fixture;
 
 /// « Support »: acknowledge chosen people in a channel, and start an agent for anyone.
 fn template(name: &str) -> Value {
@@ -113,12 +85,7 @@ async fn with_template(f: &Fixture, version: &str, rule_name: &str) -> Value {
 }
 
 async fn granted() -> Fixture {
-    let f = Fixture::new().await;
-    f.set(json!([
-        contribution("hook", "message", support()),
-        contribution("tool", "grant_probe_post", support()),
-    ]))
-    .await;
+    let f = hooks::granted().await;
     with_template(&f, "2", "Support replies").await;
     f
 }
@@ -140,29 +107,23 @@ fn install(f: &Fixture, parameters: &Value) -> Value {
 }
 
 async fn rule_count(f: &Fixture) -> usize {
-    let (_, listed) = call(f, OWNER, "GET", "/api/hook-rules", Value::Null).await;
+    let (_, listed) = f.get(OWNER, "/api/hook-rules").await;
     listed["rules"].as_array().unwrap().len()
 }
 
 async fn person_conversation(f: &Fixture, account: &str) -> (String, String) {
-    let (status, created) = call(
-        f,
-        account,
-        "POST",
-        "/api/chats",
-        json!({ "agentId": MAIN_AGENT_ID }),
-    )
-    .await;
+    let (status, created) = f
+        .post(account, "/api/chats", json!({ "agentId": MAIN_AGENT_ID }))
+        .await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let chat = text(&created, "id").to_owned();
-    let (status, sent) = call(
-        f,
-        account,
-        "POST",
-        &format!("/api/chats/{chat}/messages"),
-        json!({ "id": cairn_installation::config::id(), "text": "Install my support rules." }),
-    )
-    .await;
+    let (status, sent) = f
+        .post(
+            account,
+            &format!("/api/chats/{chat}/messages"),
+            json!({ "id": cairn_installation::config::id(), "text": "Install my support rules." }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{sent}");
     let bearer = fixture::running_conversation(&f.s, &chat).await;
     (chat, bearer)
@@ -174,7 +135,7 @@ const INSTALL: &str = "/api/hook-rules/templates/install";
 async fn installing_a_template_creates_ordinary_rules_that_updates_never_change() {
     let f = granted().await;
 
-    let (status, listed) = call(&f, OWNER, "GET", "/api/hook-rules/templates", Value::Null).await;
+    let (status, listed) = f.get(OWNER, "/api/hook-rules/templates").await;
     assert_eq!(status, StatusCode::OK, "{listed}");
     let templates = listed["templates"].as_array().unwrap();
     assert_eq!(templates.len(), 1, "{listed}");
@@ -183,11 +144,11 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
     assert_eq!(templates[0]["template"]["name"], "support");
     assert_eq!(templates[0]["template"]["parameters"][0]["kind"], "agent");
     let path = format!("/api/hook-rules/templates?instanceId={}", f.instance);
-    let (_, filtered) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, filtered) = f.get(OWNER, &path).await;
     assert_eq!(filtered["templates"].as_array().unwrap().len(), 1);
     let other = uuid::Uuid::new_v4();
     let path = format!("/api/hook-rules/templates?instanceId={other}");
-    let (_, none) = call(&f, OWNER, "GET", &path, Value::Null).await;
+    let (_, none) = f.get(OWNER, &path).await;
     assert_eq!(none["templates"], json!([]));
 
     // Parameters are checked before anything is written.
@@ -222,7 +183,7 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
             "no parameter unknown",
         ),
     ] {
-        let (status, refused) = call(&f, OWNER, "POST", INSTALL, install(&f, &given)).await;
+        let (status, refused) = f.post(OWNER, INSTALL, install(&f, &given)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
         assert!(
             refused["error"].as_str().unwrap().contains(expected),
@@ -233,7 +194,7 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
     // A rule failing validation keeps every rule of the template from being created.
     let mut excessive = parameters(MAIN_AGENT_ID);
     excessive["hourly"] = 10_000.into();
-    let (status, refused) = call(&f, OWNER, "POST", INSTALL, install(&f, &excessive)).await;
+    let (status, refused) = f.post(OWNER, INSTALL, install(&f, &excessive)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert!(
         refused["error"].as_str().unwrap().starts_with("Rule 2:"),
@@ -244,7 +205,7 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
     let creation = uuid::Uuid::new_v4().to_string();
     let mut body = install(&f, &parameters(MAIN_AGENT_ID));
     body["creationId"] = creation.clone().into();
-    let (status, installed) = call(&f, OWNER, "POST", INSTALL, body.clone()).await;
+    let (status, installed) = f.post(OWNER, INSTALL, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
     let rules = installed["rules"].as_array().unwrap();
     assert_eq!(rules.len(), 2);
@@ -282,19 +243,19 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
     );
 
     // Retrying returns the same rules, by their creator only.
-    let (status, again) = call(&f, OWNER, "POST", INSTALL, body.clone()).await;
+    let (status, again) = f.post(OWNER, INSTALL, body.clone()).await;
     assert_eq!(status, StatusCode::OK, "{again}");
     assert_eq!(again["rules"][0]["id"], rules[0]["id"]);
     assert_eq!(again["rules"][1]["id"], rules[1]["id"]);
     assert_eq!(rule_count(&f).await, 2);
     common::relay_fixture::allow_member(&f.s, MEMBER, MAIN_AGENT_ID).await;
-    let (status, taken) = call(&f, MEMBER, "POST", INSTALL, body.clone()).await;
+    let (status, taken) = f.post(MEMBER, INSTALL, body.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT, "{taken}");
 
     // Disabled on request, and an ordinary rule its creator edits.
     let mut disabled = install(&f, &parameters(MAIN_AGENT_ID));
     disabled["enabled"] = false.into();
-    let (status, disabled) = call(&f, OWNER, "POST", INSTALL, disabled).await;
+    let (status, disabled) = f.post(OWNER, INSTALL, disabled).await;
     assert_eq!(status, StatusCode::OK, "{disabled}");
     assert_eq!(disabled["rules"][0]["blocks"][0]["kind"], "disabled");
 
@@ -302,17 +263,10 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
     let id = text(&rules[0], "id").to_owned();
     let second = text(&rules[1], "id").to_owned();
     with_template(&f, "3", "Renamed by the update").await;
-    let (_, kept) = call(
-        &f,
-        OWNER,
-        "GET",
-        &format!("/api/hook-rules/{id}"),
-        Value::Null,
-    )
-    .await;
+    let (_, kept) = f.get(OWNER, &format!("/api/hook-rules/{id}")).await;
     assert_eq!(kept["version"], 1);
     assert_eq!(kept["definition"], rules[0]["definition"]);
-    let (_, listed) = call(&f, OWNER, "GET", "/api/hook-rules/templates", Value::Null).await;
+    let (_, listed) = f.get(OWNER, "/api/hook-rules/templates").await;
     assert_eq!(listed["templates"][0]["pluginVersion"], "3");
 
     // Retrying recovers the original set even when the template shrinks, changes its
@@ -328,7 +282,7 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
         manifest["version"] = version.into();
         manifest["ruleTemplates"] = templates;
         f.publish(&manifest).await.unwrap();
-        let (status, retried) = call(&f, OWNER, "POST", INSTALL, body.clone()).await;
+        let (status, retried) = f.post(OWNER, INSTALL, body.clone()).await;
         assert_eq!(status, StatusCode::OK, "{retried}");
         let retried = retried["rules"].as_array().unwrap();
         assert_eq!(retried.len(), 2);
@@ -337,16 +291,9 @@ async fn installing_a_template_creates_ordinary_rules_that_updates_never_change(
     }
 
     // Once one of its rules is deleted, the creation identity no longer installs.
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "DELETE",
-        &format!("/api/hook-rules/{second}"),
-        Value::Null,
-    )
-    .await;
+    let (status, _) = f.delete(OWNER, &format!("/api/hook-rules/{second}")).await;
     assert_eq!(status, StatusCode::OK);
-    let (status, partial) = call(&f, OWNER, "POST", INSTALL, body).await;
+    let (status, partial) = f.post(OWNER, INSTALL, body).await;
     assert_eq!(status, StatusCode::CONFLICT, "{partial}");
     assert_eq!(
         listed["templates"][0]["template"]["rules"][0]["name"],
@@ -365,14 +312,9 @@ async fn template_installation_follows_the_rule_authority() {
     let private = text(&private, "id").to_owned();
 
     // A member installs only with agents they may use, and owns what they install.
-    let (status, refused) = call(
-        &f,
-        MEMBER,
-        "POST",
-        INSTALL,
-        install(&f, &parameters(&private)),
-    )
-    .await;
+    let (status, refused) = f
+        .post(MEMBER, INSTALL, install(&f, &parameters(&private)))
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
     assert!(
         refused["error"]
@@ -382,14 +324,9 @@ async fn template_installation_follows_the_rule_authority() {
         "{refused}"
     );
     assert_eq!(rule_count(&f).await, 0);
-    let (status, installed) = call(
-        &f,
-        MEMBER,
-        "POST",
-        INSTALL,
-        install(&f, &parameters(MAIN_AGENT_ID)),
-    )
-    .await;
+    let (status, installed) = f
+        .post(MEMBER, INSTALL, install(&f, &parameters(MAIN_AGENT_ID)))
+        .await;
     assert_eq!(status, StatusCode::OK, "{installed}");
     assert_eq!(installed["rules"][0]["creatorAccountId"], MEMBER);
     assert_eq!(installed["rules"][0]["allowed"]["edit"], true);
@@ -431,14 +368,13 @@ async fn template_installation_follows_the_rule_authority() {
     // A blocked rule prevents template installation; once the owner clears it, the
     // agent can install a fresh set for the same eligible person.
     let paused_id = text(&agent_rules[0], "id");
-    let (status, paused) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/hook-rules/{paused_id}/emergency-pause"),
-        json!({ "ruleId": paused_id, "paused": true }),
-    )
-    .await;
+    let (status, paused) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{paused_id}/emergency-pause"),
+            json!({ "ruleId": paused_id, "paused": true }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK, "{paused}");
     let blocked = f
         .mcp(
@@ -451,14 +387,13 @@ async fn template_installation_follows_the_rule_authority() {
     assert_eq!(blocked["result"]["isError"], true, "{blocked}");
     assert_eq!(rule_count(&f).await, 4);
 
-    let (status, _) = call(
-        &f,
-        OWNER,
-        "POST",
-        &format!("/api/hook-rules/{paused_id}/emergency-pause"),
-        json!({ "ruleId": paused_id, "paused": false }),
-    )
-    .await;
+    let (status, _) = f
+        .post(
+            OWNER,
+            &format!("/api/hook-rules/{paused_id}/emergency-pause"),
+            json!({ "ruleId": paused_id, "paused": false }),
+        )
+        .await;
     assert_eq!(status, StatusCode::OK);
     let installed_again = f
         .mcp(
@@ -505,23 +440,15 @@ async fn template_installation_follows_the_rule_authority() {
 
     // A member whose agents hold nothing on the instance is offered no template.
     common::relay_fixture::add_member(&f.s, "other-member", "membership-other").await;
-    let (_, offered) = call(
-        &f,
-        "other-member",
-        "GET",
-        "/api/hook-rules/templates",
-        Value::Null,
-    )
-    .await;
+    let (_, offered) = f.get("other-member", "/api/hook-rules/templates").await;
     assert_eq!(offered["templates"], json!([]));
-    let (status, refused) = call(
-        &f,
-        "other-member",
-        "POST",
-        INSTALL,
-        install(&f, &parameters(MAIN_AGENT_ID)),
-    )
-    .await;
+    let (status, refused) = f
+        .post(
+            "other-member",
+            INSTALL,
+            install(&f, &parameters(MAIN_AGENT_ID)),
+        )
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
 }
 

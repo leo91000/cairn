@@ -169,6 +169,9 @@ pub struct RunCheckpoint {
     /// Automatic wakeups require fresh project headroom before they dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_resume_quota_required: Option<bool>,
+    /// First native input. The wire turn is distinct from the conversation message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) native_initial_turn: Option<String>,
     /// Exact controller turn whose authenticated receipt may settle native dispatch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) native_recovery_turn: Option<String>,
@@ -394,6 +397,15 @@ impl Settled {
             error: Some(summary.to_owned()),
             finished_at: Some(now()),
             pending_failure_event: false,
+        }
+    }
+
+    /// Publish this failure with the final status after fencing, once a
+    /// concurrent Stop can no longer supersede it.
+    fn pending_failure(message: &str) -> Self {
+        Self {
+            pending_failure_event: true,
+            ..Self::failure(RunStatus::Failed, message)
         }
     }
 
@@ -753,6 +765,39 @@ impl RunCheckpoint {
         self.launched == Some(true)
     }
 
+    /// Queue admission freezes an input before the worker creates a
+    /// checkpoint. A Stop while waiting for capacity can leave only this row.
+    pub(crate) fn frozen_before_native_placement(run: &Value) -> bool {
+        run["startedAt"].is_null()
+            && run["chatMessageDigest"].is_string()
+            && Self::default().unlaunched_native_message(run)
+    }
+
+    /// Only an ordinary message can be edited in the queue. A scheduled
+    /// continuation retains its input in the wakeup event across switches.
+    pub(crate) fn unlaunched_native_message(&self, run: &Value) -> bool {
+        // An automatic profile can still be waiting for its first node.
+        // Match the digest recorded at admission until a concrete placement exists.
+        let backend = self
+            .prepared()
+            .and_then(|plan| plan["backend"].as_str())
+            .or_else(|| run["executionBackend"].as_str());
+        let native_candidate = match backend {
+            Some("native") => true,
+            None | Some("auto") => {
+                crate::native::policy::supports(&run["snapshot"]["agent"], "native")
+            }
+            _ => false,
+        };
+        !self.launched()
+            && native_candidate
+            && run["chatExecution"]["operation"].is_null()
+            && run["chatExecution"]["messageId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty() && run["waitInputId"] != id)
+            && (run["chatMessageDigest"].is_string() || self.start_rejected == Some(true))
+    }
+
     /// Admission claims a wakeup before sending it. Only a proven refusal
     /// can restore the earlier launch identity and allow another attempt.
     pub(crate) fn wait_launch_claimed(&self, boundary: &Value) -> bool {
@@ -937,6 +982,7 @@ impl RunCheckpoint {
     }
 
     pub(super) fn record_launch(&mut self, turn: Option<String>) {
+        self.native_initial_turn = None;
         if let Some(input) = &mut self.paused_native_input {
             if Some(input.message_id.as_str()) == turn.as_deref() {
                 input.awaiting_dispatch = false;
@@ -1046,12 +1092,136 @@ impl RunCheckpoint {
                     .is_some_and(|input| input.awaiting_dispatch))
     }
 
+    /// Refusing the current attempt cannot undo an older delivery claim.
+    pub(crate) fn initial_native_input(&self) -> Option<&str> {
+        if self.launched_before != Some(false)
+            || self.launched_turn_before.is_some()
+            || !self.is_native_start()
+        {
+            return None;
+        }
+        // Older Codex checkpoints kept the controller turn for quota handling.
+        // Automatic recovery always needs the exact wire turn and its receipt.
+        self.native_initial_turn
+            .as_deref()
+            .or(self.native_codex_turn.as_deref())
+    }
+
+    /// Manual queue recovery may also use an older checkpoint that kept
+    /// the message and progress but did not record the controller turn.
+    pub(crate) fn is_native_start(&self) -> bool {
+        let repeated =
+            self.launched_turn.is_some() && self.launched_turn_before == self.launched_turn;
+        self.prepared()
+            .is_some_and(|plan| plan["backend"] == "native")
+            && (self.launched_before == Some(false) || repeated)
+            && self.launched()
+            && self.turn_pending != Some(true)
+            && self.held_environment.is_none()
+            && self.native_resume.is_none()
+            && !self.completed()
+            && !self.provider_failed()
+    }
+
+    fn settle_initial_refusal(&mut self, db: &Db<'_>, id: &str) -> Result<bool> {
+        let Some(record) = db.run_record(id)? else {
+            return Ok(false);
+        };
+        let run = &record.state;
+        let mut execution = record.boundary["chatExecution"].clone();
+        if run.session_id.is_some()
+            || !(run.recovery_pending || run.status.is_resumable())
+            || self.launched_turn.is_none()
+            || self.launched_turn.as_deref() != execution["messageId"].as_str()
+            || self.wait_launch_claimed(&record.boundary)
+        {
+            return Ok(false);
+        }
+
+        // The controller sealed dispatch for this exact input. Undo only the
+        // relay claim so even Stop or exhaustion can return it under ADR-0091.
+        let lost_start = self.pending_native_start_error.take().is_some();
+        let interrupted =
+            (lost_start || self.settled().is_none()) && self.terminal_code().is_none();
+        let restored_stop = self.resolve_unobserved_antigravity_stop();
+        self.native_initial_turn = None;
+        self.launched = Some(false);
+        self.launched_turn = None;
+        self.start_rejected = Some(true);
+        if restored_stop && run.status == RunStatus::Cancelled {
+            db.change_run(
+                id,
+                crate::runs::RunChanges {
+                    summary: Some("Run stopped before the agent received your message.".into()),
+                    error: Some(None),
+                    ..Default::default()
+                },
+            )?;
+        }
+        execution["recovery"] = false.into();
+        db.update_run_boundary(id, &serde_json::json!({ "chatExecution": execution }))?;
+
+        // A controlled mode change has already reserved this restart. Its
+        // old controller may exit with 143 or lose the relay. Leave settlement
+        // (including cancellation, deadline and flush checks) to finish_recovery.
+        if run.status == RunStatus::Queued
+            && record.placement.native_mode_interruption.is_some()
+            && self.has_controller_recovery_reservation()
+            && self.settled().is_none()
+        {
+            return Ok(true);
+        }
+
+        // A no-send proof alone says nothing about whether retry can help.
+        // Only a transient loss of the relay while awaiting startup qualifies.
+        // A completed refusal, Stop or time-limit outcome stays terminal.
+        if !interrupted && self.settled().is_none() && run.status == RunStatus::Queued {
+            let failure = Settled::pending_failure(
+                "Native preparation failed before delivery. Your message and workspace were preserved.",
+            );
+            self.settled = Some(Some(failure));
+        }
+        if !interrupted
+            || run.status != RunStatus::Queued
+            || run.cancel_requested_at.is_some()
+            || self.finalization_error().is_some()
+            || self.output_error().is_some()
+            || matches!(self.remaining_ms, Some(Some(i64::MIN..=0)))
+            || self
+                .recovery_deadline_ms
+                .is_some_and(|deadline| now() >= deadline)
+        {
+            return Ok(true);
+        }
+
+        let cause = crate::run_retry::Cause {
+            kind: crate::run_retry::FailureKind::Connection,
+            message: "Native startup was interrupted before the agent received your message."
+                .into(),
+            startup: true,
+        };
+        self.retry_cause = Some(Some(cause.clone()));
+        if super::retry::schedule_in(db, id, self, run, &record.boundary, cause)? {
+            self.settled = Some(None);
+        } else {
+            self.settled = Some(Some(Settled::pending_failure(
+                "Native preparation stopped before delivery. Automatic retries are exhausted. Your message and workspace were preserved.",
+            )));
+        }
+        Ok(true)
+    }
+
     pub(super) fn settle_native_recovery_refusal_in(
         &mut self,
         db: &Db<'_>,
         run_id: &str,
         refusal: &crate::background_jobs::protocol::NativeRecoveryRefusal,
     ) -> Result<bool> {
+        if self.runner_id() == Some(&refusal.attempt_id)
+            && self.initial_native_input() == Some(&refusal.turn_id)
+        {
+            return self.settle_initial_refusal(db, run_id);
+        }
         let had_unobserved_stop = self.antigravity_unobserved_stop_for.is_some();
         let input = self.launched_turn.clone();
         if !self.record_native_recovery_refusal(refusal) {
@@ -1962,6 +2132,7 @@ impl RunCheckpoint {
         self.closing_held_generation = None;
         self.provider_failure_attempt = None;
         self.codex_quota = None;
+        self.native_initial_turn = None;
         self.native_codex_turn = None;
         self.provider_retry_not_before = None;
         self.reset_finalization_observation();
@@ -2902,10 +3073,7 @@ mod tests {
             .decide(|saved, db| {
                 db.change_run(
                     "ownership",
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::status(RunStatus::Queued),
                 )?;
                 saved.release_observation("attempt-a");
                 saved.record_controller_result(
@@ -2978,13 +3146,7 @@ mod tests {
                 .update_and_publish(
                     |saved| saved.capacity_retry_at = None,
                     |db| {
-                        db.change_run(
-                            "run",
-                            crate::runs::RunChanges {
-                                status: Some(RunStatus::Running),
-                                ..Default::default()
-                            },
-                        )?;
+                        db.change_run("run", crate::runs::RunChanges::status(RunStatus::Running))?;
                         db.event(
                             "run",
                             &cairn_contracts::EventKind::Status,

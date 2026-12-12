@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use sha2::{Digest, Sha256};
 
 #[tokio::test]
@@ -8,9 +10,8 @@ async fn beacon_service_serves_a_root_installer_without_putting_claim_codes_in_u
     let response = app
         .client
         .get(format!("{}/install.sh", app.url))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), 200);
     assert_eq!(
         response.headers()["content-type"],
@@ -24,9 +25,8 @@ async fn beacon_service_serves_a_root_installer_without_putting_claim_codes_in_u
     let host = app
         .client
         .get(format!("{}/install/host.py", app.url))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(host.status(), 200);
     assert_eq!(host.headers()["cache-control"], "no-store");
     let host = host.text().await.unwrap();

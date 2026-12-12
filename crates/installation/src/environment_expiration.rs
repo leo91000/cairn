@@ -1004,10 +1004,7 @@ pub(crate) fn request_in(
     if !stopped && !finishing_native {
         db.change_run(
             run_id,
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )?;
     }
     db.event(
@@ -1843,13 +1840,7 @@ mod tests {
                         live,
                     )?;
                     if live {
-                        db.change_run(
-                            &run,
-                            crate::runs::RunChanges {
-                                status: Some(RunStatus::Cancelled),
-                                ..Default::default()
-                            },
-                        )?;
+                        db.change_run(&run, crate::runs::RunChanges::status(RunStatus::Cancelled))?;
                         detach_pending_in(db, &run)?;
                     }
                     let retired = db.run(&run)?.unwrap();
@@ -2021,11 +2012,7 @@ mod tests {
 
                 db.change_run(
                     &run,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Cancelled),
-                        finished_at: Some(Some(now())),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::finished(RunStatus::Cancelled, now()),
                 )?;
                 detach_pending_in(db, &run)?;
                 let retired = db.run(&run)?.unwrap();
@@ -2080,11 +2067,7 @@ mod tests {
                     )?);
                     db.change_run(
                         &run,
-                        crate::runs::RunChanges {
-                            status: Some(RunStatus::Cancelled),
-                            finished_at: Some(Some(now())),
-                            ..Default::default()
-                        },
+                        crate::runs::RunChanges::finished(RunStatus::Cancelled, now()),
                     )?;
                     if dispatched {
                         let ending = db.run(&run)?.unwrap();
@@ -2154,11 +2137,7 @@ mod tests {
 
                 db.change_run(
                     &run,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Cancelled),
-                        finished_at: Some(Some(now())),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::finished(RunStatus::Cancelled, now()),
                 )?;
                 detach_pending_in(db, &run)?;
                 let retired = db.run(&run)?.unwrap();
@@ -2263,10 +2242,7 @@ mod tests {
                     checkpoint.launched_turn = Some(turn);
                     checkpoint.store_in(db, &run)?;
                 }
-                db.change_run(&run, crate::runs::RunChanges {
-                    status: Some(RunStatus::Cancelled), finished_at: Some(Some(time)),
-                    ..Default::default()
-                })?;
+                db.change_run(&run, crate::runs::RunChanges::finished(RunStatus::Cancelled, time))?;
                 let chat = db.conversation(&chat_id)?.unwrap();
                 assert_eq!(chat.wakeup.is_some(), restore_immediately && !replace_wait);
                 let messages = db.messages(&chat_id)?;

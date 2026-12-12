@@ -1109,7 +1109,7 @@ pub(super) fn native_workspace_wait_error() -> crate::error::Error {
 }
 
 /// Only the authenticated controller's exact attempt and turn can establish
-/// that a recovered replacement refused admission before sending provider input.
+/// that the initial or recovered turn was refused before sending provider input.
 pub(super) async fn read_native_recovery_refusal(
     s: &Service,
     saved: &RunCheckpoint,
@@ -1117,44 +1117,59 @@ pub(super) async fn read_native_recovery_refusal(
     use crate::background_jobs::protocol::{NATIVE_RECOVERY_REFUSAL_PATH, NativeRecoveryRefusal};
 
     let attempt = saved.runner_id()?;
-    let turn = saved.native_recovery_turn.as_deref()?;
-    if !saved.native_resume_uncertain() {
-        return None;
-    }
+    let turn = if saved.native_resume_uncertain() {
+        saved.native_recovery_turn.as_deref()?
+    } else {
+        saved.initial_native_input()?
+    };
     let url = crate::nodes::transport::url_for_node(
         s,
         saved.node_id.as_ref().and_then(|value| value.as_deref()),
     );
-    tokio::time::timeout(Duration::from_secs(2), async {
+    let read = || async {
         let response = s
             .http
             .get(format!(
                 "{url}/runs/{attempt}/turn/{turn}/{NATIVE_RECOVERY_REFUSAL_PATH}"
             ))
-            .bearer_auth(
-                crate::execution::secret(&s.config.data_dir, "runner-secret")
-                    .await
-                    .ok()?,
-            )
+            .bearer_auth(crate::execution::secret(&s.config.data_dir, "runner-secret").await?)
             .send()
             .await
-            .ok()?
+            .map_err(|_| crate::error::Error::unavailable("Native refusal observation failed."))?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let response = response
             .error_for_status()
-            .ok()?;
+            .map_err(|_| crate::error::Error::unavailable("Native refusal observation failed."))?;
         let body = crate::process::read_bounded(
             tokio_util::io::StreamReader::new(
                 response.bytes_stream().map_err(std::io::Error::other),
             ),
             4096,
         )
-        .await
-        .ok()?;
-        let refusal: NativeRecoveryRefusal = serde_json::from_slice(&body).ok()?;
-        (refusal.attempt_id == attempt && refusal.turn_id == turn).then_some(refusal)
-    })
-    .await
-    .ok()
-    .flatten()
+        .await?;
+        let refusal: NativeRecoveryRefusal = serde_json::from_slice(&body)?;
+        Ok::<_, crate::error::Error>(
+            (refusal.attempt_id == attempt && refusal.turn_id == turn).then_some(refusal),
+        )
+    };
+    // A transient relay failure after fencing must not turn a durable refusal
+    // into an ambiguous launch. Keep the existing continuation budget intact.
+    let attempts = if saved.initial_native_input().is_some() {
+        3
+    } else {
+        1
+    };
+    for index in 0..attempts {
+        if index > 0 {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        if let Ok(Ok(receipt)) = tokio::time::timeout(Duration::from_secs(2), read()).await {
+            return receipt;
+        }
+    }
+    None
 }
 
 pub(super) async fn resume_readiness(

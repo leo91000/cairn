@@ -1,5 +1,6 @@
 //! Current connection state. No records/kv adapter or historical reader.
 use super::record::{GrantScope, McpServer, PendingAuthorization, RunGrant};
+use crate::store::columns;
 use crate::{
     config::now,
     error::Result,
@@ -46,38 +47,14 @@ CREATE INDEX mcp_pending_server_session ON mcp_pending_oauth(server_id,session);
 
 const COLUMNS: &str = "id,name,transport,url,command,auth,client_id,allow_private_network,enabled,all_tools,created_at,revision,state,checked_at,error";
 
-fn enum_column<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<T> {
-    let value: String = row.get(column)?;
-    serde_json::from_value(value.into()).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e))
-    })
-}
-
-fn json_column<T: serde::de::DeserializeOwned>(
-    row: &rusqlite::Row<'_>,
-    column: usize,
-) -> rusqlite::Result<T> {
-    let value: String = row.get(column)?;
-    serde_json::from_str(&value).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            column,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    })
-}
-
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
     Ok(McpServer {
         id: row.get(0)?,
         name: row.get(1)?,
-        transport: enum_column(row, 2)?,
+        transport: columns::tag(row, 2)?,
         url: row.get(3)?,
         command: row.get(4)?,
-        auth: enum_column(row, 5)?,
+        auth: columns::tag(row, 5)?,
         client_id: row.get(6)?,
         allow_private_network: row.get(7)?,
         enabled: row.get(8)?,
@@ -88,10 +65,10 @@ fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<McpServer> {
         },
         created_at: row.get(10)?,
         revision: row.get::<_, i64>(11)? as u64,
-        state: enum_column(row, 12)?,
+        state: columns::tag(row, 12)?,
         checked_at: row.get(13)?,
         error: row.get(14)?,
-        tools: json_column(row, 15)?,
+        tools: columns::json(row, 15)?,
         ..Default::default()
     })
 }
@@ -110,10 +87,10 @@ impl Db<'_> {
             .prepare_cached(&query)?
             .query_row([id], |record| {
                 let mut server = row(record)?;
-                server.args = json_column(record, 16)?;
+                server.args = columns::json(record, 16)?;
                 server.scopes = record.get(17)?;
                 if server.enabled_tools.is_some() {
-                    server.enabled_tools = Some(json_column(record, 18)?);
+                    server.enabled_tools = Some(columns::json(record, 18)?);
                 }
                 Ok(server)
             })
@@ -121,24 +98,17 @@ impl Db<'_> {
     }
 
     pub fn mcp_servers(&self) -> Result<Vec<McpServer>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).mcp_servers()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut servers = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {COLUMNS},COALESCE(cache.tools,'[]') FROM mcp_servers LEFT JOIN mcp_discovery_cache AS cache ON cache.server_id=mcp_servers.id ORDER BY updated_at DESC,id"
-            ))?
-            .query_map([], row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        self.hydrate_mcps(&mut servers)?;
-        Ok(servers)
+        self.read_consistent(|db| {
+            let mut servers = db
+                .0
+                .prepare_cached(&format!(
+                    "SELECT {COLUMNS},COALESCE(cache.tools,'[]') FROM mcp_servers LEFT JOIN mcp_discovery_cache AS cache ON cache.server_id=mcp_servers.id ORDER BY updated_at DESC,id"
+                ))?
+                .query_map([], row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            db.hydrate_mcps(&mut servers)?;
+            Ok(servers)
+        })
     }
 
     fn hydrate_mcps(&self, servers: &mut [McpServer]) -> Result<()> {
@@ -256,68 +226,61 @@ impl Db<'_> {
     }
 
     pub fn mcp_run_grant(&self, digest: &str) -> Result<Option<RunGrant>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
+        self.read_consistent(|db| {
+            let grant = db.0.prepare_cached("SELECT chat_id,message_id,workspace,installation FROM mcp_chat_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
+                .query_row(params![digest, now()], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                    ))
+                })
+                .optional()?;
+            let Some((run_id, message_id, workspace, installation)) = grant else {
+                return Ok(None);
+            };
+            let mut servers = BTreeMap::new();
+            let mut statement = db.0.prepare_cached(
+                "SELECT server_id,revision,all_tools FROM mcp_grant_servers WHERE digest=?",
             )?;
-            let result = Db(&tx).mcp_run_grant(digest)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let grant = self.0.prepare_cached("SELECT chat_id,message_id,workspace,installation FROM mcp_chat_grants WHERE digest=? AND (expires_at IS NULL OR expires_at>?)")?
-            .query_row(params![digest, now()], |row| {
+            let scopes = statement.query_map([digest], |r| {
                 Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, bool>(2)?,
                 ))
-            })
-            .optional()?;
-        let Some((run_id, message_id, workspace, installation)) = grant else {
-            return Ok(None);
-        };
-        let mut servers = BTreeMap::new();
-        let mut statement = self.0.prepare_cached(
-            "SELECT server_id,revision,all_tools FROM mcp_grant_servers WHERE digest=?",
-        )?;
-        let scopes = statement.query_map([digest], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)? as u64,
-                r.get::<_, bool>(2)?,
-            ))
-        })?;
-        for scope in scopes {
-            let (id, revision, all) = scope?;
-            servers.insert(
-                id,
-                GrantScope {
-                    revision,
-                    tools: if all { None } else { Some(vec![]) },
-                },
-            );
-        }
-        let mut statement = self.0.prepare_cached(
-            "SELECT server_id,name FROM mcp_grant_tools WHERE digest=? ORDER BY server_id,position",
-        )?;
-        let tools = statement.query_map([digest], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for tool in tools {
-            let (id, name) = tool?;
-            if let Some(scope) = servers.get_mut(&id) {
-                scope.tools.get_or_insert_default().push(name);
+            })?;
+            for scope in scopes {
+                let (id, revision, all) = scope?;
+                servers.insert(
+                    id,
+                    GrantScope {
+                        revision,
+                        tools: if all { None } else { Some(vec![]) },
+                    },
+                );
             }
-        }
-        Ok(Some(RunGrant {
-            run_id,
-            message_id,
-            servers,
-            workspace,
-            installation,
-        }))
+            let mut statement = db.0.prepare_cached(
+                "SELECT server_id,name FROM mcp_grant_tools WHERE digest=? ORDER BY server_id,position",
+            )?;
+            let tools = statement.query_map([digest], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for tool in tools {
+                let (id, name) = tool?;
+                if let Some(scope) = servers.get_mut(&id) {
+                    scope.tools.get_or_insert_default().push(name);
+                }
+            }
+            Ok(Some(RunGrant {
+                run_id,
+                message_id,
+                servers,
+                workspace,
+                installation,
+            }))
+        })
     }
 
     pub fn save_mcp_run_grant(

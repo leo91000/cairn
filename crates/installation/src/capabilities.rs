@@ -1,10 +1,11 @@
-//! The first converted capability. Other management operations keep their existing dispatcher.
+//! Typed management operations shared by HTTP and both MCP transports.
 use crate::{
     error::{Error, Result},
     http::Input,
     service::Service,
     store::Db,
 };
+use cairn_contracts::*;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -43,43 +44,74 @@ pub(crate) fn member_account(
         .map(|identity| identity.account_id.clone())
 }
 
-/// Project operations extend the B1 registry. Legacy domains keep their catalogue.
-pub(crate) struct ProjectOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
+// Management operations keep their schemas with the route and scope. Each family
+// supplies its own annotations and handler, including all authorization checks.
+macro_rules! operations {
+    (
+        $kind:ident, $list:ident, $lookup:ident;
+        $($name:literal, $scope:literal, $input:ty => $output:ty, $description:expr;)+
+    ) => {
+        pub(crate) struct $kind {
+            pub name: &'static str,
+            scope: &'static str,
+            description: &'static str,
+            input: fn(cairn_contracts::Contract) -> serde_json::Value,
+            output: fn(cairn_contracts::Contract) -> serde_json::Value,
+        }
+
+        pub(crate) const $list: &[$kind] = &[$(
+            $kind {
+                name: $name,
+                scope: $scope,
+                description: $description,
+                input: cairn_contracts::schema_for::<$input>,
+                output: cairn_contracts::schema_for::<$output>,
+            }
+        ),+];
+
+        pub(crate) fn $lookup(name: &str) -> Option<&'static $kind> {
+            $list.iter().find(|op| op.name == name)
+        }
+
+        impl $kind {
+            pub(crate) fn descriptor(&self) -> serde_json::Value {
+                use cairn_contracts::Contract;
+
+                serde_json::json!({
+                    "name": self.name,
+                    "description": self.description,
+                    "inputSchema": (self.input)(Contract::Deserialize),
+                    "outputSchema": (self.output)(Contract::Serialize),
+                    "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
+                    "annotations": self.annotations(),
+                })
+            }
+        }
+    };
 }
 
-pub(crate) const PROJECT_OPERATIONS: &[ProjectOperation] = &[
-    ProjectOperation {
-        name: "list_projects",
-        scope: "read",
-        description: "List registered projects.",
-    },
-    ProjectOperation {
-        name: "get_project",
-        scope: "read",
-        description: "Read a registered project.",
-    },
-    ProjectOperation {
-        name: "save_project",
-        scope: "manage",
-        description: "Create a project; creationId makes retries return the same project.",
-    },
-    ProjectOperation {
-        name: "replace_project",
-        scope: "manage",
-        description: "Replace all project settings using the current revision.",
-    },
-    ProjectOperation {
-        name: "delete_project",
-        scope: "manage",
-        description: "Delete an unused project; assigned projects, tasks and active work prevent deletion.",
-    },
-];
+pub(crate) use operations;
 
-pub(crate) fn project_operation(name: &str) -> Option<&'static ProjectOperation> {
-    PROJECT_OPERATIONS.iter().find(|op| op.name == name)
+pub(crate) fn standard_annotations(read_only: bool) -> Value {
+    serde_json::json!({
+        "readOnlyHint": read_only,
+        "destructiveHint": !read_only,
+        "openWorldHint": !read_only,
+    })
+}
+
+crate::capabilities::operations! {
+    ProjectOperation, PROJECT_OPERATIONS, project_operation;
+    "list_projects", "read", ListProjectsInput => ListProjectsOutput,
+        "List registered projects.";
+    "get_project", "read", ProjectInput => Project,
+        "Read a registered project.";
+    "save_project", "manage", CreateProjectInput => Project,
+        "Create a project; creationId makes retries return the same project.";
+    "replace_project", "manage", ReplaceProjectInput => Project,
+        "Replace all project settings using the current revision.";
+    "delete_project", "manage", ProjectInput => DeleteProjectOutput,
+        "Delete an unused project; assigned projects, tasks and active work prevent deletion.";
 }
 
 fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
@@ -87,42 +119,8 @@ fn decode<T: serde::de::DeserializeOwned>(input: Value) -> Result<T> {
 }
 
 impl ProjectOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        use cairn_contracts::*;
-        let (input, output) = match self.name {
-            "list_projects" => (
-                schema_for::<ListProjectsInput>(Contract::Deserialize),
-                schema_for::<ListProjectsOutput>(Contract::Serialize),
-            ),
-            "save_project" => (
-                schema_for::<CreateProjectInput>(Contract::Deserialize),
-                schema_for::<Project>(Contract::Serialize),
-            ),
-            "replace_project" => (
-                schema_for::<ReplaceProjectInput>(Contract::Deserialize),
-                schema_for::<Project>(Contract::Serialize),
-            ),
-            "delete_project" => (
-                schema_for::<ProjectInput>(Contract::Deserialize),
-                schema_for::<DeleteProjectOutput>(Contract::Serialize),
-            ),
-            _ => (
-                schema_for::<ProjectInput>(Contract::Deserialize),
-                schema_for::<Project>(Contract::Serialize),
-            ),
-        };
-        serde_json::json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
-            "annotations": {
-                "readOnlyHint": self.scope == "read",
-                "destructiveHint": self.scope != "read",
-                "openWorldHint": self.scope != "read",
-            },
-        })
+    fn annotations(&self) -> Value {
+        crate::capabilities::standard_annotations(self.scope == "read")
     }
 
     pub(crate) async fn invoke(
@@ -204,148 +202,42 @@ impl ProjectOperation {
     }
 }
 
-pub(crate) struct AgentOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const AGENT_OPERATIONS: &[AgentOperation] = &[
-    AgentOperation {
-        name: "get_agent_plugin_grants",
-        scope: "read",
-        description: "Read full and selected per-instance plugin contributions, resource restrictions and explicit run credential suppliers.",
-    },
-    AgentOperation {
-        name: "replace_agent_plugin_grants",
-        scope: "manage",
-        description: "Replace plugin grants at the agent revision. Public MCP with manage may change grants and credential suppliers. Installation agents can only reduce existing grants and cannot reduce grants protected by another account's rule (all accounts outside an eligible conversation).",
-    },
-    AgentOperation {
-        name: "set_agent_avatar",
-        scope: "manage",
-        description: "Upload a PNG, JPEG or WebP portrait as base64 (at most 5 MiB); normalization and status match the apps.",
-    },
-    AgentOperation {
-        name: "list_agents",
-        scope: "read",
-        description: "List typed agent profiles.",
-    },
-    AgentOperation {
-        name: "get_agent",
-        scope: "read",
-        description: "Read an agent profile and its portrait status.",
-    },
-    AgentOperation {
-        name: "save_agent",
-        scope: "manage",
-        description: "Create an agent with a stable optional creationId. access.backend=auto chooses an available authorized VM or native node; nodePriorities lists preferred authorized nodes in order. Existing conversations keep their environment. Expanding permissions requires the owner.",
-    },
-    AgentOperation {
-        name: "replace_agent",
-        scope: "manage",
-        description: "Replace all settings at the expected revision, including access.backend (auto, firecracker or native) and ordered nodePriorities. Owner-granted exclusiveNodes may target matching VM or native nodes whose runtime supports reservations. Priorities confer no access. Agents cannot expand permissions or approve sensitive rights.",
-    },
-    AgentOperation {
-        name: "delete_agent",
-        scope: "manage",
-        description: "Delete an unused agent.",
-    },
-    AgentOperation {
-        name: "preview_agent",
-        scope: "manage",
-        description: "Preview work and delegations affected by a replacement, without writing.",
-    },
-    AgentOperation {
-        name: "merge_agents",
-        scope: "manage",
-        description: "Merge an idle agent into a destination already covering all its grants, preserving resumable work.",
-    },
-    AgentOperation {
-        name: "get_agent_avatar_configuration",
-        scope: "read",
-        description: "Whether avatar generation is configured; no account details are returned.",
-    },
-    AgentOperation {
-        name: "list_agent_accounts",
-        scope: "read",
-        description: "List the member accounts the owner allowed to use an agent; the owner uses every agent. Only the owner gives or removes this access, from the apps.",
-    },
-    AgentOperation {
-        name: "generate_agent_avatar",
-        scope: "manage",
-        description: "Schedule an agent portrait. Read get_agent for generation status.",
-    },
-];
-
-pub(crate) fn agent_operation(name: &str) -> Option<&'static AgentOperation> {
-    AGENT_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    AgentOperation, AGENT_OPERATIONS, agent_operation;
+    "get_agent_plugin_grants", "read", AgentInput => AgentPluginGrants,
+        "Read full and selected per-instance plugin contributions, resource restrictions and explicit run credential suppliers.";
+    "replace_agent_plugin_grants", "manage", ReplaceAgentPluginGrantsInput => AgentPluginGrants,
+        "Replace plugin grants at the agent revision. Public MCP with manage may change grants and credential suppliers. Installation agents can only reduce existing grants and cannot reduce grants protected by another account's rule (all accounts outside an eligible conversation).";
+    "set_agent_avatar", "manage", SetAgentAvatarInput => Agent,
+        "Upload a PNG, JPEG or WebP portrait as base64 (at most 5 MiB); normalization and status match the apps.";
+    "list_agents", "read", ListAgentsInput => ListAgentsOutput,
+        "List typed agent profiles.";
+    "get_agent", "read", AgentInput => Agent,
+        "Read an agent profile and its portrait status.";
+    "save_agent", "manage", CreateAgentInput => Agent,
+        "Create an agent with a stable optional creationId. access.backend=auto chooses an available authorized VM or native node; nodePriorities lists preferred authorized nodes in order. Existing conversations keep their environment. Expanding permissions requires the owner.";
+    "replace_agent", "manage", ReplaceAgentInput => Agent,
+        "Replace all settings at the expected revision, including access.backend (auto, firecracker or native) and ordered nodePriorities. Owner-granted exclusiveNodes may target matching VM or native nodes whose runtime supports reservations. Priorities confer no access. Agents cannot expand permissions or approve sensitive rights.";
+    "delete_agent", "manage", AgentInput => DeleteAgentOutput,
+        "Delete an unused agent.";
+    "preview_agent", "manage", ReplaceAgentInput => AgentPreview,
+        "Preview work and delegations affected by a replacement, without writing.";
+    "merge_agents", "manage", MergeAgentsInput => MergeAgentsOutput,
+        "Merge an idle agent into a destination already covering all its grants, preserving resumable work.";
+    "get_agent_avatar_configuration", "read", ListAgentsInput => AvatarConfiguration,
+        "Whether avatar generation is configured; no account details are returned.";
+    "list_agent_accounts", "read", AgentInput => ListAgentAccountsOutput,
+        "List the member accounts the owner allowed to use an agent; the owner uses every agent. Only the owner gives or removes this access, from the apps.";
+    "generate_agent_avatar", "manage", AgentInput => Agent,
+        "Schedule an agent portrait. Read get_agent for generation status.";
 }
 
 impl AgentOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        use cairn_contracts::*;
-        let (input, output) = match self.name {
-            "get_agent_plugin_grants" => (
-                schema_for::<AgentInput>(Contract::Deserialize),
-                schema_for::<AgentPluginGrants>(Contract::Serialize),
-            ),
-            "replace_agent_plugin_grants" => (
-                schema_for::<ReplaceAgentPluginGrantsInput>(Contract::Deserialize),
-                schema_for::<AgentPluginGrants>(Contract::Serialize),
-            ),
-            "set_agent_avatar" => (
-                schema_for::<SetAgentAvatarInput>(Contract::Deserialize),
-                schema_for::<Agent>(Contract::Serialize),
-            ),
-            "list_agents" => (
-                schema_for::<ListAgentsInput>(Contract::Deserialize),
-                schema_for::<ListAgentsOutput>(Contract::Serialize),
-            ),
-            "save_agent" => (
-                schema_for::<CreateAgentInput>(Contract::Deserialize),
-                schema_for::<Agent>(Contract::Serialize),
-            ),
-            "replace_agent" => (
-                schema_for::<ReplaceAgentInput>(Contract::Deserialize),
-                schema_for::<Agent>(Contract::Serialize),
-            ),
-            "preview_agent" => (
-                schema_for::<ReplaceAgentInput>(Contract::Deserialize),
-                schema_for::<AgentPreview>(Contract::Serialize),
-            ),
-            "delete_agent" => (
-                schema_for::<AgentInput>(Contract::Deserialize),
-                schema_for::<DeleteAgentOutput>(Contract::Serialize),
-            ),
-            "merge_agents" => (
-                schema_for::<MergeAgentsInput>(Contract::Deserialize),
-                schema_for::<MergeAgentsOutput>(Contract::Serialize),
-            ),
-            "get_agent_avatar_configuration" => (
-                schema_for::<ListAgentsInput>(Contract::Deserialize),
-                schema_for::<AvatarConfiguration>(Contract::Serialize),
-            ),
-            "list_agent_accounts" => (
-                schema_for::<AgentInput>(Contract::Deserialize),
-                schema_for::<ListAgentAccountsOutput>(Contract::Serialize),
-            ),
-            _ => (
-                schema_for::<AgentInput>(Contract::Deserialize),
-                schema_for::<Agent>(Contract::Serialize),
-            ),
-        };
+    fn annotations(&self) -> Value {
         serde_json::json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
-            "annotations": {
-                "readOnlyHint": self.scope == "read" || self.name == "preview_agent",
-                "destructiveHint": self.scope != "read" && self.name != "preview_agent",
-                "openWorldHint": self.name == "generate_agent_avatar",
-            },
+            "readOnlyHint": self.scope == "read" || self.name == "preview_agent",
+            "destructiveHint": self.scope != "read" && self.name != "preview_agent",
+            "openWorldHint": self.name == "generate_agent_avatar",
         })
     }
 

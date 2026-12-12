@@ -29,10 +29,7 @@ async fn a_vm_coordinator_can_delegate_only_its_traced_native_authority() {
         .store
         .change_run(
             parent["chatId"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::cancel_requested_at(Some(now())),
         )
         .await
         .unwrap();
@@ -212,10 +209,7 @@ async fn a_vm_coordinator_directed_by_unrelated_parents_loses_native_delegation(
         .store
         .change_run(
             coordinator_run["chatId"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();

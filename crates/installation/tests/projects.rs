@@ -224,10 +224,7 @@ async fn project_deletion_keeps_current_reference_rules_and_historical_snapshots
     s.store
         .change_run(
             run["chatId"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();

@@ -1315,10 +1315,20 @@ impl Execution<'_> {
                             )));
                         }
                     }
-                    if let Some(native) = admission.filter(|native| native.replacement) {
+                    if let Some(native) = admission.as_ref().filter(|native| native.replacement) {
                         c.record_native_dispatch(launched_turn, turn, native.recovery_deadline);
                     } else {
                         c.record_launch(launched_turn);
+
+                        // The controller can prove a first launch unsent only by
+                        // its wire turn. Persist it alongside the message claim.
+                        if admission.is_some()
+                            && !c.wait_launch_claimed(&current)
+                            && current["chatExecution"]["operation"].is_null()
+                            && c.launched_turn.as_deref().is_some_and(|id| !id.is_empty())
+                        {
+                            c.native_initial_turn = Some(turn);
+                        }
                     }
                 }
 
@@ -1644,6 +1654,7 @@ impl Execution<'_> {
                     saved.launched_turn = saved.launched_turn_before.take();
                 }
                 if let Some(native) = admission {
+                    saved.native_initial_turn = None;
                     saved.defer_native_admission();
                     if native.replacement {
                         saved.restore_paused_native_preparation();
@@ -2189,12 +2200,18 @@ impl Execution<'_> {
             && (status == RunStatus::Succeeded || !(native_replay_refused || claimed_wait));
         let error =
             (!error.is_empty()).then(|| run_output::redact(&error, &self.sensitive.snapshot()));
-        // No authenticated wait result identifies this relay exit. Keep the
-        // outcome provisional until DELETE can prove whether startup occurred.
-        let pending_native_fence = status == RunStatus::Failed
-            && !exit.timed_out
-            && !exit.exhausted
-            && saved.native_start_outcome_unknown();
+        // A first input may still be proved unsent during DELETE. Even Stop
+        // and timeout must keep the queue provisional until the fence settles.
+        let first_input = status != RunStatus::Succeeded
+            && !has_session
+            && !claimed_wait
+            && saved.runner_id().is_some()
+            && saved.initial_native_input().is_some();
+        let pending_native_fence = first_input
+            || (status == RunStatus::Failed
+                && !exit.timed_out
+                && !exit.exhausted
+                && saved.native_start_outcome_unknown());
         // A failed run's final status says why it ended when no earlier event did.
         let details = error
             .as_ref()
@@ -2219,7 +2236,7 @@ impl Execution<'_> {
         let deadline = self.checkpoint.deadline();
         if pending_native_fence {
             let id = id.clone();
-            let outcome = super::super::checkpoint::Settled {
+            let mut outcome = super::super::checkpoint::Settled {
                 status,
                 summary: patch.summary.clone(),
                 error: error.clone(),
@@ -2231,8 +2248,20 @@ impl Execution<'_> {
                 .checkpoint
                 .decide(move |saved, db| {
                     let current = crate::error::required(db.run_state(&id)?, "Run not found")?;
-                    if current.cancel_requested_at.is_some()
-                        || deadline.is_some_and(|deadline| now() >= deadline)
+                    let expired = deadline.is_some_and(|deadline| now() >= deadline);
+                    if first_input {
+                        if current.session_id.is_some() || saved.initial_native_input().is_none() {
+                            return Ok(false);
+                        }
+                        if current.cancel_requested_at.is_some() {
+                            outcome.status = RunStatus::Cancelled;
+                        } else if expired && report_expiration && status != RunStatus::Cancelled {
+                            let message = "Run exceeded its time limit.";
+                            outcome.summary = Some(message.into());
+                            outcome.error = Some(message.into());
+                        }
+                    } else if current.cancel_requested_at.is_some()
+                        || expired
                         || !saved.native_start_outcome_unknown()
                     {
                         return Ok(false);

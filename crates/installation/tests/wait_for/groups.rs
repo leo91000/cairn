@@ -30,11 +30,10 @@ impl Fixture {
             .store
             .change_run(
                 text(run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::parse(status).unwrap()),
-                    finished_at: Some(Some(now())),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::finished(
+                    cairn_contracts::RunStatus::parse(status).unwrap(),
+                    now(),
+                ),
             )
             .await
             .unwrap();
@@ -411,10 +410,7 @@ async fn cycles_through_grouped_dependencies_are_rejected() {
     f.s.store
         .change_run(
             text(&target, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -596,10 +592,9 @@ async fn measure_group_metadata() {
             f.s.store
                 .change_run(
                     &f.run,
-                    cairn_installation::runs::RunChanges {
-                        status: Some(cairn_contracts::RunStatus::Running),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::status(
+                        cairn_contracts::RunStatus::Running,
+                    ),
                 )
                 .await
                 .unwrap();

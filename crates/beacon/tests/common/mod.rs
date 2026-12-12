@@ -13,6 +13,39 @@ use std::{
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+/// Only transport and decoding failures are unexpected for every request.
+/// HTTP errors are ordinary responses, including in the JSON helpers.
+pub trait TestRequest: Sized {
+    async fn response(self) -> reqwest::Response;
+
+    #[track_caller]
+    fn expect_status(
+        self,
+        expected: reqwest::StatusCode,
+    ) -> impl Future<Output = reqwest::Response> {
+        let caller = std::panic::Location::caller();
+        async move {
+            let response = self.response().await;
+            assert_eq!(response.status(), expected, "request at {caller}");
+            response
+        }
+    }
+
+    async fn response_status(self) -> reqwest::StatusCode {
+        self.response().await.status()
+    }
+
+    async fn response_json(self) -> Value {
+        self.response().await.json().await.unwrap()
+    }
+}
+
+impl TestRequest for reqwest::RequestBuilder {
+    async fn response(self) -> reqwest::Response {
+        self.send().await.unwrap()
+    }
+}
+
 #[derive(Default)]
 pub struct Mailbox(
     pub Mutex<Vec<(String, String)>>,
@@ -253,6 +286,21 @@ impl Fixture {
             .send()
             .await
             .unwrap()
+    }
+
+    // Requests to the fixture's own origin, without a browser host override.
+    pub fn session_request(
+        &self,
+        cookie: &str,
+        session: &Value,
+        method: reqwest::Method,
+        route: &str,
+    ) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, format!("{}{route}", self.url))
+            .header("origin", &self.url)
+            .header("cookie", cookie)
+            .header("x-csrf-token", session["csrf"].as_str().unwrap())
     }
 
     pub fn authenticated(
@@ -521,6 +569,20 @@ impl RelayedInstallation {
         .await
         .expect("installation must become accessible through the relay");
         fixture
+    }
+
+    pub fn owner_session_request(
+        &self,
+        method: reqwest::Method,
+        route: &str,
+    ) -> reqwest::RequestBuilder {
+        self.app
+            .session_request(&self.cookie, &self.session, method, route)
+    }
+
+    pub fn owner_request(&self, method: reqwest::Method, route: &str) -> reqwest::RequestBuilder {
+        self.app
+            .authenticated(&self.cookie, &self.session, method, route)
     }
 
     pub fn get(&self, route: &str) -> reqwest::RequestBuilder {

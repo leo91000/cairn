@@ -313,10 +313,7 @@ async fn deletion_waits_for_running_agents_before_removing_their_files() {
         .store
         .change_run(
             &run,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -1759,10 +1756,7 @@ async fn completed_quota_switch_replay_does_not_cancel_the_replacement_or_a_late
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    cancel_requested_at: Some(None),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::cancel_requested_at(None),
             )
             .await
             .unwrap();
@@ -1803,10 +1797,9 @@ async fn quota_switch_does_not_offer_or_accept_an_engine_that_cannot_preserve_th
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(run["snapshot"].clone()).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(run["snapshot"].clone()).unwrap(),
+            ),
         )
         .await
         .unwrap();

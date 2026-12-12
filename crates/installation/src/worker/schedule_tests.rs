@@ -92,21 +92,9 @@ async fn fixture_with_urls(
 ) {
     let root = tempfile::tempdir().unwrap();
     let service = Service::new(crate::config::Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
         public_url,
-        host: "127.0.0.1".into(),
-        port: 0,
-        codex_bin: "unused".into(),
-        claude_bin: "unused".into(),
-        opencode_bin: "unused".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
         runner_url,
+        ..crate::config::Config::for_test(root.path())
     })
     .await
     .unwrap();
@@ -1215,13 +1203,7 @@ async fn manager_codex_initialization_timeout_can_retry_after_a_previous_guest_t
     let (_root, service, _chat, run, _workspace) = fixture().await;
     service
         .store
-        .change_run(
-            &run,
-            crate::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
-        )
+        .change_run(&run, crate::runs::RunChanges::status(RunStatus::Running))
         .await
         .unwrap();
     let mut saved = RunCheckpoint::from_value(json!({
@@ -2013,13 +1995,7 @@ async fn confirmed_terminal_provider_failure_never_becomes_success_from_controll
         service
             .store
             .transaction(move |db| {
-                db.change_run(
-                    &id,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued),
-                        ..Default::default()
-                    },
-                )?;
+                db.change_run(&id, crate::runs::RunChanges::status(RunStatus::Queued))?;
                 let saved = RunCheckpoint::from_value(json!({
                     "prepared":{"backend":"native","isolated":true},"runnerId":"same-attempt",
                     "remainingMs":null,"terminalCode":code,"providerFailed":true,
@@ -2539,13 +2515,7 @@ async fn restart_recovers_manager_seed_before_native_placement_without_a_local_r
     saved.store(&service.store, &run).await.unwrap();
     service
         .store
-        .change_run(
-            &run,
-            crate::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
-        )
+        .change_run(&run, crate::runs::RunChanges::status(RunStatus::Running))
         .await
         .unwrap();
     service
@@ -2768,7 +2738,7 @@ async fn scheduled_provider_retries_do_not_spend_controller_recovery_reservation
         for attempt in 1..=crate::run_retry::MAX_ATTEMPTS {
             retry = crate::run_retry::Retry::next(retry.as_ref(), cause.clone(), now());
             assert_eq!(retry.as_ref().unwrap().attempt, attempt);
-            db.change_run(&run, crate::runs::RunChanges { retry: Some(retry.clone()), ..Default::default() })?;
+            db.change_run(&run, crate::runs::RunChanges::retry(retry.clone()))?;
             let saved = RunCheckpoint::from_value(json!({
                 "prepared": {"backend":"native","isolated":true}, "runnerId":format!("attempt-{attempt}"),
                 "remainingMs":null,"completed":false,"terminalCode":1,"controllerRecoveries":3,
@@ -2828,10 +2798,7 @@ async fn cancellation_interrupts_a_pending_scheduler_observation() {
         .store
         .change_run(
             &run,
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )
         .await
         .unwrap();
@@ -3603,7 +3570,7 @@ async fn expiry_keeps_a_control_fault_received_only_by_the_background_observer()
     service.store.transaction({
         let run = run.clone();
         move |db| {
-            db.change_run(&run, crate::runs::RunChanges { status: Some(RunStatus::Succeeded), ..Default::default() })?;
+            db.change_run(&run, crate::runs::RunChanges::status(RunStatus::Succeeded))?;
             let saved = RunCheckpoint::from_value(json!({
                 "runnerId": "attempt", "completed": true,
                 "heldEnvironment": {"attempt": "attempt", "generation": "generation", "expiresAt": deadline}
@@ -3683,7 +3650,7 @@ async fn expiry_keeps_a_control_fault_delivered_late_only_while_its_turn_is_curr
         service.store.transaction({
             let run = run.clone();
             move |db| {
-                db.change_run(&run, crate::runs::RunChanges { status: Some(RunStatus::Succeeded), ..Default::default() })?;
+                db.change_run(&run, crate::runs::RunChanges::status(RunStatus::Succeeded))?;
                 RunCheckpoint::from_value(json!({
                     "runnerId": "attempt", "completed": true,
                     "heldEnvironment": {"attempt": "attempt", "generation": "generation", "expiresAt": deadline}
@@ -3734,13 +3701,7 @@ async fn expiry_keeps_a_control_fault_delivered_late_only_while_its_turn_is_curr
                         saved.retired_environment_deadline = None;
                         saved.turn_pending = Some(true);
                         saved.store_in(db, &run)?;
-                        db.change_run(
-                            &run,
-                            crate::runs::RunChanges {
-                                status: Some(RunStatus::Queued),
-                                ..Default::default()
-                            },
-                        )?;
+                        db.change_run(&run, crate::runs::RunChanges::status(RunStatus::Queued))?;
                     }
                     Ok(())
                 }
@@ -4027,10 +3988,7 @@ async fn managed_completed_recovery_requires_healthy_finalization_and_cancellati
                         "lastError": if code == Some(70) { "Finalization failed: EIO/EROFS" } else { "" },
                         "controllerRecoveries": 3,
                     }))?;
-                    db.change_run(&run, crate::runs::RunChanges {
-                        status: Some(RunStatus::Queued), cancel_requested_at: Some(cancel.then(now)),
-                        ..Default::default()
-                    })?;
+                    db.change_run(&run, crate::runs::RunChanges { status: Some(RunStatus::Queued), cancel_requested_at: Some(cancel.then(now)), ..Default::default() })?;
                     assert!(!finish_recovery(db, &run, Some(&saved))?);
                     let current = db.run_state(&run)?.unwrap();
                     let expected = if cancel { RunStatus::Cancelled }
@@ -4486,10 +4444,7 @@ async fn restart_reconciliation_cannot_fence_a_replacement_and_honors_concurrent
                 .store
                 .change_run(
                     &run,
-                    crate::runs::RunChanges {
-                        cancel_requested_at: Some(Some(now())),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::cancel_requested_at(Some(now())),
                 )
                 .await
                 .unwrap();
@@ -5518,10 +5473,7 @@ async fn an_admission_prepared_before_merge_cannot_register_after_resume() {
         .store
         .change_run(
             &run_id,
-            crate::runs::RunChanges {
-                status: Some(RunStatus::Cancelled),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::status(RunStatus::Cancelled),
         )
         .await
         .unwrap();

@@ -1,4 +1,5 @@
 //! Current durable continuation SQL. Plugin input and typed result snapshots are the JSON boundaries.
+use crate::store::columns;
 use crate::{
     error::{Error, Result},
     store::Db,
@@ -59,27 +60,10 @@ CREATE TABLE conversation_lineage(
 CREATE UNIQUE INDEX conversation_lineage_request ON conversation_lineage(requester_chat_id,request_id);
 ";
 
-fn decode<T: serde::de::DeserializeOwned>(
-    row: &Row<'_>,
-    index: usize,
-) -> rusqlite::Result<Option<T>> {
-    row.get::<_, Option<String>>(index)?
-        .map(|s| {
-            serde_json::from_str(&s).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })
-        })
-        .transpose()
-}
-
 fn progress(row: &Row<'_>, start: usize) -> rusqlite::Result<WaitMemberProgress> {
     Ok(WaitMemberProgress {
-        observation: decode(row, start)?,
-        display: decode(row, start + 1)?,
+        observation: columns::optional_json(row, start)?,
+        display: columns::optional_json(row, start + 1)?,
         next_check_at: row.get(start + 2)?,
         last_error: row.get(start + 3)?,
     })
@@ -146,7 +130,7 @@ fn condition_row(
             plugin_id: row.get(start + 2)?,
             condition_type: row.get(start + 3)?,
             project_id: row.get(start + 4)?,
-            input: decode::<PluginWaitData>(row, start + 5)?.unwrap(),
+            input: columns::optional_json::<PluginWaitData>(row, start + 5)?.unwrap(),
         },
     };
     Ok((condition, progress(row, start + 6)?))
@@ -202,76 +186,48 @@ impl Db<'_> {
                 .map(|w| (id.to_owned(), w))
                 .collect());
         }
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).wakeups(None)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let query = format!("SELECT w.chat_id,{WAKEUP_COLUMNS} FROM durable_wakeups w");
-        let mut rows = self
-            .0
-            .prepare_cached(&query)?
-            .query_map([], wakeup_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if rows.is_empty() {
-            return Ok(HashMap::new());
-        }
-        let mut conditions = HashMap::<String, Vec<(WaitCondition, WaitMemberProgress)>>::new();
-        let query = format!(
-            "SELECT w.chat_id,{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key ORDER BY w.chat_id,c.position"
-        );
-        let mut statement = self.0.prepare_cached(&query)?;
-        for value in statement.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
-        })? {
-            let (id, slot) = value?;
-            conditions.entry(id).or_default().push(slot);
-        }
-        for (id, mode, wakeup) in &mut rows {
-            attach_conditions(
-                wakeup,
-                mode.take(),
-                conditions.remove(id).unwrap_or_default(),
+        self.read_consistent(|db| {
+            let query = format!("SELECT w.chat_id,{WAKEUP_COLUMNS} FROM durable_wakeups w");
+            let mut rows = db
+                .0
+                .prepare_cached(&query)?
+                .query_map([], wakeup_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if rows.is_empty() {
+                return Ok(HashMap::new());
+            }
+            let mut conditions = HashMap::<String, Vec<(WaitCondition, WaitMemberProgress)>>::new();
+            let query = format!(
+                "SELECT w.chat_id,{CONDITION_COLUMNS} FROM durable_wakeups w JOIN wait_conditions c ON c.wakeup_key=w.key ORDER BY w.chat_id,c.position"
             );
-        }
-        Ok(rows
-            .into_iter()
-            .map(|(id, _, wakeup)| (id, wakeup))
-            .collect())
+            let mut statement = db.0.prepare_cached(&query)?;
+            for value in statement.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, condition_row(row, 1)?))
+            })? {
+                let (id, slot) = value?;
+                conditions.entry(id).or_default().push(slot);
+            }
+            for (id, mode, wakeup) in &mut rows {
+                attach_conditions(
+                    wakeup,
+                    mode.take(),
+                    conditions.remove(id).unwrap_or_default(),
+                );
+            }
+            Ok(rows
+                .into_iter()
+                .map(|(id, _, wakeup)| (id, wakeup))
+                .collect())
+        })
     }
 
     pub fn save_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).save_wakeup(chat_id, wakeup)?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.0.execute_batch("SAVEPOINT durable_wait_write")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = self
-            .write_wakeup(chat_id, wakeup)
-            .and_then(|()| crate::chats::wait_activity::bind(self, chat_id, wakeup));
-        match result {
-            Ok(()) => {
-                self.0.execute_batch("RELEASE durable_wait_write")?;
-                Ok(())
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO durable_wait_write; RELEASE durable_wait_write")?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                Err(error)
-            }
-        }
+        self.write_atomic(|db| {
+            db.savepoint(|| {
+                db.write_wakeup(chat_id, wakeup)
+                    .and_then(|()| crate::chats::wait_activity::bind(db, chat_id, wakeup))
+            })
+        })
     }
 
     fn write_wakeup(&self, chat_id: &str, wakeup: Option<&ChatWakeup>) -> Result<()> {

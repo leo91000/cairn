@@ -3,13 +3,13 @@ import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { describe, expect, it } from 'vitest'
 import expectedWire from '../../../packages/contracts/generated/qualification-wire.json'
-import schema from '../../../packages/contracts/generated/QualificationFixture.json'
 import { resumeChat } from '../../../packages/contracts/generated/resumeChat'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/resume-contracts.json'
 
 const ajv = new Ajv({ useDefaults: true, strict: false })
 addFormats(ajv)
-const validate = ajv.compile<QualificationFixture>(schema)
+const validate = ajv.compile<QualificationFixture>(contractSchema('QualificationFixture'))
 
 describe('generated resume contracts', () => {
   it('decodes the shared object, tagged variants, defaults, nulls, IDs, list/map, integers and errors', () => {

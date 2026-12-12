@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -77,10 +79,8 @@ async fn create_enrollment(relay: &RelayedInstallation, body: Value) -> Value {
         .header("origin", &relay.app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     response.json().await.unwrap()
 }
 
@@ -146,42 +146,34 @@ async fn exercise(relay: &RelayedInstallation, gateway: &Gateway) -> String {
                 "diskTotalMiB": 32768,
             },
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let node: Value = response.json().await.unwrap();
     assert_eq!(node["nodeId"], invitation["nodeId"]);
     let token = node["token"].as_str().unwrap().to_owned();
 
     // Several requests reuse one local connection, and so one channel.
     for _ in 0..3 {
-        let heartbeat = client
+        client
             .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
             .bearer_auth(&token)
             .json(&json!({"runtimeId": "development"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(heartbeat.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
     }
-    let unauthenticated = client
+    client
         .post(format!("{}/internal/nodes/heartbeat", gateway.origin))
         .json(&json!({"runtimeId": "development"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
 
     // Disk-sized bodies cross many messages in both directions.
     let body: Vec<u8> = (0..8_000_000u32).map(|index| (index % 251) as u8).collect();
     let echoed = client
         .post(format!("{}/internal/nodes/fixture-echo", gateway.origin))
         .body(body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(echoed.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(echoed.bytes().await.unwrap().as_ref(), body.as_slice());
 
     // Only node routes answer: the API, the manager's own execution channel
@@ -305,10 +297,8 @@ async fn without_a_direct_connection_beacon_carries_tls_to_the_pinned_manager() 
         .post(format!("{}/internal/nodes/heartbeat", impostor.origin))
         .bearer_auth(&token)
         .json(&json!({"runtimeId": "development"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+        .expect_status(StatusCode::BAD_GATEWAY)
+        .await;
     let refused: Value = refused.json().await.unwrap();
     assert!(
         refused["error"]
@@ -368,7 +358,7 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
         panic!("expected an HTTP refusal, got {refused:?}");
     };
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let offer = relay
+    relay
         .app
         .client
         .post(format!(
@@ -376,10 +366,8 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
             relay.app.url
         ))
         .json(&json!({ "sdp": "v=0" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(offer.status(), StatusCode::SERVICE_UNAVAILABLE);
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
     // Oversized offers never reach the installation.
     let oversized = relay
         .app
@@ -389,12 +377,11 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
             relay.app.url
         ))
         .json(&json!({ "sdp": "a".repeat(cairn_protocol::nodes::MAX_SDP + 1) }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert!(oversized.status().is_client_error());
     // An invalid offer gets no answer, so the node uses Beacon.
-    let invalid = relay
+    relay
         .app
         .client
         .post(format!(
@@ -402,10 +389,8 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
             relay.app.url
         ))
         .json(&json!({ "sdp": "v=0" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(invalid.status(), StatusCode::SERVICE_UNAVAILABLE);
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
     let ice: Value = relay
         .app
         .client
@@ -413,12 +398,8 @@ async fn beacon_accepts_node_channels_and_offers_only_for_current_installations(
             "{}/api/relay/{installation}/nodes/direct",
             relay.app.url
         ))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert!(
         ice["iceServers"][0]["urls"][0]
             .as_str()

@@ -1,5 +1,6 @@
 //! Typed conversation execution lifecycle stored in `conversation_executions`
 //! and `conversation_snapshots`, keyed 1-to-1 by `chat_id`.
+use crate::store::columns;
 use crate::{
     error::{Error, Result, required},
     store::{Db, Store},
@@ -140,15 +141,8 @@ fn decode_provider(
     index: usize,
 ) -> rusqlite::Result<Option<AgentProvider>> {
     row.get::<_, Option<String>>(index)?
-        .map(|s| serde_json::from_value(Value::String(s)))
+        .map(|tag| columns::decode_tag(index, tag))
         .transpose()
-        .map_err(|e| {
-            rusqlite::Error::FromSqlConversionFailure(
-                index,
-                rusqlite::types::Type::Text,
-                Box::new(e),
-            )
-        })
 }
 
 fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionState> {
@@ -174,17 +168,7 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionState> {
         account_required: decode_provider(row, 17)?,
         provider: decode_provider(row, 18)?,
         capacity_wait_until: row.get(19)?,
-        requested_by: row
-            .get::<_, Option<String>>(26)?
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    26,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?,
+        requested_by: columns::optional_json(row, 26)?,
         retry: match row.get::<_, Option<u32>>(20)? {
             None => None,
             Some(attempt) => Some(Retry {
@@ -193,13 +177,7 @@ fn state_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExecutionState> {
                 next_attempt_at: row.get(22)?,
                 started_at: row.get(23)?,
                 deadline_at: row.get(24)?,
-                cause: serde_json::from_str(&row.get::<_, String>(25)?).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        25,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?,
+                cause: columns::json(row, 25)?,
             }),
         },
     })
@@ -213,13 +191,7 @@ fn record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         state: state_row(row)?,
         placement: Box::new(crate::nodes::run_placement::row(row, 29)?),
         snapshot: row.get(27)?,
-        boundary: serde_json::from_str(&boundary).map_err(|error| {
-            rusqlite::Error::FromSqlConversionFailure(
-                28,
-                rusqlite::types::Type::Text,
-                Box::new(error),
-            )
-        })?,
+        boundary: columns::decode(28, &boundary)?,
     })
 }
 
@@ -277,32 +249,24 @@ impl Db<'_> {
     }
 
     pub(crate) fn run_record(&self, chat_id: &str) -> Result<Option<RunRecord>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).run_record(chat_id)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut record = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {STATE_COLUMNS},s.snapshot,e.boundary,{}
-                 FROM conversation_executions e
-                 LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
-                 WHERE e.chat_id=?",
-                placement_columns_aliased()
-            ))?
-            .query_row([chat_id], record_row)
-            .optional()?;
-        if let Some(record) = &mut record {
-            record.wakeup = self.wakeup(chat_id)?;
-            record.native_cleanup_pending =
-                crate::worker::control::native_cleanup_pending_in(self, &record.state)?;
-        }
-        Ok(record)
+        self.read_consistent(|db| {
+            let mut record =
+                db.0.prepare_cached(&format!(
+                    "SELECT {STATE_COLUMNS},s.snapshot,e.boundary,{}
+                     FROM conversation_executions e
+                     LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
+                     WHERE e.chat_id=?",
+                    placement_columns_aliased()
+                ))?
+                .query_row([chat_id], record_row)
+                .optional()?;
+            if let Some(record) = &mut record {
+                record.wakeup = db.wakeup(chat_id)?;
+                record.native_cleanup_pending =
+                    crate::worker::control::native_cleanup_pending_in(db, &record.state)?;
+            }
+            Ok(record)
+        })
     }
 
     /// Conversation cards need lifecycle/display fields, never the frozen prompt,
@@ -411,31 +375,23 @@ impl Db<'_> {
     }
 
     fn run_records(&self, status: RunStatus) -> Result<Vec<RunRecord>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).run_records(status)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut records = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT {STATE_COLUMNS},s.snapshot,e.boundary,{}
-                 FROM conversation_executions e
-                 LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
-                 WHERE e.status=? ORDER BY e.created_at",
-                placement_columns_aliased()
-            ))?
-            .query_map([status.as_str()], record_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut wakeups = self.wakeups(None)?;
-        for record in &mut records {
-            record.wakeup = wakeups.remove(&record.state.chat_id);
-        }
-        Ok(records)
+        self.read_consistent(|db| {
+            let mut records =
+                db.0.prepare_cached(&format!(
+                    "SELECT {STATE_COLUMNS},s.snapshot,e.boundary,{}
+                     FROM conversation_executions e
+                     LEFT JOIN conversation_snapshots s ON s.chat_id=e.chat_id
+                     WHERE e.status=? ORDER BY e.created_at",
+                    placement_columns_aliased()
+                ))?
+                .query_map([status.as_str()], record_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut wakeups = db.wakeups(None)?;
+            for record in &mut records {
+                record.wakeup = wakeups.remove(&record.state.chat_id);
+            }
+            Ok(records)
+        })
     }
 
     pub fn run_snapshot(&self, chat_id: &str) -> Result<Option<ConversationSnapshot>> {
@@ -550,71 +506,50 @@ impl Db<'_> {
     /// Named worker/control commands edit lifecycle state inside their existing transaction.
     /// Payloads owned by other domains cannot be changed by this operation.
     pub fn change_run(&self, chat_id: &str, change: RunChanges) -> Result<ExecutionState> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            let result = Db(&tx).change_run(chat_id, change)?;
-            crate::waits::record_changed_dependencies(&Db(&tx))?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        // Callers may catch a failed transition and still commit their outer
-        // transaction. A savepoint keeps scalar, snapshot and boundary writes atomic.
-        self.0.execute_batch("SAVEPOINT run_transition")?;
-        let before = self.0.total_changes();
-        let discarded_before = self.discarded_change_count()?;
-        let result = (|| {
-            let previous_state =
-                required(self.run_state(chat_id)?, "Conversation execution not found")?;
-            let mut state = previous_state.clone();
-            let mut change = change;
-            let placement_change = change.placement.take();
-            let explicit_provider = change.provider.is_some();
-            let (snapshot, boundary) = change.apply(&mut state);
-            if let Some(change) = placement_change {
-                self.change_run_placement(chat_id, *change)?;
-            }
-            if let Some(snapshot) = snapshot {
-                if !explicit_provider {
-                    state.provider = Some(snapshot.agent.settings.provider);
+        // A caller may catch a failed transition and still commit its outer transaction.
+        self.write_tracked(|db| {
+            db.savepoint(|| {
+                let previous_state =
+                    required(db.run_state(chat_id)?, "Conversation execution not found")?;
+                let mut state = previous_state.clone();
+                let mut change = change;
+                let placement_change = change.placement.take();
+                let explicit_provider = change.provider.is_some();
+                let (snapshot, boundary) = change.apply(&mut state);
+                if let Some(change) = placement_change {
+                    db.change_run_placement(chat_id, *change)?;
                 }
-                self.0.execute(
-                    "INSERT INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)
-                     ON CONFLICT(chat_id) DO UPDATE SET snapshot=excluded.snapshot",
-                    params![chat_id, serde_json::to_string(&snapshot)?],
-                )?;
-            }
-            if state != previous_state {
-                self.write_run_state(&state)?;
-            }
-            let retirement_changed = boundary.as_ref().is_some_and(|patch| {
-                patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some()
-            });
-            if let Some(boundary) = boundary {
-                self.write_run_boundary(chat_id, &boundary)?;
-            }
-            if state.status != previous_state.status
-                || state.recovery_pending != previous_state.recovery_pending
-                || retirement_changed
-            {
-                crate::waits::mark_run_dependency_changed(self, chat_id)?;
-            }
-            Ok(state)
-        })();
-        match result {
-            Ok(state) => {
-                self.0.execute_batch("RELEASE run_transition")?;
+                if let Some(snapshot) = snapshot {
+                    if !explicit_provider {
+                        state.provider = Some(snapshot.agent.settings.provider);
+                    }
+                    db.0.execute(
+                        "INSERT INTO conversation_snapshots(chat_id,snapshot) VALUES(?,?)
+                         ON CONFLICT(chat_id) DO UPDATE SET snapshot=excluded.snapshot",
+                        params![chat_id, serde_json::to_string(&snapshot)?],
+                    )?;
+                }
+                // Repeating a lifecycle assignment must not maintain unchanged
+                // indexes or wake every live subscriber. Other domain changes below
+                // still commit independently of whether lifecycle fields changed.
+                if state != previous_state {
+                    db.write_run_state(&state)?;
+                }
+                let retirement_changed = boundary.as_ref().is_some_and(|patch| {
+                    patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some()
+                });
+                if let Some(boundary) = boundary {
+                    db.write_run_boundary(chat_id, &boundary)?;
+                }
+                if state.status != previous_state.status
+                    || state.recovery_pending != previous_state.recovery_pending
+                    || retirement_changed
+                {
+                    crate::waits::mark_run_dependency_changed(db, chat_id)?;
+                }
                 Ok(state)
-            }
-            Err(error) => {
-                self.0
-                    .execute_batch("ROLLBACK TO run_transition; RELEASE run_transition")?;
-                self.discard_savepoint_changes(before, discarded_before)?;
-                Err(error)
-            }
-        }
+            })
+        })
     }
 
     fn write_run_state(&self, state: &ExecutionState) -> Result<()> {
@@ -673,21 +608,13 @@ impl Db<'_> {
     }
 
     pub fn update_run_boundary(&self, chat_id: &str, patch: &Value) -> Result<()> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            Db(&tx).update_run_boundary(chat_id, patch)?;
-            crate::waits::record_changed_dependencies(&Db(&tx))?;
-            tx.commit()?;
-            return Ok(());
-        }
-        self.write_run_boundary(chat_id, patch)?;
-        if patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some() {
-            crate::waits::mark_run_dependency_changed(self, chat_id)?;
-        }
-        Ok(())
+        self.write_tracked(|db| {
+            db.write_run_boundary(chat_id, patch)?;
+            if patch.get("environmentExpired").is_some() || patch.get("retiredWait").is_some() {
+                crate::waits::mark_run_dependency_changed(db, chat_id)?;
+            }
+            Ok(())
+        })
     }
 
     fn write_run_boundary(&self, chat_id: &str, patch: &Value) -> Result<()> {

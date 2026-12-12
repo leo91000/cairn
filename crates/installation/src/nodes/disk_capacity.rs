@@ -2199,26 +2199,14 @@ mod tests {
                 );
 
                 for owner in ["first", "second"] {
-                    db.change_run(
-                        owner,
-                        RunChanges {
-                            status: Some(RunStatus::Succeeded),
-                            ..Default::default()
-                        },
-                    )?;
+                    db.change_run(owner, RunChanges::status(RunStatus::Succeeded))?;
                     let reply = growth_reply_without_grants(db, node)?;
                     let targets = reply["reclaimableMeasurementRuns"].as_array().unwrap();
                     assert!(!targets.contains(&json!("oldest")));
                     assert!(!targets.contains(&json!("own")));
                 }
                 assert!(wait_for_measurement(db, node, "same", false, &["own"], 1)?);
-                db.change_run(
-                    "same",
-                    RunChanges {
-                        status: Some(RunStatus::Succeeded),
-                        ..Default::default()
-                    },
-                )?;
+                db.change_run("same", RunChanges::status(RunStatus::Succeeded))?;
                 assert!(wait_for_measurement(
                     db,
                     node,
@@ -2265,10 +2253,7 @@ mod tests {
                 db.update_run_boundary("run", &json!({ (MEASUREMENT_ADMISSION): previous }))?;
                 db.change_run(
                     "run",
-                    crate::runs::RunChanges {
-                        status: Some(crate::run_status::RunStatus::Cancelled),
-                        ..Default::default()
-                    },
+                    crate::runs::RunChanges::status(crate::run_status::RunStatus::Cancelled),
                 )?;
                 db.save_checkpoint_boundary(
                     "run",

@@ -34,64 +34,23 @@ async fn recheck_read(
     Ok(())
 }
 
-pub(crate) struct ArtifactOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const ARTIFACT_OPERATIONS: &[ArtifactOperation] = &[
-    ArtifactOperation {
-        name: "list_chat_artifacts",
-        scope: "read",
-        description: "List published file versions of a conversation. Paginated; files remain private unless explicitly shared.",
-    },
-    ArtifactOperation {
-        name: "read_chat_artifact",
-        scope: "read",
-        description: "Read a conversation artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.",
-    },
-    ArtifactOperation {
-        name: "set_chat_artifact_visibility",
-        scope: "manage",
-        description: "Enable or revoke a public link for one conversation artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.",
-    },
-];
-
-pub(crate) fn artifact_operation(name: &str) -> Option<&'static ArtifactOperation> {
-    ARTIFACT_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    ArtifactOperation, ARTIFACT_OPERATIONS, artifact_operation;
+    "list_chat_artifacts", "read", ListChatArtifactsInput => ListChatArtifactsOutput,
+        "List published file versions of a conversation. Paginated; files remain private unless explicitly shared.";
+    "read_chat_artifact", "read", ReadChatArtifactInput => ReadChatArtifactOutput,
+        "Read a conversation artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.";
+    "set_chat_artifact_visibility", "manage", SetChatArtifactVisibilityInput => Deliverable,
+        "Enable or revoke a public link for one conversation artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.";
 }
 
 impl ArtifactOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let (input, output) = match self.name {
-            "list_chat_artifacts" => (
-                schema_for::<ListChatArtifactsInput>(Contract::Deserialize),
-                schema_for::<ListChatArtifactsOutput>(Contract::Serialize),
-            ),
-            "read_chat_artifact" => (
-                schema_for::<ReadChatArtifactInput>(Contract::Deserialize),
-                schema_for::<ReadChatArtifactOutput>(Contract::Serialize),
-            ),
-            _ => (
-                schema_for::<SetChatArtifactVisibilityInput>(Contract::Deserialize),
-                schema_for::<Deliverable>(Contract::Serialize),
-            ),
-        };
+    fn annotations(&self) -> Value {
         json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": {
-                "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }],
-            },
-            "annotations": {
-                "readOnlyHint": self.scope == "read",
-                "destructiveHint": self.scope == "manage",
-                "idempotentHint": true,
-                "openWorldHint": false,
-            },
+            "readOnlyHint": self.scope == "read",
+            "destructiveHint": self.scope == "manage",
+            "idempotentHint": true,
+            "openWorldHint": false,
         })
     }
 

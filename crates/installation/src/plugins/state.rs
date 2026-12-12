@@ -191,52 +191,47 @@ impl Db<'_> {
     }
 
     pub fn plugin_packages(&self) -> Result<std::collections::BTreeMap<String, PackageState>> {
-        if self.0.is_autocommit() {
-            let tx = rusqlite::Transaction::new_unchecked(
-                self.0,
-                rusqlite::TransactionBehavior::Deferred,
-            )?;
-            let result = Db(&tx).plugin_packages()?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        let mut result = std::collections::BTreeMap::new();
-        {
-            let mut stmt = self.0.prepare_cached(
-                "SELECT id,active_version,revision FROM plugin_packages ORDER BY id",
-            )?;
-            for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))? {
-                let (id, active, revision) = row?;
-                result.insert(
-                    id,
-                    PackageState {
-                        active,
-                        revision,
-                        approvals: std::collections::BTreeMap::new(),
-                    },
-                );
+        self.read_consistent(|db| {
+            let mut result = std::collections::BTreeMap::new();
+            {
+                let mut stmt = db.0.prepare_cached(
+                    "SELECT id,active_version,revision FROM plugin_packages ORDER BY id",
+                )?;
+                for row in
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?, r.get(2)?)))?
+                {
+                    let (id, active, revision) = row?;
+                    result.insert(
+                        id,
+                        PackageState {
+                            active,
+                            revision,
+                            approvals: std::collections::BTreeMap::new(),
+                        },
+                    );
+                }
             }
-        }
-        {
-            let mut stmt = self.0.prepare_cached(
+            {
+                let mut stmt = db.0.prepare_cached(
                 "SELECT plugin_id,version,digest FROM plugin_approvals ORDER BY plugin_id,version",
             )?;
-            for row in stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id, version, digest) = row?;
-                result
-                    .get_mut(&id)
-                    .expect("approval FK")
-                    .approvals
-                    .insert(version, digest);
+                for row in stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })? {
+                    let (id, version, digest) = row?;
+                    result
+                        .get_mut(&id)
+                        .expect("approval FK")
+                        .approvals
+                        .insert(version, digest);
+                }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 
     pub fn save_plugin_version(&self, id: &str, version: &str, digest: &str) -> Result<()> {

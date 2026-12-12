@@ -397,10 +397,7 @@ async fn granted_agents_see_github_conditions_and_others_do_not() {
         f.s.store
             .change_run(
                 text(&run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();

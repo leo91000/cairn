@@ -1,4 +1,5 @@
 //! Hook rules, their immutable versions and the rights the current version uses.
+use crate::store::columns;
 use crate::{error::Result, store::Db};
 use cairn_contracts::{HookRuleDefinition, HookRuleSource};
 use rusqlite::{OptionalExtension, params};
@@ -139,24 +140,17 @@ fn source_key(source: HookRuleSource) -> &'static str {
 }
 
 fn version(row: &rusqlite::Row<'_>) -> rusqlite::Result<VersionRow> {
-    let decode = |index: usize, error: serde_json::Error| {
-        rusqlite::Error::FromSqlConversionFailure(
-            index,
-            rusqlite::types::Type::Text,
-            Box::new(error),
-        )
-    };
     let definition: String = row.get(2)?;
     let source: String = row.get(4)?;
     let native: String = row.get(6)?;
     Ok(VersionRow {
         rule_id: row.get(0)?,
         version: row.get(1)?,
-        definition: serde_json::from_str(&definition).map_err(|e| decode(2, e))?,
+        definition: columns::decode(2, &definition)?,
         saved_by: row.get(3)?,
-        source: serde_json::from_value(Value::String(source)).map_err(|e| decode(4, e))?,
+        source: columns::decode_tag(4, source)?,
         conversation_id: row.get(5)?,
-        native_grant: serde_json::from_str(&native).map_err(|e| decode(6, e))?,
+        native_grant: columns::decode(6, &native)?,
         saved_at: row.get(7)?,
     })
 }

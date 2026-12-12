@@ -156,10 +156,9 @@ async fn transient_agent_failure_resumes_same_session_and_workspace_after_restar
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -212,10 +211,9 @@ async fn startup_disconnect_before_first_turn_retries_without_losing_the_pending
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -290,10 +288,9 @@ async fn first_start_recovery_remains_manually_resumable_after_stop_or_exhaustio
                     .store
                     .change_run(
                         &run_id,
-                        cairn_installation::runs::RunChanges {
-                            retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                            ..Default::default()
-                        },
+                        cairn_installation::runs::RunChanges::retry(Some(
+                            serde_json::from_value(retry.clone()).unwrap(),
+                        )),
                     )
                     .await
                     .unwrap();
@@ -418,10 +415,9 @@ async fn native_recovery_preflight_disconnect_consumes_the_same_retry_budget() {
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -444,10 +440,9 @@ async fn native_recovery_preflight_disconnect_consumes_the_same_retry_budget() {
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -479,10 +474,9 @@ async fn an_expired_retry_window_does_not_admit_another_agent() {
         .store
         .change_run(
             &run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -564,10 +558,9 @@ async fn agent_retries_stop_after_five_attempts_or_when_the_error_becomes_termin
                 .store
                 .change_run(
                     &run_id,
-                    cairn_installation::runs::RunChanges {
-                        retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                        ..Default::default()
-                    },
+                    cairn_installation::runs::RunChanges::retry(Some(
+                        serde_json::from_value(retry.clone()).unwrap(),
+                    )),
                 )
                 .await
                 .unwrap();
@@ -693,10 +686,9 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();
@@ -714,10 +706,9 @@ async fn managed_task_retry_releases_its_account_during_backoff() {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                retry: Some(Some(serde_json::from_value(retry.clone()).unwrap())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::retry(Some(
+                serde_json::from_value(retry.clone()).unwrap(),
+            )),
         )
         .await
         .unwrap();

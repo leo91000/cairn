@@ -561,10 +561,7 @@ async fn live_environment_detaches_immediately_and_admission_waits_until_it_stop
         .store
         .change_run(
             &change.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Cancelled),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Cancelled),
         )
         .await
         .unwrap();
@@ -1018,10 +1015,7 @@ async fn expiration_keeps_a_live_conversations_wait_unless_explicitly_stopped() 
             .store
             .change_run(
                 &change.run,
-                cairn_installation::runs::RunChanges {
-                    status: Some(RunStatus::Cancelled),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(RunStatus::Cancelled),
             )
             .await
             .unwrap();

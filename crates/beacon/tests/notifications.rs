@@ -1,24 +1,12 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{Fixture, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use sqlx_core::query::query;
 use std::time::Duration;
-
-fn request(
-    app: &Fixture,
-    cookie: &str,
-    session: &Value,
-    method: Method,
-    path: &str,
-) -> reqwest::RequestBuilder {
-    app.client
-        .request(method, format!("{}{path}", app.url))
-        .header("origin", &app.url)
-        .header("cookie", cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
-}
 
 fn subscription(endpoint: &str) -> Value {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -40,16 +28,13 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
         .execute(&app.pool)
         .await
         .unwrap();
-    let refused = request(app, &relay.cookie, &relay.session, Method::POST, path)
+    let refused = relay
+        .owner_session_request(Method::POST, path)
         .json(&subscription("https://fcm.googleapis.com/confirmed-device"))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
@@ -61,11 +46,11 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
         "https://fcm.googleapis.com/confirmed-device",
     )
     .await;
-    let foreign_proof = request(app, &relay.cookie, &relay.session, Method::POST, path)
+    let foreign_proof = relay
+        .owner_session_request(Method::POST, path)
         .json(&subscription("https://fcm.googleapis.com/confirmed-device"))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(foreign_proof.status(), StatusCode::FORBIDDEN);
 
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
@@ -80,18 +65,11 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
         .await
         .unwrap();
     let code = app.mail.0.lock().unwrap().last().unwrap().1.clone();
-    let confirmed = request(
-        app,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        "/api/account/reauth/email",
-    )
-    .json(&json!({ "challenge": challenge["challenge"], "code": code }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(confirmed.status(), StatusCode::NO_CONTENT);
+    relay
+        .owner_session_request(Method::POST, "/api/account/reauth/email")
+        .json(&json!({ "challenge": challenge["challenge"], "code": code }))
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let registered = register(
         app,
         &relay.cookie,
@@ -105,30 +83,14 @@ async fn registering_push_requires_a_recent_proof_but_disabling_it_does_not() {
         .execute(&app.pool)
         .await
         .unwrap();
-    let disabled = request(
-        app,
-        &relay.cookie,
-        &relay.session,
-        Method::DELETE,
-        &format!("{path}/{device}"),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(disabled.status(), StatusCode::OK);
-    let result: Value = request(
-        app,
-        &relay.cookie,
-        &relay.session,
-        Method::GET,
-        &format!("{path}/{device}"),
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    relay
+        .owner_session_request(Method::DELETE, &format!("{path}/{device}"))
+        .expect_status(StatusCode::OK)
+        .await;
+    let result: Value = relay
+        .owner_session_request(Method::GET, &format!("{path}/{device}"))
+        .response_json()
+        .await;
     assert_eq!(result, json!({ "registered": false }));
     relay.close().await;
 }
@@ -147,18 +109,13 @@ async fn android_push_requires_recent_proof_before_waiting_for_the_account_lock(
         .await
         .unwrap();
 
-    let registration = request(
-        app,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        "/api/account/notifications/android",
-    )
-    .json(&json!({
-        "deviceId": "72594180-fba7-425b-9926-3f7d521a46aa",
-        "token": "fixture-device-token",
-    }))
-    .send();
+    let registration = relay
+        .owner_session_request(Method::POST, "/api/account/notifications/android")
+        .json(&json!({
+            "deviceId": "72594180-fba7-425b-9926-3f7d521a46aa",
+            "token": "fixture-device-token",
+        }))
+        .send();
     let refused = tokio::time::timeout(Duration::from_secs(1), registration)
         .await
         .expect("an unconfirmed request must not wait for the account lock")
@@ -167,10 +124,7 @@ async fn android_push_requires_recent_proof_before_waiting_for_the_account_lock(
     assert!(refused.headers().get("set-cookie").is_none());
 
     barrier.commit().await.unwrap();
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -218,9 +172,8 @@ async fn push_registration_rechecks_proof_and_session_after_waiting_for_all_lock
                         subscription(endpoint),
                     )
                 };
-                let pending_request =
-                    request(app, &relay.cookie, &relay.session, Method::POST, path).json(&input);
-                let pending = tokio::spawn(async move { pending_request.send().await.unwrap() });
+                let pending_request = relay.owner_session_request(Method::POST, path).json(&input);
+                let pending = tokio::spawn(async move { pending_request.response().await });
                 app.wait_for_blocked_request(pid).await;
 
                 let expiry = if expire_session {
@@ -242,10 +195,7 @@ async fn push_registration_rechecks_proof_and_session_after_waiting_for_all_lock
                     }
                 );
                 if !expire_session {
-                    assert_eq!(
-                        relay.get("/chats").send().await.unwrap().status(),
-                        StatusCode::OK
-                    );
+                    relay.get("/chats").expect_status(StatusCode::OK).await;
                 }
                 relay.close().await;
             }
@@ -259,51 +209,40 @@ async fn web_push_devices_belong_to_the_signed_in_cairn_account() {
     let (cookie, session) = login(&app, "owner@example.test").await;
     let (other_cookie, other_session) = login(&app, "other@example.test").await;
     let path = "/api/account/notifications/subscriptions";
-    let response = request(&app, &cookie, &session, Method::POST, path)
+    let response = app
+        .session_request(&cookie, &session, Method::POST, path)
         .json(&subscription("https://fcm.googleapis.com/device-one"))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     assert_eq!(response.status(), StatusCode::OK);
     let registered: Value = response.json().await.unwrap();
     let device = format!("{path}/{}", registered["id"].as_str().unwrap());
-    let response = request(&app, &other_cookie, &other_session, Method::GET, &device)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .session_request(&other_cookie, &other_session, Method::GET, &device)
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "registered": false })
     );
-    assert_eq!(
-        request(&app, &other_cookie, &other_session, Method::DELETE, &device)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    let response = request(&app, &cookie, &session, Method::GET, &device)
-        .send()
-        .await
-        .unwrap();
+    app.session_request(&other_cookie, &other_session, Method::DELETE, &device)
+        .expect_status(StatusCode::OK)
+        .await;
+    let response = app
+        .session_request(&cookie, &session, Method::GET, &device)
+        .response()
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "registered": true })
     );
-    assert_eq!(
-        request(&app, &cookie, &session, Method::DELETE, &device)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    let response = request(&app, &cookie, &session, Method::GET, &device)
-        .send()
-        .await
-        .unwrap();
+    app.session_request(&cookie, &session, Method::DELETE, &device)
+        .expect_status(StatusCode::OK)
+        .await;
+    let response = app
+        .session_request(&cookie, &session, Method::GET, &device)
+        .response()
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "registered": false })
@@ -388,18 +327,16 @@ impl cairn_beacon::PushSender for PushMailbox {
 }
 
 async fn register(app: &Fixture, cookie: &str, session: &Value, endpoint: &str) -> String {
-    let response = request(
-        app,
-        cookie,
-        session,
-        Method::POST,
-        "/api/account/notifications/subscriptions",
-    )
-    .json(&subscription(endpoint))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .session_request(
+            cookie,
+            session,
+            Method::POST,
+            "/api/account/notifications/subscriptions",
+        )
+        .json(&subscription(endpoint))
+        .expect_status(StatusCode::OK)
+        .await;
     response.json::<Value>().await.unwrap()["id"]
         .as_str()
         .unwrap()
@@ -408,37 +345,29 @@ async fn register(app: &Fixture, cookie: &str, session: &Value, endpoint: &str) 
 
 async fn invite(relay: &common::RelayedInstallation, email: &str) -> (String, Value) {
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let response = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/sharing/invitations"),
-    )
-    .json(&json!({ "email": email }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{id}/sharing/invitations"),
+        )
+        .json(&json!({ "email": email }))
+        .expect_status(StatusCode::CREATED)
+        .await;
     let invitation: Value = response.json().await.unwrap();
     let (cookie, session) = login(&relay.app, email).await;
-    assert_eq!(
-        request(
-            &relay.app,
+    relay
+        .app
+        .session_request(
             &cookie,
             &session,
             Method::POST,
             &format!(
                 "/api/account/invitations/{}/accept",
                 invitation["id"].as_str().unwrap()
-            )
+            ),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     (cookie, session)
 }
 
@@ -446,36 +375,28 @@ async fn invite(relay: &common::RelayedInstallation, email: &str) -> (String, Va
 async fn allow_main(relay: &common::RelayedInstallation, member_session: &Value) {
     let member = member_session["account"]["id"].as_str().unwrap();
     let base = relay.base.strip_prefix(&relay.app.url).unwrap();
-    let granted = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::PUT,
-        &format!(
-            "{base}/agents/{}/accounts/{member}",
-            cairn_installation::config::MAIN_AGENT_ID
-        ),
-    )
-    .json(&json!({}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(granted.status(), StatusCode::OK);
+    relay
+        .owner_session_request(
+            Method::PUT,
+            &format!(
+                "{base}/agents/{}/accounts/{member}",
+                cairn_installation::config::MAIN_AGENT_ID
+            ),
+        )
+        .json(&json!({}))
+        .expect_status(StatusCode::OK)
+        .await;
 }
 
 async fn chat_run(relay: &common::RelayedInstallation) -> (String, String) {
-    let response = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("{}/chats", relay.base.strip_prefix(&relay.app.url).unwrap()),
-    )
-    .json(&json!({}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("{}/chats", relay.base.strip_prefix(&relay.app.url).unwrap()),
+        )
+        .json(&json!({}))
+        .expect_status(StatusCode::OK)
+        .await;
     let chat: Value = response.json().await.unwrap();
     let chat_id = chat["id"].as_str().unwrap().to_owned();
     // The execution adapter supplies a running turn; assertions cross the beacon API or push provider.
@@ -572,20 +493,13 @@ async fn relayed_questions_and_alerts_target_only_current_installation_accounts(
         assert_eq!(payload["questionId"], "a".repeat(64));
         assert!(!payload.to_string().contains("Private question content"));
     }
-    assert_eq!(
-        request(
-            &relay.app,
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_session_request(
             Method::DELETE,
-            &format!("/api/installations/{installation}/sharing/members/{member_id}")
+            &format!("/api/installations/{installation}/sharing/members/{member_id}"),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     question(&relay, &run, &"b".repeat(64)).await;
     wait_pushes(&mail, 4).await;
     assert_eq!(mail.messages.lock().unwrap()[3].0, owner);
@@ -611,30 +525,18 @@ async fn relayed_questions_and_alerts_target_only_current_installation_accounts(
 async fn notification_configuration_exposes_only_the_public_operator_key() {
     let app = Fixture::with_push(std::sync::Arc::new(PushMailbox::default())).await;
     let (cookie, session) = login(&app, "owner@example.test").await;
-    let response = request(
-        &app,
-        &cookie,
-        &session,
-        Method::GET,
-        "/api/account/notifications",
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .session_request(&cookie, &session, Method::GET, "/api/account/notifications")
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "publicKey": "fixture-public-key" })
     );
-    assert_eq!(
-        app.client
-            .get(format!("{}/api/account/notifications", app.url))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    app.client
+        .get(format!("{}/api/account/notifications", app.url))
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     app.close().await;
 }
 
@@ -644,32 +546,22 @@ async fn device_limits_and_subscription_writes_are_isolated_per_account() {
     let (cookie, session) = login(&app, "owner@example.test").await;
     let path = "/api/account/notifications/subscriptions";
     let input = subscription("https://fcm.googleapis.com/device-zero");
-    assert_eq!(
-        app.client
-            .post(format!("{}{path}", app.url))
-            .header("origin", &app.url)
-            .header("cookie", &cookie)
-            .json(&input)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
+    app.client
+        .post(format!("{}{path}", app.url))
+        .header("origin", &app.url)
+        .header("cookie", &cookie)
+        .json(&input)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     for endpoint in [
         "https://localhost/private",
         "http://fcm.googleapis.com/device",
         "https://fcm.googleapis.com@evil.test/device",
     ] {
-        assert_eq!(
-            request(&app, &cookie, &session, Method::POST, path)
-                .json(&subscription(endpoint))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
+        app.session_request(&cookie, &session, Method::POST, path)
+            .json(&subscription(endpoint))
+            .expect_status(StatusCode::BAD_REQUEST)
+            .await;
     }
     for index in 0..49 {
         register(
@@ -681,10 +573,10 @@ async fn device_limits_and_subscription_writes_are_isolated_per_account() {
         .await;
     }
     let (a, b) = tokio::join!(
-        request(&app, &cookie, &session, Method::POST, path)
+        app.session_request(&cookie, &session, Method::POST, path)
             .json(&subscription("https://fcm.googleapis.com/final-a"))
             .send(),
-        request(&app, &cookie, &session, Method::POST, path)
+        app.session_request(&cookie, &session, Method::POST, path)
             .json(&subscription("https://fcm.googleapis.com/final-b"))
             .send(),
     );
@@ -707,19 +599,9 @@ async fn device_limits_and_subscription_writes_are_isolated_per_account() {
     )
     .await;
     assert_eq!(
-        request(
-            &app,
-            &cookie,
-            &session,
-            Method::GET,
-            &format!("{path}/{id}")
-        )
-        .send()
-        .await
-        .unwrap()
-        .json::<Value>()
-        .await
-        .unwrap(),
+        app.session_request(&cookie, &session, Method::GET, &format!("{path}/{id}"))
+            .response_json()
+            .await,
         json!({ "registered": false })
     );
     register(
@@ -776,47 +658,35 @@ async fn queued_events_exclude_reinvited_members_after_reconnection() {
     question(&relay, &run, &"c".repeat(64)).await;
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
     let member = session["account"]["id"].as_str().unwrap();
-    assert_eq!(
-        request(
-            &relay.app,
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_session_request(
             Method::DELETE,
-            &format!("/api/installations/{installation}/sharing/members/{member}")
+            &format!("/api/installations/{installation}/sharing/members/{member}"),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    let invited = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{installation}/sharing/invitations"),
-    )
-    .json(&json!({ "email": "member@example.test" }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(invited.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    let invited = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{installation}/sharing/invitations"),
+        )
+        .json(&json!({ "email": "member@example.test" }))
+        .expect_status(StatusCode::CREATED)
+        .await;
     let invitation: Value = invited.json().await.unwrap();
-    let accepted = request(
-        &relay.app,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invitation["id"].as_str().unwrap()
-        ),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
+    relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::POST,
+            &format!(
+                "/api/account/invitations/{}/accept",
+                invitation["id"].as_str().unwrap()
+            ),
+        )
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let router = cairn_installation::http::router(relay.installation.clone())
         .await
         .unwrap();
@@ -826,19 +696,16 @@ async fn queued_events_exclude_reinvited_members_after_reconnection() {
         mail.messages.lock().unwrap()[0].0,
         "https://fcm.googleapis.com/owner"
     );
-    let registered: Value = request(
-        &relay.app,
-        &cookie,
-        &session,
-        Method::GET,
-        &format!("/api/account/notifications/subscriptions/{device}"),
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let registered: Value = relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::GET,
+            &format!("/api/account/notifications/subscriptions/{device}"),
+        )
+        .response_json()
+        .await;
     assert_eq!(registered, json!({ "registered": true }));
     relay.close().await;
 }
@@ -880,20 +747,16 @@ async fn queued_questions_recheck_agent_access_after_owner_revocation() {
 
     let member = session["account"]["id"].as_str().unwrap();
     let base = relay.base.strip_prefix(&relay.app.url).unwrap();
-    let revoked = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::DELETE,
-        &format!(
-            "{base}/agents/{}/accounts/{member}",
-            cairn_installation::config::MAIN_AGENT_ID
-        ),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(revoked.status(), StatusCode::OK);
+    relay
+        .owner_session_request(
+            Method::DELETE,
+            &format!(
+                "{base}/agents/{}/accounts/{member}",
+                cairn_installation::config::MAIN_AGENT_ID
+            ),
+        )
+        .expect_status(StatusCode::OK)
+        .await;
     pause(&mut relay).await;
     let router = cairn_installation::http::router(relay.installation.clone())
         .await
@@ -958,20 +821,16 @@ async fn a_question_waiting_on_a_device_lock_rechecks_agent_access_at_provider_a
 
     let member = session["account"]["id"].as_str().unwrap();
     let base = relay.base.strip_prefix(&relay.app.url).unwrap();
-    let revoked = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::DELETE,
-        &format!(
-            "{base}/agents/{}/accounts/{member}",
-            cairn_installation::config::MAIN_AGENT_ID
-        ),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(revoked.status(), StatusCode::OK);
+    relay
+        .owner_session_request(
+            Method::DELETE,
+            &format!(
+                "{base}/agents/{}/accounts/{member}",
+                cairn_installation::config::MAIN_AGENT_ID
+            ),
+        )
+        .expect_status(StatusCode::OK)
+        .await;
     barrier.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while !relay
@@ -1165,20 +1024,13 @@ async fn detached_installations_cannot_forward_queued_events() {
     pause(&mut relay).await;
     question(&relay, &run, &"d".repeat(64)).await;
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
-    assert_eq!(
-        request(
-            &relay.app,
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_session_request(
             Method::POST,
-            &format!("/api/installations/{installation}/detach")
+            &format!("/api/installations/{installation}/detach"),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     let router = cairn_installation::http::router(relay.installation.clone())
         .await
         .unwrap();
@@ -1191,10 +1043,10 @@ async fn detached_installations_cannot_forward_queued_events() {
     .await
     .expect("the detached machine credential must stop reconnection");
     assert!(mail.messages.lock().unwrap().is_empty());
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
 }
 
@@ -1222,19 +1074,13 @@ async fn transient_push_failures_retry_after_reconnection_and_expired_devices_ar
     question(&relay, &run, &"e".repeat(64)).await;
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let registered: Value = request(
-                &relay.app,
-                &relay.cookie,
-                &relay.session,
-                Method::GET,
-                &format!("/api/account/notifications/subscriptions/{expired}"),
-            )
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            let registered: Value = relay
+                .owner_session_request(
+                    Method::GET,
+                    &format!("/api/account/notifications/subscriptions/{expired}"),
+                )
+                .response_json()
+                .await;
             if registered["registered"] == false
                 && mail
                     .failures_remaining
@@ -1251,10 +1097,7 @@ async fn transient_push_failures_retry_after_reconnection_and_expired_devices_ar
         "the provider's expired endpoint must be removed while transient delivery remains queued",
     );
     assert!(mail.messages.lock().unwrap().is_empty());
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     pause(&mut relay).await;
     let router = cairn_installation::http::router(relay.installation.clone())
         .await
@@ -1360,10 +1203,7 @@ async fn a_failing_device_does_not_starve_newer_events_on_healthy_devices() {
         assert_eq!(unique_questions.len(), 401);
     }
 
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -1482,14 +1322,9 @@ async fn a_suspended_push_provider_does_not_occupy_the_account_api_pool() {
 
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(1),
-        request(
-            &relay.app,
-            &relay.cookie,
-            &relay.session,
-            Method::GET,
-            "/api/account/session",
-        )
-        .send(),
+        relay
+            .owner_session_request(Method::GET, "/api/account/session")
+            .send(),
     )
     .await
     .expect("account sessions must stay available while the provider is suspended")
@@ -1532,19 +1367,13 @@ async fn permanent_provider_rejections_remove_devices_but_429_and_5xx_remain_ret
         loop {
             let mut correct = true;
             for (status, id) in &devices {
-                let registered: Value = request(
-                    &relay.app,
-                    &relay.cookie,
-                    &relay.session,
-                    Method::GET,
-                    &format!("/api/account/notifications/subscriptions/{id}"),
-                )
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+                let registered: Value = relay
+                    .owner_session_request(
+                        Method::GET,
+                        &format!("/api/account/notifications/subscriptions/{id}"),
+                    )
+                    .response_json()
+                    .await;
                 correct &= registered["registered"] == (*status == 429 || *status >= 500);
             }
             if correct {
@@ -1595,10 +1424,7 @@ async fn removing_a_member_waits_for_an_admitted_send_and_prevents_the_next_send
     .fetch_one(&relay.app.pool)
     .await
     .unwrap();
-    let removal_request = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
+    let removal_request = relay.owner_session_request(
         Method::DELETE,
         &format!("/api/installations/{installation}/sharing/members/{member}"),
     );
@@ -1632,17 +1458,16 @@ async fn removing_a_member_waits_for_an_admitted_send_and_prevents_the_next_send
             .count(),
         1
     );
-    let response = request(
-        &relay.app,
-        &member_cookie,
-        &member_session,
-        Method::GET,
-        &format!("/api/installations/{installation}/api/chats"),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    relay
+        .app
+        .session_request(
+            &member_cookie,
+            &member_session,
+            Method::GET,
+            &format!("/api/installations/{installation}/api/chats"),
+        )
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
 }
 
@@ -1724,12 +1549,11 @@ async fn android_device_registration_rotates_without_new_proof_and_can_be_remove
     let path = "/api/account/notifications/android";
     let device = uuid::Uuid::new_v4().to_string();
     let input = json!({ "deviceId": device, "token": "fixture-fcm-token-one" });
-    let response = request(app, cookie, session, Method::POST, path)
+    let response = app
+        .session_request(cookie, session, Method::POST, path)
         .json(&input)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let registration: Value = response.json().await.unwrap();
 
     // Firebase rotates in the background, long after the enabling proof expires.
@@ -1737,12 +1561,11 @@ async fn android_device_registration_rotates_without_new_proof_and_can_be_remove
         .execute(&app.pool)
         .await
         .unwrap();
-    let response = request(app, cookie, session, Method::POST, path)
+    let response = app
+        .session_request(cookie, session, Method::POST, path)
         .json(&json!({ "deviceId": device, "token": "fixture-fcm-token-two" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.json::<Value>().await.unwrap(), registration);
 
     let (_, run) = chat_run(&relay).await;
@@ -1756,23 +1579,21 @@ async fn android_device_registration_rotates_without_new_proof_and_can_be_remove
     let id = registration["id"].as_str().unwrap();
     let registered = format!("/api/account/notifications/subscriptions/{id}");
     let (other_cookie, other_session) = login(app, "other-android@example.test").await;
-    let response = request(app, &other_cookie, &other_session, Method::GET, &registered)
-        .send()
-        .await
-        .unwrap();
+    let response = app
+        .session_request(&other_cookie, &other_session, Method::GET, &registered)
+        .response()
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "registered": false })
     );
-    let response = request(app, cookie, session, Method::DELETE, &registered)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let response = request(app, cookie, session, Method::GET, &registered)
-        .send()
-        .await
-        .unwrap();
+    app.session_request(cookie, session, Method::DELETE, &registered)
+        .expect_status(StatusCode::OK)
+        .await;
+    let response = app
+        .session_request(cookie, session, Method::GET, &registered)
+        .response()
+        .await;
     assert_eq!(
         response.json::<Value>().await.unwrap(),
         json!({ "registered": false })
@@ -1791,12 +1612,11 @@ async fn native_rotation_does_not_exempt_new_removed_or_foreign_account_devices(
         "deviceId": device,
         "token": "fixture-owned-token",
     });
-    let registered = request(app, &relay.cookie, &relay.session, Method::POST, path)
+    let registered = relay
+        .owner_session_request(Method::POST, path)
         .json(&input)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(registered.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let registration: Value = registered.json().await.unwrap();
     let (other_cookie, other_session) = login(app, "foreign-device@example.test").await;
 
@@ -1812,15 +1632,13 @@ async fn native_rotation_does_not_exempt_new_removed_or_foreign_account_devices(
         ),
         (&other_cookie, &other_session, device.clone()),
     ] {
-        let refused = request(app, cookie, session, Method::POST, path)
+        app.session_request(cookie, session, Method::POST, path)
             .json(&json!({
                 "deviceId": device_id,
                 "token": "fixture-refused-token",
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
 
     let (_, run) = chat_run(&relay).await;
@@ -1835,27 +1653,19 @@ async fn native_rotation_does_not_exempt_new_removed_or_foreign_account_devices(
         "/api/account/notifications/subscriptions/{}",
         registration["id"].as_str().unwrap()
     );
-    assert_eq!(
-        request(app, &relay.cookie, &relay.session, Method::DELETE, &lookup)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
-    let refused = request(app, &relay.cookie, &relay.session, Method::POST, path)
+    relay
+        .owner_session_request(Method::DELETE, &lookup)
+        .expect_status(StatusCode::OK)
+        .await;
+    relay
+        .owner_session_request(Method::POST, path)
         .json(&input)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
-    let absent: Value = request(app, &relay.cookie, &relay.session, Method::GET, &lookup)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    let absent: Value = relay
+        .owner_session_request(Method::GET, &lookup)
+        .response_json()
+        .await;
     assert_eq!(absent, json!({ "registered": false }));
     relay.close().await;
 }
@@ -1867,15 +1677,14 @@ async fn native_rotation_rechecks_session_and_device_after_waiting_for_locks() {
         let app = &relay.app;
         let path = "/api/account/notifications/android";
         let device = uuid::Uuid::new_v4().to_string();
-        let response = request(app, &relay.cookie, &relay.session, Method::POST, path)
+        let response = relay
+            .owner_session_request(Method::POST, path)
             .json(&json!({
                 "deviceId": device,
                 "token": "fixture-old-token",
             }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let registration: Value = response.json().await.unwrap();
         let id = registration["id"].as_str().unwrap();
         query("UPDATE web_sessions SET last_proof_at = NULL")
@@ -1911,24 +1720,21 @@ async fn native_rotation_rechecks_session_and_device_after_waiting_for_locks() {
             }
         }
 
-        let renewal =
-            request(app, &relay.cookie, &relay.session, Method::POST, path).json(&json!({
+        let renewal = relay
+            .owner_session_request(Method::POST, path)
+            .json(&json!({
                 "deviceId": device,
                 "token": "fixture-rotated-token",
             }));
-        let pending = tokio::spawn(async move { renewal.send().await.unwrap() });
+        let pending = tokio::spawn(async move { renewal.response().await });
         app.wait_for_blocked_request(pid).await;
 
         let lookup = format!("/api/account/notifications/subscriptions/{id}");
         if scenario == "removed" {
-            assert_eq!(
-                request(app, &relay.cookie, &relay.session, Method::DELETE, &lookup)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::OK
-            );
+            relay
+                .owner_session_request(Method::DELETE, &lookup)
+                .expect_status(StatusCode::OK)
+                .await;
         } else {
             query(
                 "UPDATE web_sessions SET expires_at = clock_timestamp() - interval '1 millisecond'",
@@ -1947,13 +1753,10 @@ async fn native_rotation_rechecks_session_and_device_after_waiting_for_locks() {
         };
         assert_eq!(refused.status(), expected_status);
         if scenario == "removed" {
-            let absent: Value = request(app, &relay.cookie, &relay.session, Method::GET, &lookup)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+            let absent: Value = relay
+                .owner_session_request(Method::GET, &lookup)
+                .response_json()
+                .await;
             assert_eq!(absent, json!({ "registered": false }));
         }
         relay.close().await;
@@ -1989,18 +1792,13 @@ async fn new_native_registration_rechecks_proof_and_session_after_concurrent_ins
         .await
         .unwrap();
 
-        let registration = request(
-            app,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            "/api/account/notifications/android",
-        )
-        .json(&json!({
-            "deviceId": device,
-            "token": "fixture-concurrent-transfer",
-        }));
-        let pending = tokio::spawn(async move { registration.send().await.unwrap() });
+        let registration = relay
+            .owner_session_request(Method::POST, "/api/account/notifications/android")
+            .json(&json!({
+                "deviceId": device,
+                "token": "fixture-concurrent-transfer",
+            }));
+        let pending = tokio::spawn(async move { registration.response().await });
         app.wait_for_blocked_request(pid).await;
         let account_id = relay.session["account"]["id"].as_str().unwrap();
         if expired == "proof" {
@@ -2025,14 +1823,10 @@ async fn new_native_registration_rechecks_proof_and_session_after_concurrent_ins
         };
         assert_eq!(pending.await.unwrap().status(), expected_status);
         let lookup = format!("/api/account/notifications/subscriptions/{id}");
-        let still_owned: Value =
-            request(app, &foreign_cookie, &foreign_session, Method::GET, &lookup)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+        let still_owned: Value = app
+            .session_request(&foreign_cookie, &foreign_session, Method::GET, &lookup)
+            .response_json()
+            .await;
         assert_eq!(still_owned, json!({ "registered": true }));
         relay.close().await;
     }
@@ -2048,18 +1842,17 @@ async fn native_push_reuses_current_membership_and_drops_removed_members_immedia
         (&relay.cookie, &relay.session, "fixture-native-owner"),
         (&member_cookie, &member_session, "fixture-native-member"),
     ] {
-        let response = request(
-            &relay.app,
-            cookie,
-            session,
-            Method::POST,
-            "/api/account/notifications/android",
-        )
-        .json(&json!({ "deviceId": uuid::Uuid::new_v4().to_string(), "token": token }))
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        relay
+            .app
+            .session_request(
+                cookie,
+                session,
+                Method::POST,
+                "/api/account/notifications/android",
+            )
+            .json(&json!({ "deviceId": uuid::Uuid::new_v4().to_string(), "token": token }))
+            .expect_status(StatusCode::OK)
+            .await;
     }
     let (chat, run) = chat_run(&relay).await;
     question(&relay, &run, &"c".repeat(64)).await;
@@ -2083,17 +1876,13 @@ async fn native_push_reuses_current_membership_and_drops_removed_members_immedia
         assert!(!payload.to_string().contains("Private question content"));
     }
     let member = member_session["account"]["id"].as_str().unwrap();
-    let response = request(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        Method::DELETE,
-        &format!("/api/installations/{installation}/sharing/members/{member}"),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    relay
+        .owner_session_request(
+            Method::DELETE,
+            &format!("/api/installations/{installation}/sharing/members/{member}"),
+        )
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     question(&relay, &run, &"d".repeat(64)).await;
     wait_pushes(&mail, 3).await;
     assert_eq!(
@@ -2112,8 +1901,7 @@ async fn one_android_device_receives_both_installations_without_installation_sub
     let mail = std::sync::Arc::new(PushMailbox::default());
     let app = Fixture::with_push(mail.clone()).await;
     let (cookie, session) = login(&app, "native-owner@example.test").await;
-    let registered = request(
-        &app,
+    app.session_request(
         &cookie,
         &session,
         Method::POST,
@@ -2123,27 +1911,21 @@ async fn one_android_device_receives_both_installations_without_installation_sub
         "deviceId": uuid::Uuid::new_v4().to_string(),
         "token": "fixture-global-device",
     }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(registered.status(), StatusCode::OK);
+    .expect_status(StatusCode::OK)
+    .await;
     let mut installations = Vec::new();
 
     for name in ["Home", "Work"] {
-        let code: Value = request(
-            &app,
-            &cookie,
-            &session,
-            Method::POST,
-            "/api/installations/claim-code",
-        )
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        let code: Value = app
+            .session_request(
+                &cookie,
+                &session,
+                Method::POST,
+                "/api/installations/claim-code",
+            )
+            .json(&json!({}))
+            .response_json()
+            .await;
         let claim: Value = app
             .client
             .post(format!("{}/api/relay/claim", app.url))
@@ -2152,12 +1934,8 @@ async fn one_android_device_receives_both_installations_without_installation_sub
                 "name": name,
                 "protocol": cairn_protocol::PROTOCOL_VERSION,
             }))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         let id = claim["installationId"].as_str().unwrap();
         installations.push(id.to_owned());
         let mut connect = format!("{}/api/relay/{id}/connect", app.url.replace("http:", "ws:"))

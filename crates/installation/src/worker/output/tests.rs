@@ -19,10 +19,7 @@ async fn background_work_is_observed_before_the_adapter_reports_a_turn_result() 
         .store
         .change_run(
             &f.id,
-            crate::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -91,10 +88,7 @@ async fn masked_terminal_frames_keep_a_local_turn_finalizing_after_its_process_e
             .store
             .change_run(
                 &f.id,
-                crate::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -181,10 +175,7 @@ async fn redacting_a_tool_type_does_not_make_its_turn_safe_to_stop() {
         .store
         .change_run(
             &f.id,
-            crate::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1053,21 +1044,8 @@ impl Fixture {
         let root = TempDir::new().unwrap();
         std::fs::create_dir(root.path().join("home")).unwrap();
         let service = Service::new(Config {
-            data_dir: root.path().join("data"),
-            home: root.path().join("home"),
-            workspace_roots: vec![root.path().to_owned()],
-            public_url: "http://localhost:4310".into(),
-            host: "127.0.0.1".into(),
-            port: 0,
-            codex_bin: "unused".into(),
-            claude_bin: "unused".into(),
             opencode_bin: "opencode".into(),
-            opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-            antigravity_bin: "agy".into(),
-            concurrency: 1,
-            logger: false,
-            worker_enabled: false,
-            runner_url: String::new(),
+            ..Config::for_test(root.path())
         })
         .await
         .unwrap();
@@ -2206,10 +2184,7 @@ async fn side_answers_are_stored_redacted() {
             .store
             .change_run(
                 &run,
-                crate::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                crate::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();

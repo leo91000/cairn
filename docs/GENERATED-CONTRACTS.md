@@ -23,6 +23,12 @@ live feed rather than interpreting a duplicate run snapshot in the command respo
 
 ## Reproduce generation and qualification
 
+The checked-in `schemas.json` shares definitions across roots within each Rust
+serialization direction. Use `contractSchema('Chat')` from `packages/contracts/schema.ts`
+with Ajv. To export standalone draft 7 documents, client route lists and the intermediate
+Kotlin `models.json` into a separate directory, run
+`cargo run --locked -p cairn-contracts --example export -- target/standalone-contracts`.
+
 Use the repository's pinned Rust, Node/pnpm, JDK 21 and Android Gradle wrapper:
 
 ```sh

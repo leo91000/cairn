@@ -214,6 +214,53 @@ mod runs;
 
 pub use runs::*;
 
+// These persisted states are also read from untyped run and conversation
+// documents. Use the same wire spelling for serde, SQL and JSON comparisons.
+macro_rules! wire_status {
+    (
+        $(#[$attr:meta])*
+        pub enum $name:ident {
+            $($(#[$variant_attr:meta])* $variant:ident => $wire:literal,)+
+        }
+    ) => {
+        $(#[$attr])*
+        pub enum $name {
+            $(
+                $(#[$variant_attr])*
+                #[serde(rename = $wire)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $wire,)+
+                }
+            }
+
+            pub fn parse(value: &str) -> Option<Self> {
+                match value {
+                    $($wire => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        impl From<$name> for serde_json::Value {
+            fn from(status: $name) -> Self {
+                status.as_str().into()
+            }
+        }
+
+        impl PartialEq<$name> for serde_json::Value {
+            fn eq(&self, status: &$name) -> bool {
+                self.as_str() == Some(status.as_str())
+            }
+        }
+    };
+}
+
 mod run_status;
 
 pub use run_status::*;

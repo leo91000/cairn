@@ -472,19 +472,21 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
     // which also restores the checkpoint budget. Otherwise the plugin's message starts the
     // next turn, as a person's does (ADR-0091).
     let chat = s.conversation_boundary(&chat_id).await?;
+    let mut native_queue = None;
     let existing_run = {
         let chat_id = chat_id.clone();
         s.store.read(move |db| db.run(&chat_id)).await?
     };
     if let Some(run) = existing_run {
         // A turn whose message went back to its author is over, held messages or not.
-        let held = s
+        let (held, resume_queue) = s
             .store
             .read({
                 let (chat_id, run) = (chat_id.clone(), run.clone());
                 move |db| {
-                    Ok(crate::chats::turn_held(db, &chat_id, &run)?
-                        && !crate::chats::turn_returned(db, &chat_id)?)
+                    let held = crate::chats::turn_held(db, &chat_id, &run)?
+                        && !crate::chats::turn_returned(db, &chat_id)?;
+                    Ok((held, held && crate::chats::resume_native_queue(db, &run)?))
                 }
             })
             .await?;
@@ -493,16 +495,21 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             && chat["cancelledByDeletion"] != true
             && held
         {
-            let expected = expected.clone();
-            let event = event.clone();
-            let origin = origin.clone();
-            let resumed = chat_id.clone();
-            s.worker
-                .resume_authorized(s, &chat_id, move |db| {
-                    admit(db, &expected, &event)?;
-                    crate::native::policy::authorize_run_in(db, &resumed, &origin)
-                })
-                .await?;
+            if resume_queue {
+                // Commit the author's grant only with the unpause and message below.
+                native_queue = Some(run["chatExecution"]["messageId"].clone());
+            } else {
+                let expected = expected.clone();
+                let event = event.clone();
+                let origin = origin.clone();
+                let resumed = chat_id.clone();
+                s.worker
+                    .resume_authorized(s, &chat_id, move |db| {
+                        admit(db, &expected, &event)?;
+                        crate::native::policy::authorize_run_in(db, &resumed, &origin)
+                    })
+                    .await?;
+            }
         }
     }
     let mut attachment_ids = Vec::new();
@@ -529,8 +536,22 @@ pub async fn submit(s: &Service, context: &Context, args: &Value) -> Result<Valu
             let mut chat = db.conversation_boundary(&chat_id)?
                 .ok_or_else(|| Error::not_found("Conversation no longer exists."))?;
             crate::conversation_lifecycle::require_active(&chat)?;
-            chat["paused"] = json!(false);
-            db.save_conversation_boundary(&chat)?;
+            if let Some(expected_turn) = native_queue {
+                let current = db.run(&chat_id)?;
+                let same_turn = current.as_ref().is_some_and(|current| {
+                    current["chatExecution"]["messageId"] == expected_turn
+                        && crate::run_status::RunStatus::of(current)
+                            .is_some_and(crate::run_status::RunStatus::is_resumable)
+                });
+                if !same_turn {
+                    return Err(Error::conflict("Conversation changed before queue resume."));
+                }
+                crate::native::policy::authorize_run_in(db, &chat_id, &origin)?;
+                crate::chats::pause_in(db, &chat_id, false)?;
+            } else {
+                chat["paused"] = json!(false);
+                db.save_conversation_boundary(&chat)?;
+            }
             let counters = limits(db, &connection, &author, plugins.rate_limit_now())?;
             let message_id = id();
             let queued = crate::chats::send_as_in(

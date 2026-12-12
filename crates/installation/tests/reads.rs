@@ -999,10 +999,7 @@ async fn installation_token(s: &Arc<Service>) -> String {
     s.store
         .change_run(
             text(&run, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();

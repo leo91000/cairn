@@ -244,6 +244,56 @@ pub(super) fn turn_end(db: &Db<'_>, run: &Value) -> Result<i64> {
     )
 }
 
+/// Old controllers may have stopped before delivery without writing a
+/// refusal. Keep that input held. On explicit queue resume, select the live
+/// message (including edits) instead of replaying a frozen, sessionless turn.
+fn interrupted_native_start(run: &Value, saved: &RunCheckpoint) -> bool {
+    let turn = run["chatExecution"]["messageId"].as_str();
+    if run["sessionId"].is_string()
+        || !matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Cancelled)
+        )
+        || run["recoveryPending"] == true
+        || turn.is_none()
+        || saved.wait_launch_claimed(run)
+        || saved.native_replay_refused()
+    {
+        return false;
+    }
+    if !saved.launched() {
+        return saved.unlaunched_native_message(run);
+    }
+    // A previous ambiguous launch of this same input rules out automatic
+    // retry, but a person can still resume the held queue a second time.
+    saved.is_native_start()
+        && saved.launched_turn.as_deref() == turn
+        && saved.output_error().is_none()
+        // Explicit queue resume still waits for retirement and repeats the
+        // physical fence. A failed flush continues to prevent automatic retry.
+        && saved.progress.as_ref().is_some_and(|progress| {
+            progress.complete
+                && progress.advanced_at.is_none()
+                && progress.runner_id.is_some()
+                && progress.runner_id.as_deref() == saved.runner_id()
+                && progress.turn_id.as_deref() == turn
+        })
+}
+
+pub(crate) fn resume_native_queue(db: &Db<'_>, run: &Value) -> Result<bool> {
+    let saved = RunCheckpoint::load_in(db, text(run, "chatId"))?;
+    if let Some(saved) = saved {
+        return Ok(interrupted_native_start(run, &saved));
+    }
+    Ok(RunCheckpoint::frozen_before_native_placement(run)
+        && run["sessionId"].is_null()
+        && run["recoveryPending"] != true
+        && matches!(
+            RunStatus::of(run),
+            Some(RunStatus::Failed | RunStatus::Cancelled)
+        ))
+}
+
 /// Whether resuming the conversation should leave its stopped turn alone: the turn's
 /// message went back to its author, or it is no longer waiting and a message written since
 /// starts the next turn. A turn message held behind the pause is replayed first, as a
@@ -257,6 +307,7 @@ pub(crate) fn skips_replay(db: &Db<'_>, chat_id: &str, run: &Value) -> Result<bo
         return Ok(true);
     }
     if turn_returned(db, run_id)?
+        || resume_native_queue(db, run)?
         || RunCheckpoint::antigravity_replay_refused_in(db, run)?
         || RunCheckpoint::native_replay_refused_in(db, run_id)?
         || RunCheckpoint::wait_launch_claimed_in(db, run)?
@@ -609,7 +660,13 @@ pub(super) fn continue_run(
                 previous != execution.message_id
                     && checkpoint.antigravity_replay_refused(Some(previous))
             });
+    // A failed staging retry can clear the relay flag while the same
+    // input still has an unresolved launch from an earlier attempt.
+    let prior_claim = checkpoint.launched_turn.as_deref() == Some(execution.message_id.as_str());
+    let uncertain_start =
+        (checkpoint.launched() || prior_claim) && interrupted_native_start(run, &checkpoint);
     let restart_requested = expired
+        || uncertain_start
         || fresh_environment_without_session
         || unfinished_handoff
         || new_input_without_antigravity_session;
@@ -618,7 +675,12 @@ pub(super) fn continue_run(
         if !expired && (run["sessionId"].is_string() || new_input_without_antigravity_session) {
             checkpoint.workspace_initialized = Some(true);
         }
-        execution.context = Some(handoff_context(db, run_id)?);
+        let history = handoff_context(db, run_id)?;
+        execution.context = Some(if uncertain_start && history.is_empty() {
+            "The previous attempt ended before delivery could be confirmed. Check the workspace and verify external effects before repeating any action.".into()
+        } else {
+            history
+        });
         // A handoff can reuse the message ID, but the new provider cannot
         // resume the previous session or use its single-use authorization.
         checkpoint.paused_native_input = None;
@@ -708,6 +770,7 @@ pub(super) fn continue_run(
         .map(|deadline| crate::worker::checkpoint::NativeResume::Preparing { deadline });
     checkpoint.native_resume_quota_required =
         (checkpoint.native_resume.is_some() && wakeup_id.is_some()).then_some(true);
+    checkpoint.native_initial_turn = None;
     checkpoint.native_recovery_turn = None;
     checkpoint.native_steering_ready = None;
     checkpoint.antigravity_probe_retry = None;
@@ -751,6 +814,10 @@ pub(super) fn continue_run(
         db.save_wakeup(&chat.id, None)?;
     }
     let compaction = execution.operation.as_deref() == Some(COMPACT);
+    // A provider switch can relaunch the frozen turn directly, without
+    // selecting a live queue entry. Keep its original edit/withdrawal guard.
+    let same_frozen_message =
+        same_input && execution.recovery && wakeup_id.is_none() && !compaction;
     let mut patch = crate::runs::RunChanges {
         snapshot: Some(serde_json::from_value(snapshot["snapshot"].clone())?),
         status: Some(RunStatus::Queued),
@@ -762,8 +829,8 @@ pub(super) fn continue_run(
         boundary: Some(json!({
             "chatExecution": serde_json::to_value(execution)?,
             "waitInputId": wakeup_id,
-            "chatMessageDigest": null,
-            "chatMessageChanged": null,
+            "chatMessageDigest": same_frozen_message.then_some(&run["chatMessageDigest"]),
+            "chatMessageChanged": same_frozen_message.then_some(&run["chatMessageChanged"]),
             "environmentExpired": expired,
             "retiredWait": null,
             // The next turn's adapter announces again whether it can answer side questions.
@@ -877,7 +944,14 @@ pub(super) fn launch_turn(
         .validate_agent(&snapshot["snapshot"]["agent"])?;
     let message_id = text(&message, "id");
     let input = text(&message, "text");
-    let scheduled_brief = run.is_none()
+    let first_input = match &run {
+        None => true,
+        Some(previous) if previous["chatExecution"]["messageId"] == message_id => {
+            resume_native_queue(db, previous)?
+        }
+        _ => false,
+    };
+    let scheduled_brief = first_input
         && crate::rules::engine::conversations::origin_rule_for_chat(db, chat_id)?
             .is_some_and(|origin| origin.schedule)
         && crate::conversation_writers::person(db, chat_id, message_id)?.is_none();
@@ -931,7 +1005,11 @@ pub(super) fn launch_turn(
     match &launched_by {
         Some(message) => {
             crate::conversation_writers::record_turn(db, &run_id, message)?;
-            if provider == Provider::Antigravity {
+            // The chosen turn can change providers and lose its previous
+            // session. Freeze the live input before any admission attempt.
+            if provider == Provider::Antigravity
+                || crate::native::policy::supports(&snapshot["snapshot"]["agent"], "native")
+            {
                 let input = required(find_message(db, chat_id, message)?, "Message not found")?;
                 let digest = crate::conversation_writers::entry_digest(&input)?;
                 db.change_run(

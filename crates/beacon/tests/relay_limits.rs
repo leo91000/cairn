@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use axum::{Router, routing::get};
 use common::RelayedInstallation;
 use reqwest::StatusCode;
@@ -60,10 +62,10 @@ async fn a_full_installation_rejects_uploads_and_preserves_pending_requests() {
         .unwrap()
         .forget();
 
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
     // Abandon half of the browser requests; their installation work still occupies slots.
     for request in requests.drain(..16) {
         request.abort();
@@ -76,10 +78,7 @@ async fn a_full_installation_rejects_uploads_and_preserves_pending_requests() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.text().await.unwrap(), "completed");
     }
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -89,8 +88,7 @@ async fn an_offline_installation_rejects_before_reading_an_upload() {
     relay.stop.cancel();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if relay.get("/chats").send().await.unwrap().status() == StatusCode::SERVICE_UNAVAILABLE
-            {
+            if relay.get("/chats").response_status().await == StatusCode::SERVICE_UNAVAILABLE {
                 break;
             }
             tokio::task::yield_now().await;

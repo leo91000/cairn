@@ -188,12 +188,15 @@ pub(super) async fn copy_admitted(
     }
     result?;
     send.await.map_err(Error::internal)??;
-    sync_directories(target).await
+    sync_directories(target, None).await
 }
 
 /// Files received through nodes::files are already synced; sync each directory
 /// from leaves upward before publishing the prepared tree.
-pub async fn sync_directories(root: &Path) -> Result<()> {
+pub(super) async fn sync_directories(
+    root: &Path,
+    trace: Option<&super::bootstrap::Trace>,
+) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     let mut directories = Vec::new();
     while let Some(path) = pending.pop() {
@@ -211,6 +214,9 @@ pub async fn sync_directories(root: &Path) -> Result<()> {
     }
     for directory in directories.into_iter().rev() {
         tokio::fs::File::open(directory).await?.sync_all().await?;
+        if let Some(trace) = trace {
+            trace.add(super::bootstrap::Counter::SeedDirectoriesSynced, 1);
+        }
     }
     Ok(())
 }

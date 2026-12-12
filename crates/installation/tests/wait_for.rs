@@ -95,10 +95,7 @@ impl Fixture {
         s.store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -243,11 +240,10 @@ async fn run_wait_survives_restart_and_only_resumes_after_target_completion() {
     f.s.store
         .change_run(
             text(&target, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                finished_at: Some(Some(now())),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::finished(
+                cairn_contracts::RunStatus::Succeeded,
+                now(),
+            ),
         )
         .await
         .unwrap();
@@ -450,10 +446,7 @@ async fn installation_access_can_wait_for_another_agents_run() {
     f.s.store
         .change_run(
             text(&target, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -474,10 +467,9 @@ async fn already_finished_sources_return_results_without_scheduling_or_ending_th
         f.s.store
             .change_run(
                 text(&target, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::parse(status).unwrap()),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(
+                    cairn_contracts::RunStatus::parse(status).unwrap(),
+                ),
             )
             .await
             .unwrap();
@@ -994,10 +986,9 @@ async fn delay_replaces_condition_waits_and_private_tokens_follow_agent_identity
     f.s.store
         .change_run(
             text(&target, "chatId"),
-            cairn_installation::runs::RunChanges {
-                snapshot: Some(serde_json::from_value(other["snapshot"].clone()).unwrap()),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::snapshot(
+                serde_json::from_value(other["snapshot"].clone()).unwrap(),
+            ),
         )
         .await
         .unwrap();
@@ -1045,10 +1036,7 @@ async fn deferred_target_conversations_are_not_finished_and_cycles_are_rejected(
     f.s.store
         .change_run(
             text(&target, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();
@@ -1264,10 +1252,7 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
         f.s.store
             .change_run(
                 text(&run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -1288,10 +1273,7 @@ async fn watchers_share_requests_only_for_the_same_granted_project_origin() {
         f.s.store
             .change_run(
                 text(&run, "chatId"),
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Succeeded),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
             )
             .await
             .unwrap();
@@ -1333,10 +1315,9 @@ async fn all_existing_cancellation_paths_also_invalidate_condition_waits() {
                 f.s.store
                     .change_run(
                         &f.run,
-                        cairn_installation::runs::RunChanges {
-                            status: Some(cairn_contracts::RunStatus::Failed),
-                            ..Default::default()
-                        },
+                        cairn_installation::runs::RunChanges::status(
+                            cairn_contracts::RunStatus::Failed,
+                        ),
                     )
                     .await
                     .unwrap();
@@ -1443,10 +1424,7 @@ async fn scoped_agent_token_removal_never_falls_back_to_shared_credentials() {
     f.s.store
         .change_run(
             text(&run, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1469,10 +1447,7 @@ async fn scoped_agent_token_removal_never_falls_back_to_shared_credentials() {
     f.s.store
         .change_run(
             text(&run, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(cairn_contracts::RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Succeeded),
         )
         .await
         .unwrap();

@@ -12,21 +12,11 @@ async fn service(root: &Path) -> Arc<Service> {
 
 async fn service_with_runner(root: &Path, runner_url: String) -> Arc<Service> {
     Service::new(crate::config::Config {
-        data_dir: root.join("data"),
-        home: root.join("home"),
-        workspace_roots: vec![root.into()],
-        public_url: "http://localhost:4310".into(),
-        host: "127.0.0.1".into(),
-        port: 0,
         codex_bin: "false".into(),
         claude_bin: "false".into(),
         opencode_bin: "false".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
         runner_url,
+        ..crate::config::Config::for_test(root)
     })
     .await
     .unwrap()

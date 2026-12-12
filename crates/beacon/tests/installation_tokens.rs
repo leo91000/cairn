@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::RelayedInstallation;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -27,16 +29,14 @@ async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_respon
             .bearer_auth(credential)
             .json(&json!({ "token": replacement }))
     };
-    let mut stream = relay.get("/chats/stream").send().await.unwrap();
+    let mut stream = relay.get("/chats/stream").response().await;
     stream.chunk().await.unwrap().unwrap();
-    assert_eq!(
-        rotate("wrong", &token).send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        rotate(&old, &token).send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
+    rotate("wrong", &token)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    rotate(&old, &token)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(Some(_)) = stream.chunk().await {}
     })
@@ -47,10 +47,9 @@ async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_respon
         .unwrap()
         .unwrap()
         .unwrap();
-    assert_eq!(
-        rotate(&old, &"b".repeat(64)).send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+    rotate(&old, &"b".repeat(64))
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     assert_eq!(
         relay
             .app
@@ -80,7 +79,7 @@ async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_respon
         relay.stop.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::OK {
+        while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -92,12 +91,9 @@ async fn rotating_a_machine_token_closes_old_streams_and_can_retry_a_lost_respon
         .post(format!("{}/api/relay/{id}/rotate-token", relay.app.url))
         .bearer_auth(&old)
         .json(&json!({ "token": token }));
+    rotate.expect_status(StatusCode::NO_CONTENT).await;
     assert_eq!(
-        rotate.send().await.unwrap().status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
+        relay.get("/chats").response_status().await,
         StatusCode::OK,
         "retrying the acknowledged rotation must preserve the new tunnel"
     );
@@ -126,14 +122,12 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
         headers: HeaderMap,
         Json(body): Json<Value>,
     ) -> StatusCode {
-        let response = reqwest::Client::new()
+        reqwest::Client::new()
             .post(format!("{url}/rotate-token"))
             .header("authorization", &headers["authorization"])
             .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         if lost.swap(false, Ordering::SeqCst) {
             StatusCode::BAD_GATEWAY
         } else {
@@ -148,9 +142,8 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
         let response = reqwest::Client::new()
             .get(format!("{url}/task-authors"))
             .header("authorization", &headers["authorization"])
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         let status = response.status();
         let body = response.json::<Value>().await.unwrap();
 
@@ -255,7 +248,7 @@ async fn the_machine_resumes_rotation_after_the_beacon_response_is_lost() {
         relay.stop.clone(),
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
-        while relay.get("/chats").send().await.unwrap().status() != StatusCode::OK {
+        while relay.get("/chats").response_status().await != StatusCode::OK {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })

@@ -276,14 +276,18 @@ test('a slow conversation opens on a loader, then returns to the previous readin
     workspace.service.store.event(first.id, 'item.completed', text, { item: { id: `reading-${index}`, type: 'agent_message', text } })
   }
 
+  await page.clock.install()
   await page.goto(workspacePath(`/chats/${first.slug}`))
   await authenticateWorkspace(page)
   await showWholeFil(page)
   const previous = page.locator('.activity-message').getByText('Keep this conversation saved', { exact: true }).first()
   await expect(previous).toBeAttached()
   const scroller = page.getByRole('region', { name: 'Activity output' })
-  // Pausing to read must let the browser finish scrolling to the beginning.
   await scroller.locator('[data-item-id]').last().press('Home')
+  // Advance the app's timers between native scroll frames, as on a busy runner.
+  // Once following pauses, measuring deferred rows must not interrupt Home.
+  await page.waitForFunction(() => document.querySelector('button[aria-label="Latest messages"]'))
+  await page.clock.fastForward(250)
   await expect(scroller).toHaveJSProperty('scrollTop', 0)
   await expect(previous).toBeInViewport()
   await scroller.evaluate(element => element.scrollTop = 300)

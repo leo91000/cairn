@@ -137,10 +137,7 @@ async fn start_run(s: &Arc<Service>, _name: &str, prompt: &str) -> Value {
     s.store
         .change_run(
             text(&run, "chatId"),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -385,10 +382,7 @@ async fn publication_is_idempotent_versioned_and_readable_after_restart_without_
     s.store
         .change_run(
             &f.run,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Succeeded),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Succeeded),
         )
         .await
         .unwrap();

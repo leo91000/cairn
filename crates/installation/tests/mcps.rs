@@ -795,10 +795,7 @@ async fn gateway_catalog_reuses_validated_tools_without_waiting_for_upstream_or_
         s.store
             .change_run(
                 run["chatId"].as_str().unwrap(),
-                cairn_installation::runs::RunChanges {
-                    status: Some(RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(RunStatus::Running),
             )
             .await
             .unwrap();
@@ -1014,10 +1011,7 @@ async fn gateway_translates_modern_agent_requests_for_legacy_servers_and_keeps_t
     s.store
         .change_run(
             run["chatId"].as_str().unwrap(),
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1176,10 +1170,7 @@ async fn gateway_bounds_completed_results_without_changing_schemas_grants_or_eff
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1430,10 +1421,7 @@ async fn malformed_advertisement_scope(restricted: bool) {
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();
@@ -1592,10 +1580,7 @@ async fn agents_manage_connections_through_the_self_gateway_without_deadlocks_or
     s.store
         .change_run(
             run_id,
-            cairn_installation::runs::RunChanges {
-                status: Some(RunStatus::Running),
-                ..Default::default()
-            },
+            cairn_installation::runs::RunChanges::status(RunStatus::Running),
         )
         .await
         .unwrap();

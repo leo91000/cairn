@@ -169,10 +169,7 @@ fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)
     for run_id in &delegated_turns {
         db.change_run(
             run_id,
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )?;
         db.revoke_mcp_run(run_id)?;
     }
@@ -182,10 +179,7 @@ fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)
     if let Some(run) = run.filter(|run| run_is_active(Some(run))) {
         db.change_run(
             text(&run, "chatId"),
-            crate::runs::RunChanges {
-                cancel_requested_at: Some(Some(now())),
-                ..Default::default()
-            },
+            crate::runs::RunChanges::cancel_requested_at(Some(now())),
         )?;
     }
     chat.cancelled_by_deletion = busy;
@@ -730,22 +724,10 @@ mod tests {
                     RunStatus::Interrupted,
                     RunStatus::Cancelled,
                 ] {
-                    db.change_run(
-                        &run,
-                        crate::runs::RunChanges {
-                            status: Some(status),
-                            ..Default::default()
-                        },
-                    )?;
+                    db.change_run(&run, crate::runs::RunChanges::status(status))?;
                     assert_eq!(pressure_victim(db, &run, &node, sampled)?, None);
                 }
-                db.change_run(
-                    &run,
-                    crate::runs::RunChanges {
-                        status: Some(RunStatus::Succeeded),
-                        ..Default::default()
-                    },
-                )?;
+                db.change_run(&run, crate::runs::RunChanges::status(RunStatus::Succeeded))?;
                 assert_eq!(pressure_victim(db, &run, &node, sampled)?, Some(activity));
 
                 // A provider restart can retain an initialized workspace while

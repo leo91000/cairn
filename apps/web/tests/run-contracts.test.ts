@@ -1,15 +1,14 @@
 import Ajv from 'ajv'
 import addFormats from 'ajv-formats'
 import { expect, it } from 'vitest'
-import stateSchema from '../../../packages/contracts/generated/ExecutionState.json'
-import retrySchema from '../../../packages/contracts/generated/Retry.json'
 import wire from '../../../packages/contracts/generated/run-wire.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 
 it('qualifies execution lifecycle states and retry wire values', () => {
   const ajv = new Ajv({ useDefaults: true, strict: false })
   addFormats(ajv)
-  const state = ajv.compile(stateSchema)
-  const retry = ajv.compile(retrySchema)
+  const state = ajv.compile(contractSchema('ExecutionState'))
+  const retry = ajv.compile(contractSchema('Retry'))
   for (const value of wire.states)
     expect(state(value), JSON.stringify(state.errors)).toBe(true)
   for (const value of wire.retries)

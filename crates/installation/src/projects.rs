@@ -1,5 +1,6 @@
 //! Project lifecycle. SQL is the only current source; JSON adapters belong to
 //! callers whose domains have not yet converted (A2–A18).
+use crate::store::columns;
 use crate::{
     config::{id, now},
     error::{Error, Result, required},
@@ -37,10 +38,7 @@ CREATE INDEX projects_source ON projects(source_plugin_id,source_item_id);
 const COLUMNS: &str = "id,name,path,source_mode,base_branch,description,origin,source_plugin_id,source_name,source_instance_id,source_item_id,revision,created_at";
 
 fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Project> {
-    let id: String = row.get(0)?;
-    let parsed = uuid::Uuid::parse_str(&id).map_err(|error| {
-        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
-    })?;
+    let parsed = columns::uuid(row, 0)?;
     let plugin_id: Option<String> = row.get(7)?;
     Ok(Project {
         id: ProjectId(parsed),

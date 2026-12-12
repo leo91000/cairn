@@ -33,10 +33,7 @@ async fn unchanged_lifecycle_assignments_do_not_wake_subscribers() {
             summary: Some(String::new()),
             ..Default::default()
         },
-        RunChanges {
-            status: Some(RunStatus::Queued),
-            ..Default::default()
-        },
+        RunChanges::status(RunStatus::Queued),
         RunChanges {
             resume_count: Some(0),
             ..Default::default()
@@ -180,14 +177,7 @@ async fn admission_uniqueness_enforces_one_execution_per_conversation() {
             db.save_conversation_boundary(&json!({ "id": "chat" }))?;
             db.admit_run(&state("chat"), None, &json!({}))?;
             assert!(db.admit_run(&state("chat"), None, &json!({})).is_err());
-            db.change_run(
-                "chat",
-                RunChanges {
-                    status: Some(RunStatus::Succeeded),
-                    finished_at: Some(Some(2)),
-                    ..Default::default()
-                },
-            )?;
+            db.change_run("chat", RunChanges::finished(RunStatus::Succeeded, 2))?;
             assert!(db.admit_run(&state("chat"), None, &json!({})).is_err());
             assert_eq!(db.run_state("chat")?.unwrap().status, RunStatus::Succeeded);
             Ok(())
@@ -293,13 +283,7 @@ async fn snapshots_keep_frozen_names_and_accept_executions_without_a_snapshot() 
             assert_eq!(detail["snapshot"]["task"]["name"], "Frozen conversation");
             assert_eq!(detail["snapshot"]["agent"]["name"], "Frozen agent");
             snapshot.agent.settings.name = "Replacement snapshot".into();
-            db.change_run(
-                "with",
-                RunChanges {
-                    snapshot: Some(snapshot),
-                    ..Default::default()
-                },
-            )?;
+            db.change_run("with", RunChanges::snapshot(snapshot))?;
             let updated = db.run("with")?.unwrap();
             assert_eq!(updated["snapshot"]["agent"]["name"], "Replacement snapshot");
             Ok(())

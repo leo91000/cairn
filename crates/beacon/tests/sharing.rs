@@ -1,134 +1,84 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
-
-fn request(
-    relay: &RelayedInstallation,
-    cookie: &str,
-    session: &Value,
-    method: Method,
-    path: &str,
-) -> reqwest::RequestBuilder {
-    relay
-        .app
-        .client
-        .request(method, format!("{}{path}", relay.app.url))
-        .header("origin", &relay.app.url)
-        .header("cookie", cookie)
-        .header("x-csrf-token", session["csrf"].as_str().unwrap())
-}
 
 #[tokio::test]
 async fn invited_new_account_accepts_and_uses_the_shared_installation() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let sharing = format!("/api/installations/{id}/sharing");
-    let response = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("{sharing}/invitations"),
-    )
-    .json(&json!({ "email": "  MEMBER@Example.test  " }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+    let response = relay
+        .owner_session_request(Method::POST, &format!("{sharing}/invitations"))
+        .json(&json!({ "email": "  MEMBER@Example.test  " }))
+        .expect_status(StatusCode::CREATED)
+        .await;
     let invitation: Value = response.json().await.unwrap();
     assert_eq!(invitation["email"], "member@example.test");
     let (cookie, session) = login(&relay.app, "member@example.test").await;
-    let pending: Value = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::GET,
-        "/api/account/invitations",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let pending: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::GET, "/api/account/invitations")
+        .response_json()
+        .await;
     assert_eq!(pending[0]["id"], invitation["id"]);
     assert_eq!(pending[0]["installationName"], "Real installation");
     assert_eq!(session["installations"], json!([]));
-    let accepted = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invitation["id"].as_str().unwrap()
-        ),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(accepted.status(), StatusCode::NO_CONTENT);
-    let session: Value = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::GET,
-        "/api/account/session",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::POST,
+            &format!(
+                "/api/account/invitations/{}/accept",
+                invitation["id"].as_str().unwrap()
+            ),
+        )
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    let session: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::GET, "/api/account/session")
+        .response_json()
+        .await;
     assert_eq!(session["installations"][0]["role"], "member");
     assert_eq!(session["installations"][0]["id"], id);
 
     // A new member uses no agent until the owner gives access.
-    let denied = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!("/api/installations/{id}/api/chats"),
-    )
-    .json(&json!({}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::POST,
+            &format!("/api/installations/{id}/api/chats"),
+        )
+        .json(&json!({}))
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
     allow_main(&relay, &session).await;
-    let response = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!("/api/installations/{id}/api/chats"),
-    )
-    .json(&json!({}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::POST,
+            &format!("/api/installations/{id}/api/chats"),
+        )
+        .json(&json!({}))
+        .expect_status(StatusCode::OK)
+        .await;
     let chat: Value = response.json().await.unwrap();
-    let chats: Value = relay
-        .get("/chats")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let chats: Value = relay.get("/chats").response_json().await;
     assert_eq!(chats[0]["id"], chat["id"]);
-    let sharing: Value = request(&relay, &relay.cookie, &relay.session, Method::GET, &sharing)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let sharing: Value = relay
+        .owner_session_request(Method::GET, &sharing)
+        .response_json()
+        .await;
     assert_eq!(sharing["members"][0]["email"], "member@example.test");
     assert!(
         !sharing["members"][0]["accessId"]
@@ -144,57 +94,43 @@ async fn invited_new_account_accepts_and_uses_the_shared_installation() {
 async fn allow_main(relay: &RelayedInstallation, member: &Value) {
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let account = member["account"]["id"].as_str().unwrap();
-    let response = request(
-        relay,
-        &relay.cookie,
-        &relay.session,
-        Method::PUT,
-        &format!(
-            "/api/installations/{id}/api/agents/{}/accounts/{account}",
-            cairn_installation::config::MAIN_AGENT_ID
-        ),
-    )
-    .json(&json!({}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    relay
+        .owner_session_request(
+            Method::PUT,
+            &format!(
+                "/api/installations/{id}/api/agents/{}/accounts/{account}",
+                cairn_installation::config::MAIN_AGENT_ID
+            ),
+        )
+        .json(&json!({}))
+        .expect_status(StatusCode::OK)
+        .await;
 }
 
 async fn member(relay: &RelayedInstallation, email: &str) -> (String, Value) {
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let invitation: Value = request(
-        relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/sharing/invitations"),
-    )
-    .json(&json!({ "email": email }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let invitation: Value = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{id}/sharing/invitations"),
+        )
+        .json(&json!({ "email": email }))
+        .response_json()
+        .await;
     let (cookie, session) = login(&relay.app, email).await;
-    assert_eq!(
-        request(
-            relay,
+    relay
+        .app
+        .session_request(
             &cookie,
             &session,
             Method::POST,
             &format!(
                 "/api/account/invitations/{}/accept",
                 invitation["id"].as_str().unwrap()
-            )
+            ),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     allow_main(relay, &session).await;
     (cookie, session)
 }
@@ -225,33 +161,32 @@ async fn member_cannot_manage_projects_skills_agents_or_installation_settings() 
         (Method::GET, "/mcps"),
         (Method::GET, "/settings"),
     ] {
-        let response = request(
-            &relay,
-            &cookie,
-            &session,
-            method.clone(),
-            &format!("/api/installations/{id}/api{path}"),
-        )
-        .header("x-cairn-role", "owner")
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
+        let response = relay
+            .app
+            .session_request(
+                &cookie,
+                &session,
+                method.clone(),
+                &format!("/api/installations/{id}/api{path}"),
+            )
+            .header("x-cairn-role", "owner")
+            .json(&json!({}))
+            .response()
+            .await;
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
     }
     for path in ["/agents", "/skills", "/projects", "/chats"] {
         assert_eq!(
-            request(
-                &relay,
-                &cookie,
-                &session,
-                Method::GET,
-                &format!("/api/installations/{id}/api{path}")
-            )
-            .send()
-            .await
-            .unwrap()
-            .status(),
+            relay
+                .app
+                .session_request(
+                    &cookie,
+                    &session,
+                    Method::GET,
+                    &format!("/api/installations/{id}/api{path}")
+                )
+                .response_status()
+                .await,
             StatusCode::OK,
             "{path}"
         );
@@ -287,12 +222,12 @@ async fn member_cannot_manage_projects_skills_agents_or_installation_settings() 
         ),
     ] {
         assert_eq!(
-            request(&relay, &cookie, &session, method, &path)
+            relay
+                .app
+                .session_request(&cookie, &session, method, &path)
                 .json(&body)
-                .send()
-                .await
-                .unwrap()
-                .status(),
+                .response_status()
+                .await,
             StatusCode::NOT_FOUND,
             "{path}"
         );
@@ -310,60 +245,49 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
         let (cookie, session) = member(&relay, "member@example.test").await;
         let id = relay.session["installations"][0]["id"].as_str().unwrap();
         let api = format!("/api/installations/{id}/api");
-        let chat: Value = request(
-            &relay,
-            &cookie,
-            &session,
-            Method::POST,
-            &format!("{api}/chats"),
-        )
-        .json(&json!({ "agentId": MAIN_AGENT_ID }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        let chat: Value = relay
+            .app
+            .session_request(&cookie, &session, Method::POST, &format!("{api}/chats"))
+            .json(&json!({ "agentId": MAIN_AGENT_ID }))
+            .response_json()
+            .await;
         let chat_id = chat["id"].as_str().unwrap();
-        let sent = request(
-            &relay,
-            &cookie,
-            &session,
-            Method::POST,
-            &format!("{api}/chats/{chat_id}/messages"),
-        )
-        .json(&json!({
-            "id": uuid::Uuid::new_v4().to_string(),
-            "text": "Continue independently",
-        }))
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(sent.status(), StatusCode::OK);
+        relay
+            .app
+            .session_request(
+                &cookie,
+                &session,
+                Method::POST,
+                &format!("{api}/chats/{chat_id}/messages"),
+            )
+            .json(&json!({
+                "id": uuid::Uuid::new_v4().to_string(),
+                "text": "Continue independently",
+            }))
+            .expect_status(StatusCode::OK)
+            .await;
         relay
             .installation
             .chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
-        let detail: Value = request(
-            &relay,
-            &cookie,
-            &session,
-            Method::GET,
-            &format!("{api}/chats/{chat_id}"),
-        )
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        let detail: Value = relay
+            .app
+            .session_request(
+                &cookie,
+                &session,
+                Method::GET,
+                &format!("{api}/chats/{chat_id}"),
+            )
+            .response_json()
+            .await;
         let run_id = detail["id"].as_str().unwrap().to_owned();
         let run_path = format!("{api}/chats/{run_id}/stream");
-        let mut run_stream = request(&relay, &cookie, &session, Method::GET, &run_path)
-            .send()
-            .await
-            .unwrap();
+        let mut run_stream = relay
+            .app
+            .session_request(&cookie, &session, Method::GET, &run_path)
+            .response()
+            .await;
         assert_eq!(run_stream.status(), StatusCode::OK);
         assert_eq!(run_stream.headers()["content-type"], "text/event-stream");
         let first = run_stream.chunk().await.unwrap().unwrap();
@@ -372,48 +296,40 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
                 .unwrap()
                 .contains("event: batch")
         );
-        let mut chats = request(
-            &relay,
-            &cookie,
-            &session,
-            Method::GET,
-            &format!("{api}/chats/stream"),
-        )
-        .send()
-        .await
-        .unwrap();
+        let mut chats = relay
+            .app
+            .session_request(
+                &cookie,
+                &session,
+                Method::GET,
+                &format!("{api}/chats/stream"),
+            )
+            .response()
+            .await;
         assert_eq!(chats.status(), StatusCode::OK);
         chats.chunk().await.unwrap().unwrap();
-        let mut owner = relay.get("/chats/stream").send().await.unwrap();
+        let mut owner = relay.get("/chats/stream").response().await;
         owner.chunk().await.unwrap().unwrap();
 
         let avatar = format!("{api}/agents/{MAIN_AGENT_ID}/avatar");
         let image = include_bytes!("../../../tests/fixtures/artifacts/thumbnail.png");
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, image);
-        let uploaded = request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("{avatar}/upload"),
-        )
-        .json(&json!({ "agentId": MAIN_AGENT_ID, "data": data }))
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(uploaded.status(), StatusCode::OK);
-        let response = request(&relay, &cookie, &session, Method::GET, &avatar)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        relay
+            .owner_session_request(Method::POST, &format!("{avatar}/upload"))
+            .json(&json!({ "agentId": MAIN_AGENT_ID, "data": data }))
+            .expect_status(StatusCode::OK)
+            .await;
+        let response = relay
+            .app
+            .session_request(&cookie, &session, Method::GET, &avatar)
+            .expect_status(StatusCode::OK)
+            .await;
         assert_eq!(response.headers()["content-type"], "image/png");
         let member_image = response.bytes().await.unwrap();
         let owner_image = relay
             .get(&format!("/agents/{MAIN_AGENT_ID}/avatar"))
-            .send()
+            .response()
             .await
-            .unwrap()
             .bytes()
             .await
             .unwrap();
@@ -432,14 +348,11 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
         } else {
             (&relay.cookie, &relay.session)
         };
-        assert_eq!(
-            request(&relay, acting_cookie, acting_session, Method::DELETE, &path)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NO_CONTENT
-        );
+        relay
+            .app
+            .session_request(acting_cookie, acting_session, Method::DELETE, &path)
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         for stream in [&mut run_stream, &mut chats] {
             tokio::time::timeout(Duration::from_secs(1), async {
                 while let Ok(Some(_)) = stream.chunk().await {}
@@ -448,27 +361,17 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
             .expect("removed members lose idle streams immediately");
         }
         for path in [&run_path, &avatar, &format!("{api}/chats")] {
-            assert_eq!(
-                request(&relay, &cookie, &session, Method::GET, path)
-                    .send()
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::NOT_FOUND
-            );
+            relay
+                .app
+                .session_request(&cookie, &session, Method::GET, path)
+                .expect_status(StatusCode::NOT_FOUND)
+                .await;
         }
-        let response = request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("{api}/chats"),
-        )
-        .json(&json!({}))
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        relay
+            .owner_session_request(Method::POST, &format!("{api}/chats"))
+            .json(&json!({}))
+            .expect_status(StatusCode::OK)
+            .await;
         assert!(
             tokio::time::timeout(Duration::from_secs(1), owner.chunk())
                 .await
@@ -476,14 +379,7 @@ async fn removal_and_departure_close_member_streams_and_preserve_owner_access() 
                 .unwrap()
                 .is_some()
         );
-        let run: Value = relay
-            .get(&format!("/chats/{run_id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let run: Value = relay.get(&format!("/chats/{run_id}")).response_json().await;
         assert_eq!(run["status"], "queued");
         drop(owner);
         relay.close().await;
@@ -495,87 +391,57 @@ async fn only_the_recipient_can_accept_and_only_the_owner_can_cancel_an_invitati
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let path = format!("/api/installations/{id}/sharing/invitations");
-    let response = request(&relay, &relay.cookie, &relay.session, Method::POST, &path)
+    let response = relay
+        .owner_session_request(Method::POST, &path)
         .json(&json!({ "email": "recipient@example.test" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     let invitation: Value = response.json().await.unwrap();
     let invitation_id = invitation["id"].as_str().unwrap();
     let accept = format!("/api/account/invitations/{invitation_id}/accept");
     let cancel = format!("{path}/{invitation_id}");
     let (outsider_cookie, outsider_session) = login(&relay.app, "outsider@example.test").await;
-    let pending: Value = request(
-        &relay,
-        &outsider_cookie,
-        &outsider_session,
-        Method::GET,
-        "/api/account/invitations",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let pending: Value = relay
+        .app
+        .session_request(
+            &outsider_cookie,
+            &outsider_session,
+            Method::GET,
+            "/api/account/invitations",
+        )
+        .response_json()
+        .await;
     assert_eq!(pending, json!([]));
     for (method, path) in [(Method::POST, &accept), (Method::DELETE, &cancel)] {
-        assert_eq!(
-            request(&relay, &outsider_cookie, &outsider_session, method, path)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NOT_FOUND
-        );
+        relay
+            .app
+            .session_request(&outsider_cookie, &outsider_session, method, path)
+            .expect_status(StatusCode::NOT_FOUND)
+            .await;
     }
     let (cookie, session) = login(&relay.app, "recipient@example.test").await;
-    let without_csrf = relay
+    relay
         .app
         .client
         .post(format!("{}{accept}", relay.app.url))
         .header("origin", &relay.app.url)
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(without_csrf.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::DELETE,
-            &cancel
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        request(&relay, &cookie, &session, Method::POST, &accept)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    let pending: Value = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::GET,
-        "/api/account/invitations",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    relay
+        .owner_session_request(Method::DELETE, &cancel)
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &accept)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    let pending: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::GET, "/api/account/invitations")
+        .response_json()
+        .await;
     assert_eq!(pending, json!([]));
     relay.close().await;
 }
@@ -587,31 +453,22 @@ async fn relay_rate_limits_are_per_cairn_account_and_headers_cannot_choose_a_buc
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let path = format!("/api/installations/{id}/api/chats");
     for _ in 0..300 {
-        assert_eq!(
-            request(&relay, &cookie, &session, Method::GET, &path)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        relay
+            .app
+            .session_request(&cookie, &session, Method::GET, &path)
+            .expect_status(StatusCode::OK)
+            .await;
     }
-    assert_eq!(
-        request(&relay, &cookie, &session, Method::GET, &path)
-            .header(
-                "x-cairn-account-id",
-                relay.session["account"]["id"].as_str().unwrap()
-            )
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay
+        .app
+        .session_request(&cookie, &session, Method::GET, &path)
+        .header(
+            "x-cairn-account-id",
+            relay.session["account"]["id"].as_str().unwrap(),
+        )
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -623,10 +480,11 @@ async fn member_streams_leave_capacity_for_owner_messages() {
     let path = format!("/api/installations/{id}/api/chats/stream");
     let mut streams = Vec::new();
     for _ in 0..cairn_protocol::MAX_IN_FLIGHT {
-        let response = request(&relay, &cookie, &session, Method::GET, &path)
-            .send()
-            .await
-            .unwrap();
+        let response = relay
+            .app
+            .session_request(&cookie, &session, Method::GET, &path)
+            .response()
+            .await;
         if response.status() == StatusCode::SERVICE_UNAVAILABLE {
             break;
         }
@@ -634,21 +492,11 @@ async fn member_streams_leave_capacity_for_owner_messages() {
         streams.push(response);
     }
     assert!(!streams.is_empty());
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("/api/installations/{id}/api/chats")
-        )
+    relay
+        .owner_session_request(Method::POST, &format!("/api/installations/{id}/api/chats"))
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::OK)
+        .await;
     drop(streams);
     relay.close().await;
 }
@@ -659,25 +507,17 @@ async fn installation_renames_are_rate_limited_per_account() {
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let path = format!("/api/installations/{id}");
     for _ in 0..10 {
-        assert_eq!(
-            request(&relay, &relay.cookie, &relay.session, Method::PATCH, &path)
-                .json(&json!({ "name": "Renamed installation" }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        relay
+            .owner_session_request(Method::PATCH, &path)
+            .json(&json!({ "name": "Renamed installation" }))
+            .expect_status(StatusCode::OK)
+            .await;
     }
-    assert_eq!(
-        request(&relay, &relay.cookie, &relay.session, Method::PATCH, &path)
-            .json(&json!({ "name": "Too many renames" }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::TOO_MANY_REQUESTS
-    );
+    relay
+        .owner_session_request(Method::PATCH, &path)
+        .json(&json!({ "name": "Too many renames" }))
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
     relay.close().await;
 }
 
@@ -687,69 +527,37 @@ async fn detachment_forgets_members_and_pending_invitations() {
     let (cookie, session) = member(&relay, "member@example.test").await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let path = format!("/api/installations/{id}");
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("{path}/sharing/invitations")
-        )
+    relay
+        .owner_session_request(Method::POST, &format!("{path}/sharing/invitations"))
         .json(&json!({ "email": "later@example.test" }))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("{path}/detach")
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    let response = request(&relay, &cookie, &session, Method::GET, "/api/installations")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::CREATED)
+        .await;
+    relay
+        .owner_session_request(Method::POST, &format!("{path}/detach"))
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    let response = relay
+        .app
+        .session_request(&cookie, &session, Method::GET, "/api/installations")
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.json::<Value>().await.unwrap(), json!([]));
-    assert_eq!(
-        request(
-            &relay,
-            &cookie,
-            &session,
-            Method::GET,
-            &format!("{path}/api/chats")
-        )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .app
+        .session_request(&cookie, &session, Method::GET, &format!("{path}/api/chats"))
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     let (later_cookie, later_session) = login(&relay.app, "later@example.test").await;
-    let pending: Value = request(
-        &relay,
-        &later_cookie,
-        &later_session,
-        Method::GET,
-        "/api/account/invitations",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let pending: Value = relay
+        .app
+        .session_request(
+            &later_cookie,
+            &later_session,
+            Method::GET,
+            "/api/account/invitations",
+        )
+        .response_json()
+        .await;
     assert_eq!(pending, json!([]));
 
     let identity: Value = serde_json::from_slice(
@@ -777,37 +585,32 @@ async fn detachment_forgets_members_and_pending_invitations() {
         .await;
     assert_eq!(started.status(), StatusCode::CREATED);
     let device: Value = started.json().await.unwrap();
-    let reviewed = request(
-        &relay,
-        &later_cookie,
-        &later_session,
-        Method::POST,
-        "/api/installations/device-claim/preview",
-    )
-    .json(&json!({ "code": device["userCode"] }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(reviewed.status(), StatusCode::OK);
-    let reviewed: Value = reviewed.json().await.unwrap();
-    assert_eq!(
-        request(
-            &relay,
+    let reviewed = relay
+        .app
+        .session_request(
             &later_cookie,
             &later_session,
             Method::POST,
-            "/api/installations/device-claim"
+            "/api/installations/device-claim/preview",
+        )
+        .json(&json!({ "code": device["userCode"] }))
+        .expect_status(StatusCode::OK)
+        .await;
+    let reviewed: Value = reviewed.json().await.unwrap();
+    relay
+        .app
+        .session_request(
+            &later_cookie,
+            &later_session,
+            Method::POST,
+            "/api/installations/device-claim",
         )
         .json(&json!({
             "code": device["userCode"],
             "confirmation": reviewed["confirmation"],
         }))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::OK
-    );
+        .expect_status(StatusCode::OK)
+        .await;
     let reclaimed = relay
         .app
         .post(
@@ -820,29 +623,26 @@ async fn detachment_forgets_members_and_pending_invitations() {
         reclaimed.json::<Value>().await.unwrap()["installationId"],
         id
     );
-    let sharing = request(
-        &relay,
-        &later_cookie,
-        &later_session,
-        Method::GET,
-        &format!("{path}/sharing"),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(sharing.status(), StatusCode::OK);
+    let sharing = relay
+        .app
+        .session_request(
+            &later_cookie,
+            &later_session,
+            Method::GET,
+            &format!("{path}/sharing"),
+        )
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         sharing.json::<Value>().await.unwrap(),
         json!({ "members": [], "invitations": [] })
     );
     assert_eq!(
-        request(&relay, &cookie, &session, Method::GET, "/api/installations")
-            .send()
-            .await
-            .unwrap()
-            .json::<Value>()
-            .await
-            .unwrap(),
+        relay
+            .app
+            .session_request(&cookie, &session, Method::GET, "/api/installations")
+            .response_json()
+            .await,
         json!([])
     );
 
@@ -872,26 +672,24 @@ async fn revoked_members_cannot_finish_previously_authorized_uploads() {
                 },
             ));
             sender.try_send("{".into()).unwrap();
-            let upload = request(
-                &relay,
-                &cookie,
-                &session,
-                Method::POST,
-                &format!("/api/installations/{id}/api/chats"),
-            )
-            .header("content-type", "application/json")
-            .body(body);
-            (
-                sender,
-                tokio::spawn(async move { upload.send().await.unwrap() }),
-            )
+            let upload = relay
+                .app
+                .session_request(
+                    &cookie,
+                    &session,
+                    Method::POST,
+                    &format!("/api/installations/{id}/api/chats"),
+                )
+                .header("content-type", "application/json")
+                .body(body);
+            (sender, tokio::spawn(async move { upload.response().await }))
         };
         let mut uploads: Vec<_> = (0..cairn_protocol::MAX_IN_FLIGHT)
             .map(|_| start_upload())
             .collect();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let status = relay.get("/chats").send().await.unwrap().status();
+                let status = relay.get("/chats").response_status().await;
                 if status == StatusCode::SERVICE_UNAVAILABLE {
                     break;
                 }
@@ -927,30 +725,17 @@ async fn revoked_members_cannot_finish_previously_authorized_uploads() {
                 format!("/api/installations/{id}/sharing/members/{member_id}"),
             )
         };
-        assert_eq!(
-            request(&relay, actor_cookie, actor_session, Method::DELETE, &path)
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::NO_CONTENT
-        );
+        relay
+            .app
+            .session_request(actor_cookie, actor_session, Method::DELETE, &path)
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
         for (sender, response) in uploads {
             sender.send("}".into()).await.unwrap();
             drop(sender);
             assert_eq!(response.await.unwrap().status(), StatusCode::NOT_FOUND);
         }
-        assert_eq!(
-            relay
-                .get("/chats")
-                .send()
-                .await
-                .unwrap()
-                .json::<Value>()
-                .await
-                .unwrap(),
-            json!([])
-        );
+        assert_eq!(relay.get("/chats").response_json().await, json!([]));
         relay.close().await;
     }
 }
@@ -959,30 +744,20 @@ async fn revoked_members_cannot_finish_previously_authorized_uploads() {
 async fn invitation_emails_neutralize_owner_supplied_urls() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let renamed = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::PATCH,
-        &format!("/api/installations/{id}"),
-    )
-    .json(&json!({ "name": "https://evil.example/login?token=ignored" }))
-    .send()
-    .await
-    .unwrap();
+    let renamed = relay
+        .owner_session_request(Method::PATCH, &format!("/api/installations/{id}"))
+        .json(&json!({ "name": "https://evil.example/login?token=ignored" }))
+        .response()
+        .await;
     assert_eq!(renamed.status(), StatusCode::OK);
-    let invited = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/sharing/invitations"),
-    )
-    .json(&json!({ "email": "recipient@example.test" }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(invited.status(), StatusCode::CREATED);
+    relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{id}/sharing/invitations"),
+        )
+        .json(&json!({ "email": "recipient@example.test" }))
+        .expect_status(StatusCode::CREATED)
+        .await;
     let delivery = relay.app.mail.1.lock().unwrap().last().unwrap().clone();
     assert_eq!(delivery.1, "https evil example login token ignored");
     assert_eq!(delivery.2, format!("{}/?invitations=1", relay.app.url));
@@ -1001,43 +776,30 @@ async fn cancelling_and_reinviting_cannot_bypass_the_daily_email_budget() {
             sqlx_core::query::query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key = $1")
                 .bind(format!("invitation:{owner}")).execute(&relay.app.pool).await.unwrap();
         }
-        let response = request(&relay, &relay.cookie, &relay.session, Method::POST, &path)
+        let response = relay
+            .owner_session_request(Method::POST, &path)
             .json(&json!({ "email": "recipient@example.test" }))
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         if attempt == 20 {
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
             break;
         }
         assert_eq!(response.status(), StatusCode::CREATED);
         let invitation: Value = response.json().await.unwrap();
-        let cancelled = request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::DELETE,
-            &format!("{path}/{}", invitation["id"].as_str().unwrap()),
-        )
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(cancelled.status(), StatusCode::NO_CONTENT);
+        relay
+            .owner_session_request(
+                Method::DELETE,
+                &format!("{path}/{}", invitation["id"].as_str().unwrap()),
+            )
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
     }
     assert_eq!(relay.app.mail.1.lock().unwrap().len(), 20);
-    let sharing: Value = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::GET,
-        &format!("/api/installations/{id}/sharing"),
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let sharing: Value = relay
+        .owner_session_request(Method::GET, &format!("/api/installations/{id}/sharing"))
+        .response_json()
+        .await;
     assert_eq!(sharing["invitations"], json!([]));
     relay.close().await;
 }
@@ -1050,43 +812,47 @@ async fn account_stream_limits_preserve_the_owners_live_views_and_release_on_can
     let path = format!("/api/installations/{id}/api/chats/stream");
     let mut streams = Vec::new();
     for _ in 0..8 {
-        let response = request(&relay, &cookie, &session, Method::GET, &path)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = relay
+            .app
+            .session_request(&cookie, &session, Method::GET, &path)
+            .expect_status(StatusCode::OK)
+            .await;
         streams.push(response);
     }
     sqlx_core::query::query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&relay.app.pool).await.unwrap();
     let (other_cookie, other_session) = login(&relay.app, "member@example.test").await;
-    let other_device = request(&relay, &other_cookie, &other_session, Method::GET, &path)
-        .send()
-        .await
-        .unwrap();
+    let other_device = relay
+        .app
+        .session_request(&other_cookie, &other_session, Method::GET, &path)
+        .response()
+        .await;
     assert_eq!(
         other_device.status(),
         StatusCode::SERVICE_UNAVAILABLE,
         "another session cannot bypass the account allowance"
     );
-    let exhausted = request(&relay, &cookie, &session, Method::GET, &path)
+    relay
+        .app
+        .session_request(&cookie, &session, Method::GET, &path)
         .header(
             "x-cairn-account-id",
             relay.session["account"]["id"].as_str().unwrap(),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(exhausted.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let owner = relay.get("/chats/stream").send().await.unwrap();
-    assert_eq!(owner.status(), StatusCode::OK);
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
+    let owner = relay
+        .get("/chats/stream")
+        .expect_status(StatusCode::OK)
+        .await;
     drop(streams);
     let replacement = tokio::time::timeout(std::time::Duration::from_secs(3), async {
         loop {
-            let response = request(&relay, &cookie, &session, Method::GET, &path)
-                .send()
-                .await
-                .unwrap();
+            let response = relay
+                .app
+                .session_request(&cookie, &session, Method::GET, &path)
+                .response()
+                .await;
             if response.status() == StatusCode::OK {
                 break response;
             }
@@ -1106,68 +872,49 @@ async fn expired_invitations_are_hidden_and_cannot_be_accepted() {
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let (cookie, session) = login(&relay.app, "recipient@example.test").await;
-    let invited: Value = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/sharing/invitations"),
-    )
-    .json(&json!({ "email": "recipient@example.test" }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let invited: Value = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{id}/sharing/invitations"),
+        )
+        .json(&json!({ "email": "recipient@example.test" }))
+        .response_json()
+        .await;
     sqlx_core::query::query(
         "UPDATE installation_invitations SET expires_at = now() - interval '1 second'",
     )
     .execute(&relay.app.pool)
     .await
     .unwrap();
-    let pending: Value = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::GET,
-        "/api/account/invitations",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let pending: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::GET, "/api/account/invitations")
+        .response_json()
+        .await;
     assert_eq!(pending, json!([]));
-    let accepted = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!(
-            "/api/account/invitations/{}/accept",
-            invited["id"].as_str().unwrap()
-        ),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(accepted.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        request(
-            &relay,
+    relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::POST,
+            &format!(
+                "/api/account/invitations/{}/accept",
+                invited["id"].as_str().unwrap()
+            ),
+        )
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
+    relay
+        .app
+        .session_request(
             &cookie,
             &session,
             Method::GET,
-            &format!("/api/installations/{id}/api/chats")
+            &format!("/api/installations/{id}/api/chats"),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NOT_FOUND
-    );
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
 }
 
@@ -1210,7 +957,9 @@ async fn shared_hook_rules_record_the_verified_creator_and_restrict_deletion() {
     let (other_cookie, other_session) = member(&relay, "other-member@example.test").await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let rules_path = format!("/api/installations/{id}/api/hook-rules");
-    let response = request(&relay, &cookie, &session, Method::POST, &rules_path)
+    let response = relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &rules_path)
         .json(&json!({
             "definition": clock_rule_definition(
                 "Shared rule",
@@ -1219,31 +968,22 @@ async fn shared_hook_rules_record_the_verified_creator_and_restrict_deletion() {
             ),
             "enabled": true,
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let rule: Value = response.json().await.unwrap();
     assert_eq!(rule["creatorAccountId"], session["account"]["id"]);
     assert!(rule["creatorAccountId"].is_string());
 
     let path = format!("{rules_path}/{}", rule["id"].as_str().unwrap());
-    assert_eq!(
-        request(&relay, &other_cookie, &other_session, Method::DELETE, &path)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        request(&relay, &relay.cookie, &relay.session, Method::DELETE, &path)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    relay
+        .app
+        .session_request(&other_cookie, &other_session, Method::DELETE, &path)
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
+    relay
+        .owner_session_request(Method::DELETE, &path)
+        .expect_status(StatusCode::OK)
+        .await;
     relay.close().await;
 }
 
@@ -1254,28 +994,19 @@ async fn members_cannot_rewrite_or_enable_another_creators_hook_rule() {
     let (other_cookie, other_session) = member(&relay, "other-author@example.test").await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
     let rules_path = format!("/api/installations/{id}/api/hook-rules");
-    let other_agent: Value = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/api/agents"),
-    )
-    .json(&json!({
-        "settings": {
-            "name": "Alternative agent",
-            "access": cairn_contracts::AccessPolicy::default(),
-            "exclusiveNodes": [],
-            "plugins": [],
-        },
-        "review": {},
-    }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let other_agent: Value = relay
+        .owner_session_request(Method::POST, &format!("/api/installations/{id}/api/agents"))
+        .json(&json!({
+            "settings": {
+                "name": "Alternative agent",
+                "access": cairn_contracts::AccessPolicy::default(),
+                "exclusiveNodes": [],
+                "plugins": [],
+            },
+            "review": {},
+        }))
+        .response_json()
+        .await;
     assert!(other_agent["id"].is_string());
 
     let definition = clock_rule_definition(
@@ -1288,20 +1019,12 @@ async fn members_cannot_rewrite_or_enable_another_creators_hook_rule() {
         (&relay.cookie, &relay.session),
         (&other_cookie, &other_session),
     ] {
-        let rule: Value = request(
-            &relay,
-            author_cookie,
-            author_session,
-            Method::POST,
-            &rules_path,
-        )
-        .json(&json!({ "definition": definition, "enabled": false }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        let rule: Value = relay
+            .app
+            .session_request(author_cookie, author_session, Method::POST, &rules_path)
+            .json(&json!({ "definition": definition, "enabled": false }))
+            .response_json()
+            .await;
         let rule_id = rule["id"].as_str().unwrap();
         let path = format!("{rules_path}/{rule_id}");
 
@@ -1328,15 +1051,16 @@ async fn members_cannot_rewrite_or_enable_another_creators_hook_rule() {
             }),
         ];
         for (field, changed) in mutations {
-            let response = request(&relay, &cookie, &session, Method::PUT, &path)
+            let response = relay
+                .app
+                .session_request(&cookie, &session, Method::PUT, &path)
                 .json(&json!({
                     "ruleId": rule_id,
                     "revision": rule["revision"],
                     "definition": changed,
                 }))
-                .send()
-                .await
-                .unwrap();
+                .response()
+                .await;
             assert_eq!(
                 response.status(),
                 StatusCode::FORBIDDEN,
@@ -1344,27 +1068,17 @@ async fn members_cannot_rewrite_or_enable_another_creators_hook_rule() {
             );
         }
 
-        let enabled_response = request(
-            &relay,
-            &cookie,
-            &session,
-            Method::POST,
-            &format!("{path}/enabled"),
-        )
-        .json(&json!({ "ruleId": rule_id, "enabled": true }))
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(enabled_response.status(), StatusCode::FORBIDDEN);
+        relay
+            .app
+            .session_request(&cookie, &session, Method::POST, &format!("{path}/enabled"))
+            .json(&json!({ "ruleId": rule_id, "enabled": true }))
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
 
         let unchanged: Value = relay
             .get(&format!("/hook-rules/{rule_id}"))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .response_json()
+            .await;
         assert_eq!(
             unchanged["definition"]["steps"][0]["action"]["prompt"]["value"],
             "Owner-approved work"
@@ -1373,19 +1087,16 @@ async fn members_cannot_rewrite_or_enable_another_creators_hook_rule() {
 
         let mut updated = definition.clone();
         updated["steps"][0]["action"]["prompt"]["value"] = json!("Author's updated work");
-        assert_eq!(
-            request(&relay, author_cookie, author_session, Method::PUT, &path)
-                .json(&json!({
-                    "ruleId": rule_id,
-                    "revision": rule["revision"],
-                    "definition": updated,
-                }))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        relay
+            .app
+            .session_request(author_cookie, author_session, Method::PUT, &path)
+            .json(&json!({
+                "ruleId": rule_id,
+                "revision": rule["revision"],
+                "definition": updated,
+            }))
+            .expect_status(StatusCode::OK)
+            .await;
     }
     relay.close().await;
 }
@@ -1402,59 +1113,39 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         "Keep working",
         cairn_installation::config::MAIN_AGENT_ID,
     );
-    let member_rule: Value = request(&relay, &cookie, &session, Method::POST, &rules_path)
+    let member_rule: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &rules_path)
         .json(&json!({ "definition": definition, "enabled": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let owner_rule: Value = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &rules_path,
-    )
-    .json(&json!({ "definition": definition, "enabled": true }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+        .response_json()
+        .await;
+    let owner_rule: Value = relay
+        .owner_session_request(Method::POST, &rules_path)
+        .json(&json!({ "definition": definition, "enabled": true }))
+        .response_json()
+        .await;
 
-    let chat: Value = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!("{api}/chats"),
-    )
-    .json(&json!({ "agentId": cairn_installation::config::MAIN_AGENT_ID }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let chat: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &format!("{api}/chats"))
+        .json(&json!({ "agentId": cairn_installation::config::MAIN_AGENT_ID }))
+        .response_json()
+        .await;
     let chat_id = chat["id"].as_str().unwrap();
-    let sent = request(
-        &relay,
-        &cookie,
-        &session,
-        Method::POST,
-        &format!("{api}/chats/{chat_id}/messages"),
-    )
-    .json(&json!({
-        "id": uuid::Uuid::new_v4().to_string(),
-        "text": "Keep working",
-    }))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(sent.status(), StatusCode::OK);
+    relay
+        .app
+        .session_request(
+            &cookie,
+            &session,
+            Method::POST,
+            &format!("{api}/chats/{chat_id}/messages"),
+        )
+        .json(&json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "text": "Keep working",
+        }))
+        .expect_status(StatusCode::OK)
+        .await;
     relay
         .installation
         .chat_tick(&std::collections::HashSet::new())
@@ -1463,28 +1154,17 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
     let detail = relay.installation.chat_detail(chat_id).await.unwrap();
     let run_id = detail["id"].as_str().unwrap().to_owned();
 
-    let removed = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::DELETE,
-        &format!(
-            "/api/installations/{id}/sharing/members/{}",
-            session["account"]["id"].as_str().unwrap()
-        ),
-    )
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
-    let listed: Value = relay
-        .get("/hook-rules")
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    relay
+        .owner_session_request(
+            Method::DELETE,
+            &format!(
+                "/api/installations/{id}/sharing/members/{}",
+                session["account"]["id"].as_str().unwrap()
+            ),
+        )
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    let listed: Value = relay.get("/hook-rules").response_json().await;
     let rules = listed["rules"].as_array().unwrap();
     let retired = rules
         .iter()
@@ -1503,14 +1183,7 @@ async fn removing_a_rule_creator_stops_their_schedules_and_preserves_admitted_wo
         owner_stored["creatorAccountId"],
         relay.session["account"]["id"]
     );
-    let admitted: Value = relay
-        .get(&format!("/chats/{run_id}"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let admitted: Value = relay.get(&format!("/chats/{run_id}")).response_json().await;
     assert_eq!(admitted["status"], "queued");
     relay.close().await;
 }
@@ -1529,67 +1202,48 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
         "Keep working",
         cairn_installation::config::MAIN_AGENT_ID,
     );
-    let rule: Value = request(&relay, &cookie, &session, Method::POST, &rules_path)
+    let rule: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &rules_path)
         .json(&json!({ "definition": definition, "enabled": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let rule_id = rule["id"].as_str().unwrap().to_owned();
     let rule_path = format!("{rules_path}/{rule_id}");
 
     relay.stop.cancel();
     (&mut relay.connector).await.unwrap().unwrap();
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_session_request(
             Method::DELETE,
             &format!(
                 "/api/installations/{id}/sharing/members/{}",
                 session["account"]["id"].as_str().unwrap()
-            )
+            ),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    let invitation: Value = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/sharing/invitations"),
-    )
-    .json(&json!({ "email": "returning-author@example.test" }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    assert_eq!(
-        request(
-            &relay,
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    let invitation: Value = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{id}/sharing/invitations"),
+        )
+        .json(&json!({ "email": "returning-author@example.test" }))
+        .response_json()
+        .await;
+    relay
+        .app
+        .session_request(
             &cookie,
             &session,
             Method::POST,
             &format!(
                 "/api/account/invitations/{}/accept",
                 invitation["id"].as_str().unwrap()
-            )
+            ),
         )
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     relay.stop = tokio_util::sync::CancellationToken::new();
     relay.connector = tokio::spawn(cairn_installation::relay::connect_with_direct(
         relay
@@ -1604,7 +1258,7 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
     ));
     let retired: Value = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let response = relay.get("/hook-rules").send().await.unwrap();
+            let response = relay.get("/hook-rules").response().await;
             if response.status() == StatusCode::OK {
                 let listed: Value = response.json().await.unwrap();
                 if let Some(found) = listed["rules"]
@@ -1624,11 +1278,12 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
     assert!(retired["nextRun"].is_null(), "{retired}");
 
     // Account access to agents belonged to the earlier membership as well.
-    let refused = request(&relay, &cookie, &session, Method::POST, &rules_path)
+    let refused = relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &rules_path)
         .json(&json!({ "definition": definition, "enabled": true }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     let status = refused.status();
     let error: Value = refused.json().await.unwrap();
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
@@ -1639,63 +1294,44 @@ async fn offline_removal_and_reinvitation_do_not_revive_old_hook_rule_commitment
             .contains("access to this agent"),
         "{error}"
     );
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::PUT,
-            &rule_path
-        )
+    relay
+        .owner_session_request(Method::PUT, &rule_path)
         .json(&json!({
             "ruleId": rule_id,
             "revision": retired["revision"],
             "definition": definition,
         }))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::FORBIDDEN
-    );
+        .expect_status(StatusCode::FORBIDDEN)
+        .await;
 
     allow_main(&relay, &session).await;
-    assert_eq!(
-        request(&relay, &cookie, &session, Method::PUT, &rule_path)
-            .json(&json!({
-                "ruleId": rule_id,
-                "revision": retired["revision"],
-                "definition": definition,
-            }))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        request(
-            &relay,
+    relay
+        .app
+        .session_request(&cookie, &session, Method::PUT, &rule_path)
+        .json(&json!({
+            "ruleId": rule_id,
+            "revision": retired["revision"],
+            "definition": definition,
+        }))
+        .expect_status(StatusCode::CONFLICT)
+        .await;
+    relay
+        .app
+        .session_request(
             &cookie,
             &session,
             Method::POST,
             &format!("{rule_path}/enabled"),
         )
         .json(&json!({ "ruleId": rule_id, "enabled": true }))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::CONFLICT
-    );
-    let replacement: Value = request(&relay, &cookie, &session, Method::POST, &rules_path)
+        .expect_status(StatusCode::CONFLICT)
+        .await;
+    let replacement: Value = relay
+        .app
+        .session_request(&cookie, &session, Method::POST, &rules_path)
         .json(&json!({ "definition": definition, "enabled": true }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(replacement["blocks"], json!([]));
     assert!(replacement["nextRun"].is_number(), "{replacement}");
     assert_eq!(replacement["creatorAccountId"], session["account"]["id"]);
@@ -1709,27 +1345,24 @@ async fn leaving_or_deleting_the_creator_account_stops_their_schedules() {
         let email = "departing-author@example.test";
         let (cookie, session) = member(&relay, email).await;
         let id = relay.session["installations"][0]["id"].as_str().unwrap();
-        let rule: Value = request(
-            &relay,
-            &cookie,
-            &session,
-            Method::POST,
-            &format!("/api/installations/{id}/api/hook-rules"),
-        )
-        .json(&json!({
-            "definition": clock_rule_definition(
-                "Member commitment",
-                "Scheduled work",
-                cairn_installation::config::MAIN_AGENT_ID,
-            ),
-            "enabled": true,
-        }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        let rule: Value = relay
+            .app
+            .session_request(
+                &cookie,
+                &session,
+                Method::POST,
+                &format!("/api/installations/{id}/api/hook-rules"),
+            )
+            .json(&json!({
+                "definition": clock_rule_definition(
+                    "Member commitment",
+                    "Scheduled work",
+                    cairn_installation::config::MAIN_AGENT_ID,
+                ),
+                "enabled": true,
+            }))
+            .response_json()
+            .await;
         let path = if deleting_account {
             "/api/account/delete".to_owned()
         } else {
@@ -1740,20 +1373,13 @@ async fn leaving_or_deleting_the_creator_account_stops_their_schedules() {
         } else {
             Method::DELETE
         };
-        let response = request(&relay, &cookie, &session, method, &path)
+        relay
+            .app
+            .session_request(&cookie, &session, method, &path)
             .json(&json!({ "email": email }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::NO_CONTENT);
-        let listed: Value = relay
-            .get("/hook-rules")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+            .expect_status(StatusCode::NO_CONTENT)
+            .await;
+        let listed: Value = relay.get("/hook-rules").response_json().await;
         let stored = listed["rules"]
             .as_array()
             .unwrap()
@@ -1774,20 +1400,14 @@ async fn member_order_uses_insertion_time_after_a_blocked_acceptance() {
 
     let relay = RelayedInstallation::new(axum::Router::new()).await;
     let id = relay.session["installations"][0]["id"].as_str().unwrap();
-    let invitation: Value = request(
-        &relay,
-        &relay.cookie,
-        &relay.session,
-        Method::POST,
-        &format!("/api/installations/{id}/sharing/invitations"),
-    )
-    .json(&json!({ "email": "blocked-member@example.test" }))
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
+    let invitation: Value = relay
+        .owner_session_request(
+            Method::POST,
+            &format!("/api/installations/{id}/sharing/invitations"),
+        )
+        .json(&json!({ "email": "blocked-member@example.test" }))
+        .response_json()
+        .await;
     let (cookie, session) = login(&relay.app, "blocked-member@example.test").await;
     let account = session["account"]["id"].as_str().unwrap();
 
@@ -1801,8 +1421,7 @@ async fn member_order_uses_insertion_time_after_a_blocked_acceptance() {
         .fetch_one(&mut *lock)
         .await
         .unwrap();
-    let acceptance = request(
-        &relay,
+    let acceptance = relay.app.session_request(
         &cookie,
         &session,
         Method::POST,
@@ -1811,7 +1430,7 @@ async fn member_order_uses_insertion_time_after_a_blocked_acceptance() {
             invitation["id"].as_str().unwrap()
         ),
     );
-    let accepting = tokio::spawn(async move { acceptance.send().await.unwrap() });
+    let accepting = tokio::spawn(async move { acceptance.response().await });
 
     // Observe the real wait, and a time strictly later than its transaction start.
     // This avoids scheduling assumptions or a fixed sleep between request and release.
@@ -1858,39 +1477,27 @@ async fn author_policy_requires_the_current_machine_identity_and_never_browser_c
     .unwrap();
     let id = identity["installationId"].as_str().unwrap();
     let endpoint = format!("{}/api/relay/{id}/task-authors", relay.app.url);
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(&endpoint)
-            .header("cookie", &relay.cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(&endpoint)
-            .bearer_auth("wrong")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    relay
+        .app
+        .client
+        .get(&endpoint)
+        .header("cookie", &relay.cookie)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    relay
+        .app
+        .client
+        .get(&endpoint)
+        .bearer_auth("wrong")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     let response = relay
         .app
         .client
         .get(&endpoint)
         .bearer_auth(identity["token"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["cache-control"], "no-store");
     let policy: Value = response.json().await.unwrap();
     assert_eq!(
@@ -1906,12 +1513,8 @@ async fn author_policy_requires_the_current_machine_identity_and_never_browser_c
         .client
         .get(&endpoint)
         .bearer_auth(identity["token"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(policy["members"][0]["account_id"], account);
     assert!(policy["members"][0].get("joined_at").is_none());
     assert!(
@@ -1921,32 +1524,17 @@ async fn author_policy_requires_the_current_machine_identity_and_never_browser_c
             .is_empty()
     );
 
-    assert_eq!(
-        request(
-            &relay,
-            &relay.cookie,
-            &relay.session,
-            Method::POST,
-            &format!("/api/installations/{id}/detach")
-        )
+    relay
+        .owner_session_request(Method::POST, &format!("/api/installations/{id}/detach"))
         .json(&json!({}))
-        .send()
-        .await
-        .unwrap()
-        .status(),
-        StatusCode::NO_CONTENT
-    );
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(&endpoint)
-            .bearer_auth(identity["token"].as_str().unwrap())
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    relay
+        .app
+        .client
+        .get(&endpoint)
+        .bearer_auth(identity["token"].as_str().unwrap())
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     relay.close().await;
 }

@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, login};
 use reqwest::StatusCode;
 use serde_json::Value;
@@ -18,10 +20,8 @@ async fn an_account_lists_and_revokes_only_its_own_sessions_and_live_streams() {
         .client
         .get(format!("{}/api/account/sessions", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     let sessions: Value = response.json().await.unwrap();
     let sessions = sessions["sessions"].as_array().unwrap();
     assert_eq!(sessions.len(), 2);
@@ -41,58 +41,45 @@ async fn an_account_lists_and_revokes_only_its_own_sessions_and_live_streams() {
         relay.app.url,
         target["id"].as_str().unwrap()
     );
-    let rejected = relay
+    relay
         .app
         .client
         .delete(&route)
         .header("origin", &relay.app.url)
         .header("cookie", stranger_cookie)
         .header("x-csrf-token", stranger_session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(rejected.status(), StatusCode::NOT_FOUND);
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     let mut stream = relay
         .app
         .client
         .get(format!("{}/chats/stream", relay.base))
         .header("cookie", &other_cookie)
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     stream.chunk().await.unwrap().unwrap();
-    let revoked = relay
+    relay
         .app
         .client
         .delete(&route)
         .header("origin", &relay.app.url)
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     tokio::time::timeout(Duration::from_secs(1), async {
         while let Ok(Some(_)) = stream.chunk().await {}
     })
     .await
     .expect("individual session revocation must end its idle relay stream immediately");
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(format!("{}/chats", relay.base))
-            .header("cookie", &other_cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay
+        .app
+        .client
+        .get(format!("{}/chats", relay.base))
+        .header("cookie", &other_cookie)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     let serialized = serde_json::to_string(sessions).unwrap();
     assert!(!serialized.contains("digest"));
     assert!(!serialized.contains("csrf"));
@@ -116,56 +103,40 @@ async fn revoking_other_devices_preserves_the_caller_and_can_revoke_the_current_
             relay.session["csrf"].as_str().unwrap(),
         ),
     ] {
-        let rejected = relay
+        relay
             .app
             .client
             .post(&route)
             .header("origin", origin)
             .header("cookie", &relay.cookie)
             .header("x-csrf-token", csrf)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
-    let revoked = relay
+    relay
         .app
         .client
         .post(&route)
         .header("origin", &relay.app.url)
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(format!("{}/chats", relay.base))
-            .header("cookie", other_cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
+    relay.get("/chats").expect_status(StatusCode::OK).await;
+    relay
+        .app
+        .client
+        .get(format!("{}/chats", relay.base))
+        .header("cookie", other_cookie)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     let remaining: Value = relay
         .app
         .client
         .get(format!("{}/api/account/sessions", relay.app.url))
         .header("cookie", &relay.cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(remaining["sessions"].as_array().unwrap().len(), 1);
     let current = remaining["sessions"][0]["id"].as_str().unwrap();
     let revoked = relay
@@ -175,31 +146,25 @@ async fn revoking_other_devices_preserves_the_caller_and_can_revoke_the_current_
         .header("origin", &relay.app.url)
         .header("cookie", &relay.cookie)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     assert!(
         revoked.headers()["set-cookie"]
             .to_str()
             .unwrap()
             .contains("Max-Age=0")
     );
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::UNAUTHORIZED
-    );
+    relay
+        .get("/chats")
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     let stranger: Value = relay
         .app
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", stranger_cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(stranger["authenticated"], true);
     relay.close().await;
 }
@@ -226,9 +191,8 @@ async fn sessions_show_a_bounded_device_description_and_hide_expired_devices() {
             "Lost phone \u{202e}browser\u{202c} café\u{2066}\u{2069}",
         )
         .json(&serde_json::json!({ "challenge": challenge["challenge"], "code": code }))
-        .send()
-        .await
-        .unwrap();
+        .response()
+        .await;
     let cookie = signed_in.headers()["set-cookie"]
         .to_str()
         .unwrap()
@@ -240,12 +204,8 @@ async fn sessions_show_a_bounded_device_description_and_hide_expired_devices() {
         .client
         .get(format!("{}/api/account/sessions", app.url))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(sessions["sessions"][0]["device"], "Lost phone browser café");
     assert!(
         sessions["sessions"][0]["createdAt"]
@@ -257,14 +217,11 @@ async fn sessions_show_a_bounded_device_description_and_hide_expired_devices() {
         .execute(&app.pool)
         .await
         .unwrap();
-    let expired = app
-        .client
+    app.client
         .get(format!("{}/api/account/sessions", app.url))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     query("UPDATE account_rate_limits SET resets_at = now() - interval '1 second' WHERE key LIKE 'email:%'")
         .execute(&app.pool).await.unwrap();
     let (cookie, _) = login(&app, "devices@example.test").await;
@@ -272,12 +229,8 @@ async fn sessions_show_a_bounded_device_description_and_hide_expired_devices() {
         .client
         .get(format!("{}/api/account/sessions", app.url))
         .header("cookie", &cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(sessions["sessions"].as_array().unwrap().len(), 1);
     assert_eq!(sessions["sessions"][0]["current"], true);
     app.close().await;
@@ -302,10 +255,8 @@ async fn generated_account_methods_are_scoped_to_the_beacon_session_without_an_i
             .client
             .get(&route)
             .header("cookie", active_cookie)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect_status(StatusCode::OK)
+            .await;
         let output: ListAccountMethodsOutput = response.json().await.unwrap();
         let methods = output.methods;
         assert_eq!(methods.len(), 1);
@@ -320,29 +271,21 @@ async fn generated_account_methods_are_scoped_to_the_beacon_session_without_an_i
         );
     }
     // An installation grant (or an arbitrary bearer) is never a Beacon cookie.
-    let denied = app
-        .client
+    app.client
         .get(&route)
         .bearer_auth("installation-grant")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     query("DELETE FROM web_sessions WHERE account_id = $1")
         .bind(account)
         .execute(&app.pool)
         .await
         .unwrap();
-    assert_eq!(
-        app.client
-            .get(&route)
-            .header("cookie", cookie)
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    app.client
+        .get(&route)
+        .header("cookie", cookie)
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
     app.close().await;
 }
 
@@ -359,9 +302,8 @@ async fn account_methods_remain_at_beacon_when_the_installation_goes_offline() {
         .client
         .get(&route)
         .header("cookie", &relay.cookie)
-        .send()
+        .response()
         .await
-        .unwrap()
         .json()
         .await
         .unwrap();
@@ -373,12 +315,8 @@ async fn account_methods_remain_at_beacon_when_the_installation_goes_offline() {
                 .client
                 .get(format!("{}/api/account/session", relay.app.url))
                 .header("cookie", &relay.cookie)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+                .response_json()
+                .await;
             if status["installations"][0]["online"] == false {
                 break;
             }
@@ -392,9 +330,8 @@ async fn account_methods_remain_at_beacon_when_the_installation_goes_offline() {
         .client
         .get(&route)
         .header("cookie", &relay.cookie)
-        .send()
+        .response()
         .await
-        .unwrap()
         .json()
         .await
         .unwrap();

@@ -79,25 +79,9 @@ impl CommitGate {
 
 async fn fixture() -> (tempfile::TempDir, Arc<Service>, Lease) {
     let root = tempfile::tempdir().unwrap();
-    let s = Service::new(crate::config::Config {
-        data_dir: root.path().join("data"),
-        home: root.path().join("home"),
-        workspace_roots: vec![root.path().into()],
-        public_url: "http://localhost:4310".into(),
-        host: "127.0.0.1".into(),
-        port: 0,
-        codex_bin: "unused".into(),
-        claude_bin: "unused".into(),
-        opencode_bin: "unused".into(),
-        opencode_go_usage_url: crate::accounts::opencode::USAGE_URL.into(),
-        antigravity_bin: "agy".into(),
-        concurrency: 1,
-        logger: false,
-        worker_enabled: false,
-        runner_url: String::new(),
-    })
-    .await
-    .unwrap();
+    let s = Service::new(crate::config::Config::for_test(root.path()))
+        .await
+        .unwrap();
     let account = super::super::Account::new(
         Provider::Codex,
         "History test",

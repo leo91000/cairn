@@ -29,6 +29,14 @@ const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupte
 // Native startup can spend two minutes waiting for disk ownership before it
 // initializes the filesystem and starts the provider.
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
+const NATIVE_PREPARATION_LIMIT: Duration = Duration::from_secs(480);
+
+enum TurnStart {
+    Pending(Option<(u64, bool)>),
+    Started(u64),
+    NotAdmitted,
+}
+
 const TURN_RECEIPT_REQUEST_TIMEOUT: Duration = Duration::from_secs(25);
 const TURN_RECONNECT_GRACE: Duration = Duration::from_secs(30);
 const TURN_RECONNECT_DELAY: Duration = Duration::from_secs(1);
@@ -246,13 +254,75 @@ impl Controller {
         self.observe_turn(turn).await
     }
 
+    async fn poll_turn_start(&self, start_url: &str) -> Result<TurnStart> {
+        let response = self
+            .http
+            .get(start_url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(30))
+            .send()
+            .await
+            .map_err(|_| Error::unavailable("Provider turn start response was unavailable."))?;
+        match response.status() {
+            StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
+                let progress = if response.status() == StatusCode::ACCEPTED {
+                    let stream = response
+                        .bytes_stream()
+                        .map(|result| result.map_err(std::io::Error::other));
+                    crate::process::read_bounded(tokio_util::io::StreamReader::new(stream), 1024)
+                        .await
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                        .and_then(|value| {
+                            Some((
+                                value["nativePreparationProgress"].as_u64()?,
+                                value["nativePreparationPressure"] == true,
+                            ))
+                        })
+                } else {
+                    None
+                };
+                Ok(TurnStart::Pending(progress))
+            }
+            status if status.is_success() => {
+                let body = response.bytes().await.map_err(|_| {
+                    Error::unavailable("Provider turn start response body was interrupted.")
+                })?;
+                let started: Value = serde_json::from_slice(&body).map_err(Error::internal)?;
+                started["offset"]
+                    .as_u64()
+                    .map(TurnStart::Started)
+                    .ok_or_else(|| Error::bad("Invalid turn start cursor."))
+            }
+            status => {
+                if status == StatusCode::CONFLICT {
+                    let stream = response
+                        .bytes_stream()
+                        .map(|result| result.map_err(std::io::Error::other));
+                    let body = crate::process::read_bounded(
+                        tokio_util::io::StreamReader::new(stream),
+                        ERROR_BODY_LIMIT,
+                    )
+                    .await?;
+                    let error: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
+                        return Ok(TurnStart::NotAdmitted);
+                    }
+                }
+                Err(Error::unavailable(format!(
+                    "Provider turn did not start (HTTP {status})."
+                )))
+            }
+        }
+    }
+
     async fn observe_turn(&self, turn: &str) -> Result<i32> {
         uuid(turn)?;
         let start_url = format!("{}/turn/{turn}/start", self.url);
-        let budget = std::env::var(NATIVE_START_OBSERVE_UNTIL_ENV)
+        let fixed = std::env::var(NATIVE_START_OBSERVE_UNTIL_ENV)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
-            .map_or(TURN_START_TIMEOUT, |until| {
+            .map(|until| {
                 Duration::from_millis(
                     until
                         .saturating_sub(crate::config::now())
@@ -260,60 +330,45 @@ impl Controller {
                         as u64,
                 )
             });
-        let offset = tokio::time::timeout(budget, async {
-            loop {
-                let response = self
-                    .http
-                    .get(&start_url)
-                    .bearer_auth(&self.token)
-                    .timeout(Duration::from_secs(30))
-                    .send()
-                    .await
-                    .map_err(|_| {
-                        Error::unavailable("Provider turn start response was unavailable.")
-                    })?;
-                match response.status() {
-                    StatusCode::SERVICE_UNAVAILABLE | StatusCode::ACCEPTED => {
-                        // Observe the same attempt while its environment prepares.
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                    status if status.is_success() => {
-                        let body = response.bytes().await.map_err(|_| {
-                            Error::unavailable("Provider turn start response body was interrupted.")
-                        })?;
-                        let started: Value =
-                            serde_json::from_slice(&body).map_err(Error::internal)?;
-                        return started["offset"]
-                            .as_u64()
-                            .map(Some)
-                            .ok_or_else(|| Error::bad("Invalid turn start cursor."));
-                    }
-                    status => {
-                        if status == StatusCode::CONFLICT {
-                            let stream = response
-                                .bytes_stream()
-                                .map(|result| result.map_err(std::io::Error::other));
-                            let body = crate::process::read_bounded(
-                                tokio_util::io::StreamReader::new(stream),
-                                ERROR_BODY_LIMIT,
-                            )
-                            .await?;
-                            let error: Value = serde_json::from_slice(&body).unwrap_or_default();
-                            if error["code"] == ANTIGRAVITY_TURN_NOT_ADMITTED {
-                                return Ok(None);
-                            }
+        let started = Instant::now();
+        let limit = started + fixed.unwrap_or(NATIVE_PREPARATION_LIMIT);
+        let mut deadline = started + fixed.unwrap_or(TURN_START_TIMEOUT);
+        let mut previous = None;
+        let timeout =
+            || Error::unavailable("Provider turn did not start before the preparation deadline.");
+        let offset = loop {
+            if Instant::now() >= deadline {
+                return Err(timeout());
+            }
+            let poll = tokio::time::timeout_at(deadline, self.poll_turn_start(&start_url))
+                .await
+                .map_err(|_| timeout())??;
+            match poll {
+                TurnStart::Started(offset) => break Some(offset),
+                TurnStart::NotAdmitted => break None,
+                TurnStart::Pending(progress) => {
+                    // Establish a baseline first. A static receipt (or an older
+                    // controller) keeps the original timer. A recovery cutoff
+                    // can never move, even when preparation is progressing.
+                    if let Some((value, pressure)) = progress
+                        && fixed.is_none()
+                    {
+                        // Pressure alone buys one fixed grace, never a rolling lease.
+                        if pressure {
+                            deadline = deadline.max(started + Duration::from_secs(300));
                         }
-                        return Err(Error::unavailable(format!(
-                            "Provider turn did not start (HTTP {status})."
-                        )));
+                        if previous.is_some_and(|last| value > last) {
+                            deadline = deadline.max(limit.min(Instant::now() + TURN_START_TIMEOUT));
+                        }
+                        previous = Some(previous.unwrap_or(0).max(value));
                     }
+                    tokio::time::sleep_until(
+                        deadline.min(Instant::now() + Duration::from_millis(250)),
+                    )
+                    .await;
                 }
             }
-        })
-        .await
-        .map_err(|_| {
-            Error::unavailable("Provider turn did not start before the preparation deadline.")
-        })??;
+        };
         let Some(offset) = offset else {
             let event = json!({
                 "type": "antigravity.controller_unstarted",
@@ -1832,6 +1887,81 @@ mod physical_result_tests {
             error.message,
             "Provider turn start response body was interrupted."
         );
+    }
+
+    #[tokio::test]
+    async fn native_preparation_deadline_follows_only_advancing_work_and_stays_bounded() {
+        use axum::{Json, Router, response::IntoResponse, routing::get};
+        use std::sync::{Arc, atomic::AtomicU64};
+
+        for (advancing, pressure, ready_after, succeeds) in [
+            (false, false, 11, false),
+            (false, true, 11, true),
+            (false, true, 17, false),
+            (true, false, 11, true),
+            (true, true, 26, false),
+        ] {
+            let attempt = crate::config::id();
+            let turn = crate::config::id();
+            let receipt = json!({
+                "attemptId": attempt,
+                "generation": "fixture",
+                "turnId": turn,
+                "code": 0,
+                "logStart": 0,
+                "logEnd": 0,
+            });
+            let observed = Arc::new(AtomicU64::new(0));
+            let app = Router::new()
+                .route(
+                    "/runs/{attempt}/turn/{turn}/start",
+                    get(move || {
+                        let poll = observed.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            if poll >= ready_after {
+                                return Json(json!({ "offset": 0 })).into_response();
+                            }
+                            // One real controller long poll, accelerated on this test runtime.
+                            tokio::time::pause();
+                            tokio::time::advance(Duration::from_secs(20)).await;
+                            tokio::time::resume();
+                            let pending = json!({
+                                "pending": true,
+                                "nativePreparationProgress": if advancing { poll + 1 } else { 1 },
+                                "nativePreparationPressure": pressure,
+                            });
+                            (StatusCode::ACCEPTED, Json(pending)).into_response()
+                        }
+                    }),
+                )
+                .route(
+                    "/runs/{attempt}/turn/{turn}",
+                    get(move || async move { Json(receipt) }),
+                )
+                .route(
+                    "/runs/{attempt}/logs",
+                    get(|| async {
+                        axum::body::Body::from_stream(futures_util::stream::pending::<
+                            std::io::Result<Vec<u8>>,
+                        >())
+                    }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let controller = Controller {
+                http: reqwest::Client::new(),
+                url: format!("http://{address}/runs/{attempt}"),
+                token: "fixture".into(),
+            };
+            let result = controller.observe_turn(&turn).await;
+            server.abort();
+            if succeeds {
+                assert_eq!(result.unwrap(), 0);
+            } else {
+                assert!(result.unwrap_err().message.contains("preparation deadline"));
+            }
+        }
     }
 
     #[tokio::test]

@@ -647,11 +647,12 @@ function scrolled() {
   measureEnd()
   scrolling.value = true
   clearTimeout(scrollEnd)
-  // Writing scrollTop during a wheel or keyboard animation stops WebKit's scroll.
-  // Wait for the gesture to finish before measuring and correcting its anchor.
   scrollEnd = setTimeout(() => {
     scrolling.value = false
-    void finishPause()
+    // A gap between frames can outlast this timer. Correcting the anchor then
+    // cancels Home in WebKit. Only infer completion without native scrollend.
+    if (!('onscrollend' in el))
+      void finishPause()
   }, 150)
   schedulePaging()
   savePosition()
@@ -790,6 +791,7 @@ defineExpose({
             role="region"
             aria-label="Activity output"
             @scroll="scrolled"
+            @scrollend="finishPause"
           >
             <!-- As on Android, a short conversation starts at the top, where its reply is written; a
                  run's short activity sits at the bottom, next to the latest step. -->

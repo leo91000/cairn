@@ -3,109 +3,96 @@ use cairn_contracts::{
 };
 use serde_json::Value;
 
-/// Changes prepared by the named admission/control/settlement operations. Nullable
-/// assignments distinguish clearing a value from leaving it untouched. Unlike a
-/// JSON merge, every lifecycle assignment is checked by Rust and SQL.
-#[derive(Default)]
-pub struct RunChanges {
-    pub placement: Option<Box<crate::nodes::run_placement::PlacementChanges>>,
-    pub snapshot: Option<ConversationSnapshot>,
-    pub project_id: Option<Option<String>>,
-    pub status: Option<RunStatus>,
-    pub created_at: Option<i64>,
-    pub started_at: Option<Option<i64>>,
-    pub finished_at: Option<Option<i64>>,
-    pub summary: Option<String>,
-    pub error: Option<Option<String>>,
-    pub session_id: Option<Option<String>>,
-    pub workspace: Option<Option<String>>,
-    pub recovery_pending: Option<bool>,
-    pub resume_available: Option<bool>,
-    pub resume_count: Option<u32>,
-    pub cancel_requested_at: Option<Option<i64>>,
-    pub account_id: Option<Option<String>>,
-    pub account_name: Option<Option<String>>,
-    pub account_wait_reason: Option<Option<String>>,
-    pub account_required: Option<Option<AgentProvider>>,
-    pub provider: Option<Option<AgentProvider>>,
-    pub capacity_wait_until: Option<Option<i64>>,
-    pub requested_by: Option<Option<ConversationRequester>>,
-    pub retry: Option<Option<Retry>>,
-    /// Temporary payload adapter for unconverted domains only.
-    pub boundary: Option<Value>,
+// A field listed here is always applied to the matching state field.
+// The outer Option means "no change", including for nullable fields.
+macro_rules! run_changes {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        /// Changes prepared by the named admission, control and settlement operations.
+        #[derive(Default)]
+        pub struct RunChanges {
+            pub placement: Option<Box<crate::nodes::run_placement::PlacementChanges>>,
+            pub snapshot: Option<ConversationSnapshot>,
+            $(pub $field: Option<$ty>,)+
+            /// Temporary payload adapter for unconverted domains only.
+            pub boundary: Option<Value>,
+        }
+
+        impl RunChanges {
+            pub fn apply(
+                self,
+                state: &mut ExecutionState,
+            ) -> (Option<ConversationSnapshot>, Option<Value>) {
+                $(
+                    if let Some(value) = self.$field {
+                        state.$field = value;
+                    }
+                )+
+                if let Some(snapshot) = &self.snapshot {
+                    state.provider = Some(snapshot.agent.settings.provider);
+                }
+                (self.snapshot, self.boundary)
+            }
+        }
+    };
+}
+
+run_changes! {
+    project_id: Option<String>,
+    status: RunStatus,
+    created_at: i64,
+    started_at: Option<i64>,
+    finished_at: Option<i64>,
+    summary: String,
+    error: Option<String>,
+    session_id: Option<String>,
+    workspace: Option<String>,
+    recovery_pending: bool,
+    resume_available: bool,
+    resume_count: u32,
+    cancel_requested_at: Option<i64>,
+    account_id: Option<String>,
+    account_name: Option<String>,
+    account_wait_reason: Option<String>,
+    account_required: Option<AgentProvider>,
+    provider: Option<AgentProvider>,
+    capacity_wait_until: Option<i64>,
+    requested_by: Option<ConversationRequester>,
+    retry: Option<Retry>,
 }
 
 impl RunChanges {
-    pub fn apply(
-        self,
-        state: &mut ExecutionState,
-    ) -> (Option<ConversationSnapshot>, Option<Value>) {
-        if let Some(value) = self.project_id {
-            state.project_id = value;
+    pub fn status(status: RunStatus) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::default()
         }
-        if let Some(value) = self.status {
-            state.status = value;
+    }
+
+    pub fn finished(status: RunStatus, at: i64) -> Self {
+        Self {
+            finished_at: Some(Some(at)),
+            ..Self::status(status)
         }
-        if let Some(value) = self.created_at {
-            state.created_at = value;
+    }
+
+    pub fn cancel_requested_at(at: Option<i64>) -> Self {
+        Self {
+            cancel_requested_at: Some(at),
+            ..Self::default()
         }
-        if let Some(value) = self.started_at {
-            state.started_at = value;
+    }
+
+    pub fn snapshot(snapshot: ConversationSnapshot) -> Self {
+        Self {
+            snapshot: Some(snapshot),
+            ..Self::default()
         }
-        if let Some(value) = self.finished_at {
-            state.finished_at = value;
+    }
+
+    pub fn retry(retry: Option<Retry>) -> Self {
+        Self {
+            retry: Some(retry),
+            ..Self::default()
         }
-        if let Some(value) = self.summary {
-            state.summary = value;
-        }
-        if let Some(value) = self.error {
-            state.error = value;
-        }
-        if let Some(value) = self.session_id {
-            state.session_id = value;
-        }
-        if let Some(value) = self.workspace {
-            state.workspace = value;
-        }
-        if let Some(value) = self.recovery_pending {
-            state.recovery_pending = value;
-        }
-        if let Some(value) = self.resume_available {
-            state.resume_available = value;
-        }
-        if let Some(value) = self.resume_count {
-            state.resume_count = value;
-        }
-        if let Some(value) = self.cancel_requested_at {
-            state.cancel_requested_at = value;
-        }
-        if let Some(value) = self.account_id {
-            state.account_id = value;
-        }
-        if let Some(value) = self.account_name {
-            state.account_name = value;
-        }
-        if let Some(value) = self.account_wait_reason {
-            state.account_wait_reason = value;
-        }
-        if let Some(value) = self.account_required {
-            state.account_required = value;
-        }
-        if let Some(value) = self.provider {
-            state.provider = value;
-        }
-        if let Some(snapshot) = &self.snapshot {
-            state.provider = Some(snapshot.agent.settings.provider);
-        }
-        if let Some(value) = self.capacity_wait_until {
-            state.capacity_wait_until = value;
-        }
-        if let Some(value) = self.requested_by {
-            state.requested_by = value;
-        }
-        if let Some(value) = self.retry {
-            state.retry = value;
-        }
-        (self.snapshot, self.boundary)
     }
 }

@@ -1,16 +1,14 @@
 import type { ChatEvent } from '../../../packages/contracts/generated/typescript/ChatEvent'
 import Ajv from 'ajv'
 import { expect, it } from 'vitest'
-import eventSchema from '../../../packages/contracts/generated/ChatEvent.json'
-import windowSchema from '../../../packages/contracts/generated/ChatHistoryWindowOutput.json'
-import historySchema from '../../../packages/contracts/generated/HistoryPage.json'
+import { contractSchema } from '../../../packages/contracts/schema'
 import corpus from '../../../tests/fixtures/event-contracts.json'
 
 it('qualifies generated durable events, unknown engine frames and history cursors', () => {
   const ajv = new Ajv({ strict: false })
-  const event = ajv.compile(eventSchema)
-  const history = ajv.compile(historySchema)
-  const window = ajv.compile(windowSchema)
+  const event = ajv.compile(contractSchema('ChatEvent'))
+  const history = ajv.compile(contractSchema('HistoryPage'))
+  const window = ajv.compile(contractSchema('ChatHistoryWindowOutput'))
   const values: ChatEvent[] = corpus.events
   for (const value of values)
     expect(event(value), JSON.stringify(event.errors)).toBe(true)

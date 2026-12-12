@@ -5,12 +5,12 @@ import addFormats from 'ajv-formats'
 import { createApp, h, shallowRef } from 'vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
 import ChatQuestions from '../../apps/web/src/components/ChatQuestions.vue'
-import questionSchema from '../../packages/contracts/generated/ChatQuestion.json'
+import { contractSchema } from '../../packages/contracts/schema'
 import '../../apps/web/src/styles/index.css'
 
 const ajv = new Ajv({ strict: false, useDefaults: true })
 addFormats(ajv)
-const validate = ajv.compile<ChatQuestion>(questionSchema)
+const validate = ajv.compile<ChatQuestion>(contractSchema('ChatQuestion'))
 const questions = shallowRef<ChatQuestion[]>([])
 const history = shallowRef<TimelineEntry[]>([])
 const readOnly = shallowRef(false)

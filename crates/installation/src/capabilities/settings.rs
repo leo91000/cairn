@@ -6,141 +6,42 @@ use crate::{
     store::Db,
 };
 use cairn_contracts::*;
-use serde_json::{Value, json};
+use serde_json::Value;
 
-pub(crate) struct SettingsOperation {
-    pub name: &'static str,
-    scope: &'static str,
-    description: &'static str,
-}
-
-pub(crate) const SETTINGS_OPERATIONS: &[SettingsOperation] = &[
-    SettingsOperation {
-        name: "get_node_runtime_settings",
-        scope: "read",
-        description: "Read the installation's node disconnection and shutdown deadlines. Conversation disks remain local to their node.",
-    },
-    SettingsOperation {
-        name: "save_node_runtime_settings",
-        scope: "manage",
-        description: "Save the installation's node disconnection and shutdown deadlines.",
-    },
-    SettingsOperation {
-        name: "get_chat_plan_settings",
-        scope: "read",
-        description: "Read whether new chat plan requests are enabled for this installation and the current revision. Disabled by default, including existing installations.",
-    },
-    SettingsOperation {
-        name: "save_chat_plan_settings",
-        scope: "manage",
-        description: "Enable or disable new chat plan requests for this installation at the expected revision. Already accepted plan requests and questionnaire answers keep their read-only boundary.",
-    },
-    SettingsOperation {
-        name: "get_task_storage_limits",
-        scope: "read",
-        description: "Read the installation's per-task disk growth limit and revision. Workspace and managed temporary files share the limit; existing larger allowances are preserved.",
-    },
-    SettingsOperation {
-        name: "save_task_storage_limits",
-        scope: "manage",
-        description: "Save the installation's per-task disk growth limit at the expected revision. Applies to future growth without shrinking existing workspaces. Task agents may reduce the limit but cannot increase it.",
-    },
-    SettingsOperation {
-        name: "get_coding_agent_configuration",
-        scope: "read",
-        description: "Read effective editable native Codex, Claude Code, OpenCode or Antigravity configuration, installation inheritance, form fields, revision and managed restrictions. Credentials are never included.",
-    },
-    SettingsOperation {
-        name: "preview_coding_agent_configuration",
-        scope: "read",
-        description: "Validate a native document or form changes without saving. Returns the same effective document and form fields, preserving advanced options.",
-    },
-    SettingsOperation {
-        name: "save_coding_agent_configuration",
-        scope: "manage",
-        description: "Save revision-guarded native engine defaults or agent customizations. Applies at the next message without interrupting an active turn. Cannot expand Cairn resource grants or replace managed credentials, transport or tools.",
-    },
-    SettingsOperation {
-        name: "get_installation_settings",
-        scope: "read",
-        description: "Read the installation's public and MCP URLs, workspace roots, worker home, host concurrency, version, commit and protocol.",
-    },
-    SettingsOperation {
-        name: "get_installation_overview",
-        scope: "read",
-        description: "Count retained runs by status, agents, projects and hook rules, with host concurrency.",
-    },
-    SettingsOperation {
-        name: "list_audit",
-        scope: "read",
-        description: "List the 100 most recent installation changes, newest first. Each detail is the JSON recorded with its action.",
-    },
-];
-
-pub(crate) fn settings_operation(name: &str) -> Option<&'static SettingsOperation> {
-    SETTINGS_OPERATIONS.iter().find(|op| op.name == name)
+crate::capabilities::operations! {
+    SettingsOperation, SETTINGS_OPERATIONS, settings_operation;
+    "get_node_runtime_settings", "read", GetNodeRuntimeSettingsInput => NodeRuntimeSettings,
+        "Read the installation's node disconnection and shutdown deadlines. Conversation disks remain local to their node.";
+    "save_node_runtime_settings", "manage", NodeRuntimeSettings => NodeRuntimeSettings,
+        "Save the installation's node disconnection and shutdown deadlines.";
+    "get_chat_plan_settings", "read", GetChatPlanSettingsInput => ChatPlanSettings,
+        "Read whether new chat plan requests are enabled for this installation and the current revision. Disabled by default, including existing installations.";
+    "save_chat_plan_settings", "manage", ChatPlanSettings => ChatPlanSettings,
+        "Enable or disable new chat plan requests for this installation at the expected revision. Already accepted plan requests and questionnaire answers keep their read-only boundary.";
+    "get_task_storage_limits", "read", GetTaskStorageLimitsInput => TaskStorageLimits,
+        "Read the installation's per-task disk growth limit and revision. Workspace and managed temporary files share the limit; existing larger allowances are preserved.";
+    "save_task_storage_limits", "manage", TaskStorageLimits => TaskStorageLimits,
+        "Save the installation's per-task disk growth limit at the expected revision. Applies to future growth without shrinking existing workspaces. Task agents may reduce the limit but cannot increase it.";
+    "get_coding_agent_configuration", "read", CodingAgentConfigurationInput => CodingAgentConfiguration,
+        "Read effective editable native Codex, Claude Code, OpenCode or Antigravity configuration, installation inheritance, form fields, revision and managed restrictions. Credentials are never included.";
+    "preview_coding_agent_configuration", "read", EditCodingAgentConfigurationInput => CodingAgentConfiguration,
+        "Validate a native document or form changes without saving. Returns the same effective document and form fields, preserving advanced options.";
+    "save_coding_agent_configuration", "manage", EditCodingAgentConfigurationInput => CodingAgentConfiguration,
+        "Save revision-guarded native engine defaults or agent customizations. Applies at the next message without interrupting an active turn. Cannot expand Cairn resource grants or replace managed credentials, transport or tools.";
+    "get_installation_settings", "read", GetInstallationSettingsInput => InstallationSettings,
+        "Read the installation's public and MCP URLs, workspace roots, worker home, host concurrency, version, commit and protocol.";
+    "get_installation_overview", "read", GetInstallationOverviewInput => InstallationOverview,
+        "Count retained runs by status, agents, projects and hook rules, with host concurrency.";
+    "list_audit", "read", ListAuditInput => ListAuditOutput,
+        "List the 100 most recent installation changes, newest first. Each detail is the JSON recorded with its action.";
 }
 
 impl SettingsOperation {
-    pub(crate) fn descriptor(&self) -> Value {
-        let (input, output) = match self.name {
-            "get_node_runtime_settings" => (
-                schema_for::<GetNodeRuntimeSettingsInput>(Contract::Deserialize),
-                schema_for::<NodeRuntimeSettings>(Contract::Serialize),
-            ),
-            "save_node_runtime_settings" => (
-                schema_for::<NodeRuntimeSettings>(Contract::Deserialize),
-                schema_for::<NodeRuntimeSettings>(Contract::Serialize),
-            ),
-            "get_chat_plan_settings" => (
-                schema_for::<GetChatPlanSettingsInput>(Contract::Deserialize),
-                schema_for::<ChatPlanSettings>(Contract::Serialize),
-            ),
-            "save_chat_plan_settings" => (
-                schema_for::<ChatPlanSettings>(Contract::Deserialize),
-                schema_for::<ChatPlanSettings>(Contract::Serialize),
-            ),
-            "get_task_storage_limits" => (
-                schema_for::<GetTaskStorageLimitsInput>(Contract::Deserialize),
-                schema_for::<TaskStorageLimits>(Contract::Serialize),
-            ),
-            "save_task_storage_limits" => (
-                schema_for::<TaskStorageLimits>(Contract::Deserialize),
-                schema_for::<TaskStorageLimits>(Contract::Serialize),
-            ),
-            "get_coding_agent_configuration" => (
-                schema_for::<CodingAgentConfigurationInput>(Contract::Deserialize),
-                schema_for::<CodingAgentConfiguration>(Contract::Serialize),
-            ),
-            "preview_coding_agent_configuration" | "save_coding_agent_configuration" => (
-                schema_for::<EditCodingAgentConfigurationInput>(Contract::Deserialize),
-                schema_for::<CodingAgentConfiguration>(Contract::Serialize),
-            ),
-            "get_installation_settings" => (
-                schema_for::<GetInstallationSettingsInput>(Contract::Deserialize),
-                schema_for::<InstallationSettings>(Contract::Serialize),
-            ),
-            "get_installation_overview" => (
-                schema_for::<GetInstallationOverviewInput>(Contract::Deserialize),
-                schema_for::<InstallationOverview>(Contract::Serialize),
-            ),
-            "list_audit" => (
-                schema_for::<ListAuditInput>(Contract::Deserialize),
-                schema_for::<ListAuditOutput>(Contract::Serialize),
-            ),
-            _ => unreachable!("unknown settings operation"),
-        };
-        json!({
-            "name": self.name,
-            "description": self.description,
-            "inputSchema": input,
-            "outputSchema": output,
-            "_meta": { "securitySchemes": [{ "type": "oauth2", "scopes": [self.scope] }] },
-            "annotations": {
-                "readOnlyHint": self.scope == "read",
-                "destructiveHint": self.name == "save_task_storage_limits",
-                "openWorldHint": self.scope != "read",
-            },
+    fn annotations(&self) -> Value {
+        serde_json::json!({
+            "readOnlyHint": self.scope == "read",
+            "destructiveHint": self.name == "save_task_storage_limits",
+            "openWorldHint": self.scope != "read",
         })
     }
 

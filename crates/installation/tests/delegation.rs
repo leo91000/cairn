@@ -83,10 +83,7 @@ impl Fixture {
             .store
             .change_run(
                 &run_id,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Running),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
             )
             .await
             .unwrap();
@@ -995,11 +992,10 @@ async fn verify_paused_requester_task_wait(change: PausedTaskChange) {
         f.s.store
             .change_run(
                 &child_turn.run,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Succeeded),
-                    finished_at: Some(Some(now().max(deadline + 1))),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::finished(
+                    cairn_contracts::RunStatus::Succeeded,
+                    now().max(deadline + 1),
+                ),
             )
             .await
             .unwrap();
@@ -1062,10 +1058,7 @@ async fn delegated_tasks_can_be_waited_on_as_all_or_any_without_installation_acc
         f.s.store
             .change_run(
                 &first_turn.run,
-                cairn_installation::runs::RunChanges {
-                    status: Some(cairn_contracts::RunStatus::Failed),
-                    ..Default::default()
-                },
+                cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Failed),
             )
             .await
             .unwrap();

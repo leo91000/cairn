@@ -1,5 +1,7 @@
 mod common;
 
+use common::TestRequest;
+
 use common::{RelayedInstallation, seeded_artifact, seeded_conversation_artifact};
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -16,10 +18,8 @@ async fn visibility(relay: &RelayedInstallation, run: &str, artifact: &str, valu
         .header("origin", &relay.app.url)
         .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
         .json(&json!({ "visibility": value }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     response.json().await.unwrap()
 }
 
@@ -39,10 +39,8 @@ async fn reader_grant(relay: &RelayedInstallation) -> Value {
             "label": "Artifact reader",
             "scopes": ["read"],
         }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect_status(StatusCode::CREATED)
+        .await;
     response.json().await.unwrap()
 }
 
@@ -50,7 +48,7 @@ async fn invalidate_reader(relay: &RelayedInstallation, grant: &Value, invalidat
     match invalidation {
         "revoke" => {
             let installation = relay.session["installations"][0]["id"].as_str().unwrap();
-            let response = relay
+            relay
                 .app
                 .client
                 .delete(format!(
@@ -61,10 +59,8 @@ async fn invalidate_reader(relay: &RelayedInstallation, grant: &Value, invalidat
                 .header("cookie", &relay.cookie)
                 .header("origin", &relay.app.url)
                 .header("x-csrf-token", relay.session["csrf"].as_str().unwrap())
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+                .expect_status(StatusCode::OK)
+                .await;
         }
         "expire" => {
             use sha2::{Digest, Sha256};
@@ -160,8 +156,7 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
 
     // This client has neither the owner's session nor a public MCP grant.
     let anonymous = reqwest::Client::new();
-    let response = anonymous.get(public).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = anonymous.get(public).expect_status(StatusCode::OK).await;
     assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
 
     let chat_id = chat["id"].as_str().unwrap();
@@ -178,10 +173,10 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
             .unwrap()
             .is_none()
     );
-    assert_eq!(
-        anonymous.get(public).send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    anonymous
+        .get(public)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
 
     let service = relay.installation.clone();
     let purging = tokio::spawn(async move { service.cleanup_conversations().await });
@@ -209,8 +204,10 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
     assert_eq!(retained.visibility.as_deref(), Some("private"));
     assert!(retained.public_token.is_none() && retained.public_url.is_none());
     for method in [reqwest::Method::GET, reqwest::Method::HEAD] {
-        let response = anonymous.request(method, public).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = anonymous
+            .request(method, public)
+            .expect_status(StatusCode::NOT_FOUND)
+            .await;
         assert!(
             !response
                 .text()
@@ -266,10 +263,10 @@ async fn anonymous_links_stay_revoked_while_conversation_purge_removes_artifacts
             .unwrap()
     );
     assert!(!file.exists() && !preview.exists());
-    assert_eq!(
-        anonymous.get(public).send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    anonymous
+        .get(public)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
     server.abort();
 }
@@ -326,7 +323,7 @@ async fn admitted_artifact_reads_recheck_public_authorization() {
                 })
             };
             let request = artifact_call(&relay, token, operation, &input);
-            let pending = tokio::spawn(async move { request.send().await.unwrap() });
+            let pending = tokio::spawn(async move { request.response().await });
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while !ready.exists() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -406,9 +403,8 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
             .post(format!("{}{}", gate.target, uri.path()))
             .header("authorization", headers["authorization"].to_str().unwrap())
             .json(&input)
-            .send()
+            .response()
             .await
-            .unwrap()
             .error_for_status()
             .unwrap()
             .json::<bool>()
@@ -477,7 +473,7 @@ async fn artifact_reads_recheck_public_authorization_after_preparation() {
             };
             let request =
                 artifact_call(&relay, grant["token"].as_str().unwrap(), operation, &input);
-            let mut pending = tokio::spawn(async move { request.send().await.unwrap() });
+            let mut pending = tokio::spawn(async move { request.response().await });
             let finished_early = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 tokio::select! {
                     () = reached.notified() => false,
@@ -551,9 +547,8 @@ async fn public_file_is_an_beacon_read_only_link_with_security_headers_revocatio
             .request(method.clone(), public)
             .header("origin", "https://recipient.example")
             .header("range", "bytes=4-9")
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
         for (name, value) in [
             ("access-control-allow-origin", "*"),
@@ -584,36 +579,28 @@ async fn public_file_is_an_beacon_read_only_link_with_security_headers_revocatio
         );
     }
 
-    assert_eq!(
-        relay
-            .app
-            .client
-            .get(format!("{}/chats/{run}/artifacts", relay.base))
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::UNAUTHORIZED
-    );
+    relay
+        .app
+        .client
+        .get(format!("{}/chats/{run}/artifacts", relay.base))
+        .expect_status(StatusCode::UNAUTHORIZED)
+        .await;
 
-    assert_eq!(
-        relay
-            .app
-            .client
-            .post(public)
-            .body("changed")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::METHOD_NOT_ALLOWED
-    );
+    relay
+        .app
+        .client
+        .post(public)
+        .body("changed")
+        .expect_status(StatusCode::METHOD_NOT_ALLOWED)
+        .await;
 
     visibility(&relay, &run, &artifact, "private").await;
-    assert_eq!(
-        relay.app.client.get(public).send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .app
+        .client
+        .get(public)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
 
     let next = visibility(&relay, &run, &artifact, "public").await;
     assert_ne!(next["publicUrl"], shared["publicUrl"]);
@@ -626,12 +613,8 @@ async fn public_file_is_an_beacon_read_only_link_with_security_headers_revocatio
                 .client
                 .get(format!("{}/api/installations", relay.app.url))
                 .header("cookie", &relay.cookie)
-                .send()
-                .await
-                .unwrap()
-                .json()
-                .await
-                .unwrap();
+                .response_json()
+                .await;
             if installations[0]["online"] == false {
                 break;
             }
@@ -644,10 +627,8 @@ async fn public_file_is_an_beacon_read_only_link_with_security_headers_revocatio
         .app
         .client
         .get(next["publicUrl"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        .expect_status(StatusCode::SERVICE_UNAVAILABLE)
+        .await;
     assert_eq!(
         response.headers()["content-type"],
         "text/html; charset=utf-8"
@@ -679,10 +660,8 @@ async fn public_files_larger_than_a_relay_frame_stream_without_truncation() {
         .app
         .client
         .get(shared["publicUrl"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.bytes().await.unwrap().as_ref(), bytes.as_slice());
 
     // Public files of any size stream, compressed as before when accepted.
@@ -694,10 +673,8 @@ async fn public_files_larger_than_a_relay_frame_stream_without_truncation() {
         .client
         .get(shared["publicUrl"].as_str().unwrap())
         .header("accept-encoding", "gzip")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["content-encoding"], "gzip");
     assert_eq!(response.headers()["x-accel-buffering"], "no");
     let mut decoded = Vec::new();
@@ -720,7 +697,7 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     let file = format!("/chats/{run}/artifacts/{artifact}");
 
     for route in [file.clone(), format!("{file}?download=1")] {
-        let response = relay.get(&route).send().await.unwrap();
+        let response = relay.get(&route).response().await;
         assert_eq!(response.status(), StatusCode::OK, "{route}");
         assert_eq!(response.headers()["content-type"], "video/mp4");
         assert_eq!(
@@ -734,10 +711,8 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     let response = relay
         .get(&file)
         .header("accept-encoding", "gzip, br")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert!(!response.headers().contains_key("content-encoding"));
     assert_eq!(
         response.headers()["content-length"],
@@ -750,10 +725,8 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     let response = relay
         .get(&file)
         .header("range", format!("bytes={tail}-"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        .expect_status(StatusCode::PARTIAL_CONTENT)
+        .await;
     assert_eq!(
         response.headers()["content-range"],
         format!("bytes {tail}-{}/{}", bytes.len() - 1, bytes.len())
@@ -766,10 +739,8 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
         .head(format!("{}{file}", relay.base))
         .header("cookie", &relay.cookie)
         .header("origin", &relay.app.url)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(
         response.headers()["content-length"],
         bytes.len().to_string()
@@ -781,28 +752,22 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     let (small_run, small) = seeded_artifact(&relay, b"small", "image/png").await;
     let response = relay
         .get(&format!("/chats/{small_run}/artifacts/{small}"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert!(!response.headers().contains_key("x-accel-buffering"));
     assert_eq!(response.bytes().await.unwrap().as_ref(), b"small");
 
     // Errors on a file route stay finite as well.
     let response = relay
         .get(&format!("/chats/{run}/artifacts/{}", uuid::Uuid::new_v4()))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     assert!(!response.headers().contains_key("x-accel-buffering"));
     let response = relay
         .get(&format!("/chats/{small_run}/artifacts/{small}"))
         .header("range", "bytes=100-")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        .expect_status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .await;
     assert_eq!(response.headers()["content-range"], "bytes */5");
     assert!(response.bytes().await.unwrap().is_empty());
 
@@ -813,10 +778,8 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
     let response = relay
         .get(&format!("/chats/{report_run}/artifacts/{report_id}"))
         .header("accept-encoding", "gzip")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["content-encoding"], "gzip");
     assert!(!response.headers().contains_key("x-accel-buffering"));
     let compressed = response.bytes().await.unwrap();
@@ -831,12 +794,8 @@ async fn private_files_larger_than_a_relay_frame_stream_for_reads_downloads_rang
 
     let metadata: Value = relay
         .get(&format!("{file}?metadata=1"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     assert_eq!(metadata["id"], artifact);
     assert_eq!(metadata["size"], bytes.len());
     relay.close().await;
@@ -914,9 +873,8 @@ async fn private_files_queue_for_their_own_capacity_and_expire_when_idle() {
                 "cookie",
                 &cookies[index / cairn_protocol::MAX_STREAMS_PER_ACCOUNT],
             )
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -925,7 +883,7 @@ async fn private_files_queue_for_their_own_capacity_and_expire_when_idle() {
         live.push(response);
     }
     assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
+        relay.get("/chats").response_status().await,
         StatusCode::OK,
         "Files must leave finite request slots available"
     );
@@ -952,7 +910,7 @@ async fn private_files_queue_for_their_own_capacity_and_expire_when_idle() {
     downloads.push(stalled_download(&relay, &file).await.0);
     let queued = tokio::time::timeout(Duration::from_secs(150), async {
         loop {
-            let response = relay.get(&file).send().await.unwrap();
+            let response = relay.get(&file).response().await;
             if response.status() == StatusCode::OK {
                 break response;
             }
@@ -967,10 +925,8 @@ async fn private_files_queue_for_their_own_capacity_and_expire_when_idle() {
     let response = relay
         .get(&file)
         .header("range", "bytes=0-1023")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        .expect_status(StatusCode::PARTIAL_CONTENT)
+        .await;
     assert_eq!(response.bytes().await.unwrap().as_ref(), &bytes[..1024]);
     relay.close().await;
 }
@@ -984,10 +940,8 @@ async fn public_svg_is_downloaded_as_an_attachment() {
         .app
         .client
         .get(shared["publicUrl"].as_str().unwrap())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect_status(StatusCode::OK)
+        .await;
     assert_eq!(response.headers()["content-disposition"], "attachment");
     assert_eq!(response.headers()["content-length"], "11");
     assert_eq!(
@@ -1010,13 +964,17 @@ async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without
     let public = shared["publicUrl"].as_str().unwrap();
     let mut downloads = Vec::new();
     for _ in 0..4 {
-        let response = relay.app.client.get(public).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = relay
+            .app
+            .client
+            .get(public)
+            .expect_status(StatusCode::OK)
+            .await;
         downloads.push(response);
     }
 
     assert_eq!(
-        relay.app.client.get(public).send().await.unwrap().status(),
+        relay.app.client.get(public).response_status().await,
         StatusCode::SERVICE_UNAVAILABLE,
         "Public downloads must have their own small capacity pool"
     );
@@ -1029,9 +987,8 @@ async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without
             .client
             .get(format!("{}/chats/stream", relay.base))
             .header("cookie", &cookies[index / 8])
-            .send()
-            .await
-            .unwrap();
+            .response()
+            .await;
         assert_eq!(
             response.status(),
             StatusCode::OK,
@@ -1040,17 +997,14 @@ async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without
         live.push(response);
     }
 
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     // Keep the stalled responses alive and never poll their bodies. Expiry must
     // be driven by the tunnel, not by a downstream HTTP body read.
     tokio::time::sleep(Duration::from_secs(30)).await;
 
     let replacement = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
-            let response = relay.app.client.get(public).send().await.unwrap();
+            let response = relay.app.client.get(public).response().await;
             if response.status() == StatusCode::OK {
                 break response;
             }
@@ -1060,10 +1014,7 @@ async fn stalled_public_downloads_cannot_exhaust_live_streams_and_expire_without
     })
     .await
     .expect("Idle public downloads must release their slots");
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     drop(replacement);
     drop(downloads);
     drop(live);
@@ -1077,8 +1028,12 @@ async fn public_download_rate_limit_uses_the_peer_and_preserves_account_access()
     let shared = visibility(&relay, &run, &artifact, "public").await;
     let public = shared["publicUrl"].as_str().unwrap();
     for _ in 0..30 {
-        let response = relay.app.client.get(public).send().await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let response = relay
+            .app
+            .client
+            .get(public)
+            .expect_status(StatusCode::OK)
+            .await;
         assert_eq!(response.text().await.unwrap(), "Report");
     }
     let limited = relay
@@ -1086,19 +1041,14 @@ async fn public_download_rate_limit_uses_the_peer_and_preserves_account_access()
         .client
         .get(public)
         .header("x-forwarded-for", "198.51.100.1")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        .expect_status(StatusCode::TOO_MANY_REQUESTS)
+        .await;
     assert_eq!(
         limited.headers()["content-security-policy"],
         "default-src 'none'; sandbox"
     );
     assert!(!limited.headers().contains_key("set-cookie"));
-    assert_eq!(
-        relay.get("/chats").send().await.unwrap().status(),
-        StatusCode::OK
-    );
+    relay.get("/chats").expect_status(StatusCode::OK).await;
     relay.close().await;
 }
 
@@ -1112,16 +1062,12 @@ async fn only_owner_controls_public_links_and_member_removal_preserves_them() {
         .client
         .get(format!("{}/api/account/session", relay.app.url))
         .header("cookie", cookie)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+        .response_json()
+        .await;
     let (run, artifact) = seeded_artifact(&relay, b"Report", "text/plain").await;
     let path = format!("{}/chats/{run}/artifacts/{artifact}/visibility", relay.base);
     for value in ["public", "private"] {
-        let response = relay
+        relay
             .app
             .client
             .put(&path)
@@ -1129,46 +1075,40 @@ async fn only_owner_controls_public_links_and_member_removal_preserves_them() {
             .header("origin", &relay.app.url)
             .header("x-csrf-token", session["csrf"].as_str().unwrap())
             .json(&json!({ "visibility": value }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            .expect_status(StatusCode::FORBIDDEN)
+            .await;
     }
     let shared = visibility(&relay, &run, &artifact, "public").await;
     let public = shared["publicUrl"].as_str().unwrap();
     let installation = relay.session["installations"][0]["id"].as_str().unwrap();
-    let removed = relay
-        .app
-        .authenticated(
-            &relay.cookie,
-            &relay.session,
+    relay
+        .owner_request(
             reqwest::Method::DELETE,
             &format!(
                 "/api/installations/{installation}/sharing/members/{}",
                 session["account"]["id"].as_str().unwrap()
             ),
         )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(removed.status(), StatusCode::NO_CONTENT);
+        .expect_status(StatusCode::NO_CONTENT)
+        .await;
     assert_eq!(
         relay
             .app
             .client
             .get(public)
-            .send()
+            .response()
             .await
-            .unwrap()
             .text()
             .await
             .unwrap(),
         "Report"
     );
     visibility(&relay, &run, &artifact, "private").await;
-    assert_eq!(
-        relay.app.client.get(public).send().await.unwrap().status(),
-        StatusCode::NOT_FOUND
-    );
+    relay
+        .app
+        .client
+        .get(public)
+        .expect_status(StatusCode::NOT_FOUND)
+        .await;
     relay.close().await;
 }
