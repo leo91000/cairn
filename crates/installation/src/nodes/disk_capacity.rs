@@ -521,7 +521,7 @@ pub(crate) fn confirm_stage(db: &Db<'_>, attempt: &str, stamp: &PoolStamp) -> Re
     Ok(())
 }
 
-pub(super) fn has_stage(db: &Db<'_>, attempt: &str) -> Result<bool> {
+pub(crate) fn has_stage(db: &Db<'_>, attempt: &str) -> Result<bool> {
     Ok(db.get(STAGE_RESERVATIONS, &stage_key(attempt))?.is_some())
 }
 
