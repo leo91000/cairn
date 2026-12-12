@@ -4,7 +4,7 @@ import { apiResourceUrl } from './api'
 import { beaconOrigin, installationSubdomains } from './beacon-location'
 import { artifactLink, artifactUrl } from './deliverables'
 
-export type ArtifactResolver = (id: string) => Deliverable | undefined
+export type ArtifactResolver = (id: string, source: 'reference' | 'url') => Deliverable | undefined
 
 // Keep the custom scheme out of HTML. Only Marked image tokens can create a
 // placeholder, and the per-render attribute is removed before mounting.
@@ -27,7 +27,7 @@ export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
     for (const placeholder of container.querySelectorAll(`span[${marker}]`)) {
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
-      showArtifact(placeholder, alt, id ? resolve?.(id) : undefined, failedPreviews)
+      showArtifact(placeholder, alt, id ? resolve?.(id, 'reference') : undefined, failedPreviews)
     }
   }
 }
@@ -105,7 +105,7 @@ function prepareImages(container: HTMLElement, failedPreviews: Set<string>, reso
       const sibling = installationSubdomains && url.hostname.endsWith(`.${new URL(beaconOrigin).hostname}`)
       if (local || sibling) {
         const target = artifactLink(url.href, window.location.origin)
-        const item = target ? resolve?.(target.id) : undefined
+        const item = target ? resolve?.(target.id, 'url') : undefined
         showArtifact(image, image.alt, target && item?.chatId === target.chatId ? item : undefined, failedPreviews)
         continue
       }

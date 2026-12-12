@@ -49,8 +49,11 @@ const pending = ref<Deliverable[]>()
 const deleting = ref(false)
 const deletionError = ref('')
 
-function resolveArtifact(id: string) {
-  return props.items.find(item => item.chatId === current.value?.chatId && item.id === id)
+// Reports retain their existing private image URLs. Only chat replies accept artifact: references.
+function resolveDocumentImage(id: string, source: 'reference' | 'url') {
+  if (source !== 'url')
+    return
+  return props.items.find(item => item.chatId === current.value?.chatId && item.id === id && item.kind === 'image')
 }
 
 function askDelete(files: Deliverable[]) {
@@ -417,7 +420,7 @@ onBeforeUnmount(() => {
               :url="artifactUrl(current)"
               :title="current.title"
             />
-            <Markdown v-else-if="current.kind === 'markdown'" :content="content" :resolve-artifact="resolveArtifact" />
+            <Markdown v-else-if="current.kind === 'markdown'" :content="content" :resolve-artifact="resolveDocumentImage" />
             <div v-else-if="table && !source" class="overflow-auto rounded-lg border border-line">
               <table class="min-w-full border-collapse text-xs" :aria-label="current.title">
                 <thead v-if="table.rows.length" class="sticky top-0 bg-surface">
