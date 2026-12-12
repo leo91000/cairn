@@ -112,12 +112,14 @@ async fn execute_inner(
         timing.finish();
         let mut log_total = 0;
         let mut replacing_account = false;
+        let mut window = ResumeWindow::default();
         loop {
             let next = Box::pin(execution.attempt(
                 &mut workspace,
                 resume.as_deref(),
                 &mut log_total,
                 replacing_account,
+                &mut window,
             ))
             .await?;
             match next {
@@ -133,6 +135,7 @@ async fn execute_inner(
                 }
                 Attempt::Finished => return Ok(()),
                 Attempt::Held => {
+                    window = ResumeWindow::default();
                     replacing_account = false;
                     if !Box::pin(execution.wait_for_next_turn(&mut workspace)).await? {
                         return Ok(());
@@ -249,6 +252,15 @@ enum LaunchPhase {
     Preparing,
     Admitted,
     Submitted,
+}
+
+/// One retained turn keeps the first node clock sample and the earliest
+/// quota cutoff, even when a profile save invalidates its workspace plan.
+#[derive(Default)]
+struct ResumeWindow {
+    clock: Option<(nodes::disk_capacity::PoolStamp, tokio::time::Instant)>,
+    quota_cutoff: Option<u64>,
+    quota_deadline: Option<tokio::time::Instant>,
 }
 
 #[derive(Default)]
@@ -1107,6 +1119,7 @@ impl Execution<'_> {
         resume: Option<&str>,
         log_total: &mut usize,
         replacing_account: bool,
+        window: &mut ResumeWindow,
     ) -> Result<Attempt> {
         let s = self.s;
         self.attempt_id = crate::config::id();
@@ -1216,7 +1229,7 @@ impl Execution<'_> {
             workspace.authorization.recheck().await?;
             if workspace.isolated() {
                 if self.retained {
-                    self.resume_environment(workspace, chat, &mut launch)
+                    self.resume_environment(workspace, chat, &mut launch, window)
                         .await?;
                     phase = LaunchPhase::Submitted;
                 } else {

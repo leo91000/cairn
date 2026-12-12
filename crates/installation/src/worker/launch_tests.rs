@@ -383,6 +383,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         StopDuringNativeAntigravityRequest,
         ResumeAfterThaw,
         ResumeAfterQuotaGrowth,
+        SaveDuringQuotaWait,
         TimelyStartWithLateAcknowledgement,
         AcknowledgementLostAfterQuotaGrowth,
         FirstAcknowledgementLost,
@@ -402,6 +403,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::StopDuringNativeAntigravityRequest,
         Scenario::ResumeAfterThaw,
         Scenario::ResumeAfterQuotaGrowth,
+        Scenario::SaveDuringQuotaWait,
         Scenario::TimelyStartWithLateAcknowledgement,
         Scenario::AcknowledgementLostAfterQuotaGrowth,
         Scenario::FirstAcknowledgementLost,
@@ -425,6 +427,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::StopDuringNativeAntigravityRequest
                 | Scenario::ResumeAfterThaw
                 | Scenario::ResumeAfterQuotaGrowth
+                | Scenario::SaveDuringQuotaWait
                 | Scenario::TimelyStartWithLateAcknowledgement
                 | Scenario::AcknowledgementLostAfterQuotaGrowth
                 | Scenario::FirstAcknowledgementLost
@@ -455,10 +458,12 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
         let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
         let acknowledgement_delay = late_ack.then_some(Duration::from_millis(2_550));
+        let save_during_quota = matches!(scenario, Scenario::SaveDuringQuotaWait);
         let quota_refusal = matches!(
             scenario,
             Scenario::ResumeAfterQuotaGrowth | Scenario::AcknowledgementLostAfterQuotaGrowth
-        ) || quota_shutdown
+        ) || save_during_quota
+            || quota_shutdown
             || authority_unavailable
             || hold_replaced
             || late_ack;
@@ -473,11 +478,21 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let node_boot_ms = 25_000u64;
         let quota_cutoff = node_boot_ms + if late_ack { 2_500 } else { 25_000 };
         let node_boot_id = "8dd78a26-714b-4249-a29a-ce8a88995b93";
+        let samples = Arc::new(AtomicUsize::new(0));
+        let clock_reads = samples.clone();
         let app = Router::new()
             .route(
                 "/runs/{attempt}/resume-clock",
                 get(move || async move {
-                    Json(json!({ "bootMs": node_boot_ms, "bootId": node_boot_id }))
+                    // The initial response can spend longer in transit than a
+                    // later sample. Resampling would extend the node cutoff.
+                    let reads = clock_reads.fetch_add(1, Ordering::SeqCst);
+                    let boot_ms = if reads == 0 {
+                        node_boot_ms
+                    } else {
+                        node_boot_ms + 2_000
+                    };
+                    Json(json!({ "bootMs": boot_ms, "bootId": node_boot_id }))
                 }),
             )
             .route(
@@ -496,6 +511,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                     let revoked = revoked.clone();
                     let requests = requests.clone();
                     let store = original.store.clone();
+                    let saving = original.clone();
                     let run_id = text(&run, "id").to_owned();
                     move |Json(request): Json<Request>| async move {
                         if native {
@@ -521,6 +537,16 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                             if requests.fetch_add(1, Ordering::SeqCst) == 0 {
                                 if first_ack_lost {
                                     return StatusCode::BAD_GATEWAY.into_response();
+                                }
+                                if save_during_quota {
+                                    use crate::agent_fixture::AgentFixture;
+                                    saving
+                                        .agent_fixture(
+                                            json!({}),
+                                            Some(crate::config::MAIN_AGENT_ID),
+                                        )
+                                        .await
+                                        .unwrap();
                                 }
                                 if hold_replaced {
                                     store
@@ -749,6 +775,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 &RunCredentials::default(),
             ),
         };
+        if save_during_quota {
+            workspace.authorization = crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::for_run(&service, execution.run).await.unwrap(),
+                &RunCredentials::default(),
+            );
+        }
         let mut launch = Launch {
             binary: String::new(),
             args: Vec::new(),
@@ -800,9 +833,10 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let test_budget = Duration::from_secs(if wait_commit_after_deadline { 6 } else { 3 });
         // Keep the mock acknowledgement delay outside the budget for fixture work.
         let watchdog = test_budget + acknowledgement_delay.unwrap_or_default();
+        let mut window = ResumeWindow::default();
         let (result, writer) = tokio::time::timeout(watchdog, async {
             tokio::join!(
-                execution.resume_environment(&mut workspace, json!({}), &mut launch),
+                execution.resume_environment(&mut workspace, json!({}), &mut launch, &mut window),
                 stop
             )
         })
@@ -810,6 +844,23 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         .unwrap_or_else(|_| panic!("{scenario:?} exceeded the {watchdog:?} test watchdog"));
 
         drop(writer);
+        let result = if save_during_quota {
+            assert!(result.unwrap_err().stale_agent_revision);
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            workspace.authorization = crate::plugins::run_credentials::Authorization::new(
+                &service,
+                Authority::for_run(&service, execution.run).await.unwrap(),
+                &RunCredentials::default(),
+            );
+            execution.turn = crate::config::id();
+            let response = execution
+                .resume_environment(&mut workspace, json!({}), &mut launch, &mut window)
+                .await;
+            assert_eq!(samples.load(Ordering::SeqCst), 1);
+            response
+        } else {
+            result
+        };
         let saved = checkpoint.snapshot().await;
         if stop_during_native_antigravity {
             result.unwrap();
@@ -3555,9 +3606,15 @@ async fn agent_save_during_fetch_rebuilds_launch_authority_and_refuses_reduced_a
         .agent_fixture(json!({}), Some(text(&requester, "id")))
         .await
         .unwrap();
-    let attempt = Box::pin(execution.attempt(&mut workspace, Some("session"), &mut 0, false))
-        .await
-        .unwrap();
+    let attempt = Box::pin(execution.attempt(
+        &mut workspace,
+        Some("session"),
+        &mut 0,
+        false,
+        &mut ResumeWindow::default(),
+    ))
+    .await
+    .unwrap();
     assert!(matches!(attempt, Attempt::Reprepare));
     let stale = workspace.authorization.recheck().await.unwrap_err();
     assert!(
@@ -3905,7 +3962,12 @@ async fn agent_save_during_resume_acknowledgement_only_reauthorizes_the_relay() 
         wait_input: None,
     };
     execution
-        .resume_environment(&mut workspace, json!({}), &mut launch)
+        .resume_environment(
+            &mut workspace,
+            json!({}),
+            &mut launch,
+            &mut ResumeWindow::default(),
+        )
         .await
         .unwrap();
     assert!(

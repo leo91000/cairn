@@ -66,6 +66,7 @@ impl Execution<'_> {
         workspace: &mut Workspace,
         chat: Value,
         launch: &mut Launch,
+        window: &mut ResumeWindow,
     ) -> Result<()> {
         use tokio::time::Instant;
 
@@ -162,33 +163,31 @@ impl Execution<'_> {
                 })
                 .await
         };
-        let dispatch = async |attempted: &mut bool,
-                              launch_claimed: &mut bool,
-                              pending_wait: &mut Option<NativeResume>,
-                              wire_turn: &mut String| {
-            let clock = if native {
+        let mut dispatch = async |attempted: &mut bool,
+                                  launch_claimed: &mut bool,
+                                  pending_wait: &mut Option<NativeResume>,
+                                  wire_turn: &mut String| {
+            if native && window.clock.is_none() {
                 let sample = tokio::time::timeout(
                     remaining(None),
                     super::super::held::resume_clock(self.s, self.run, &held.attempt),
                 );
-                tokio::select! {
+                window.clock = tokio::select! {
                     () = self.cancel.cancelled() => return Err(Error::conflict("Execution stopped before launch.")),
                     () = self.s.shutdown.cancelled() => return Err(Error::conflict("Execution stopped before launch.")),
                     sampled = sample => Some(sampled.map_err(|_| {
                         Error::conflict("The native continuation deadline elapsed.")
                     })??),
-                }
-            } else {
-                None
-            };
-            let mut quota_deadline = None;
-            let mut quota_cutoff = None;
-            let mut probe_first = false;
+                };
+            }
+            let mut probe_first =
+                matches!(pending_wait, Some(NativeResume::WaitingForStorage { .. }));
             loop {
                 let at = Instant::now();
                 let observe_before = at + remaining(None);
-                let wait_before =
-                    quota_deadline.map_or(observe_before, |quota| observe_before.min(quota));
+                let wait_before = window
+                    .quota_deadline
+                    .map_or(observe_before, |quota| observe_before.min(quota));
                 let wait_until = now().saturating_add(
                     wait_before
                         .saturating_duration_since(Instant::now())
@@ -196,14 +195,14 @@ impl Execution<'_> {
                 );
                 let mut continuation = plan.clone();
                 continuation["turnId"] = wire_turn.clone().into();
-                if let Some((sample, received_at)) = &clock {
+                if let Some((sample, received_at)) = &window.clock {
                     let elapsed_budget = wait_before
                         .saturating_duration_since(*received_at)
                         .as_millis() as u64;
                     continuation["resumeBeforeBootMs"] = sample
                         .boot_ms
                         .saturating_add(elapsed_budget)
-                        .min(quota_cutoff.unwrap_or(u64::MAX))
+                        .min(window.quota_cutoff.unwrap_or(u64::MAX))
                         .into();
                     continuation["resumeBootId"] = sample.boot_id.clone().into();
                 }
@@ -343,14 +342,15 @@ impl Execution<'_> {
                 // timeout or ambiguous reply never authorizes another dispatch.
                 *attempted = false;
                 if let Some(observed) = observed_cutoff
-                    && let Some((sample, received_at)) = &clock
+                    && let Some((sample, received_at)) = &window.clock
                 {
-                    if quota_cutoff.is_none() {
+                    if window.quota_cutoff.is_none() {
                         tracing::info!(run = %self.id, attempt = %held.attempt, "Waiting for native quota before continuing");
                     }
-                    let cutoff =
-                        quota_cutoff.map_or(observed, |previous: u64| previous.min(observed));
-                    quota_cutoff = Some(cutoff);
+                    let cutoff = window
+                        .quota_cutoff
+                        .map_or(observed, |previous: u64| previous.min(observed));
+                    window.quota_cutoff = Some(cutoff);
                     // The next node request uses its exact original monotonic
                     // cutoff regardless of response latency or clock skew.
                     let deadline = *received_at
@@ -359,9 +359,9 @@ impl Execution<'_> {
                                 .saturating_sub(sample.boot_ms)
                                 .min(crate::microvm::plan::MAX_ENVIRONMENT_MS as u64),
                         );
-                    quota_deadline = Some(deadline);
+                    window.quota_deadline = Some(deadline);
                 }
-                let budget = remaining(quota_deadline);
+                let budget = remaining(window.quota_deadline);
                 *pending_wait = Some(NativeResume::WaitingForStorage {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
@@ -381,10 +381,10 @@ impl Execution<'_> {
                         () = tokio::time::sleep(budget.min(Duration::from_millis(250))) => {}
                     }
                 }
-                if self.stopping() || remaining(quota_deadline).is_zero() {
+                if self.stopping() || remaining(window.quota_deadline).is_zero() {
                     let message = if self.stopping() {
                         "Execution stopped before launch."
-                    } else if quota_deadline.is_some() {
+                    } else if window.quota_deadline.is_some() {
                         "Cairn could not confirm usable native workspace quota before resuming. Check available disk space and retry."
                     } else {
                         "The native workspace stayed paused until this environment expired."
