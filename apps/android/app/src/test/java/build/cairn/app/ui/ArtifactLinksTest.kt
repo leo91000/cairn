@@ -38,10 +38,22 @@ class ArtifactLinksTest {
     @After fun closeWork() = WorkManagerTestInitHelper.closeWorkDatabase()
 
     @Test
+    fun confirmSingleSelectionAndClear() {
+        val vm =
+            CairnViewModel(
+                ApplicationProvider.getApplicationContext<Application>(),
+                MemoryVault(),
+                beaconOrigin = "",
+            )
+        compose.checkArtifactDeletion(vm)
+    }
+
+    @Test
     fun `older artifact links load authenticated metadata and open the native preview`() {
         MockWebServer().use { server ->
             val paths = CopyOnWriteArrayList<String>()
             val public = AtomicBoolean(false)
+            val deleted = AtomicBoolean(false)
             val file =
                 Deliverable(
                     id = "file",
@@ -97,7 +109,10 @@ class ArtifactLinksTest {
                                         )
                                         .setBody(beaconAccountFixture("fixture"))
                                 "/api/installations/fixture/api/chats/older/artifacts" ->
-                                    wireJson.encodeToString(listOf(file, sibling))
+                                    wireJson.encodeToString(
+                                        if (deleted.get()) listOf(sibling)
+                                        else listOf(file, sibling)
+                                    )
                                 "/api/installations/fixture/api/chats/older/artifacts/file?download=1" ->
                                     "Document conservé depuis un ancien run."
                                 "/api/installations/fixture/api/chats/older/artifacts/sibling?download=1" ->
@@ -247,6 +262,15 @@ class ArtifactLinksTest {
                 ),
                 paths.take(2),
             )
+            deleted.set(true)
+            compose.onNodeWithText("Ouvrir le document").performClick()
+            compose.waitUntil(10000) {
+                compose
+                    .onAllNodesWithText("Ce fichier n’est plus disponible. Il a pu être supprimé.")
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+            compose.onNodeWithTag("artifact-pager").assertDoesNotExist()
         }
     }
 }

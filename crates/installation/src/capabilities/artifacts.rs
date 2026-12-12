@@ -40,6 +40,8 @@ crate::capabilities::operations! {
         "List published file versions of a conversation. Paginated; files remain private unless explicitly shared.";
     "read_chat_artifact", "read", ReadChatArtifactInput => ReadChatArtifactOutput,
         "Read a conversation artifact as bounded base64 chunks, including private files. Start at offset 0; append decoded data until nextOffset is null. file.digest is the complete SHA-256.";
+    "delete_chat_artifacts", "manage", DeleteChatArtifactsInput => DeleteChatArtifactsOutput,
+        "Permanently delete selected conversation files, including ALL versions and public links. Only when explicitly requested. Pass one latest version ID per key from list_chat_artifacts, or all latest IDs to clear the conversation. Stale selections fail together.";
     "set_chat_artifact_visibility", "manage", SetChatArtifactVisibilityInput => Deliverable,
         "Enable or revoke a public link for one conversation artifact version. Only make files public when requested. Human sharing requires the installation owner; execution access requires a current installation grant. Revocation cannot remove downloaded copies.";
 }
@@ -169,6 +171,11 @@ impl ArtifactOperation {
                     encoding: "base64".to_owned(),
                     data: STANDARD.encode(bytes),
                 })?)
+            }
+            "delete_chat_artifacts" => {
+                let output =
+                    crate::artifacts::deletion::delete(s, decode(input)?, authority).await?;
+                Ok(serde_json::to_value(output)?)
             }
             _ => {
                 let input: SetChatArtifactVisibilityInput = decode(input)?;

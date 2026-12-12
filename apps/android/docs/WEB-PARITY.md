@@ -1,5 +1,16 @@
 # Android 0.6.0 / web parity
 
+## Suppression des artifacts (2026-12-12)
+
+Le propriétaire peut supprimer un ou plusieurs fichiers ou vider les artifacts
+de la conversation. La confirmation précise que toutes les versions et les liens
+publics disparaissent. Sur le web, **Select files** et **Clear artifacts** sont
+dans la galerie, avec une corbeille dans le lecteur. Sur Android, **Sélectionner**
+puis **Supprimer** permet de retirer un ou plusieurs fichiers dans la grille.
+**Vider les artifacts** inclut aussi les fichiers masqués par la recherche.
+Les anciens liens dans les messages signalent une indisponibilité sur les deux
+plateformes. La conversation et ses pièces jointes restent accessibles.
+
 ## Conversations sans journal des exécutions (2026-12-11)
 
 Le journal des exécutions (`RunsScreen`, `/runs`, `/run/{id}`) et l’action « Nettoyer le worktree » (`cleanupRun`, `workspaceCleanedAt`) sont retirés du web et d’Android : les exécutions font désormais partie intégrante des conversations (`Chat.execution`, `ChatEvent`, `/api/chats/{chatId}/artifacts/{id}`, `POST /api/chats/{chatId}/activity` avec `ReadChatActivityInput` / `ChatActivityPage`, et format de cache local 5 sur Android). Les entrées « Journal des exécutions » disparaissent de **Réglages** et de la recherche de réglages, ainsi que « Voir l’exécution » du menu d’une conversation. Les détails techniques de l’exécution (compte utilisé, durée et horodatages, mode d’accès/isolation/limite de temps, commits de départ, skills figés, usage, chemin d’espace de travail, identifiants de conversation et de session) rejoignent les détails de la conversation : le web les ouvre dans une feuille dédiée (**Technical details**), tandis qu’Android les présente nativement dans une section repliable **Détails techniques** au sein de **Détails de la conversation**. Les comptes actifs (**Connexions**) et les réservations exclusives (**Nodes**) ouvrent directement la conversation correspondante (`activeChatIds`, `ownerChatId`, `pausedChatIds`), et les cartes d’attente conservent uniquement `task_finished` (sans `run_finished`). Le MCP public et `cairn_installation` exposent les opérations centrées sur les conversations correspondantes avec les mêmes contrôles d’autorisation.

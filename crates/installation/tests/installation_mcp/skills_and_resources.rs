@@ -2065,6 +2065,27 @@ async fn conversation_deliverables_are_paginated_and_shared_on_both_management_t
                 .unwrap()
                 .is_none()
         );
+        let selection = json!({
+            "chatId": chat_id,
+            "latestArtifactIds": [second_id],
+        });
+        let denied = public_call(&s, &["read"], "delete_chat_artifacts", selection.clone()).await;
+        assert_eq!(denied["result"]["isError"], true);
+        let wrong_chat = invoke(
+            "delete_chat_artifacts",
+            json!({
+                "chatId": caller["chatId"],
+                "latestArtifactIds": [second_id],
+            }),
+        )
+        .await;
+        assert_eq!(wrong_chat["result"]["isError"], true);
+        let deleted = invoke("delete_chat_artifacts", selection).await;
+        assert_eq!(result(&deleted)["deletedVersions"], 2);
+        assert_eq!(result(&deleted)["deletedBytes"], bytes.len() * 2);
+        assert!(s.store.artifacts(Some(chat_id)).await.unwrap().is_empty());
+        assert!(!s.config.data_dir.join("artifacts").join(&id).exists());
+
         // Revoking the execution's grant removes access to another conversation's files.
         if internal {
             s.mcps

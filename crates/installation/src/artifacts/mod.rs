@@ -1,6 +1,7 @@
 //! Durable run deliverables. Publishing succeeds only after bytes and metadata are committed.
 use cairn_contracts::EventKind;
 
+pub(crate) mod deletion;
 pub mod file;
 pub mod sharing;
 pub mod sql;
