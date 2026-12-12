@@ -13,6 +13,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.CairnViewModel
 import build.cairn.app.data.Deliverable
+import build.cairn.app.data.artifactPathForLink
 import build.cairn.app.data.path
 import io.noties.markwon.AbstractMarkwonPlugin
 import io.noties.markwon.MarkwonVisitor
@@ -20,27 +21,55 @@ import io.noties.markwon.core.spans.LinkSpan
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
 import org.commonmark.node.Link
 
-internal class ArtifactSpan(private val destination: String) {
+internal class ArtifactSpan(
+    private val destination: String,
+    private val legacyPath: String? = null,
+) {
     fun resolve(chatId: String, items: List<Deliverable>): Deliverable? {
-        val id = reference.matchEntire(destination)?.groupValues?.get(1) ?: return null
+        val id = reference.matchEntire(destination)?.groupValues?.get(1)
+        if (id == null && legacyPath == null) return null
         return items.find {
-            it.chatId == chatId && it.id == id && (it.kind == "image" || it.kind == "video")
+            it.chatId == chatId &&
+                (it.kind == "image" || it.kind == "video") &&
+                (it.id == id ||
+                    (legacyPath != null && it.path().substringBefore('?') == legacyPath))
         }
     }
 }
 
 /** Mark image tokens during parsing. External images stay links and never use the session. */
-internal class MarkdownImages : AbstractMarkwonPlugin() {
+internal class MarkdownImages(
+    private val origin: HttpUrl? = null,
+    private val installationId: String? = null,
+) : AbstractMarkwonPlugin() {
+    private fun artifact(destination: String): ArtifactSpan? {
+        if (destination.startsWith("artifact:", ignoreCase = true)) return ArtifactSpan(destination)
+        val server = origin ?: return null
+        val url = server.resolve(destination) ?: return null
+        if (
+            url.host != server.host ||
+                url.port != server.port ||
+                url.scheme != server.scheme ||
+                !privateFile.containsMatchIn(url.encodedPath)
+        )
+            return null
+
+        // Never let an image use the ordinary link handler's cross-chat lookup.
+        return ArtifactSpan(destination, artifactPathForLink(destination, server, installationId))
+    }
+
     override fun configureVisitor(builder: MarkwonVisitor.Builder) {
         builder.on(org.commonmark.node.Image::class.java) { visitor, image ->
             val start = visitor.length()
             visitor.visitChildren(image)
             if (visitor.length() == start) visitor.builder().append("Image")
             val destination = image.destination
-            if (destination.startsWith("artifact:", ignoreCase = true)) {
-                visitor.setSpans(start, ArtifactSpan(destination))
+            val reference = artifact(destination)
+            if (reference != null) {
+                visitor.setSpans(start, reference)
             } else if (
                 image.parent !is Link &&
                     (destination.startsWith("https://") || destination.startsWith("http://"))
@@ -55,7 +84,7 @@ internal class MarkdownImages : AbstractMarkwonPlugin() {
     }
 }
 
-internal class MessageFiles(
+internal data class MessageFiles(
     val vm: CairnViewModel,
     val chatId: String,
     val items: List<Deliverable>,
@@ -63,6 +92,8 @@ internal class MessageFiles(
 
 internal val LocalMessageFiles = compositionLocalOf<MessageFiles?> { null }
 
+private val privateFile =
+    Regex("^/api/(?:installations/[^/]+/api/)?(?:chats|runs)/[^/]+/artifacts/")
 private val reference = Regex("artifact:([A-Za-z0-9_-]+)")
 private const val inlineLimit = 10L * 1024 * 1024
 

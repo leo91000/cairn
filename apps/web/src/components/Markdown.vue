@@ -17,7 +17,7 @@ import { DiagramCache, diagramFigure, diagramFonts } from '../diagram-svg'
 import { HighlightCache } from '../highlight-cache'
 import { Check, Copy } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
-import { markdownMedia, prepareImages } from '../markdown-media'
+import { markdownMedia } from '../markdown-media'
 
 const props = defineProps<{ content: string, compactLinks?: boolean, resolveArtifact?: ArtifactResolver }>()
 const ArtifactViewer = defineAsyncComponent(() => import('./ArtifactViewer.vue'))
@@ -270,7 +270,6 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
     container.innerHTML = transformed
   }
 
-  prepareImages(container)
   renderMedia(container, props.resolveArtifact)
   return container
 }))

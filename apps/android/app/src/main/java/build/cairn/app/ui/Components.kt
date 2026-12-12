@@ -451,12 +451,13 @@ fun Markdown(content: String) {
     val context = LocalContext.current
     val color = MaterialTheme.colorScheme.onSurface.toArgb()
     val linkColor = MaterialTheme.colorScheme.primary.toArgb()
+    val api = LocalMessageFiles.current?.vm?.api
     val markwon =
-        remember(context) {
+        remember(context, api) {
             Markwon.builder(context)
                 .usePlugin(TablePlugin.create(context))
                 .usePlugin(StrikethroughPlugin.create())
-                .usePlugin(MarkdownImages())
+                .usePlugin(MarkdownImages(api?.origin, api?.installationId))
                 .usePlugin(
                     object : io.noties.markwon.AbstractMarkwonPlugin() {
                         override fun configureConfiguration(

@@ -165,18 +165,18 @@ internal class MarkdownBlocks(
                 private var insideTable = false
 
                 override fun visit(image: Image) {
-                    if (
-                        !insideTable ||
-                            !image.destination.startsWith("artifact:", ignoreCase = true)
-                    )
-                        return
+                    if (!insideTable) return
+                    val label = markwon.render(image)
+                    val artifact =
+                        label.getSpans(0, label.length, ArtifactSpan::class.java).firstOrNull()
+                            ?: return
                     val table = columns.lastIndex
                     val figures = tableMedia.getOrPut(table) { mutableListOf() }
                     figures.add(
                         MarkdownBlock(
                             "$signature#table$table-image${figures.size}",
-                            markwon.render(image),
-                            artifact = ArtifactSpan(image.destination),
+                            label,
+                            artifact = artifact,
                         )
                     )
                 }

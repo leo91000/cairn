@@ -7,6 +7,7 @@ import io.noties.markwon.Markwon
 import io.noties.markwon.core.spans.LinkSpan
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -20,9 +21,27 @@ class MarkdownBlocksTest {
     private val markwon =
         Markwon.builder(context)
             .usePlugin(TablePlugin.create(context))
-            .usePlugin(MarkdownImages())
+            .usePlugin(MarkdownImages("https://cairn.test/".toHttpUrl(), "current"))
             .usePlugin(StrikethroughPlugin.create())
             .build()
+
+    @Test
+    fun `legacy image URLs stay in this installation and chat`() {
+        val blocks =
+            MarkdownBlocks(markwon)
+                .render(
+                    "![Local](/api/chats/here/artifacts/picture) " +
+                        "![Other chat](https://cairn.test/api/chats/other/artifacts/picture) " +
+                        "![Other installation](https://cairn.test/api/installations/elsewhere/api/chats/here/artifacts/picture)"
+                )
+        val spans = blocks.mapNotNull { it.artifact }
+        assertEquals(3, spans.size)
+        val file = Deliverable(chatId = "here", id = "picture", key = "test", kind = "image")
+        assertEquals(listOf(file, null, null), spans.map { it.resolve("here", listOf(file)) })
+        assertTrue(
+            blocks.all { it.text.getSpans(0, it.text.length, LinkSpan::class.java).isEmpty() }
+        )
+    }
 
     @Test
     fun `media in comparison cells follows its table in reading order`() {

@@ -387,6 +387,8 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   const answer = [
     `![Before & after](artifact:${first.id})`,
     `![Walkthrough](artifact:${clip.id})`,
+    `![Legacy](/api/chats/${chatId}/artifacts/${first.id})`,
+    `![Wrong chat](/api/chats/${otherChat.id}/artifacts/${first.id})`,
     `![Corrupt](artifact:${broken.id})`,
     `![Foreign](artifact:${foreign.id})`,
     `![Invalid](artifact:../${first.id})`,
@@ -404,12 +406,13 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   const message = page.locator('.chat-message .markdown').filter({ hasText: 'Foreign' })
   const image = message.getByRole('img', { name: 'Before & after' })
   await expect(image).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
+  await expect(message.getByRole('img', { name: 'Legacy' })).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
   await image.scrollIntoViewIfNeeded()
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
   await expect(message.locator('video[controls]')).toBeVisible()
   await expect(message.getByRole('link', { name: 'Private screenshot' })).toHaveAttribute('href', external)
   await expect(message.locator('code')).toHaveText(`![Example](artifact:${first.id})`)
-  for (const label of ['Foreign', 'Invalid', 'Wrong installation'])
+  for (const label of ['Foreign', 'Invalid', 'Wrong chat', 'Wrong installation'])
     await expect(message.getByText(`${label} · File unavailable`, { exact: true })).toBeVisible()
   expect(requests.filter(url => url.includes(foreign.id) || url.includes('/installations/other/'))).toEqual([])
   await expect(message).not.toContainText(foreign.title)

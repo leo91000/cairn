@@ -1,7 +1,8 @@
 import type { Renderer } from 'marked'
 import type { Deliverable } from '../../../packages/contracts/artifacts'
 import { apiResourceUrl } from './api'
-import { artifactUrl } from './deliverables'
+import { beaconOrigin, installationSubdomains } from './beacon-location'
+import { artifactLink, artifactUrl } from './deliverables'
 
 export type ArtifactResolver = (id: string) => Deliverable | undefined
 
@@ -20,58 +21,62 @@ export function markdownMedia(renderer: Renderer, failedPreviews: Set<string>) {
   }
 
   return (container: HTMLElement, resolve?: ArtifactResolver) => {
+    prepareImages(container, failedPreviews, resolve)
     if (!references.length)
       return
     for (const placeholder of container.querySelectorAll(`span[${marker}]`)) {
       const { destination, alt } = references[Number(placeholder.getAttribute(marker))]!
       const id = /^artifact:([\w-]+)$/.exec(destination)?.[1]
-      const item = id && resolve?.(id)
-      if (!item || (item.kind !== 'image' && item.kind !== 'video')) {
-        placeholder.replaceWith(unavailable(alt))
-        continue
-      }
-
-      const label = alt || item.title || item.name
-      const link = document.createElement('a')
-      link.href = artifactUrl(item)
-      link.target = '_blank'
-      link.rel = 'noopener noreferrer'
-      link.className = 'inline-block max-w-full'
-      const media = document.createElement(item.kind === 'image' ? 'img' : 'video')
-      media.className = 'block max-h-96 max-w-full rounded-lg object-contain'
-      if (media instanceof HTMLImageElement) {
-        media.alt = label
-        media.loading = 'lazy'
-        link.append(media)
-        placeholder.replaceWith(link)
-      }
-      else {
-        media.controls = true
-        media.playsInline = true
-        media.preload = 'metadata'
-        media.setAttribute('aria-label', label)
-        if (item.previewStatus === 'ready')
-          media.poster = artifactUrl(item, 'preview')
-        link.textContent = `Open video · ${label}`
-        placeholder.replaceWith(media, link)
-      }
-
-      const src = artifactUrl(item, item.kind === 'image' && item.previewStatus === 'ready' ? 'preview' : undefined)
-      const fallback = () => {
-        failedPreviews.add(src)
-        media.remove()
-        link.textContent = `Preview unavailable · Open ${label}`
-      }
-
-      if (failedPreviews.has(src)) {
-        fallback()
-        continue
-      }
-
-      media.addEventListener('error', fallback, { once: true })
-      media.src = src
+      showArtifact(placeholder, alt, id ? resolve?.(id) : undefined, failedPreviews)
     }
   }
+}
+
+function showArtifact(placeholder: Element, alt: string, item: Deliverable | undefined, failedPreviews: Set<string>) {
+  if (!item || (item.kind !== 'image' && item.kind !== 'video')) {
+    placeholder.replaceWith(unavailable(alt))
+    return
+  }
+
+  const label = alt || item.title || item.name
+  const link = document.createElement('a')
+  link.href = artifactUrl(item)
+  link.target = '_blank'
+  link.rel = 'noopener noreferrer'
+  link.className = 'inline-block max-w-full'
+  const media = document.createElement(item.kind === 'image' ? 'img' : 'video')
+  media.className = 'block max-h-96 max-w-full rounded-lg object-contain'
+  if (media instanceof HTMLImageElement) {
+    media.alt = label
+    media.loading = 'lazy'
+    link.append(media)
+    placeholder.replaceWith(link)
+  }
+  else {
+    media.controls = true
+    media.playsInline = true
+    media.preload = 'metadata'
+    media.setAttribute('aria-label', label)
+    if (item.previewStatus === 'ready')
+      media.poster = artifactUrl(item, 'preview')
+    link.textContent = `Open video · ${label}`
+    placeholder.replaceWith(media, link)
+  }
+
+  const src = artifactUrl(item, item.kind === 'image' && item.previewStatus === 'ready' ? 'preview' : undefined)
+  const fallback = () => {
+    failedPreviews.add(src)
+    media.remove()
+    link.textContent = `Preview unavailable · Open ${label}`
+  }
+
+  if (failedPreviews.has(src)) {
+    fallback()
+    return
+  }
+
+  media.addEventListener('error', fallback, { once: true })
+  media.src = src
 }
 
 function unavailable(alt: string) {
@@ -81,7 +86,7 @@ function unavailable(alt: string) {
   return message
 }
 
-export function prepareImages(container: HTMLElement) {
+function prepareImages(container: HTMLElement, failedPreviews: Set<string>, resolve?: ArtifactResolver) {
   for (const image of container.querySelectorAll<HTMLImageElement>('img[src]')) {
     const src = apiResourceUrl(image.getAttribute('src')!)
     let url: URL
@@ -93,10 +98,17 @@ export function prepareImages(container: HTMLElement) {
       continue
     }
 
-    // An ordinary image URL must not bypass the conversation's artifact list.
+    // Older replies embedded the private download URL. Match the installation and
+    // chat before resolving its ID, then rebuild the URL just like a new embed.
     if (/^\/api\/(?:installations\/[^/]+\/api\/)?(?:chats|runs)\/[^/]+\/artifacts\//i.test(url.pathname)) {
-      image.replaceWith(unavailable(image.alt))
-      continue
+      const local = url.origin === window.location.origin || url.origin === beaconOrigin
+      const sibling = installationSubdomains && url.hostname.endsWith(`.${new URL(beaconOrigin).hostname}`)
+      if (local || sibling) {
+        const target = artifactLink(url.href, window.location.origin)
+        const item = target ? resolve?.(target.id) : undefined
+        showArtifact(image, image.alt, target && item?.chatId === target.chatId ? item : undefined, failedPreviews)
+        continue
+      }
     }
 
     image.src = src
