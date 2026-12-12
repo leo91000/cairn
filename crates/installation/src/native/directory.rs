@@ -418,18 +418,33 @@ pub async fn exists(state: &Path, run: &str) -> Result<bool> {
     Ok(directory.join("directory.json").exists())
 }
 
-/// Only a new directory can claim a prepared base. Existing directories
-/// keep their files and finish any interrupted extraction from archives.
-pub(crate) async fn seed_base_size(
-    state: &Path,
-    run: &str,
-    disk_mib: Option<u64>,
-) -> Result<Option<u64>> {
-    Ok(if exists(state, run).await? {
-        None
-    } else {
-        disk_mib
-    })
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ArchiveSeed {
+    New,
+    Extract,
+    Retained,
+}
+
+/// Directory publication can precede extraction on the cold path, or follow
+/// a complete private base clone. Only a new directory can claim a base.
+pub(crate) async fn archive_seed(state: &Path, run: &str) -> Result<ArchiveSeed> {
+    if workspace::directory(state, run)?
+        .join("block-initialized")
+        .try_exists()?
+    {
+        return Ok(ArchiveSeed::Retained);
+    }
+    if !exists(state, run).await? {
+        return Ok(ArchiveSeed::New);
+    }
+    if view(state, run)?
+        .data
+        .join(".cairn-seed-complete")
+        .try_exists()?
+    {
+        return Ok(ArchiveSeed::Retained);
+    }
+    Ok(ArchiveSeed::Extract)
 }
 
 pub async fn mount(

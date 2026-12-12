@@ -164,10 +164,8 @@ async fn interrupted_cold_directory_still_extracts_archives_after_the_base_warms
     });
     let stop = CancellationToken::new();
     assert_eq!(
-        super::directory::seed_base_size(state, &run, Some(128))
-            .await
-            .unwrap(),
-        Some(128)
+        super::directory::archive_seed(state, &run).await.unwrap(),
+        super::directory::ArchiveSeed::New
     );
     assert!(bases.lookup(&archives, 128).await.unwrap().is_none());
 
@@ -186,10 +184,8 @@ async fn interrupted_cold_directory_still_extracts_archives_after_the_base_warms
     assert!(bases.lookup(&archives, 128).await.unwrap().is_some());
 
     assert_eq!(
-        super::directory::seed_base_size(state, &run, Some(128))
-            .await
-            .unwrap(),
-        None
+        super::directory::archive_seed(state, &run).await.unwrap(),
+        super::directory::ArchiveSeed::Extract
     );
     assert!(!bases.initialize(&plan, &stop).await.unwrap());
     private_dir(&stage.join("project-archives")).await.unwrap();
@@ -212,6 +208,59 @@ async fn interrupted_cold_directory_still_extracts_archives_after_the_base_warms
         .join("file");
     assert_eq!(std::fs::read(file).unwrap(), b"initial project");
     assert!(control.join("block-initialized").exists());
+}
+
+#[tokio::test]
+async fn published_clone_needs_no_archives_before_its_first_boot() {
+    let (_root, bases, archive, policy) = fixture().await;
+    let state = &bases.state;
+    let run = crate::config::id();
+    let control = super::workspace::directory(state, &run).unwrap();
+    let data = super::directory::view(state, &run).unwrap().data;
+    let disk = crate::storage::environment::directory(state, &run).unwrap();
+    let archives = vec![archive.clone()];
+    let stop = CancellationToken::new();
+    bases
+        .warm(&archives, 128, 16 * 1024 * 1024 * 1024, &policy, &stop)
+        .await
+        .unwrap();
+    let ready = bases.lookup(&archives, 128).await.unwrap().unwrap();
+    private_dir(&control).await.unwrap();
+    private_dir(&disk).await.unwrap();
+    private_dir(&data).await.unwrap();
+    super::directory::copy_unbudgeted(&bases.contents(&ready.key), &data, &stop, false)
+        .await
+        .unwrap();
+    let plan = json!({
+        "id": crate::config::id(),
+        "runId": run,
+        "resources": { "diskMiB": 128 },
+        "nativeProjectArchives": archives,
+    });
+    super::directory::publish_format(&disk, &control, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    std::fs::write(control.join("block-seeding"), b"1").unwrap();
+    std::fs::remove_file(
+        bases
+            .data
+            .join("project-archives")
+            .join(format!("{}.zip", archive.hash)),
+    )
+    .unwrap();
+    assert!(!control.join("block-initialized").exists());
+    assert_eq!(
+        super::directory::archive_seed(state, &run).await.unwrap(),
+        super::directory::ArchiveSeed::Retained,
+    );
+    super::directory::initialize(state, &run, &plan, 128 * disk::MIB)
+        .await
+        .unwrap();
+    let file = data
+        .join("workspaces")
+        .join(archive.project_id)
+        .join("file");
+    assert_eq!(std::fs::read(file).unwrap(), b"initial project");
 }
 
 #[tokio::test]

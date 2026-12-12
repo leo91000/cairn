@@ -163,12 +163,8 @@ pub(crate) async fn stage(
         .and_then(|value| value.to_str())
         .ok_or_else(|| Error::bad("Missing run identity."))?;
     crate::native::bases::release_pin(root, &session.attempt).await?;
-    let retained = crate::native::state_dir()
-        .join("native")
-        .join(run)
-        .join("block-initialized")
-        .exists();
-    if retained {
+    let seed = crate::native::directory::archive_seed(&crate::native::state_dir(), run).await?;
+    if seed == crate::native::directory::ArchiveSeed::Retained {
         for descriptor in descriptors {
             check_preparing(stop)?;
             descriptor.validate()?;
@@ -189,8 +185,7 @@ pub(crate) async fn stage(
     // A cold seed can stop after publishing directory.json. A later
     // warm must not replace the ZIPs needed to finish that same directory.
     let base_disk_mib =
-        crate::native::directory::seed_base_size(&crate::native::state_dir(), run, base_disk_mib)
-            .await?;
+        base_disk_mib.filter(|_| seed == crate::native::directory::ArchiveSeed::New);
     if let Some(disk_mib) = base_disk_mib {
         let lookup = crate::native::bases::request(
             "lookup",
