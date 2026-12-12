@@ -457,6 +457,10 @@ it('refreshes settled lists once when a probe succeeds and joins the pending rea
   await vi.advanceTimersByTimeAsync(3000)
   expect(request.mock.calls.filter(([url]) => url.endsWith('/agents'))).toHaveLength(4)
   expect(request.mock.calls.filter(([url]) => url.endsWith('/projects'))).toHaveLength(2)
+  expect(client.state.connectionLost).toBe(true)
+  expect(client.listStatus.agents.phase).toBe('loading')
+  expect(client.listStatus.projects.phase).toBe('ready')
+  expect(client.listStatus.mcps.phase).toBe('ready')
   down = false
   await vi.advanceTimersByTimeAsync(1000)
   expect(client.state.workspaceLoaded).toBe(true)
@@ -659,4 +663,29 @@ it('lets a post-save refresh follow the successful replacement after going back 
   client.state.installationOnline = true
   await Promise.all([saved, vi.advanceTimersByTimeAsync(1000)])
   expect(client.state.workspaceLoaded).toBe(true)
+})
+
+it('checks reachable lists even when the browser still reports offline', async () => {
+  const events = new EventTarget()
+  vi.stubGlobal('window', events)
+  vi.stubGlobal('navigator', { onLine: false })
+  client.state.installationOnline = true
+  request.mockImplementation(successful)
+
+  workspace.run(client.useWorkspaceRefresh)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.agents.phase).toBe('ready')
+
+  events.dispatchEvent(new Event('offline'))
+  expect(client.listStatus.agents.phase).toBe('error')
+  client.checkResourceList('agents')
+  await vi.advanceTimersByTimeAsync(0)
+  expect(client.listStatus.agents.phase).toBe('ready')
+
+  client.state.installationOnline = false
+  await vi.advanceTimersByTimeAsync(0)
+  client.state.installationOnline = true
+  await vi.advanceTimersByTimeAsync(0)
+  expect(request.mock.calls.filter(([url]) => url.endsWith('/agents'))).toHaveLength(3)
+  expect(client.listStatus.agents.phase).toBe('ready')
 })

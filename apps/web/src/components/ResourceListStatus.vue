@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, watch } from 'vue'
+import { computed, onScopeDispose, watch } from 'vue'
 import {
   checkResourceList,
   listStatus,
@@ -19,8 +19,18 @@ const status = computed(() => {
 })
 const label = computed(() => props.kind === 'mcps' ? 'connections' : props.kind)
 
-if (!props.errorsOnly)
+if (!props.errorsOnly) {
   watch(() => props.kind, checkResourceList, { immediate: true })
+
+  // A background tab can miss both disconnect and reconnect events.
+  const visible = () => {
+    if (!document.hidden && !state[props.kind].length)
+      checkResourceList(props.kind)
+  }
+
+  document.addEventListener('visibilitychange', visible)
+  onScopeDispose(() => document.removeEventListener('visibilitychange', visible))
+}
 
 function retry() {
   void refresh().catch(() => {
