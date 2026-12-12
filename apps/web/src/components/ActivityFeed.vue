@@ -360,6 +360,10 @@ watch([scroller, conversation], ([element, content]) => {
   // A reader who left older messages open keeps reading there.
   reading.value = !follow.value
   resizeObserver = new ResizeObserver(() => {
+    // Layout can change after the reader moves but before the scroll event.
+    // Check the actual offset before following would overwrite it.
+    if (follow.value)
+      updateFollowing(element)
     stick()
     measureEnd()
     schedulePaging()
@@ -403,7 +407,7 @@ function observeArrivals(content: HTMLElement) {
 }
 
 onBeforeUnmount(() => {
-  void finishPause()
+  void finishReading()
   savePosition()
   resizeObserver?.disconnect()
   arrivals?.disconnect()
@@ -589,34 +593,35 @@ function finishPause() {
     return retainReadingPosition('pause')
 }
 
-// A route change saves the reading offset synchronously. Finish measuring before
-// switching away even if the reader scrolled just before selecting another chat.
-onBeforeRouteUpdate(finishPause)
-onBeforeRouteLeave(finishPause)
+// Navigation and page hiding can also precede the next scroll event. Measure
+// the paused rows while the feed is still mounted, before saving the offset.
+function finishReading() {
+  if (scroller.value && follow.value)
+    updateFollowing(scroller.value)
+  return finishPause()
+}
+
+onBeforeRouteUpdate(finishReading)
+onBeforeRouteLeave(finishReading)
 
 // Capture before the live history listeners persist the position on page hide.
 function finishHiddenPause() {
   if (document.hidden)
-    void finishPause()
+    void finishReading()
 }
 
 onMounted(() => {
-  window.addEventListener('pagehide', finishPause, true)
+  window.addEventListener('pagehide', finishReading, true)
   document.addEventListener('visibilitychange', finishHiddenPause, true)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('pagehide', finishPause, true)
+  window.removeEventListener('pagehide', finishReading, true)
   document.removeEventListener('visibilitychange', finishHiddenPause, true)
 })
 
 // As on Android, scrolling up pauses following and scrolling back to the end resumes it.
 // Positions the feed sets itself, and the browser's anchoring, change neither.
-function scrolled() {
-  const el = scroller.value
-  if (!el)
-    return
-  if (selection.value)
-    selectionChanged()
+function updateFollowing(el: HTMLElement) {
   const top = el.scrollTop
   const height = el.scrollHeight
   const own = assigned !== undefined && Math.abs(top - assigned) < 1
@@ -644,6 +649,15 @@ function scrolled() {
 
   lastTop = top
   lastHeight = height
+}
+
+function scrolled() {
+  const el = scroller.value
+  if (!el)
+    return
+  if (selection.value)
+    selectionChanged()
+  updateFollowing(el)
   measureEnd()
   scrolling.value = true
   clearTimeout(scrollEnd)
