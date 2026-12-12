@@ -58,6 +58,31 @@ test('rendering measurement accepts streamed timeline updates', async ({ page })
   expect(result.timeline.samples).toBe(100)
 })
 
+test('a failed external image becomes a safe link on browsers without URL.parse', async ({ page }) => {
+  const url = 'https://example.test/unavailable.png'
+  let requests = 0
+  await page.route(url, (route) => {
+    requests++
+    return route.fulfill({ status: 403 })
+  })
+  const source = `Before ![Screenshot](${url}) after`
+  await page.evaluate((text) => {
+    Object.defineProperty(URL, 'parse', { value: undefined })
+    window.chatRendering.markdown(text)
+  }, source)
+  const message = page.locator('#app .markdown')
+  const fallback = message.getByRole('link', { name: 'Screenshot' })
+  await expect(fallback).toHaveAttribute('href', url)
+  await expect(fallback).toHaveAttribute('rel', 'noopener noreferrer')
+  await expect(message).toHaveText('Before Screenshot after')
+  await fallback.focus()
+  await page.evaluate(text => window.chatRendering.markdown(text), `${source}\n\nMore text`)
+  await expect(message).toContainText('More text')
+  await expect(fallback).toBeFocused()
+  await expect(message.locator('img')).toHaveCount(0)
+  expect(requests).toBe(1)
+})
+
 test('streaming retains unchanged paragraphs, code, table position and text selection', async ({ page }) => {
   await page.setViewportSize({ width: 320, height: 844 })
   const prefix = '# Heading\n\nA **stable paragraph** with a [link](https://example.test/docs).\n\n```typescript\nconst value = 1\n```\n\n| A | B | C | D |\n| --- | --- | --- | --- |\n| one | two | three | four |\n\n'

@@ -49,6 +49,13 @@ const pending = ref<Deliverable[]>()
 const deleting = ref(false)
 const deletionError = ref('')
 
+// Reports retain their existing private image URLs. Only chat replies accept artifact: references.
+function resolveDocumentImage(id: string, source: 'reference' | 'url') {
+  if (source !== 'url')
+    return
+  return props.items.find(item => item.chatId === current.value?.chatId && item.id === id && item.kind === 'image')
+}
+
 function askDelete(files: Deliverable[]) {
   pending.value = files
   deletionError.value = ''
@@ -376,7 +383,12 @@ onBeforeUnmount(() => {
               ><span>v{{ current.version }}</span></label>
             </div>
             <div v-else-if="current.kind === 'image'" class="flex min-h-full" :class="zoom ? 'w-max' : 'items-center justify-center'">
-              <img :src="artifactUrl(current)" :alt="current.title" :class="zoom ? 'max-w-none' : 'max-h-[calc(100dvh-190px)] max-w-full object-contain'">
+              <img
+                :src="artifactUrl(current)"
+                :alt="current.title"
+                :class="zoom ? 'max-w-none' : 'max-h-[calc(100dvh-190px)] max-w-full object-contain'"
+                @error="error = 'Image preview unavailable. Download the original to open it.'"
+              >
             </div>
             <div v-else-if="current.kind === 'video' || current.kind === 'audio'" class="flex min-h-full items-center justify-center">
               <video
@@ -408,7 +420,7 @@ onBeforeUnmount(() => {
               :url="artifactUrl(current)"
               :title="current.title"
             />
-            <Markdown v-else-if="current.kind === 'markdown'" :content="content" />
+            <Markdown v-else-if="current.kind === 'markdown'" :content="content" :resolve-artifact="resolveDocumentImage" />
             <div v-else-if="table && !source" class="overflow-auto rounded-lg border border-line">
               <table class="min-w-full border-collapse text-xs" :aria-label="current.title">
                 <thead v-if="table.rows.length" class="sticky top-0 bg-surface">

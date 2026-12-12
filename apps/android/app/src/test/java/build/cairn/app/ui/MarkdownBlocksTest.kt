@@ -2,9 +2,12 @@ package build.cairn.app.ui
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
+import build.cairn.app.data.Deliverable
 import io.noties.markwon.Markwon
+import io.noties.markwon.core.spans.LinkSpan
 import io.noties.markwon.ext.strikethrough.StrikethroughPlugin
 import io.noties.markwon.ext.tables.TablePlugin
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -18,8 +21,65 @@ class MarkdownBlocksTest {
     private val markwon =
         Markwon.builder(context)
             .usePlugin(TablePlugin.create(context))
+            .usePlugin(MarkdownImages("https://cairn.test/".toHttpUrl(), "current"))
             .usePlugin(StrikethroughPlugin.create())
             .build()
+
+    @Test
+    fun `legacy image URLs stay in this installation and chat`() {
+        val blocks =
+            MarkdownBlocks(markwon)
+                .render(
+                    "![Local](/api/chats/here/artifacts/picture) " +
+                        "![Other chat](https://cairn.test/api/chats/other/artifacts/picture) " +
+                        "![Other installation](https://cairn.test/api/installations/elsewhere/api/chats/here/artifacts/picture)"
+                )
+        val spans = blocks.mapNotNull { it.artifact }
+        assertEquals(3, spans.size)
+        val file = Deliverable(chatId = "here", id = "picture", key = "test", kind = "image")
+        assertEquals(listOf(file, null, null), spans.map { it.resolve("here", listOf(file)) })
+        assertTrue(
+            blocks.all { it.text.getSpans(0, it.text.length, LinkSpan::class.java).isEmpty() }
+        )
+    }
+
+    @Test
+    fun `media in comparison cells follows its table in reading order`() {
+        val blocks =
+            MarkdownBlocks(markwon)
+                .render(
+                    "| A | B |\n| --- | --- |\n| ![Avant](artifact:a) | ![Après](artifact:b) |\n\nFin"
+                )
+        assertEquals(2, blocks.first().tableColumns)
+        assertEquals(listOf("Avant", "Après", "Fin"), blocks.drop(1).map { it.text.toString() })
+        val files =
+            listOf("a", "b").map { Deliverable(chatId = "chat", id = it, key = it, kind = "image") }
+        assertEquals(files, blocks.mapNotNull { it.artifact?.resolve("chat", files) })
+    }
+
+    @Test
+    fun `only image tokens resolve against media versions from the current chat`() {
+        val blocks =
+            MarkdownBlocks(markwon)
+                .render(
+                    "Avant ![Démo](artifact:clip) après `![Code](artifact:clip)` ![Site](https://example.com/image)"
+                )
+        assertEquals(3, blocks.size)
+        val media = requireNotNull(blocks[1].artifact)
+        assertEquals("Démo", blocks[1].text.toString())
+        val clip = Deliverable(chatId = "here", id = "clip", key = "demo", kind = "video")
+        assertEquals(clip, media.resolve("here", listOf(clip)))
+        assertNull(media.resolve("other", listOf(clip)))
+        assertNull(media.resolve("here", emptyList()))
+        assertNull(media.resolve("here", listOf(clip.copy(kind = "file"))))
+        assertNull(ArtifactSpan("artifact:other/clip").resolve("here", listOf(clip)))
+        val tail = blocks.last().text
+        assertTrue(tail.contains("![Code](artifact:clip)"))
+        assertEquals(
+            "https://example.com/image",
+            tail.getSpans(0, tail.length, LinkSpan::class.java).single().link,
+        )
+    }
 
     @Test
     fun `append only rerenders the tail and does not rebind completed text views`() {
