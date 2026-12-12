@@ -240,20 +240,23 @@ impl Execution<'_> {
         let owner = super::super::held::Observation::for_held(self.run, &held);
         let authorization = &workspace.authorization;
         let wait_input = &launch.wait_input;
-        // A re-preparation after a proved refusal keeps the original cutoff.
-        let cutoff = match saved.native_resume {
-            Some(
-                NativeResume::WaitingForStorage { deadline } | NativeResume::Preparing { deadline },
-            ) => deadline.min(held.expires_at),
-            _ => held.expires_at,
-        };
-        let deadline = || {
+        // A persisted quota cutoff limits admission only. A controller that
+        // started in time can still acknowledge until the hold or run expires.
+        let observation_deadline = || {
             self.checkpoint
                 .deadline()
-                .map_or(cutoff, |limit| limit.min(cutoff))
+                .map_or(held.expires_at, |limit| limit.min(held.expires_at))
         };
-        let remaining = |quota: Option<Instant>| {
-            let original = Duration::from_millis(deadline().saturating_sub(now()).max(0) as u64);
+        let admission_deadline = || match saved.native_resume {
+            Some(
+                NativeResume::WaitingForStorage { deadline } | NativeResume::Preparing { deadline },
+            ) => deadline.min(observation_deadline()),
+            _ => observation_deadline(),
+        };
+        let remaining =
+            |deadline: i64| Duration::from_millis(deadline.saturating_sub(now()).max(0) as u64);
+        let admission_budget = |quota: Option<Instant>| {
+            let original = remaining(admission_deadline());
             quota.map_or(original, |until| {
                 original.min(until.saturating_duration_since(Instant::now()))
             })
@@ -275,7 +278,7 @@ impl Execution<'_> {
                                   wire_turn: &mut String| {
             if native && window.clock.is_none() {
                 let sample = tokio::time::timeout(
-                    remaining(None),
+                    admission_budget(None),
                     super::super::held::resume_clock(self.s, self.run, &held.attempt),
                 );
                 let mut maintenance = launch.native.as_ref().map(|turn| turn.maintenance.clone());
@@ -295,10 +298,8 @@ impl Execution<'_> {
                 matches!(pending_wait, Some(NativeResume::WaitingForStorage { .. }));
             loop {
                 let at = Instant::now();
-                let observe_before = at + remaining(None);
-                let wait_before = window
-                    .quota_deadline
-                    .map_or(observe_before, |quota| observe_before.min(quota));
+                let observe_before = at + remaining(observation_deadline());
+                let wait_before = observe_before.min(at + admission_budget(window.quota_deadline));
                 let wait_until = now().saturating_add(
                     wait_before
                         .saturating_duration_since(Instant::now())
@@ -394,7 +395,9 @@ impl Execution<'_> {
                                             "Node maintenance interrupted native admission.",
                                         ));
                                     }
-                                    if Instant::now() >= wait_before || now() >= deadline() {
+                                    if Instant::now() >= wait_before
+                                        || now() >= admission_deadline()
+                                    {
                                         return Err(Error::conflict(
                                             "The continuation deadline elapsed before dispatch.",
                                         ));
@@ -498,7 +501,7 @@ impl Execution<'_> {
                         );
                     window.quota_deadline = Some(deadline);
                 }
-                let budget = remaining(window.quota_deadline);
+                let budget = admission_budget(window.quota_deadline);
                 *pending_wait = Some(NativeResume::WaitingForStorage {
                     deadline: now().saturating_add(budget.as_millis() as i64),
                 });
@@ -518,7 +521,7 @@ impl Execution<'_> {
                         () = tokio::time::sleep(budget.min(Duration::from_millis(250))) => {}
                     }
                 }
-                if self.stopping() || remaining(window.quota_deadline).is_zero() {
+                if self.stopping() || admission_budget(window.quota_deadline).is_zero() {
                     let message = if self.stopping() {
                         "Execution stopped before launch."
                     } else if window.quota_deadline.is_some() {

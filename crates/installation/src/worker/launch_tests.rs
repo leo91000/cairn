@@ -471,7 +471,10 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let dispatches_wait = shutdown_during_wait_commit || wait_commit_after_deadline;
         let shutdown_during_commit = shutdown_during_wait_commit
             || matches!(scenario, Scenario::ShutdownDuringDispatchCommit);
-        let late_ack = matches!(scenario, Scenario::TimelyStartWithLateAcknowledgement);
+        let late_ack = matches!(
+            scenario,
+            Scenario::TimelyStartWithLateAcknowledgement | Scenario::SaveDuringQuotaWait
+        );
         let acknowledgement_delay = late_ack.then_some(Duration::from_millis(2_550));
         let save_during_quota = matches!(scenario, Scenario::SaveDuringQuotaWait);
         let quota_refusal = matches!(
@@ -610,8 +613,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                             );
                             if quota_refusal {
                                 assert!(
-                                    plan["resumeBeforeBootMs"].as_u64().unwrap()
-                                        <= node_boot_ms + 25_000
+                                    plan["resumeBeforeBootMs"].as_u64().unwrap() <= quota_cutoff
                                 );
                             }
                             if let Some(delay) = acknowledgement_delay {
