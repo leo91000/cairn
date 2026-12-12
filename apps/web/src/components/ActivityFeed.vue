@@ -407,7 +407,7 @@ function observeArrivals(content: HTMLElement) {
 }
 
 onBeforeUnmount(() => {
-  void finishReading()
+  void finishPause()
   savePosition()
   resizeObserver?.disconnect()
   arrivals?.disconnect()
@@ -429,9 +429,11 @@ function savePosition() {
     emit('position', { top: scroller.value.scrollTop, follow: follow.value }, props.cacheKey)
 }
 
-function followLatest() {
+async function followLatest() {
   pausePending.value = false
   follow.value = true
+  // Pin against the deferred row heights that the next scroll will see.
+  await nextTick()
   stick()
   savePosition()
 }
@@ -586,6 +588,11 @@ onBeforeUnmount(() => {
 watch(() => props.canAsk, () => selectionChanged())
 
 function finishPause() {
+  // A new gesture may already have moved the viewport when the preceding
+  // scrollend arrives, or when navigation saves the feed before its next frame.
+  if (scroller.value && follow.value)
+    updateFollowing(scroller.value)
+
   if (!pausePending.value)
     return
   pausePending.value = false
@@ -593,29 +600,23 @@ function finishPause() {
     return retainReadingPosition('pause')
 }
 
-// Navigation and page hiding can also precede the next scroll event. Measure
-// the paused rows while the feed is still mounted, before saving the offset.
-function finishReading() {
-  if (scroller.value && follow.value)
-    updateFollowing(scroller.value)
-  return finishPause()
-}
-
-onBeforeRouteUpdate(finishReading)
-onBeforeRouteLeave(finishReading)
+// A route change saves the reading offset synchronously. Finish measuring before
+// switching away even if the reader scrolled just before selecting another chat.
+onBeforeRouteUpdate(finishPause)
+onBeforeRouteLeave(finishPause)
 
 // Capture before the live history listeners persist the position on page hide.
 function finishHiddenPause() {
   if (document.hidden)
-    void finishReading()
+    void finishPause()
 }
 
 onMounted(() => {
-  window.addEventListener('pagehide', finishReading, true)
+  window.addEventListener('pagehide', finishPause, true)
   document.addEventListener('visibilitychange', finishHiddenPause, true)
 })
 onBeforeUnmount(() => {
-  window.removeEventListener('pagehide', finishReading, true)
+  window.removeEventListener('pagehide', finishPause, true)
   document.removeEventListener('visibilitychange', finishHiddenPause, true)
 })
 
@@ -798,8 +799,11 @@ defineExpose({
             </template>
             <span v-else>Loading history…</span>
           </div>
+          <!-- While following, the feed pins the end. Native anchoring could also move
+               scrollTop upward as an older row shrinks and a new reply arrives. -->
           <div
             ref="scroller"
+            :class="{ '[overflow-anchor:none]': follow }"
             class="activity-scroll flex flex-col flex-1 min-h-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
             tabindex="0"
             role="region"
