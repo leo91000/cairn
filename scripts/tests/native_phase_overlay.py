@@ -29,7 +29,7 @@ def instrument(source, role):
     insertions = [
         ("                writes = managed(docker_run) / 'docker-writes'\n", '''                def pool_watch():
                     group = Path('/sys/fs/cgroup') / owned_group.lstrip('/')
-                    for _ in range(70):
+                    for _ in range(880):
                         try:
                             info = {}
                             for name, aid in [('a', administrator_docker), ('b', administrator_parallel)]:
@@ -42,6 +42,7 @@ def instrument(source, role):
                                 reason = stopped.get('reason')
                                 events = attempt_group / 'cgroup.events'
                                 info[name] = dict(exited=(state / (aid + '.exit')).exists(),
+                                    freeze=(attempt_group / 'cgroup.freeze').exists() and (attempt_group / 'cgroup.freeze').read_text().strip() == '1',
                                     stopped=bool(stopped), ready=suspension.get('ready') is True,
                                     finished=suspension.get('finished') is True, confirmed=suspension.get('confirmed') is True,
                                     pending=suspension.get('confirmed') is None,
@@ -53,7 +54,7 @@ def instrument(source, role):
                             print('[DEBUG-pool974]', json.dumps(info), flush=True)
                         except Exception as error:
                             print('[DEBUG-pool974]', type(error).__name__, flush=True)
-                        time.sleep(1)
+                        time.sleep(0.25)
                 threading.Thread(target=pool_watch,daemon=True).start()
 '''),
         ("    binary = Path(sys.argv[1]).resolve(strict=True)\n",

@@ -1775,12 +1775,23 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 parallel_container = json.loads((managed(docker_other) / 'administrator-docker.json').read_text())
                 writes = managed(docker_run) / 'docker-writes'
                 eventually(lambda: writes.exists() and writes.stat().st_size > 0)
-                with fixture_pool_pressure(state, api, docker_run):
-                    size = writes.stat().st_size
-                    time.sleep(0.3)
-                    assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
-                eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is False)
-                eventually(lambda: writes.stat().st_size > size)
+                try:
+                    for stress_index in range(50):
+                        print('[DEBUG-stress974]', stress_index, flush=True)
+                        time.sleep((stress_index % 7) * .037)
+                        with fixture_pool_pressure(state, api, docker_run):
+                            size = writes.stat().st_size
+                            time.sleep(0.3)
+                            assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
+                        eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is False)
+                        eventually(lambda: writes.stat().st_size > size)
+                except Exception:
+                    result = subprocess.run(['journalctl','--no-pager','--output=cat','--lines=500','--unit=' + supervisor],capture_output=True, text=True, timeout=15)
+                    for line in result.stdout.splitlines():
+                        for tag in ['storage CPU transition was refused','storage CPU transition was not confirmed','supervisor operation timed out','Native storage CPU protection failed','Native controller stopping workload','No space left','Disk quota','Native storage CPU state confirmed','Native execution failed','No such file or directory']:
+                            if tag in line:
+                                print('[DEBUG-journal974]', tag, administrator_docker in line, administrator_parallel in line, flush=True)
+                    raise
                 administrator_store = state / 'native-data' / docker_run / 'data/docker-administrator'
                 for digit in ['d', 'e']:
                     partial = administrator_store / 'containers' / (digit * 64)
