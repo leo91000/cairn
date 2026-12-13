@@ -626,6 +626,11 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
     for index in 0..16 {
         items.insert(1, command(format!("command-{index}")));
     }
+    // Each history request is a guest round trip: a resume reads pages, not single items.
+    for index in 0..230 {
+        items.insert(1, json!({ "id": format!("read-{index}"), "type": "commandExecution", "aggregatedOutput": "ok" }));
+    }
+    let item_count = items.len();
     let mut turns = (0..101)
         .rev()
         .map(|index| json!({ "id": format!("older-{index}"), "status": "completed", "items": [] }))
@@ -660,6 +665,10 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
             delivered |= event["type"] == "chat.delivered" && event["messageId"] == message_id;
         }
         assert!(delivered);
+        let pages = home.join("fixture-item-pages.jsonl");
+        let requests = std::fs::read_to_string(&pages).unwrap();
+        assert_eq!(requests.lines().count(), item_count.div_ceil(100));
+        std::fs::remove_file(&pages).unwrap();
         let history: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(history["turns"].as_array().unwrap().len(), expected_turns);
         if message_id == "steered" {

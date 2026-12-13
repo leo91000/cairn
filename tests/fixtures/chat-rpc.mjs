@@ -238,6 +238,8 @@ export function chatFixture() {
     }
 
     if (method === 'thread/turns/list' || method === 'thread/items/list') {
+      if (method === 'thread/items/list')
+        appendFileSync(path.join(process.env.CODEX_HOME, 'fixture-item-pages.jsonl'), `${JSON.stringify(params)}\n`)
       let data = method === 'thread/turns/list'
         ? thread.turns.filter(turn => !thread.fixtureUnlistedTurns?.includes(turn.id)).map(turn => ({ ...turn, items: params.itemsView === 'notLoaded' ? [] : params.itemsView === 'summary' ? [turn.items.find(item => item.type === 'userMessage'), turn.items.findLast(item => item.type === 'agentMessage')].filter(Boolean) : turn.items }))
         : thread.turns.filter(turn => !params.turnId || turn.id === params.turnId).flatMap(turn => turn.items.map(item => ({ turnId: turn.id, item })))
