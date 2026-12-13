@@ -48,6 +48,10 @@ def instrument(source, role):
                                     pending=suspension.get('confirmed') is None,
                                     reason=reason if reason in ('lease_expired', 'storage_protection_failed', 'node_disk_limit', 'time_limit', 'cancelled', 'conversation_disk_limit') else None,
                                     cgroup=events.exists(), frozen=events.exists() and 'frozen 1' in events.read_text())
+                                if info[name]['pending'] and info[name]['cgroup']:
+                                    report = subprocess.run(['systemctl', 'show', attempt_group.name, '--property=FreezerState', '--value'],capture_output=True, timeout=1,text=True)
+                                    value = report.stdout.strip()
+                                    info[name]['systemd'] = value if value in ('freezing','thawing','frozen','running') else 'unknown'
                             space = os.statvfs(state / 'native-data')
                             info.update(free=space.f_bavail*space.f_frsize, alive=Path('/proc', str(managed_pid)).exists(),
                                 size=writes.stat().st_size if writes.exists() else None)

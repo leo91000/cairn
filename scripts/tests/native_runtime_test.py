@@ -1776,15 +1776,26 @@ print(json.dumps(dict(writtenBytes=6 * 64 * 1024 * 1024, retainedFileBytes=os.st
                 writes = managed(docker_run) / 'docker-writes'
                 eventually(lambda: writes.exists() and writes.stat().st_size > 0)
                 try:
-                    for stress_index in range(50):
+                    for stress_index in range(55):
                         print('[DEBUG-stress974]', stress_index, flush=True)
                         time.sleep((stress_index % 7) * .037)
                         with fixture_pool_pressure(state, api, docker_run):
+                            peer_deadline = time.monotonic() + 60
+                            while time.monotonic() < peer_deadline:
+                                peer = api('/disks/' + docker_other + '/storage-status')
+                                if peer.get('paused') is True and peer.get('waitingFor') == 'disk-space':
+                                    break
+                                if (state / (administrator_parallel + '.exit')).exists():
+                                    raise AssertionError('Peer exited before confirmed disk pause.')
+                                time.sleep(.1)
+                            else:
+                                raise AssertionError('Peer did not confirm disk pause.')
                             size = writes.stat().st_size
                             time.sleep(0.3)
                             assert writes.stat().st_size == size, 'Administrator Docker escaped the run freeze.'
                         eventually(lambda: api('/disks/' + docker_run + '/storage-status')['paused'] is False)
                         eventually(lambda: writes.stat().st_size > size)
+                        eventually(lambda: api('/disks/' + docker_other + '/storage-status')['paused'] is False)
                 except Exception:
                     result = subprocess.run(['journalctl','--no-pager','--output=cat','--lines=500','--unit=' + supervisor],capture_output=True, text=True, timeout=15)
                     for line in result.stdout.splitlines():
