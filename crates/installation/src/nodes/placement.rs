@@ -560,7 +560,7 @@ async fn reserve_with_preparation(
                     return Ok(false);
                 }
                 let current =
-                    crate::error::required(db.run(text(&request, "id"))?, "Run not found")?;
+                    crate::error::required(db.run(text(&request, "chatId"))?, "Run not found")?;
                 let granted = &current["snapshot"]["agent"];
                 let agent = crate::error::required(
                     db.agent_snapshot(text(granted, "id"))?,
@@ -3058,6 +3058,133 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reservation_reclaims_idle_space_for_a_queued_conversation_at_the_pool_limit() {
+        use super::super::disk_capacity::{MIB, report};
+        use crate::config::id;
+
+        let directory = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(directory.path()))
+            .await
+            .unwrap();
+        let (node, victim, incoming) = service.store.transaction(|db| {
+            let at = now();
+            let gib = 1024 * MIB;
+            let (node, principal, victim, previous, live) = (id(), id(), id(), id(), id());
+            let agent = crate::agent_fixture::profile(json!({
+                "id": id(),
+                "access": { "backend": "native", "nodes": [node] },
+            }))?;
+            db.save_agent(&agent)?;
+            db.set("native-authority", &json!({
+                "observedAt": at,
+                "accounts": { (&principal): { "accessId": "one" } },
+            }), None)?;
+
+            let mut record = json!({
+                "id": node, "name": node, "accepting": true, "lastSeen": at,
+                "executionReady": true, "runtimeId": super::super::component_runtime(),
+                "nativeEnabled": true, "nativeAccounts": [principal],
+                "nativeModeObserved": { "mode": "protected", "status": "applied" },
+                "capabilities": { "backend": "native" },
+                "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 116 * 1024 },
+                "slots": 4,
+            });
+            // Free blocks suffice, but usage plus the two 32 GiB allowances
+            // exceeds the pool budget by 12 GiB before staging.
+            report(db, &mut record, &json!({
+                "capturedAt": at, "stamp": { "bootId": "test", "bootMs": 10 },
+                "usedBytes": 64 * gib, "freeBytes": 100 * gib, "observedFreeBytes": 100 * gib,
+                "independentStorageGeneration": "", "requests": [],
+                "reflinkPool": true, "reflinkPoolVerified": true,
+                "ownedBytes": { (&live): 0 },
+                "exclusivePoolUsage": {
+                    "unownedPoolBytes": 64 * gib, "outsidePoolBytes": 0,
+                    "usablePoolBytes": 164 * gib, "matchedAttempts": [live],
+                },
+                "retainedBytes": { (&victim): 20 * gib },
+                "reclaimable": { (&victim): { "bytes": 20 * gib, "attemptId": previous } },
+                "staging": {
+                    "storagePolicyGeneration": 0, "headroomBytes": 64 * gib,
+                    "allocationUnit": 4096, "freeInodes": 2_000_000,
+                    "workPoolFreeInodes": 2_000_000, "sharesPool": false,
+                    "workQuota": {
+                        "totalBytes": 164 * gib, "workloadInodes": 2_000_000, "allocationUnit": 4096,
+                    },
+                },
+            }))?;
+            db.put_node_fixture(&record)?;
+            db.put_attempt_fixture(&json!({
+                "id": live, "runId": id(), "nodeId": node, "createdAt": at - 1,
+                "resources": { "diskMiB": 32 * 1024 },
+            }))?;
+
+            let activity = at - crate::conversation_lifecycle::DAY;
+            db.save_conversation_boundary(&json!({ "id": victim, "lastActivityAt": activity }))?;
+            db.add_run_fixture(&json!({
+                "chatId": victim, "status": "succeeded", "isolated": true,
+                "createdAt": activity, "finishedAt": activity, "nodeId": node,
+            }))?;
+            db.update_run_placement(&victim, super::super::run_placement::PlacementChanges {
+                node_id: Some(Some(node.clone())),
+                ..Default::default()
+            })?;
+            db.put_attempt_fixture(&json!({
+                "id": previous, "runId": victim, "nodeId": node, "createdAt": activity,
+                "released": true, "diskMaterialized": true, "releasedAt": activity,
+            }))?;
+
+            let incoming = db.add_run_fixture(&json!({
+                "chatId": id(), "status": "queued", "createdAt": at,
+                "snapshot": { "agent": agent },
+                "nativeProvenanceUnknown": false,
+                "nativePrincipals": [principal], "nativeAuthorityNodes": [node],
+            }))?;
+            let (ready, pressure) =
+                check_in(db, &incoming, false, &HashSet::new(), PreparationProof::PrepareLocally)?;
+            let error = ready.unwrap_err();
+            assert!(error.message.contains("pool quota including active allocations"), "{error}");
+            assert_eq!(pressure, Some(Pressure::InspectPreparation));
+            Ok((node, victim, incoming))
+        }).await.unwrap();
+
+        let seed = tempfile::tempdir().unwrap();
+        let project = seed.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let authorization = crate::plugins::run_credentials::Authorization::new(
+            &service,
+            crate::capabilities::plugin_packages::Authority::default(),
+            &crate::plugins::run_credentials::RunCredentials::default(),
+        );
+        let error = reserve_prepared(
+            &service,
+            &incoming,
+            &id(),
+            seed.path(),
+            &json!({ "projectRoot": project }),
+            &authorization,
+        )
+        .await
+        .unwrap_err();
+        assert!(is_no_capacity(&error), "{error}");
+        assert_eq!(
+            service.store.run(&victim).await.unwrap()["environmentExpired"],
+            true
+        );
+        service
+            .store
+            .read(move |db| {
+                assert_eq!(
+                    crate::environment_expiration::requesting_reclaims(db, &incoming)?,
+                    vec![node],
+                );
+                Ok(())
+            })
+            .await
+            .unwrap();
+        service.shutdown.cancel();
     }
 
     #[tokio::test]
