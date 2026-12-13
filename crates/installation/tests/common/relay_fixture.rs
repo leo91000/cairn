@@ -237,9 +237,11 @@ async fn fixture_live(
             if body["id"] == "b".repeat(32)
                 && body["event"] == json!({ "action": "key", "key": "Home" }) =>
         {
-            json!({ "jpeg": "emulator-input" })
+            json!({ "jpeg": service.store.kv("test-live-jpeg").await? })
         }
-        "frame" if body["id"] == "b".repeat(32) => json!({ "jpeg": "emulator-frame" }),
+        "frame" if body["id"] == "b".repeat(32) => {
+            json!({ "jpeg": service.store.kv("test-live-jpeg").await? })
+        }
         _ if body["id"] != id => return Ok(StatusCode::NOT_FOUND.into_response()),
         "open" | "share" => json!({ "url": url }),
         "stop" | "revoke" => json!({ "ok": true }),

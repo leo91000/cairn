@@ -5,16 +5,19 @@ import base64
 import contextlib
 import json
 import os
+import random
 import secrets
 import ssl
 import subprocess
 import sys
 import tempfile
 import unittest
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import patch
 
 import aiohttp
+import av
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 from browser import Browser
@@ -139,6 +142,56 @@ class Live(unittest.IsolatedAsyncioTestCase):
             if proc.returncode is None:
                 proc.kill()
                 await proc.wait()
+
+    async def test_high_detail_frames_fit_the_encoded_mcp_result(self):
+        image = av.VideoFrame(1080, 1920, "rgb24")
+        image.planes[0].update(random.Random(42).randbytes(image.planes[0].buffer_size))
+        for kind, codec, fmt in (("android", "png", "rgb24"), ("nodeBrowser", "mjpeg", "yuvj420p")):
+            with self.subTest(kind=kind):
+                encoder = av.CodecContext.create(codec, "w")
+                encoder.width, encoder.height = image.width, image.height
+                encoder.pix_fmt = fmt
+                encoder.time_base = Fraction(1, 1)
+                original = bytes(encoder.encode(image)[0])
+                self.assertGreater(len(original), 393216)
+                worker = await self.start(kind)
+                await worker.send_bytes(original)
+                async with asyncio.timeout(4):
+                    while not self.session.ready:
+                        await asyncio.sleep(0.01)
+                frame = await self.call("frame")
+                envelope = {
+                    "content": [{"type": "text", "text": json.dumps(frame)}],
+                    "structuredContent": {"result": frame},
+                }
+                self.assertLess(len(json.dumps(envelope)), 1024 * 1024)
+                decoded = decode(base64.b64decode(frame["jpeg"]))
+                self.assertEqual((decoded.width, decoded.height), (image.width, image.height))
+                await self.call("stop")
+
+    async def test_emulator_input_fits_phone_viewports(self):
+        worker = await self.start("android")
+        encoder = av.CodecContext.create("png", "w")
+        encoder.width, encoder.height = 360, 720
+        encoder.pix_fmt = "rgb24"
+        encoder.time_base = Fraction(1, 1)
+        screen = av.VideoFrame(360, 720, "rgb24")
+        screen.planes[0].update(bytes(screen.planes[0].buffer_size))
+        await worker.send_bytes(bytes(encoder.encode(screen)[0]))
+        async with asyncio.timeout(4):
+            while not self.session.ready:
+                await asyncio.sleep(0.01)
+        viewer = await self.open_in_chromium(mobile=True)
+        await viewer.get_by_text("Take control").click()
+        await viewer.get_by_text("You have control", exact=True).wait_for()
+        for width in (320, 375, 390, 393, 412):
+            await viewer.set_viewport_size({"width": width, "height": 844})
+            field = await viewer.locator("#text").bounding_box()
+            self.assertGreaterEqual(field["width"], 140, width)
+            self.assertLessEqual(
+                await viewer.evaluate("document.documentElement.scrollWidth"), width
+            )
+        await self.call("stop")
 
     async def test_access(self):
         self.assertEqual((await self.manager.post("/manage")).status, 403)
@@ -400,7 +453,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await worker.receive(timeout=10)
         self.assertFalse(self.gateway.registry.sessions)
 
-    async def open_in_chromium(self, *, rtc=False):
+    async def open_in_chromium(self, *, rtc=False, mobile=False):
         # Translate the test TLS origin only. Preserve null and foreign origins.
         async def route(request):
             headers = dict(request.headers)
@@ -442,7 +495,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         engine = await self.stack.enter_async_context(async_playwright())
         chrome = await engine.chromium.launch(chromium_sandbox=True)
         self.stack.push_async_callback(chrome.close)
-        viewer = await chrome.new_page(ignore_https_errors=True)
+        viewer = await chrome.new_page(ignore_https_errors=True, is_mobile=mobile, has_touch=mobile)
         if not rtc:
             # Exercise socket-only viewers too. The full WebRTC journey owns
             # aiortc's process-global mDNS responder on its own event loop.

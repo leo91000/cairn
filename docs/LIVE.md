@@ -185,7 +185,8 @@ Public MCP and `cairn_installation` expose `manage_live_session` with
 for `list`. Operations include `open`, `share`, `revoke`, `stop`, `frame`
 and `input`. Only a human viewer can open the interactive display. A tool
 can request a bounded base64 JPEG or send input to a browser or disposable
-emulator outside human control. Android accepts taps, swipes, basic Latin text,
+emulator outside human control. Snapshots retain the original coordinate system
+and use at most 360,000 bytes before base64 encoding. Android accepts taps, swipes, basic Latin text,
 keys, rotation, theme, GPS and screen size. For example, use
 `"event": {"action":"key","key":"Home"}` with `input`.
 Never share a link without
@@ -201,6 +202,8 @@ CAIRN_BEACON_ORIGIN=https://cairn.build ./gradlew :app:assemblePreview
 
 Publish `app/build/outputs/apk/preview/app-preview.apk` as a private
 conversation artifact. The application ID is `build.cairn.app.preview`.
+Preview skips automatic and manual checks for stable release APKs.
+Deliver new Preview builds through the conversation.
 Keep the same development signing key for updates. On Android select the
 file and **Installer l’APK** in its options, then confirm in Android. The
 web client offers the same file for download. Only install reviewed builds.

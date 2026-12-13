@@ -18,25 +18,40 @@ def decode(data):
         return next(stream.decode(video=0))
 
 
-def emulator_jpeg(data):
-    # Preserve the input coordinate system when converting adb's PNG frames.
-    if len(data) < 24 or data[12:16] != b"IHDR":
-        raise ValueError("Invalid emulator image")
-    width, height = (int.from_bytes(data[i : i + 4], "big") for i in (16, 20))
-    if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 8_388_608):
-        raise ValueError("Unsupported emulator resolution")
-    frame = decode(data)
-    for quality in (4, 12, 24, 31):
+# Both MCP transports duplicate the base64 JPEG in text and structured data.
+# Reserve headroom for the rest of the 1 MiB result envelope.
+MAX_AGENT_JPEG = 360_000
+
+
+def agent_jpeg(data):
+    if data.startswith(b"\xff\xd8") and len(data) <= MAX_AGENT_JPEG:
+        return data
+    with av.open(io.BytesIO(data), format="image2pipe") as stream:
+        video = stream.streams.video[0]
+        width, height = video.width, video.height
+        if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 8_388_608):
+            raise ValueError("Unsupported screen resolution")
+        frame = next(stream.decode(video=0))
+
+    # Never change tap coordinates. For very noisy screens smooth fine detail
+    # before the last encode instead of returning a truncated image.
+    for quality, divisor in ((4, 1), (14, 1), (31, 1), (25, 2), (31, 4), (31, 8)):
+        source = frame
+        if divisor > 1:
+            source = frame.reformat(
+                width=max(1, width // divisor), height=max(1, height // divisor)
+            )
         codec = av.CodecContext.create("mjpeg", "w")
         codec.width = width
         codec.height = height
         codec.pix_fmt = "yuvj420p"
         codec.time_base = Fraction(1, 1)
         codec.qmin = codec.qmax = quality
-        jpeg = bytes(codec.encode(frame)[0])
-        if len(jpeg) <= 600000:
+        source = source.reformat(width=width, height=height, format=codec.pix_fmt)
+        jpeg = bytes(codec.encode(source)[0])
+        if len(jpeg) <= MAX_AGENT_JPEG:
             return jpeg
-    raise ValueError("Emulator snapshot exceeds the frame budget")
+    raise ValueError("Snapshot exceeds the frame budget")
 
 
 class ScreenTrack(VideoStreamTrack):

@@ -8,7 +8,7 @@ import re
 import secrets
 
 from aiohttp import WSMsgType, web
-from display import emulator_jpeg
+from display import agent_jpeg
 
 
 def token():
@@ -187,9 +187,8 @@ class Session:
             frame, _ = await self.snapshot(None)
         else:
             frame = await self.dispatch(event, None)
-        if self.kind == "android":
-            frame = await asyncio.to_thread(emulator_jpeg, frame)
-        if not self.active() or self.controller is not None or not frame or len(frame) > 600000:
+        frame = await asyncio.to_thread(agent_jpeg, frame)
+        if not self.active() or self.controller is not None:
             raise web.HTTPConflict()
         return {"jpeg": base64.b64encode(frame).decode()}
 

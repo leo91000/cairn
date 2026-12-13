@@ -2211,6 +2211,9 @@ async fn installation_tools_manage_expiring_conversation_links() {
 
 #[tokio::test]
 async fn live_sessions_require_the_owner_or_management_authority_on_both_tools() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rand::{RngCore, SeedableRng};
+
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
@@ -2269,6 +2272,23 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
         assert_eq!(result(&client.call(name, command).await), &expected);
     }
 
+    // Exercise both representations of a real JPEG near the relay frame budget.
+    // Code mode returns both JSON text and structuredContent within one MiB.
+    let mut pixels = vec![0; 512 * 512 * 3];
+    rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut pixels);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode(&pixels, 512, 512, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    assert!(
+        (200_000..=360_000).contains(&jpeg.len()),
+        "Unexpected fixture size: {}",
+        jpeg.len()
+    );
+    s.store
+        .set("test-live-jpeg", json!(STANDARD.encode(&jpeg)), None)
+        .await
+        .unwrap();
     for action in ["frame", "input"] {
         let mut command = json!({
             "chatId": chat,
@@ -2278,10 +2298,16 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
         if action == "input" {
             command["event"] = json!({ "action": "key", "key": "Home" });
         }
-        let expected = json!({ "jpeg": format!("emulator-{action}") });
         let public = public_call(&s, &["manage"], name, command.clone()).await;
-        assert_eq!(result(&public), &expected);
-        assert_eq!(result(&client.call(name, command).await), &expected);
+        let internal = client.call(name, command).await;
+        for response in [public, internal] {
+            let frame = STANDARD
+                .decode(result(&response)["jpeg"].as_str().unwrap())
+                .unwrap();
+            assert!(frame == jpeg);
+            let image = image::load_from_memory(&frame).unwrap();
+            assert_eq!((image.width(), image.height()), (512, 512));
+        }
     }
 
     let interactive = json!({
