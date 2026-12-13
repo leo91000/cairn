@@ -27,6 +27,11 @@ use streamed_text::StreamedText;
 
 const STOPPED: &str = "Conversation stopped.";
 const MAX_MESSAGE: usize = 5_000_000;
+/// Each history request costs a guest round trip on resume. Codex shortens each listed
+/// item to about 250 KB, so a page stays within about 25 MB; on a 1 GB rollout of
+/// 33,681 items the largest page was 7.7 MB. Codex frames have no size limit here: remeasure
+/// the largest page when upgrading Codex.
+const HISTORY_ITEM_PAGE: u32 = 100;
 const TEXT_IDLE_FLUSH: Duration = Duration::from_millis(250);
 /// How long Codex may take to answer one side question.
 const SIDE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -999,9 +1004,10 @@ impl Chat<'_> {
         }
     }
 
-    // Read individual items, not full turns: one turn can contain megabytes of command
+    // Read item pages, not full turns: one turn can contain megabytes of command
     // output. Summary view omits steered user messages, whose client IDs are necessary to
-    // avoid delivering them twice after restart.
+    // avoid delivering them twice after restart. One item per request made every resume
+    // wait for thousands of guest round trips before the turn could start.
     async fn load_items(&mut self, turns: &mut Vec<Value>) -> Result<()> {
         let mut indices: HashMap<String, usize> = turns
             .iter()
@@ -1014,7 +1020,7 @@ impl Chat<'_> {
         loop {
             let params = json!({
                 "threadId": self.thread,
-                "limit": 1,
+                "limit": HISTORY_ITEM_PAGE,
                 "sortDirection": "asc",
                 "cursor": cursor,
             });

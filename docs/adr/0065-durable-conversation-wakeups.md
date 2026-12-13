@@ -9,6 +9,15 @@ Date: 2026-10-12.
 Updated: 2026-10-17 — follow-ups queued before the wait no longer prevent it;
 they start after its continuation.
 
+Updated: 2026-12-13 — a follow-up a person queued no longer waits behind the
+agent's own wait: once the turn ends it replaces the wait like a message sent
+during it, and queued follow-ups start in order. The first input launched then
+names the cancelled wait so the agent can schedule it again; if that launch is
+undone before admission, the relaunch no longer carries the note. A follow-up
+counts as a person's when a person wrote it or last edited it. Without a
+person's follow-up, follow-ups from rules and agents still wait for the
+continuation.
+
 An agent saying it will return after a delay does not schedule another turn.
 Native waiting tools depend on their process staying alive. Cairn must own the
 deadline when the conversation can release its execution while awaiting a remote
@@ -22,7 +31,8 @@ ends its turn after confirmation. This is cooperative deferral, not a forced
 interrupt of arbitrary commands. Input the turn has not handled yet (steering,
 question answers or a message being delivered) prevents scheduling. Follow-ups
 queued for after the current turn do not: the wait continues the current task,
-so they start once its continuation finishes.
+so follow-ups from rules and agents start once its continuation finishes. A
+queued follow-up from a person replaces the wait when the turn ends instead.
 
 The existing worker wakes a conversation after its turn succeeds, its execution
 is released and its deadline passes. Snapshot preparation rechecks the current

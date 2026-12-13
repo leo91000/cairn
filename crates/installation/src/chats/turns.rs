@@ -881,7 +881,7 @@ pub(super) fn launch_turn(
     if !waking
         && let Some(run) = &current
         && (continuation::retirement_blocks_wait(db, &chat, run)?
-            || continuation::takeover_pending(db, &chat, run)?)
+            || continuation::holds_queue(db, &chat, Some(run))?)
     {
         return Ok(());
     }
@@ -962,9 +962,19 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
+    let mut model_input = with_invoked_skills(&input, &snapshot["snapshot"]["skills"]);
+    // A person's follow-up replaced the agent's own wait: the next input names it.
+    if !waking
+        && let Some(previous) = &current
+        && let Some(wakeup) = &chat.wakeup
+        && continuation::person_replaces_wait(db, &chat, previous)?
+    {
+        model_input.push_str("\n\n");
+        model_input.push_str(&continuation::superseded_wait_note(&wakeup.reason));
+    }
     let execution = ChatExecution {
         message_id: message_id.to_owned(),
-        text: with_invoked_skills(&input, &snapshot["snapshot"]["skills"]),
+        text: model_input,
         attachments: serde_json::from_value(message["attachments"].clone())?,
         recovery: false,
         context: None,

@@ -119,7 +119,8 @@ pub fn tool(plugin_conditions: &[Value], delegates: bool) -> Value {
             tasks require delegation; plugin \
             conditions use the agent's plugin grants. One wait is stored per conversation. Identical \
             repeated requests preserve the deadline; a different request replaces the previous wait. \
-            Queued follow-ups start after the continuation. A new user message, stop, deletion, \
+            Queued follow-ups start after the continuation, unless a person queued one: it then \
+            replaces the wait when the turn ends. A new user message, stop, deletion, \
             terminal turn failure or manual conversation resume cancels the wait; queue pause holds it.",
         "inputSchema": {
             "type": "object",

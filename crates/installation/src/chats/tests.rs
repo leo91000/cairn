@@ -2759,3 +2759,61 @@ async fn native_initial_resume_checks_frozen_input_before_and_after_placement() 
             .unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_follow_up_launch_rechecks_that_the_wait_no_longer_holds_the_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "agentId": crate::config::MAIN_AGENT_ID,
+                "wakeup": {
+                    "id": "wait", "messageId": "turn", "reason": "Wait for CI", "seconds": 60,
+                    "createdAt": 1, "wakeAt": 60_001,
+                },
+            }))?;
+            let run = db.add_run_fixture(&json!({
+                "chatId": "chat",
+                "createdAt": 0,
+                "startedAt": 1,
+                "status": "succeeded",
+                "finishedAt": 900,
+                "sessionId": "native",
+                "chatExecution": { "messageId": "turn", "text": "Turn", "attachments": [], "recovery": false },
+                "snapshot": { "agent": { "provider": "codex" } },
+            }))?;
+            let profile = serde_json::from_value(run["snapshot"]["agent"].clone())?;
+            db.save_agent(&profile)?;
+            db.put_message(&json!({
+                "id": "rule", "chatId": "chat", "text": "Rule follow-up",
+                "status": "queued", "createdAt": 1000,
+            }))?;
+            let person = db.put_message(&json!({
+                "id": "person", "chatId": "chat", "text": "Person follow-up",
+                "status": "queued", "createdAt": 1001,
+            }))?;
+            crate::conversation_writers::record_message(
+                db,
+                "chat",
+                "person",
+                &crate::conversation_writers::EntryWriter::Person("account".into()),
+            )?;
+            // The scheduler chose the rule's follow-up because a person's one was queued.
+            let message = next_queued(db, "chat")?.unwrap();
+            assert_eq!(message["id"], "rule");
+            // The person withdrew theirs before the launch.
+            let person: Message = serde_json::from_value(person)?;
+            super::withdraw(db, "chat", &person)?;
+
+            launch_turn(db, "chat", Some(run.clone()), message, run)?;
+            assert_eq!(db.run("chat")?.unwrap()["chatExecution"]["messageId"], "turn");
+            assert!(conversation(db, "chat")?.wakeup.is_some());
+            let rule = find_message(db, "chat", "rule")?.unwrap();
+            assert_eq!(rule.status, MessageStatus::Queued);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

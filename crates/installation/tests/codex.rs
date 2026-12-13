@@ -616,16 +616,21 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
             "content": [{ "type": "text", "text": text }],
         })
     };
-    let mut items = vec![
-        user("u", "original", "Old request"),
+    let mut items = vec![user("u", "original", "Old request")];
+    // Item pagination recovers a large turn without loading all tool output at once,
+    // and each request is a guest round trip: a resume reads pages, not single items.
+    for index in 0..16 {
+        items.push(command(format!("command-{index}")));
+        for read in 0..99 {
+            items.push(json!({ "id": format!("read-{index}-{read}"), "type": "commandExecution", "aggregatedOutput": "ok" }));
+        }
+    }
+    items.extend([
         command("c".into()),
         user("s", "steered", "Steer request"),
         json!({ "id": "a", "type": "agentMessage", "text": "Completed once" }),
-    ];
-    // Item pagination recovers a large turn without loading all tool output at once.
-    for index in 0..16 {
-        items.insert(1, command(format!("command-{index}")));
-    }
+    ]);
+    let item_count = items.len();
     let mut turns = (0..101)
         .rev()
         .map(|index| json!({ "id": format!("older-{index}"), "status": "completed", "items": [] }))
@@ -660,6 +665,10 @@ async fn long_chat_history_preserves_steered_messages_without_repeating_complete
             delivered |= event["type"] == "chat.delivered" && event["messageId"] == message_id;
         }
         assert!(delivered);
+        let pages = home.join("fixture-item-pages.jsonl");
+        let requests = std::fs::read_to_string(&pages).unwrap();
+        assert_eq!(requests.lines().count(), item_count.div_ceil(100));
+        std::fs::remove_file(&pages).unwrap();
         let history: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(history["turns"].as_array().unwrap().len(), expected_turns);
         if message_id == "steered" {

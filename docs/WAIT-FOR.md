@@ -325,7 +325,13 @@ périmètre de la demande initiale et des permissions courantes.
   apporte une observation et demande de vérifier l’état actuel avant d’agir.
 - Un nouveau message (ou un message en file passé en pilotage du tour), un arrêt,
   une annulation, une suppression, un échec terminal ou une reprise manuelle d’un
-  run invalide son ancien réveil. La pause de file
+  run invalide son ancien réveil. Un message mis en file par une personne pendant
+  le tour (écrit ou modifié en dernier par elle) le remplace aussi à la fin du tour ;
+  les messages des règles et des agents attendent sinon la reprise. La file part
+  alors dans l’ordre, et la première entrée lancée (éventuellement un message plus
+  ancien d’une règle) signale à l’agent l’attente annulée pour qu’il la reprogramme ;
+  une relance après un lancement annulé avant admission ne porte plus cette note
+  ([ADR-0065](adr/0065-durable-conversation-wakeups.md)). La pause de file
   conserve la demande et son échéance.
 - L’inscription capture ses contrôles initiaux et la révision des messages dans
   une transaction courte, sans requête réseau. Elle revalide le grant après une

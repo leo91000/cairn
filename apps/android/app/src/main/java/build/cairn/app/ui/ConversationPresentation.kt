@@ -184,7 +184,8 @@ internal fun chatDelivery(
         chat?.messages.orEmpty().filter { it.status in setOf("queued", "sending") }.toMutableList()
     if (outgoing != null && messages.none { it.id == outgoing.id }) messages.add(outgoing)
     val active = chat?.execution?.active == true
-    // A scheduled wait resumes the task before queued follow-ups start. After a turn that failed
+    // A scheduled wait resumes the task before queued follow-ups start, unless a person queued one:
+    // that one replaces the wait once the turn ends. After a turn that failed
     // or stopped, the next message starts a new one: what it never delivered came back unsent.
     val wakeup = chat?.wakeup
     val resume = chat?.waitResume

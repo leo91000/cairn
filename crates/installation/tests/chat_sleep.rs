@@ -7,6 +7,7 @@ mod common;
 use cairn_installation::{
     chats::wait_for,
     config::{id, now},
+    native::policy,
     project_workspaces,
     service::Service,
     validation::text,
@@ -456,6 +457,73 @@ async fn queued_follow_ups_start_after_the_continuation_of_an_earlier_wait() {
 }
 
 #[tokio::test]
+async fn a_persons_queued_follow_up_replaces_the_agents_own_wait() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    // A person queued it during the turn, before the agent scheduled its wait.
+    policy::CALLER
+        .scope(
+            Some("person-account".into()),
+            f.service.chat_send(
+                &f.chat,
+                json!({ "id": follow_up, "text": "Do the same on the other site" }),
+            ),
+        )
+        .await
+        .unwrap();
+    f.schedule().await;
+    f.finish().await;
+
+    let next = f.tick().await;
+    assert_eq!(
+        next["execution"]["chatExecution"]["messageId"], follow_up,
+        "{next}"
+    );
+    assert!(next["wakeup"].is_null());
+    let input = text(&next["execution"]["chatExecution"], "text");
+    assert!(
+        input.starts_with("Do the same on the other site"),
+        "{input}"
+    );
+    assert!(
+        input.contains("cancelled your scheduled wait (Wait for CI) because a person"),
+        "{input}"
+    );
+}
+
+#[tokio::test]
+async fn earlier_follow_ups_start_in_order_once_a_person_replaces_the_wait() {
+    let f = Fixture::new().await;
+    let earlier = id();
+    f.service
+        .chat_send(&f.chat, json!({ "id": earlier, "text": "Rule follow-up" }))
+        .await
+        .unwrap();
+    policy::CALLER
+        .scope(
+            Some("person-account".into()),
+            f.service
+                .chat_send(&f.chat, json!({ "id": id(), "text": "Person follow-up" })),
+        )
+        .await
+        .unwrap();
+    f.schedule().await;
+    f.finish().await;
+
+    let next = f.tick().await;
+    assert_eq!(
+        next["execution"]["chatExecution"]["messageId"], earlier,
+        "{next}"
+    );
+    assert!(next["wakeup"].is_null());
+    let input = text(&next["execution"]["chatExecution"], "text");
+    assert!(
+        input.contains("because a person sent a follow-up"),
+        "{input}"
+    );
+}
+
+#[tokio::test]
 async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
     let f = Fixture::new().await;
     let follow_up = id();
@@ -480,6 +548,36 @@ async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
         "{detail}"
     );
     assert!(detail["wakeup"].is_null());
+    let input = text(&detail["execution"]["chatExecution"], "text");
+    assert!(!input.contains("scheduled wait"), "{input}");
+}
+
+#[tokio::test]
+async fn a_wakeup_that_cannot_resume_is_not_named_as_replaced_by_a_person() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    policy::CALLER
+        .scope(
+            Some("person-account".into()),
+            f.service
+                .chat_send(&f.chat, json!({ "id": follow_up, "text": "Next request" })),
+        )
+        .await
+        .unwrap();
+    f.schedule().await;
+    f.finish().await;
+    let mut chat = f.service.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["messageId"] = id().into();
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+
+    let detail = f.tick().await;
+    assert_eq!(detail["execution"]["chatExecution"]["messageId"], follow_up);
+    let input = text(&detail["execution"]["chatExecution"], "text");
+    assert!(!input.contains("scheduled wait"), "{input}");
 }
 
 #[tokio::test]
