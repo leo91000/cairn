@@ -669,15 +669,24 @@ pub(crate) fn person_follow_up_queued(db: &Db<'_>, chat: &Conversation) -> Resul
     Ok(false)
 }
 
-/// The wakeup continues the task before queued follow-ups, except those a person wrote.
-fn wakeup_holds_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
-    Ok(resumable(chat, Some(run))
-        && !has_unhandled_input(db, chat, run)?
-        && !person_follow_up_queued(db, chat)?)
+/// The wakeup could continue the task before queued follow-ups.
+fn wakeup_can_continue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(resumable(chat, Some(run)) && !has_unhandled_input(db, chat, run)?)
 }
 
-/// Queued follow-ups start after the continuation of a wakeup that can still resume.
-/// A wakeup resumed explicitly after its turn blocked it continues once that turn ended.
+/// The wakeup continues the task before queued follow-ups, except those a person wrote.
+fn wakeup_holds_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(wakeup_can_continue(db, chat, run)? && !person_follow_up_queued(db, chat)?)
+}
+
+/// A person's queued follow-up, not anything else, cancels a wakeup that could continue.
+pub(super) fn person_replaces_wait(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(wakeup_can_continue(db, chat, run)? && person_follow_up_queued(db, chat)?)
+}
+
+/// Queued follow-ups start after the continuation of a wakeup that can still resume, unless
+/// a person queued one. A wakeup resumed explicitly after its turn blocked it continues once
+/// that turn ended.
 pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>) -> Result<bool> {
     let Some(run) = run else {
         return Ok(false);

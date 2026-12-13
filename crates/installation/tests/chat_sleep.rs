@@ -553,6 +553,34 @@ async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
 }
 
 #[tokio::test]
+async fn a_wakeup_that_cannot_resume_is_not_named_as_replaced_by_a_person() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    policy::CALLER
+        .scope(
+            Some("person-account".into()),
+            f.service
+                .chat_send(&f.chat, json!({ "id": follow_up, "text": "Next request" })),
+        )
+        .await
+        .unwrap();
+    f.schedule().await;
+    f.finish().await;
+    let mut chat = f.service.conversation_boundary(&f.chat).await.unwrap();
+    chat["wakeup"]["messageId"] = id().into();
+    f.service
+        .store
+        .save_conversation_boundary(chat)
+        .await
+        .unwrap();
+
+    let detail = f.tick().await;
+    assert_eq!(detail["execution"]["chatExecution"]["messageId"], follow_up);
+    let input = text(&detail["execution"]["chatExecution"], "text");
+    assert!(!input.contains("scheduled wait"), "{input}");
+}
+
+#[tokio::test]
 async fn delay_rejects_invalid_inputs_and_pending_steering() {
     let f = Fixture::new().await;
     for input in [
