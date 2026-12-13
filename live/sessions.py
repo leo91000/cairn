@@ -8,6 +8,7 @@ import re
 import secrets
 
 from aiohttp import WSMsgType, web
+from display import emulator_jpeg
 
 
 def token():
@@ -16,6 +17,33 @@ def token():
 
 def now():
     return asyncio.get_running_loop().time()
+
+
+def valid_emulator_event(event):
+    action = event.get("action")
+    if action in ("tap", "swipe"):
+        keys = ("x", "y") if action == "tap" else ("x", "y", "endX", "endY")
+        return all(type(event.get(k)) is int and abs(event[k]) <= 16384 for k in keys)
+    if action == "text":
+        return isinstance(event.get("text"), str) and re.fullmatch(
+            r"[a-zA-Z0-9 ._@+-]{1,256}", event["text"]
+        )
+    if action == "key":
+        return event.get("key") in ("Back", "Home", "Enter", "Backspace", "Tab", "Recents")
+    if action == "dark":
+        return type(event.get("enabled")) is bool
+    if action == "rotate":
+        return type(event.get("rotation")) is int and event["rotation"] in range(4)
+    if action == "resolution":
+        return event.get("size") in ("720x1280", "1080x1920", "reset")
+    if action == "location":
+        return (
+            type(event.get("lat")) in (int, float)
+            and -90 <= event["lat"] <= 90
+            and type(event.get("lon")) in (int, float)
+            and -180 <= event["lon"] <= 180
+        )
+    return False
 
 
 class Session:
@@ -128,22 +156,15 @@ class Session:
         async with self.lock:
             if self.controller is not controller or not self.ready:
                 raise web.HTTPConflict()
-            if event["action"] not in {
-                "tap",
-                "swipe",
-                "key",
-                "text",
-                "navigate",
-                "dark",
-                "rotate",
-                "resolution",
-                "location",
-            }:
+            if self.kind == "android":
+                if not valid_emulator_event(event):
+                    raise web.HTTPBadRequest()
+            elif event["action"] not in {"tap", "swipe", "key", "text", "navigate"}:
                 raise web.HTTPBadRequest()
             if self.kind == "browser":
                 await self.browser.dispatch(event)
                 self.frame = await self.browser.capture()
-            elif self.kind == "nodeBrowser":
+            elif self.kind in ("nodeBrowser", "android"):
                 # Pair the returned image with this action before granting another turn.
                 ack = asyncio.get_running_loop().create_future()
                 reference = token()
@@ -155,26 +176,27 @@ class Session:
                     raise web.HTTPGatewayTimeout() from error
                 finally:
                     self.pending_input = None
-            elif self.kind == "android":
-                await self.worker.send_json(event)
             else:
                 raise web.HTTPBadRequest()
             return self.frame
 
     async def agent_frame(self, event=None):
-        if self.kind not in ("browser", "nodeBrowser"):
+        if self.kind not in ("browser", "nodeBrowser", "android"):
             raise web.HTTPConflict()
         if event is None:
             frame, _ = await self.snapshot(None)
         else:
             frame = await self.dispatch(event, None)
+        if self.kind == "android":
+            frame = await asyncio.to_thread(emulator_jpeg, frame)
         if not self.active() or self.controller is not None or not frame or len(frame) > 600000:
             raise web.HTTPConflict()
         return {"jpeg": base64.b64encode(frame).decode()}
 
     def receive(self, message):
-        if self.kind == "nodeBrowser":
-            if message.type == WSMsgType.BINARY and message.data.startswith(b"\xff\xd8"):
+        if self.kind in ("nodeBrowser", "android"):
+            magic = b"\x89PNG\r\n\x1a\n" if self.kind == "android" else b"\xff\xd8"
+            if message.type == WSMsgType.BINARY and message.data.startswith(magic):
                 self.frame = message.data
             elif message.type == WSMsgType.TEXT:
                 update = message.json()
@@ -186,9 +208,6 @@ class Session:
                             pending.set_exception(ValueError("Node action failed"))
                         else:
                             pending.set_result(None)
-        elif self.kind == "android" and message.type == WSMsgType.BINARY:
-            if message.data.startswith(b"\x89PNG\r\n\x1a\n"):
-                self.frame = message.data
         elif self.kind == "web" and message.type == WSMsgType.TEXT:
             item = message.json()
             stream = self.streams.get(item["id"])

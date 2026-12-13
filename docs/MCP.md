@@ -646,7 +646,8 @@ suspensions. They do not release GPU allocations or stop external host applicati
 
 Use `manage_live_session` with the `manage` scope to list, open or stop
 sessions, issue or revoke temporary web preview links, and interact with a
-browser outside human control. Beacon scopes each session to the connected
+browser or disposable Android emulator outside human control. The `frame` and
+`input` operations return a bounded base64 JPEG. Beacon scopes each session to the connected
 installation. The workspace tool `live_session` appears when Beacon offers
 Live to an eligible agent. Use `browser` for the private browser and
 `nodeBrowser` only for test data on the execution node.

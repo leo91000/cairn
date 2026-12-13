@@ -65,61 +65,77 @@ async def android(ws, config):
                 proc.kill()
                 await proc.wait()
 
+    frame_lock = asyncio.Lock()
+
+    async def capture():
+        data = await adb("exec-out", "screencap", "-p")
+        if not data.startswith(b"\x89PNG") or len(data) > 8_000_000:
+            raise RuntimeError("Invalid emulator frame")
+        await ws.send_bytes(data)
+
     async def screen():
         while True:
-            data = await adb("exec-out", "screencap", "-p")
-            if not data.startswith(b"\x89PNG") or len(data) > 8_000_000:
-                raise RuntimeError("Invalid emulator frame")
-            await ws.send_bytes(data)
+            async with frame_lock:
+                await capture()
             await asyncio.sleep(0.15)
+
+    async def dispatch(event):
+        action = event["action"]
+        if action == "tap":
+            await adb("shell", "input", "tap", str(int(event["x"])), str(int(event["y"])))
+        elif action == "swipe":
+            await adb(
+                "shell",
+                "input",
+                "swipe",
+                *(str(int(event[k])) for k in ("x", "y", "endX", "endY")),
+                "280",
+            )
+        elif action == "text" and re.fullmatch(r"[a-zA-Z0-9 ._@+-]{1,256}", event["text"]):
+            await adb("shell", "input", "text", event["text"].replace(" ", "%s"))
+        elif action == "key":
+            key = {
+                "Back": "4",
+                "Home": "3",
+                "Enter": "66",
+                "Backspace": "67",
+                "Tab": "61",
+                "Recents": "187",
+            }.get(event["key"])
+            if key:
+                await adb("shell", "input", "keyevent", key)
+        elif action == "rotate":
+            await adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
+            await adb(
+                "shell",
+                "settings",
+                "put",
+                "system",
+                "user_rotation",
+                str(int(event["rotation"]) % 4),
+            )
+        elif action == "resolution":
+            size = event["size"]
+            if size in ("720x1280", "1080x1920", "reset"):
+                await adb("shell", "wm", "size", size)
+        elif action == "location":
+            lat, lon = float(event["lat"]), float(event["lon"])
+            if -90 <= lat <= 90 and -180 <= lon <= 180:
+                await adb("emu", "geo", "fix", str(lon), str(lat))
+        elif action == "dark":
+            await adb("shell", "cmd", "uimode", "night", "yes" if event["enabled"] else "no")
 
     async def input_events():
         async for message in ws:
-            event = message.json()
-            action = event["action"]
-            if action == "tap":
-                await adb("shell", "input", "tap", str(int(event["x"])), str(int(event["y"])))
-            elif action == "swipe":
-                await adb(
-                    "shell",
-                    "input",
-                    "swipe",
-                    *(str(int(event[k])) for k in ("x", "y", "endX", "endY")),
-                    "280",
-                )
-            elif action == "text" and re.fullmatch(r"[a-zA-Z0-9 ._@+-]{1,256}", event["text"]):
-                await adb("shell", "input", "text", event["text"].replace(" ", "%s"))
-            elif action == "key":
-                key = {
-                    "Back": "4",
-                    "Home": "3",
-                    "Enter": "66",
-                    "Backspace": "67",
-                    "Tab": "61",
-                    "Recents": "187",
-                }.get(event["key"])
-                if key:
-                    await adb("shell", "input", "keyevent", key)
-            elif action == "rotate":
-                await adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
-                await adb(
-                    "shell",
-                    "settings",
-                    "put",
-                    "system",
-                    "user_rotation",
-                    str(int(event["rotation"]) % 4),
-                )
-            elif action == "resolution":
-                size = event["size"]
-                if size in ("720x1280", "1080x1920", "reset"):
-                    await adb("shell", "wm", "size", size)
-            elif action == "location":
-                lat, lon = float(event["lat"]), float(event["lon"])
-                if -90 <= lat <= 90 and -180 <= lon <= 180:
-                    await adb("emu", "geo", "fix", str(lon), str(lat))
-            elif action == "dark":
-                await adb("shell", "cmd", "uimode", "night", "yes" if event["enabled"] else "no")
+            command = message.json()
+            failed = False
+            async with frame_lock:
+                try:
+                    await dispatch(command["event"])
+                    await capture()
+                except (RuntimeError, TimeoutError, ValueError, KeyError):
+                    failed = True
+                await ws.send_json({"reference": command["reference"], "failed": failed})
 
     async with asyncio.TaskGroup() as group:
         tasks = []
@@ -161,10 +177,14 @@ async def proxy(ws, client, port):
     base = f"http://127.0.0.1:{port}"
     requests = {}
 
-    async def exchange(item, queue):
+    async def exchange(item, queue, window):
         key = item["id"]
 
         async def send(**fields):
+            # Credit is per request. A stalled mobile download must not fill
+            # the shared worker socket or block other requests.
+            if "data" in fields or "text" in fields:
+                await window.acquire()
             await ws.send_json(dict(id=key, **fields))
 
         try:
@@ -219,14 +239,17 @@ async def proxy(ws, client, port):
             key = item["id"]
             if "method" in item and len(requests) < 32:
                 queue = asyncio.Queue(16)
-                requests[key] = (group.create_task(exchange(item, queue)), queue)
+                window = asyncio.BoundedSemaphore(4 if item["method"] == "WS" else 16)
+                requests[key] = (group.create_task(exchange(item, queue, window)), queue, window)
             elif key in requests:
-                task, queue = requests[key]
-                if "end" in item or queue.full():
+                task, queue, window = requests[key]
+                if item.get("credit"):
+                    window.release()
+                elif "end" in item or queue.full():
                     task.cancel()
                 else:
                     queue.put_nowait(item)
-        for task, _ in requests.values():
+        for task, _, _ in requests.values():
             task.cancel()
 
 

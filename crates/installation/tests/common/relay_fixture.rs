@@ -233,6 +233,13 @@ async fn fixture_live(
             }
             json!({ "url": format!("https://{}.live.example/_live/enter#fixture", "b".repeat(32)) })
         }
+        "input"
+            if body["id"] == "b".repeat(32)
+                && body["event"] == json!({ "action": "key", "key": "Home" }) =>
+        {
+            json!({ "jpeg": "emulator-input" })
+        }
+        "frame" if body["id"] == "b".repeat(32) => json!({ "jpeg": "emulator-frame" }),
         _ if body["id"] != id => return Ok(StatusCode::NOT_FOUND.into_response()),
         "open" | "share" => json!({ "url": url }),
         "stop" | "revoke" => json!({ "ok": true }),

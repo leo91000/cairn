@@ -128,7 +128,7 @@ pub(crate) async fn manage(s: &Service, context: ResumeContext, input: Value) ->
 pub(crate) fn tool() -> Value {
     json!({
         "name": "live_session",
-        "description": "Start a supervised Live session in this conversation. Requires python3 and aiohttp. Web targets a dedicated development server on loopback. Android requires a disposable running emulator serial and optional absolute APK path (reinstalls on change). Use browser for a private Chromium on the Beacon Live host. Use nodeBrowser for a local test browser with Playwright and Chromium installed on the node. Never enter private credentials on the node. Use frame or input with its id to see or operate it, ask the user to take control from Live for forms, then wait. Never ask for secrets. Stop when done. Sessions expire after 30 minutes.",
+        "description": "Start a supervised Live session in this conversation. Requires python3 and aiohttp. Web targets a dedicated development server on loopback. Android requires a disposable running emulator serial and optional absolute APK path (reinstalls on change). Use browser for a private Chromium on the Beacon Live host. Use nodeBrowser for a local test browser with Playwright and Chromium installed on the node. Never enter private credentials on the node. Use frame or input with the session id for browsers or the disposable emulator, ask the user to take control from Live for forms, then wait. Never ask for secrets. Stop when done. Sessions expire after 30 minutes.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -144,14 +144,19 @@ pub(crate) fn tool() -> Value {
                 "event": {
                     "type": "object",
                     "properties": {
-                        "action": { "enum": ["navigate", "tap", "swipe", "key", "text"] },
+                        "action": { "enum": ["navigate", "tap", "swipe", "key", "text", "dark", "rotate", "resolution", "location"] },
                         "url": { "type": "string" },
                         "x": { "type": "integer" },
                         "y": { "type": "integer" },
                         "endX": { "type": "integer" },
                         "endY": { "type": "integer" },
                         "key": { "type": "string" },
-                        "text": { "type": "string" }
+                        "text": { "type": "string" },
+                        "enabled": { "type": "boolean" },
+                        "rotation": { "type": "integer", "minimum": 0, "maximum": 3 },
+                        "size": { "enum": ["720x1280", "1080x1920", "reset"] },
+                        "lat": { "type": "number", "minimum": -90, "maximum": 90 },
+                        "lon": { "type": "number", "minimum": -180, "maximum": 180 }
                     },
                     "required": ["action"]
                 }

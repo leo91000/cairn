@@ -53,6 +53,7 @@ async def websocket(request, first, receive, send):
                 await socket.send_bytes(base64.b64decode(message["data"]))
             else:
                 return
+            await send(credit=True)
 
     tasks = [asyncio.create_task(action()) for action in (upload, download)]
     try:
@@ -132,6 +133,7 @@ async def preview(request, session, expiry):
                 if chunk.get("end"):
                     return response
                 await response.write(base64.b64decode(chunk["data"]))
+                await send(credit=True)
     finally:
         session.streams.pop(key, None)
         if session.worker and not session.worker.closed:

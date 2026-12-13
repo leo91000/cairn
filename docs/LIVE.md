@@ -157,7 +157,8 @@ proxy for a second API service. Bodies are limited to 4 MiB. Live supports
 up to four sessions per conversation, eight per installation and 64 per
 relay. Private Chromium instances are limited to two per installation and
 eight per relay. Each session allows three display viewers or 24 concurrent
-HTTP or WebSocket streams.
+HTTP or WebSocket streams. The connector waits for credit on each response
+stream independently, so a slow download leaves other requests free to progress.
 
 ## Agents
 
@@ -183,10 +184,21 @@ Public MCP and `cairn_installation` expose `manage_live_session` with
 `manage` authority. Supply `chatId`, `action` and the session `id` except
 for `list`. Operations include `open`, `share`, `revoke`, `stop`, `frame`
 and `input`. Only a human viewer can open the interactive display. A tool
-can use browser events outside human control. Never share a link without
+can request a bounded base64 JPEG or send input to a browser or disposable
+emulator outside human control. Android accepts taps, swipes, basic Latin text,
+keys, rotation, theme, GPS and screen size. For example, use
+`"event": {"action":"key","key":"Home"}` with `input`.
+Never share a link without
 explicit authorization. These tools do not launch shell commands.
 
-For Cairn itself run `./gradlew :app:assemblePreview` from `apps/android`.
+For Cairn itself, build from `apps/android` using the fixed HTTPS origin of
+your Beacon. See [Android configuration](../apps/android/README.md#build-and-connect).
+An unset origin leaves the app unable to sign in.
+
+```sh
+CAIRN_BEACON_ORIGIN=https://cairn.build ./gradlew :app:assemblePreview
+```
+
 Publish `app/build/outputs/apk/preview/app-preview.apk` as a private
 conversation artifact. The application ID is `build.cairn.app.preview`.
 Keep the same development signing key for updates. On Android select the

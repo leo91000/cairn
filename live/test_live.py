@@ -298,6 +298,31 @@ class Live(unittest.IsolatedAsyncioTestCase):
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
 
+    async def test_slow_download_keeps_all_bytes_without_blocking_a_second_request(self):
+        payload = b"abc12345" * (2**21)
+
+        async def handler(request):
+            return web.Response(body=payload if request.path == "/asset" else b"healthy")
+
+        app = web.Application()
+        app.router.add_get("/{path}", handler)
+        target = await self.stack.enter_async_context(TestServer(app))
+        socket = await self.start("web")
+        client = await self.stack.enter_async_context(connect.fixed_client())
+        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
+        try:
+            headers = await self.visitor()
+            async with asyncio.timeout(25):
+                async with self.public.get("/asset", headers=headers) as download:
+                    # Hold the receive window closed while another route responds.
+                    await asyncio.sleep(1.5)
+                    async with self.public.get("/health", headers=headers) as health:
+                        self.assertEqual(await health.read(), b"healthy")
+                    self.assertEqual(await download.read(), payload)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
     async def test_preview_http_stream_and_hot_reload(self):
         async def handler(request):
             self.assertNotIn("Cookie", request.headers)
@@ -558,10 +583,19 @@ class Live(unittest.IsolatedAsyncioTestCase):
             async with asyncio.timeout(100):
                 while not (await self.call("list"))["sessions"][0]["ready"]:
                     await asyncio.sleep(0.1)
+                await self.call("open", 403, human=False, ticket=token())
+                initial = await self.call("frame")
+                self.assertGreater(decode(base64.b64decode(initial["jpeg"])).height, 100)
+                result = await self.call("input", event={"action": "key", "key": "Home"})
+                self.assertLessEqual(len(result["jpeg"]), 800000)
+                self.assertTrue(base64.b64decode(result["jpeg"]).startswith(b"\xff\xd8"))
+                await self.call("input", 400, event={"action": "rotate", "rotation": 8})
                 viewer = await self.public.ws_connect("/events", headers=await self.visitor())
                 await self.state(viewer, "watch")
                 await viewer.send_json({"action": "take"})
                 await self.state(viewer, "control")
+                await self.call("frame", 409)
+                await self.call("input", 409, event={"action": "key", "key": "Home"})
                 await viewer.send_json({"action": "key", "key": "Home"})
                 frame = await viewer.receive_bytes()
                 self.assertGreater(decode(frame).height, 100)

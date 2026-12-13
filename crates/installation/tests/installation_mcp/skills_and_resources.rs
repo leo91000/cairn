@@ -2269,6 +2269,21 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
         assert_eq!(result(&client.call(name, command).await), &expected);
     }
 
+    for action in ["frame", "input"] {
+        let mut command = json!({
+            "chatId": chat,
+            "action": action,
+            "id": "b".repeat(32),
+        });
+        if action == "input" {
+            command["event"] = json!({ "action": "key", "key": "Home" });
+        }
+        let expected = json!({ "jpeg": format!("emulator-{action}") });
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        assert_eq!(result(&public), &expected);
+        assert_eq!(result(&client.call(name, command).await), &expected);
+    }
+
     let interactive = json!({
         "action": "open",
         "chatId": chat,
