@@ -287,6 +287,11 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
       await page.getByRole('button', { name: button, exact: true }).click()
       const dialog = page.getByRole('dialog')
       await expect(dialog).toBeVisible()
+
+      // The new skill's Scope selector disappears when the existing bundle loads.
+      if (name === 'skill-files')
+        await expect(dialog.getByRole('textbox', { name: 'Skill content', exact: true })).toHaveValue(/name: review/)
+
       const box = await dialog.boundingBox()
       expect(box!.y).toBeGreaterThanOrEqual(0)
       expect(box!.y + box!.height).toBeLessThanOrEqual(viewport.height)
