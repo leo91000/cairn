@@ -83,11 +83,14 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                             "Session indisponible. Actualisez la liste.",
                             color = MaterialTheme.colorScheme.error,
                         )
-                    disabled -> Text("Configurez la passerelle Live sur cette installation.")
+                    disabled ->
+                        Text(
+                            "Live est indisponible sur ce Beacon. Son administrateur peut l’activer."
+                        )
                     busy -> LinearProgressIndicator()
                     sessions.isEmpty() ->
                         Text(
-                            "Demandez à l’agent de lancer un aperçu web, un navigateur ou un émulateur Android."
+                            "Demandez à l’agent de lancer un aperçu web, un navigateur privé, un navigateur de test ou un émulateur Android."
                         )
                 }
                 sessions.forEach { item ->
@@ -108,7 +111,15 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                             controlled -> "En cours de contrôle"
                             else -> "Disponible"
                         }
-                    Text("$kind · $status · $minutes min")
+                    val label =
+                        when (kind) {
+                            "browser" -> "Navigateur privé sur Beacon"
+                            "nodeBrowser" -> "Navigateur de test sur le nœud"
+                            "web" -> "Aperçu web"
+                            "android" -> "Émulateur Android"
+                            else -> kind
+                        }
+                    Text("$label · $status · $minutes min")
                     Row {
                         Button({ runAction("open", id) }, enabled = ready && !controlled && !busy) {
                             Text("Ouvrir")
@@ -144,7 +155,7 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                 }
                 if (sessions.isNotEmpty())
                     Text(
-                        "Accès de cinq minutes. Fermer pendant le contrôle termine la session. Utilisez des données de test sur le web et l’émulateur.",
+                        "Accès de cinq minutes. Fermer pendant le contrôle termine la session. Connectez-vous dans le navigateur privé. Le nœud voit le navigateur de test, l’aperçu web et l’émulateur.",
                         style = MaterialTheme.typography.bodySmall,
                     )
             }

@@ -1,4 +1,5 @@
 pub(crate) mod direct;
+pub(crate) mod live;
 pub(crate) mod nodes;
 
 #[cfg(test)]
@@ -68,6 +69,8 @@ struct Command {
 }
 
 struct Tunnel {
+    live_scope: String,
+    live_slots: Semaphore,
     commands: mpsc::Sender<Command>,
     control: mpsc::Sender<Frame>,
     signaling: mpsc::Sender<Frame>,
@@ -111,6 +114,7 @@ impl Tunnel {
 
 #[derive(Clone, Default)]
 pub struct Relay {
+    live: Option<Arc<live::Bridge>>,
     #[cfg(test)]
     identity_checks: Arc<Mutex<session_expiry_tests::IdentityChecks>>,
     #[cfg(test)]
@@ -395,6 +399,8 @@ async fn serve_socket(
         return;
     };
     let tunnel = Arc::new(Tunnel {
+        live_scope: crate::random_token(),
+        live_slots: Semaphore::new(8),
         commands,
         control,
         signaling,

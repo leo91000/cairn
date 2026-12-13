@@ -2,6 +2,7 @@
 import asyncio
 import contextlib
 import os
+import secrets
 import ssl
 import sys
 import subprocess
@@ -15,6 +16,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
+from browser import Browser
 from display import decode
 from gateway import COOKIE, Gateway, token
 
@@ -32,11 +34,13 @@ class Live(unittest.IsolatedAsyncioTestCase):
             await self.stack.enter_async_context(TestClient(TestServer(app)))
             for app in self.gateway.apps()
         ]
+        self.scope = secrets.token_hex(32)
         self.chat = "test"
         self.id = None
 
     async def call(self, action, status=200, **extra):
-        body = {"action": action, "id": self.id, "chatId": self.chat, **extra}
+        body = {"action": action, "id": self.id, "scope": self.scope,
+                "chatId": self.chat, **extra}
         headers = {"Authorization": "Bearer " + self.secret}
         async with self.manager.post("/manage", json=body, headers=headers) as response:
             self.assertEqual(response.status, status, await response.text())
@@ -44,12 +48,16 @@ class Live(unittest.IsolatedAsyncioTestCase):
                 return await response.json()
 
     async def start(self, kind):
-        info = await self.call("create", kind=kind, title="Example")
+        ticket = token()
+        info = await self.call("create", kind=kind, title="Example", domain="live.example",
+                               id=secrets.token_hex(16), ticket=ticket)
+        self.assertNotIn("ticket", info)
+        self.assertNotIn("scope", info["session"])
         self.id = info["session"]["id"]
         self.session = self.gateway.sessions[self.id]
         self.host = self.id + ".live.example"
         self.headers = {"Host": self.host, "Origin": self.session.origin}
-        headers = {"Host": "live.example", "Authorization": "Bearer " + info["ticket"]}
+        headers = {"Host": "live.example", "Authorization": "Bearer " + ticket}
         socket = await self.public.ws_connect("/connect/" + self.id, headers=headers)
         self.stack.push_async_callback(socket.close)
         async with asyncio.timeout(12):
@@ -58,8 +66,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
         return socket
 
     async def visitor(self, share=False):
-        result = await self.call("share" if share else "open", human=True)
-        ticket = result["url"].split("#")[1]
+        ticket = token()
+        await self.call("share" if share else "open", human=True, ticket=ticket)
         response = await self.public.post("/_live/enter", headers=self.headers, data=ticket)
         self.assertEqual(response.status, 200)
         cookie = response.cookies[COOKIE]
@@ -80,6 +88,56 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.public.get("/", headers=headers)).status, 403)
         await self.call("stop")
         self.assertFalse(self.gateway.sessions)
+
+    async def test_tunnel_generation_partitions_identical_chat_ids(self):
+        worker = await self.start("web")
+        other = secrets.token_hex(32)
+        self.assertEqual((await self.call("list", scope=other))["sessions"], [])
+        for action in ("renew", "stop", "revoke", "input", "frame", "open", "share"):
+            await self.call(action, 404, scope=other, human=True)
+        self.assertEqual(len((await self.call("list"))["sessions"]), 1)
+        await self.call("renew")
+        self.session.renew_by = 0
+        await self.call("renew", 404)
+        await self.call("open", 404, human=True)
+        self.assertEqual((await self.call("list"))["sessions"], [])
+        await worker.receive(timeout=4)
+        self.assertFalse(self.gateway.sessions)
+
+    async def test_capacity_is_partitioned(self):
+        async def create(scope, status=200):
+            return await self.call("create", status, scope=scope, kind="web", title="Example",
+                                   domain="live.example", id=secrets.token_hex(16), ticket=token())
+
+        for _ in range(4):
+            await create(self.scope)
+        await create(self.scope, 429)
+        await create(secrets.token_hex(32))
+        self.assertEqual(len((await self.call("list"))["sessions"]), 4)
+
+    async def test_browser_on_the_node_can_reach_its_local_project(self):
+        async def form(request):
+            return web.Response(text="<input>", content_type="text/html")
+
+        app = web.Application()
+        app.router.add_get("/", form)
+        target = await self.stack.enter_async_context(TestServer(app))
+        socket = await self.start("nodeBrowser")
+        self.assertIsNone(self.session.browser)
+        worker = asyncio.create_task(connect.node_browser(socket, Browser))
+        try:
+            async with asyncio.timeout(15):
+                while not self.session.frame:
+                    await asyncio.sleep(.05)
+                url = str(target.make_url("/"))
+                await self.call("input", event={"action": "navigate", "url": url})
+                self.assertEqual(self.session.node_address, url)
+                self.assertIn("jpeg", await self.call("frame"))
+                await self.call("stop")
+                await worker
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     async def test_preview_http_stream_and_hot_reload(self):
         async def handler(request):
@@ -134,7 +192,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
     async def test_browser_handoff(self):
         worker = await self.start("browser")
         await self.call("open", 403)
-        await self.call("share", 403, human=True)
+        await self.call("share", 403, human=True, ticket=token())
         page = self.session.browser.page
         await page.set_content("<input>")
         await page.locator("input").focus()
@@ -185,7 +243,8 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.stack.push_async_callback(chrome.close)
         viewer = await chrome.new_page(ignore_https_errors=True)
         viewer.set_default_timeout(12000)
-        ticket = (await self.call("open", human=True))["url"].split("#")[1]
+        ticket = token()
+        await self.call("open", human=True, ticket=ticket)
         await viewer.goto(f"https://127.0.0.1:{server.port}/_live/enter#{ticket}")
         await viewer.get_by_text("Take control").click()
         await viewer.get_by_text("You have control", exact=True).wait_for()

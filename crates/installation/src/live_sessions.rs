@@ -1,5 +1,5 @@
-//! Optional interactive sessions. The manager talks only to its configured
-//! gateway. A job receives one single-use producer ticket, never the control key.
+//! The installation checks local rights. Beacon authenticates the machine
+//! and issues scoped tickets for the worker and the public preview domain.
 use crate::{
     capabilities::ResumeContext,
     error::{Error, Result, required},
@@ -12,41 +12,71 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 fn unavailable() -> Error {
-    Error::unavailable("Live is unavailable. Check the installation's Live gateway.")
+    Error::unavailable("Live is unavailable on Beacon.")
 }
 
-fn configured() -> bool {
-    std::env::var_os("CAIRN_LIVE_MANAGER").is_some()
-}
-
-async fn gateway(body: &Value) -> Result<Value> {
-    let endpoint = std::env::var("CAIRN_LIVE_MANAGER").map_err(|_| unavailable())?;
-    let url = url::Url::parse(&endpoint).map_err(|_| unavailable())?;
-    if !(url.scheme() == "https" || url.scheme() == "http" && url.host_str() == Some("127.0.0.1")) {
-        return Err(unavailable());
+fn eligible(run: &Value, allowed: Option<&str>) -> bool {
+    let agent = &run["snapshot"]["agent"];
+    let id = text(agent, "id");
+    if id.is_empty()
+        || crate::chats::planning(run)
+        || crate::execution::Sandbox::is_read_only(&crate::service::policy(agent)["sandbox"])
+    {
+        return false;
     }
-    let file = std::env::var_os("CAIRN_LIVE_KEY_FILE").ok_or_else(unavailable)?;
-    let key = tokio::fs::read_to_string(file)
+    // A configured list always wins, including an explicit empty opt-out.
+    allowed.map_or_else(
+        || id == crate::config::MAIN_AGENT_ID,
+        |ids| ids.split(',').any(|entry| entry.trim() == id),
+    )
+}
+
+fn allowed(run: &Value) -> bool {
+    match std::env::var("CAIRN_LIVE_AGENTS") {
+        Ok(ids) => eligible(run, Some(&ids)),
+        Err(std::env::VarError::NotPresent) => eligible(run, None),
+        Err(_) => false,
+    }
+}
+
+pub(crate) async fn offered(s: &Service, run: &Value) -> bool {
+    if !allowed(run) {
+        return false;
+    }
+    let Ok(Some(request)) = crate::relay::live_request(s, reqwest::Method::GET).await else {
+        return false;
+    };
+    request
+        .timeout(Duration::from_secs(2))
+        .send()
         .await
-        .map_err(|_| unavailable())?;
-    if key.trim().len() < 32 {
-        return Err(unavailable());
-    }
+        .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
+}
 
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
+fn disabled(body: &Value) -> Result<Value> {
+    if body["action"] == "list" {
+        return Ok(json!({
+            "sessions": [],
+            "disabled": true,
+        }));
+    }
+    Err(unavailable())
+}
+
+async fn gateway(s: &Service, body: &Value) -> Result<Value> {
+    let Some(request) = crate::relay::live_request(s, reqwest::Method::POST).await? else {
+        return disabled(body);
+    };
+    let response = request
         .timeout(Duration::from_secs(12))
-        .build()
-        .map_err(|_| unavailable())?
-        .post(url)
-        .bearer_auth(key.trim())
         .json(body)
         .send()
         .await
         .map_err(|_| unavailable())?;
     match response.status().as_u16() {
         200 => {}
+        401 => return Err(Error::unauthorized("Installation identity revoked.")),
+        404 | 501 if body["action"] == "list" => return disabled(body),
         403 => return Err(Error::forbidden("Live access refused.")),
         404 => return Err(Error::not_found("Live session expired.")),
         409 => {
@@ -79,31 +109,33 @@ async fn check(s: &Service, auth: Authority, chat: String) -> Result<()> {
 }
 
 pub(crate) async fn manage(s: &Service, context: ResumeContext, input: Value) -> Result<Value> {
-    let human = matches!(context, ResumeContext::Human(_));
+    let owner = match &context {
+        ResumeContext::Human(account) => Some(account.clone()),
+        _ => None,
+    };
     let auth = Authority::new(s, context, "manage", false).await?;
     let mut body = parse("mcp:manage_live_session", input)?;
     let chat = text(&body, "chatId").to_owned();
     check(s, auth.clone(), chat.clone()).await?;
-    if !configured() && body["action"] == "list" {
-        return Ok(json!({ "sessions": [], "disabled": true }));
+    if let Some(owner) = owner {
+        body["ownerId"] = json!(owner);
     }
-    body["human"] = json!(human);
-    let response = gateway(&body).await?;
+    let response = gateway(s, &body).await?;
     check(s, auth, chat).await?;
     Ok(response)
 }
 
-pub(crate) fn tool() -> Option<Value> {
-    configured().then(|| json!({
+pub(crate) fn tool() -> Value {
+    json!({
         "name": "live_session",
-        "description": "Start a supervised Live session in this conversation. Requires python3 and aiohttp. Web targets a dedicated development server on loopback. Android requires a disposable running emulator serial and optional absolute APK path (reinstalls on change). Browser opens an isolated Chromium page. Use frame or input with its id to see or operate it, ask the user to take control from Live for forms, then wait. Never ask for secrets. Stop when done. Sessions expire after 30 minutes.",
+        "description": "Start a supervised Live session in this conversation. Requires python3 and aiohttp. Web targets a dedicated development server on loopback. Android requires a disposable running emulator serial and optional absolute APK path (reinstalls on change). Use browser for a private Chromium on the Beacon Live host. Use nodeBrowser for a local test browser with Playwright and Chromium installed on the node. Never enter private credentials on the node. Use frame or input with its id to see or operate it, ask the user to take control from Live for forms, then wait. Never ask for secrets. Stop when done. Sessions expire after 30 minutes.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "additionalProperties": false,
             "properties": {
                 "action": { "enum": ["create", "list", "stop", "frame", "input"] },
-                "kind": { "enum": ["web", "browser", "android"] },
+                "kind": { "enum": ["web", "browser", "nodeBrowser", "android"] },
                 "title": { "type": "string", "maxLength": 80 },
                 "port": { "type": "integer", "minimum": 1024, "maximum": 65535 },
                 "serial": { "type": "string", "pattern": "^emulator-[0-9]{4,5}$" },
@@ -125,7 +157,7 @@ pub(crate) fn tool() -> Option<Value> {
                 }
             }
         }
-    }))
+    })
 }
 
 fn target(args: &Value) -> Result<Value> {
@@ -155,10 +187,10 @@ fn target(args: &Value) -> Result<Value> {
                 config["apk"] = apk.clone();
             }
         }
-        "browser" => {}
+        "browser" | "nodeBrowser" => {}
         _ => {
             return Err(Error::bad(
-                "Choose browser, android or web with a development port.",
+                "Choose browser, nodeBrowser, android or web with a development port.",
             ));
         }
     }
@@ -167,7 +199,13 @@ fn target(args: &Value) -> Result<Value> {
 
 fn command(config: &Value) -> String {
     // No target or ticket can be interpreted as shell or Python source.
-    let script = STANDARD.encode(include_bytes!("live_sessions/connect.py"));
+    let connector = include_str!("live_sessions/connect.py");
+    let script = if config["kind"] == "nodeBrowser" {
+        let browser = include_str!("../../../live/browser.py");
+        STANDARD.encode(format!("{browser}\n{connector}"))
+    } else {
+        STANDARD.encode(connector)
+    };
     let data = STANDARD.encode(config.to_string());
     format!(
         "exec python3 -c 'import base64; exec(base64.b64decode(\"{script}\"))' <<'CAIRN_LIVE'\n{data}\nCAIRN_LIVE"
@@ -177,25 +215,23 @@ fn command(config: &Value) -> String {
 pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result<Value> {
     let run = crate::project_workspaces::authorize(s, bearer).await?;
     let chat = text(&run, "chatId");
-    let agent = text(&run["snapshot"]["agent"], "id");
-    let allowed = std::env::var("CAIRN_LIVE_AGENTS").unwrap_or_default();
-    if agent.is_empty() || !allowed.split(',').any(|id| id.trim() == agent) {
-        return Err(Error::forbidden("Live is not enabled for this agent."));
-    }
-    if crate::execution::Sandbox::is_read_only(
-        &crate::service::policy(&run["snapshot"]["agent"])["sandbox"],
-    ) {
-        return Err(Error::forbidden("Live requires a writable execution turn."));
+    if !allowed(&run) {
+        return Err(Error::forbidden(
+            "Live requires an authorized writable agent.",
+        ));
     }
 
     let action = text(args, "action");
     if matches!(action, "list" | "stop" | "frame" | "input") {
-        let response = gateway(&json!({
-            "chatId": chat,
-            "action": action,
-            "id": args["id"],
-            "event": args["event"],
-        }))
+        let response = gateway(
+            s,
+            &json!({
+                "chatId": chat,
+                "action": action,
+                "id": args["id"],
+                "event": args["event"],
+            }),
+        )
         .await?;
         crate::project_workspaces::authorize(s, bearer).await?;
         return Ok(response);
@@ -205,12 +241,15 @@ pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result
     }
     let mut config = target(args)?;
     let title = args["title"].as_str().unwrap_or(text(args, "kind"));
-    let created = gateway(&json!({
-        "action": "create",
-        "chatId": chat,
-        "kind": config["kind"],
-        "title": title,
-    }))
+    let created = gateway(
+        s,
+        &json!({
+            "action": "create",
+            "chatId": chat,
+            "kind": config["kind"],
+            "title": title,
+        }),
+    )
     .await?;
     config["endpoint"] = created["endpoint"].clone();
     config["ticket"] = created["ticket"].clone();
@@ -222,11 +261,14 @@ pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result
         Ok(started) => started,
         Err(error) => {
             // Even a lost acknowledgement must leave no reachable producer.
-            let _ = gateway(&json!({
-                "action": "stop",
-                "chatId": chat,
-                "id": created["session"]["id"],
-            }))
+            let _ = gateway(
+                s,
+                &json!({
+                    "action": "stop",
+                    "chatId": chat,
+                    "id": created["session"]["id"],
+                }),
+            )
             .await;
             return Err(error);
         }
@@ -240,6 +282,26 @@ pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_eligible_writable_agents_can_use_beacon_live() {
+        let mut run = json!({
+            "snapshot": {
+                "agent": {
+                    "id": crate::config::MAIN_AGENT_ID,
+                    "access": { "sandbox": "yolo" }
+                }
+            }
+        });
+        assert!(eligible(&run, None));
+        assert!(!eligible(&run, Some("")));
+        assert!(!eligible(&run, Some("other")));
+        run["snapshot"]["agent"]["id"] = json!("other");
+        assert!(!eligible(&run, None));
+        assert!(eligible(&run, Some("one, other")));
+        run["snapshot"]["agent"]["access"]["sandbox"] = json!("read-only");
+        assert!(!eligible(&run, Some("other")));
+    }
 
     #[test]
     fn only_dedicated_emulators_and_development_ports_are_accepted() {

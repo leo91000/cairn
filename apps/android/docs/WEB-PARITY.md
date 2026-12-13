@@ -3,7 +3,10 @@
 ## Sessions Live
 
 Le propriétaire ouvre les sessions depuis les options de la conversation sur
-les deux plateformes. La liste, l’ouverture, l’arrêt, le partage temporaire
+les deux plateformes. Beacon gère les sessions des installations connectées.
+Les deux interfaces distinguent le navigateur privé hébergé par Beacon du
+navigateur de test sur le nœud. Elles indiquent quand Live est indisponible
+sur Beacon. La liste, l’ouverture, l’arrêt, le partage temporaire
 d’un aperçu web et la révocation sont disponibles dans les deux applications.
 Le web ouvre un onglet et Android ouvre le navigateur système pour conserver
 les origines isolées. Les gestes et la prise de contrôle se font dans ce

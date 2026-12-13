@@ -450,7 +450,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(image).toHaveCount(0)
 })
 
-test('Live sessions explain an unconfigured installation without opening a preview', async ({ page, workspace }) => {
+test('Live sessions explain an unconfigured Beacon without opening a preview', async ({ page, workspace }) => {
   const { chat } = await deliverableChat(workspace)
   await page.goto(workspacePath('/'))
   await authenticateWorkspace(page)
@@ -458,6 +458,6 @@ test('Live sessions explain an unconfigured installation without opening a previ
   const details = await openChatDetails(page)
   await details.action('Live sessions').click()
   const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
-  await expect(dialog).toContainText('Configure the Live gateway')
+  await expect(dialog).toContainText('Live is unavailable on this Beacon')
   await expect(dialog.getByRole('button', { name: 'Open' })).toHaveCount(0)
 })

@@ -320,6 +320,20 @@ pub async fn claimed(service: &Service) -> Result<()> {
     let app = installation_router(Arc::new(service.clone()))
         .await?
         .route(
+            "/api/relay/00000000-0000-4000-8000-000000000055/live",
+            any(|headers: HeaderMap| async move {
+                if headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    == Some("Bearer fixture-only")
+                {
+                    axum::http::StatusCode::NOT_IMPLEMENTED
+                } else {
+                    axum::http::StatusCode::UNAUTHORIZED
+                }
+            }),
+        )
+        .route(
             "/api/relay/00000000-0000-4000-8000-000000000055/task-authors",
             get(fixture_task_authors).with_state(Arc::new(service.clone())),
         )

@@ -7,7 +7,7 @@ import UiButton from './UiButton.vue'
 interface Session {
   id: string
   title: string
-  kind: 'browser' | 'android' | 'web'
+  kind: 'browser' | 'nodeBrowser' | 'android' | 'web'
   remaining: number
   ready: boolean
   shared: boolean
@@ -22,7 +22,12 @@ const busy = ref(false)
 const error = ref('')
 const sharing = ref<Session>()
 const sharedLink = ref('')
-const names = { web: 'Web preview', android: 'Android emulator', browser: 'Browser' }
+const names = {
+  web: 'Web preview',
+  android: 'Android emulator',
+  browser: 'Private browser on Beacon',
+  nodeBrowser: 'Test browser on the node',
+}
 
 async function run(action: 'list' | 'open' | 'stop' | 'share' | 'revoke', session?: Session) {
   if (busy.value)
@@ -81,10 +86,10 @@ onMounted(() => run('list'))
         {{ error }}
       </p>
       <p v-if="disabled" class="text-muted">
-        Live is off. Configure the Live gateway on this installation to enable previews.
+        Live is unavailable on this Beacon. Contact the Beacon operator to enable it.
       </p>
       <p v-else-if="!sessions.length && !error" role="status" class="text-muted">
-        {{ busy ? 'Checking sessions…' : 'Ask the agent to start a web preview, browser or Android emulator in this conversation.' }}
+        {{ busy ? 'Checking sessions…' : 'Ask the agent to start a web preview, private browser, node test browser or Android emulator.' }}
       </p>
       <section v-for="session in sessions" :key="session.id" class="grid gap-3 rounded-xl border border-line p-4">
         <div>
@@ -146,7 +151,7 @@ onMounted(() => run('list'))
         >
       </label>
       <p v-if="sessions.length" class="text-xs text-muted">
-        Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Only use test data on emulators and web previews.
+        Access lasts up to five minutes. Reopen from here to reconnect. Closing a controlled session ends it. Use the private browser for sign-in. Nodes can see test browsers, web previews and emulators.
       </p>
       <UiButton size="small" :disabled="busy" @click="run('list')">
         Refresh

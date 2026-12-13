@@ -96,6 +96,7 @@ socket.onmessage = ({data}) => {
   el('#address button').disabled = !active
   document.querySelectorAll('.android').forEach(button => {button.hidden = !android})
   el('#note').textContent = android ? 'Use a test emulator only. The agent can still see this device.' :
+    msg.kind === 'nodeBrowser' ? 'Test browser on the agent’s node. Never enter private credentials here.' :
     'While you have control, the agent cannot view or operate this browser. Closing ends the session. Returning control shares the signed-in page.'
   if (active && window.RTCPeerConnection) send({action:'video'})
   else clearVideo()

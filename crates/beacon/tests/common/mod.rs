@@ -158,6 +158,27 @@ impl Fixture {
         .await
     }
 
+    pub async fn with_live(origin: &str, secret: String) -> Self {
+        let relay = cairn_beacon::Relay::default()
+            .with_live(
+                &reqwest::Url::parse("https://beacon.example").unwrap(),
+                "live.example",
+                origin,
+                secret,
+            )
+            .unwrap();
+        Self::with_server(
+            cairn_beacon::OAuthProviders::default(),
+            5,
+            cairn_beacon::TrustedProxies::default(),
+            None,
+            None,
+            false,
+            relay,
+        )
+        .await
+    }
+
     pub async fn with_webhooks(oauth: cairn_beacon::OAuthProviders) -> Self {
         Self::with_server(
             oauth,

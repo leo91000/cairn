@@ -451,15 +451,19 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         return Err(Error::not_found("Unknown workspace operation."));
     }
     // Conditions of granted plugins; listing without a live run offers Cairn's own.
-    let (conditions, planning) = match authorize(s, bearer).await {
+    let (conditions, planning, live) = match authorize(s, bearer).await {
         Ok(run) => {
             let agent_id = text(&run["snapshot"]["agent"], "id");
             let conditions = crate::plugins::conditions::schemas(s, agent_id)
                 .await
                 .unwrap_or_default();
-            (conditions, crate::chats::planning(&run))
+            (
+                conditions,
+                crate::chats::planning(&run),
+                crate::live_sessions::offered(s, &run).await,
+            )
         }
-        Err(_) => (Vec::new(), false),
+        Err(_) => (Vec::new(), false, false),
     };
     let token = bearer.to_owned();
     let delegates = s
@@ -484,7 +488,9 @@ pub async fn rpc(s: &Service, bearer: &str, method: &str, params: &Value) -> Res
         crate::nodes::exclusive::status_tool(),
         crate::nodes::exclusive::renew_tool(),
     ];
-    tools.extend(crate::live_sessions::tool());
+    if live {
+        tools.push(crate::live_sessions::tool());
+    }
     if delegates {
         tools.extend(crate::delegation::tools());
     }

@@ -150,6 +150,36 @@ async def proxy(ws, client, port):
             task.cancel()
 
 
+async def node_browser(ws, browser_factory):
+    async with browser_factory(allow_local=True) as browser:
+        address = None
+        pending = asyncio.create_task(ws.receive())
+        try:
+            while not ws.closed:
+                done, _ = await asyncio.wait([pending], timeout=.2)
+                reference = None
+                failed = False
+                if done:
+                    message = pending.result()
+                    if message.type != aiohttp.WSMsgType.TEXT:
+                        return
+                    pending = asyncio.create_task(ws.receive())
+                    command = message.json()
+                    reference = command["reference"]
+                    try:
+                        await browser.dispatch(command["event"])
+                    except Exception:
+                        failed = True
+
+                await ws.send_bytes(await browser.capture())
+                if address != browser.page.url or reference:
+                    address = browser.page.url
+                    await ws.send_json(dict(address=address, reference=reference, failed=failed))
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
 async def main(config):
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
     async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(), timeout=timeout,
@@ -160,6 +190,9 @@ async def main(config):
                 await proxy(ws, client, int(config["port"]))
             elif config["kind"] == "android":
                 await android(ws, config)
+            elif config["kind"] == "nodeBrowser":
+                # The manager prepends the same browser implementation used by Live.
+                await node_browser(ws, Browser)
             else:
                 # The private browser runs on the isolated Live host. Its lifetime
                 # is still coupled to this job and the originating environment.
