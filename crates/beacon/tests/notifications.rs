@@ -253,6 +253,7 @@ async fn web_push_devices_belong_to_the_signed_in_cairn_account() {
 #[derive(Default)]
 struct PushMailbox {
     messages: std::sync::Mutex<Vec<(String, Value)>>,
+    status_attempts: tokio::sync::watch::Sender<std::collections::BTreeMap<u16, usize>>,
     failures_remaining: std::sync::atomic::AtomicUsize,
     panics_remaining: std::sync::atomic::AtomicUsize,
     unavailable_attempts: std::sync::atomic::AtomicUsize,
@@ -296,6 +297,10 @@ impl cairn_beacon::PushSender for PushMailbox {
             let error =
                 web_push::request_builder::parse_response(code.try_into().unwrap(), b"{}".to_vec())
                     .unwrap_err();
+
+            self.status_attempts.send_modify(|attempts| {
+                *attempts.entry(code).or_default() += 1;
+            });
             return Err(error.into());
         }
 
@@ -1339,6 +1344,7 @@ async fn a_suspended_push_provider_does_not_occupy_the_account_api_pool() {
 #[tokio::test]
 async fn permanent_provider_rejections_remove_devices_but_429_and_5xx_remain_retryable() {
     let mail = std::sync::Arc::new(PushMailbox::default());
+    let mut attempts = mail.status_attempts.subscribe();
     let relay = common::RelayedInstallation::with_push(mail.clone()).await;
     let statuses = [400_u16, 401, 403, 404, 410, 413, 422, 429, 500];
     let mut devices = Vec::new();
@@ -1352,38 +1358,51 @@ async fn permanent_provider_rejections_remove_devices_but_429_and_5xx_remain_ret
         .await;
         devices.push((status, id));
     }
-    register(
-        &relay.app,
-        &relay.cookie,
-        &relay.session,
-        "https://fcm.googleapis.com/healthy",
-    )
-    .await;
+
+    let healthy = "https://fcm.googleapis.com/healthy";
+    register(&relay.app, &relay.cookie, &relay.session, healthy).await;
     let (_, run) = chat_run(&relay).await;
     question(&relay, &run, &"c".repeat(64)).await;
-    wait_pushes(&mail, 1).await;
 
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let mut correct = true;
-            for (status, id) in &devices {
-                let registered: Value = relay
-                    .owner_session_request(
-                        Method::GET,
-                        &format!("/api/account/notifications/subscriptions/{id}"),
-                    )
-                    .response_json()
-                    .await;
-                correct &= registered["registered"] == (*status == 429 || *status >= 500);
-            }
-            if correct {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    // Delivery commits one device at a time. The healthy push can land anywhere
+    // in the first pass. A retry follows that pass and the relay's 10s cooldown.
+    let retried = attempts.wait_for(|counts| {
+        [429, 500]
+            .iter()
+            .all(|status| counts.get(status).is_some_and(|count| *count >= 2))
+    });
+    tokio::time::timeout(Duration::from_secs(30), retried)
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected 429 and 500 retries, attempts: {:?}",
+                mail.status_attempts.borrow()
+            )
+        })
+        .unwrap();
+
+    {
+        let messages = mail.messages.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, healthy);
+    }
+
+    for (status, id) in devices {
+        let retryable = status == 429 || status >= 500;
+        if !retryable {
+            assert_eq!(attempts.borrow().get(&status), Some(&1), "HTTP {status}");
         }
-    })
-    .await
-    .expect("all 4xx except 429 must remove the device, including stale VAPID credentials");
+
+        let registered: Value = relay
+            .owner_session_request(
+                Method::GET,
+                &format!("/api/account/notifications/subscriptions/{id}"),
+            )
+            .timeout(Duration::from_secs(5))
+            .response_json()
+            .await;
+        assert_eq!(registered["registered"], retryable, "HTTP {status}");
+    }
     relay.close().await;
 }
 
