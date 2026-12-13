@@ -655,8 +655,9 @@ pub(crate) fn resumable(chat: &Conversation, run: Option<&Value>) -> bool {
         })
 }
 
-/// A follow-up a person queued: it starts once the turn ends and replaces the agent's own
-/// wait, like a message sent during it. Rules' and agents' follow-ups still wait for it.
+/// A follow-up a person queued replaces the agent's own wait once the turn ends, like a
+/// message sent during it: queued follow-ups then start in order. Without one, rules' and
+/// agents' follow-ups wait for the continuation.
 pub(crate) fn person_follow_up_queued(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
     for message in db.conversation_messages(&chat.id)? {
         if message.status == MessageStatus::Queued
@@ -746,11 +747,11 @@ pub(super) fn message(
     })))
 }
 
-/// Model input of a person's follow-up that replaced the agent's own wait.
+/// Appended to the first input launched after a person's follow-up replaced the agent's wait.
 pub(super) fn superseded_wait_note(reason: &str) -> String {
     format!(
-        "Cairn cancelled your scheduled wait ({reason}) to deliver this message. \
-        Schedule it again if it is still needed after answering."
+        "Cairn cancelled your scheduled wait ({reason}) because a person sent a follow-up. \
+        Schedule it again if it is still needed."
     )
 }
 

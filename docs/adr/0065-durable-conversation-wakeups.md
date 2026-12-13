@@ -10,9 +10,11 @@ Updated: 2026-10-17 — follow-ups queued before the wait no longer prevent it;
 they start after its continuation.
 
 Updated: 2026-12-13 — a follow-up a person queued no longer waits behind the
-agent's own wait: once the turn ends it starts, replacing the wait like a message
-sent during it, and its model input names the cancelled wait so the agent can
-schedule it again. Follow-ups from rules and agents still wait for the
+agent's own wait: once the turn ends it replaces the wait like a message sent
+during it, and queued follow-ups start in order. The first input launched then
+names the cancelled wait so the agent can schedule it again; if that launch is
+undone before admission, the relaunch no longer carries the note. Without a
+person's follow-up, follow-ups from rules and agents still wait for the
 continuation.
 
 An agent saying it will return after a delay does not schedule another turn.
@@ -29,7 +31,7 @@ interrupt of arbitrary commands. Input the turn has not handled yet (steering,
 question answers or a message being delivered) prevents scheduling. Follow-ups
 queued for after the current turn do not: the wait continues the current task,
 so follow-ups from rules and agents start once its continuation finishes. A
-person's follow-up starts when the turn ends and replaces the wait.
+queued follow-up from a person replaces the wait when the turn ends instead.
 
 The existing worker wakes a conversation after its turn succeeds, its execution
 is released and its deadline passes. Snapshot preparation rechecks the current

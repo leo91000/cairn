@@ -486,7 +486,39 @@ async fn a_persons_queued_follow_up_replaces_the_agents_own_wait() {
         "{input}"
     );
     assert!(
-        input.contains("cancelled your scheduled wait (Wait for CI)"),
+        input.contains("cancelled your scheduled wait (Wait for CI) because a person"),
+        "{input}"
+    );
+}
+
+#[tokio::test]
+async fn earlier_follow_ups_start_in_order_once_a_person_replaces_the_wait() {
+    let f = Fixture::new().await;
+    let earlier = id();
+    f.service
+        .chat_send(&f.chat, json!({ "id": earlier, "text": "Rule follow-up" }))
+        .await
+        .unwrap();
+    policy::CALLER
+        .scope(
+            Some("person-account".into()),
+            f.service
+                .chat_send(&f.chat, json!({ "id": id(), "text": "Person follow-up" })),
+        )
+        .await
+        .unwrap();
+    f.schedule().await;
+    f.finish().await;
+
+    let next = f.tick().await;
+    assert_eq!(
+        next["execution"]["chatExecution"]["messageId"], earlier,
+        "{next}"
+    );
+    assert!(next["wakeup"].is_null());
+    let input = text(&next["execution"]["chatExecution"], "text");
+    assert!(
+        input.contains("because a person sent a follow-up"),
         "{input}"
     );
 }
@@ -516,6 +548,8 @@ async fn queued_follow_ups_are_not_held_by_a_wakeup_that_cannot_resume() {
         "{detail}"
     );
     assert!(detail["wakeup"].is_null());
+    let input = text(&detail["execution"]["chatExecution"], "text");
+    assert!(!input.contains("scheduled wait"), "{input}");
 }
 
 #[tokio::test]

@@ -962,8 +962,12 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
-    // A person's follow-up replaced the agent's own wait: tell the agent what it dropped.
-    let input = match chat.wakeup.as_ref().filter(|_| !waking) {
+    // A person's follow-up replaced the agent's own wait: the next input names it.
+    let replaced_wait = match chat.wakeup.as_ref().filter(|_| !waking) {
+        Some(wakeup) if continuation::person_follow_up_queued(db, &chat)? => Some(wakeup),
+        _ => None,
+    };
+    let input = match replaced_wait {
         Some(wakeup) => format!(
             "{input}\n\n{}",
             continuation::superseded_wait_note(&wakeup.reason)
