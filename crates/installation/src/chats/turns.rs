@@ -962,6 +962,14 @@ pub(super) fn launch_turn(
     } else {
         input.to_owned()
     };
+    // A person's follow-up replaced the agent's own wait: tell the agent what it dropped.
+    let input = match chat.wakeup.as_ref().filter(|_| !waking) {
+        Some(wakeup) => format!(
+            "{input}\n\n{}",
+            continuation::superseded_wait_note(&wakeup.reason)
+        ),
+        None => input,
+    };
     let execution = ChatExecution {
         message_id: message_id.to_owned(),
         text: with_invoked_skills(&input, &snapshot["snapshot"]["skills"]),

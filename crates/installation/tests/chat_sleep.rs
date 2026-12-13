@@ -7,6 +7,7 @@ mod common;
 use cairn_installation::{
     chats::wait_for,
     config::{id, now},
+    native::policy,
     project_workspaces,
     service::Service,
     validation::text,
@@ -453,6 +454,41 @@ async fn queued_follow_ups_start_after_the_continuation_of_an_earlier_wait() {
     let next = f.tick().await;
     assert_eq!(next["execution"]["chatExecution"]["messageId"], follow_up);
     assert_eq!(next["messages"][1]["status"], "sending");
+}
+
+#[tokio::test]
+async fn a_persons_queued_follow_up_replaces_the_agents_own_wait() {
+    let f = Fixture::new().await;
+    let follow_up = id();
+    // A person queued it during the turn, before the agent scheduled its wait.
+    policy::CALLER
+        .scope(
+            Some("person-account".into()),
+            f.service.chat_send(
+                &f.chat,
+                json!({ "id": follow_up, "text": "Do the same on the other site" }),
+            ),
+        )
+        .await
+        .unwrap();
+    f.schedule().await;
+    f.finish().await;
+
+    let next = f.tick().await;
+    assert_eq!(
+        next["execution"]["chatExecution"]["messageId"], follow_up,
+        "{next}"
+    );
+    assert!(next["wakeup"].is_null());
+    let input = text(&next["execution"]["chatExecution"], "text");
+    assert!(
+        input.starts_with("Do the same on the other site"),
+        "{input}"
+    );
+    assert!(
+        input.contains("cancelled your scheduled wait (Wait for CI)"),
+        "{input}"
+    );
 }
 
 #[tokio::test]

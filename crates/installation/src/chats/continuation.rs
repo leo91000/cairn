@@ -655,6 +655,26 @@ pub(crate) fn resumable(chat: &Conversation, run: Option<&Value>) -> bool {
         })
 }
 
+/// A follow-up a person queued: it starts once the turn ends and replaces the agent's own
+/// wait, like a message sent during it. Rules' and agents' follow-ups still wait for it.
+pub(crate) fn person_follow_up_queued(db: &Db<'_>, chat: &Conversation) -> Result<bool> {
+    for message in db.conversation_messages(&chat.id)? {
+        if message.status == MessageStatus::Queued
+            && crate::conversation_writers::person(db, &chat.id, &message.id)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The wakeup continues the task before queued follow-ups, except those a person wrote.
+fn wakeup_holds_queue(db: &Db<'_>, chat: &Conversation, run: &Value) -> Result<bool> {
+    Ok(resumable(chat, Some(run))
+        && !has_unhandled_input(db, chat, run)?
+        && !person_follow_up_queued(db, chat)?)
+}
+
 /// Queued follow-ups start after the continuation of a wakeup that can still resume.
 /// A wakeup resumed explicitly after its turn blocked it continues once that turn ended.
 pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>) -> Result<bool> {
@@ -662,8 +682,7 @@ pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>)
         return Ok(false);
     };
     Ok(!retirement_blocks_wait(db, chat, run)?
-        && (takeover_pending(db, chat, run)?
-            || (resumable(chat, Some(run)) && !has_unhandled_input(db, chat, run)?)))
+        && (takeover_pending(db, chat, run)? || wakeup_holds_queue(db, chat, run)?))
 }
 
 /// Rechecked in the launch transaction after async snapshot preparation.
@@ -677,8 +696,7 @@ pub(crate) fn ready(
         return Ok(false);
     };
     if retirement_blocks_wait(db, chat, run)?
-        || !(taken_over(db, chat, run)?
-            || (resumable(chat, Some(run)) && !has_unhandled_input(db, chat, run)?))
+        || !(taken_over(db, chat, run)? || wakeup_holds_queue(db, chat, run)?)
     {
         return Ok(false);
     }
@@ -726,6 +744,14 @@ pub(super) fn message(
         "wakeup": wakeup,
         "observation": observation,
     })))
+}
+
+/// Model input of a person's follow-up that replaced the agent's own wait.
+pub(super) fn superseded_wait_note(reason: &str) -> String {
+    format!(
+        "Cairn cancelled your scheduled wait ({reason}) to deliver this message. \
+        Schedule it again if it is still needed after answering."
+    )
 }
 
 fn resume_prompt(reason: &str) -> String {
