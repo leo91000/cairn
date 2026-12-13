@@ -247,10 +247,17 @@ async function checkMobileLayouts(page: Page, workspace: Workspace, testInfo: Te
     await expect(checks.getByText('Skipped', { exact: true })).toBeVisible()
     await checks.locator('.data-content').evaluate(el => el.scrollTo(0, 0))
     await screenshot(`${viewport.width}-structured-checks`)
-    await checks.locator('.data-source > summary').click()
+
+    // The floating Latest messages button can reappear over the summary mid-click after scrolling.
+    const source = checks.locator('.data-source')
+    const summary = source.locator(':scope > summary')
+    await summary.evaluate(element => element.scrollIntoView({ block: 'center' }))
+    await summary.click()
     await expect(checks.locator('.hljs-attr').first()).toBeVisible()
     await expect(checks.getByRole('button', { name: 'Copy JSON' })).toBeVisible()
-    await checks.locator('.data-source > summary').click()
+    await summary.click()
+    await expect(source).toHaveJSProperty('open', false)
+
     const pullRequest = viewer.getByRole('region', { name: 'Pull request details', exact: true })
     await pullRequest.scrollIntoViewIfNeeded()
     await expect(pullRequest.getByText('.changeset/september-baseline-authoring.md', { exact: true })).toBeVisible()
