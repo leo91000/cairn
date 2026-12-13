@@ -29,7 +29,8 @@ const STOPPED: &str = "Conversation stopped.";
 const MAX_MESSAGE: usize = 5_000_000;
 /// Each history request costs a guest round trip on resume. Codex shortens each listed
 /// item to about 250 KB, so a page stays within about 25 MB; on a 1 GB rollout of
-/// 33,681 items the largest page was 7.7 MB.
+/// 33,681 items the largest page was 7.7 MB. Codex frames have no size limit here: remeasure
+/// the largest page when upgrading Codex.
 const HISTORY_ITEM_PAGE: u32 = 100;
 const TEXT_IDLE_FLUSH: Duration = Duration::from_millis(250);
 /// How long Codex may take to answer one side question.
