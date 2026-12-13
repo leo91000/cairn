@@ -13,7 +13,8 @@ Updated: 2026-12-13 — a follow-up a person queued no longer waits behind the
 agent's own wait: once the turn ends it replaces the wait like a message sent
 during it, and queued follow-ups start in order. The first input launched then
 names the cancelled wait so the agent can schedule it again; if that launch is
-undone before admission, the relaunch no longer carries the note. Without a
+undone before admission, the relaunch no longer carries the note. A follow-up
+counts as a person's when a person wrote it or last edited it. Without a
 person's follow-up, follow-ups from rules and agents still wait for the
 continuation.
 

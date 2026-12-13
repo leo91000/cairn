@@ -38,7 +38,8 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
     messages.push(outgoing)
   // As on Android, a run waiting on its background work is still active.
   const active = !!chat?.execution && ['queued', 'running', 'waiting'].includes(chat.execution.status)
-  // A scheduled wait resumes the task before queued follow-ups start. After a turn that failed
+  // A scheduled wait resumes the task before queued follow-ups start, unless a person queued one:
+  // that one replaces the wait once the turn ends. After a turn that failed
   // or stopped, the next message starts a new one: what it never delivered came back unsent.
   const resume = chat?.waitResume
   const heldByWait = !!chat?.wakeup && !!resume && resume.wakeupId === chat.wakeup.id
