@@ -3,6 +3,7 @@ import type { Workspace } from './fixtures'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import process from 'node:process'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -12,6 +13,19 @@ import {
   test,
   workspacePath,
 } from './fixtures'
+
+test.use({
+  launchOptions: async ({ browserName, connectOptions, launchOptions }, use) => {
+    if (browserName !== 'webkit' || process.platform !== 'linux' || connectOptions)
+      return use(launchOptions)
+
+    // Even the silent MP4 probes host audio devices during metadata loading.
+    // Keep WebKit's media pipeline running without blocking on PipeWire.
+    const env = launchOptions.env ?? process.env
+    const rank = [env.GST_PLUGIN_FEATURE_RANK, 'fakeaudiosink:MAX'].filter(Boolean).join(',')
+    await use({ ...launchOptions, env: { ...env, GST_PLUGIN_FEATURE_RANK: rank } })
+  },
+})
 
 /** Completes a conversation turn and seeds deliverables directly into its execution. */
 async function deliverableChat(workspace: Workspace) {
@@ -413,7 +427,9 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message.getByRole('img', { name: 'Legacy' })).toHaveAttribute('src', `/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${first.id}`)
   await image.scrollIntoViewIfNeeded()
   await expect.poll(() => image.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0)
-  await expect(message.locator('video[controls]')).toBeVisible()
+  const video = message.locator('video[controls]')
+  await expect(video).toBeVisible()
+  await expect.poll(() => video.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(0)
   await expect(message.getByRole('link', { name: 'Private screenshot' })).toHaveAttribute('href', external)
   await expect(message.locator('code')).toHaveText(`![Example](artifact:${first.id})`)
   for (const label of ['Foreign', 'Invalid', 'Wrong chat', 'Wrong installation'])
@@ -422,7 +438,7 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message).not.toContainText(foreign.title)
 
   await expect(message.getByRole('link', { name: 'Preview unavailable · Open Corrupt' })).toBeVisible()
-  await message.locator('video').dispatchEvent('error')
+  await video.dispatchEvent('error')
   await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
   await expect(page.getByRole('dialog').locator('video')).toBeVisible()
   await page.getByRole('button', { name: 'Close viewer' }).click()

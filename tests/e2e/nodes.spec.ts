@@ -1316,7 +1316,6 @@ test('a silent built-in runner needs attention, and rows open and return focus f
 })
 
 test('slow listings still show the machines, and an older answer never replaces a newer one', async ({ page, workspace: _workspace }) => {
-  test.setTimeout(90000)
   await useRelayForHttpMocks(page)
   const machine = {
     id: randomUUID(),
@@ -1352,28 +1351,62 @@ test('slow listings still show the machines, and an older answer never replaces 
     },
     lastSeen: Date.now(),
   }
-  // Each answer arrives after the next poll has started.
+
+  await page.clock.install()
+  const first = Promise.withResolvers<string>()
+  const second = Promise.withResolvers<string>()
+  const third = Promise.withResolvers<string>()
+  const later = Promise.withResolvers<string>()
+  const answers = [first.promise, second.promise, third.promise, Promise.resolve('Latest host')]
   let listings = 0
   await page.route('**/api/nodes', async (route) => {
-    const listing = ++listings
-    // The third answer lands after the fourth: it must not win. Later listings stay pending, so a
-    // wrongly applied older answer would remain visible.
-    const delay = listing === 3 ? 15000 : listing === 4 ? 0 : listing >= 5 ? 60000 : 11000
-    await new Promise(resolve => setTimeout(resolve, delay))
-    await route.fulfill({ json: [{ ...machine, name: listing === 3 ? 'Old answer' : 'Slow host' }] }).catch(() => {})
+    const answer = answers[listings++] ?? later.promise
+    const name = await answer
+    await route.fulfill({ json: [{ ...machine, name }] })
   })
-  await page.goto(workspacePath('/nodes'))
-  await authenticateWorkspace(page)
-  await expect(nodeRow(page, 'Slow host')).toBeVisible({ timeout: 30000 })
-  await expect.poll(() => listings, { timeout: 30000 }).toBeGreaterThanOrEqual(4)
-  // Long enough for the delayed third answer to land.
-  await page.waitForTimeout(16000)
-  await expect(nodeRow(page, 'Old answer')).toHaveCount(0)
-  await expect(nodeRow(page, 'Slow host')).toBeVisible()
+
+  async function nextPoll(expected: number) {
+    await page.clock.fastForward(10_000)
+    await expect.poll(() => listings).toBe(expected)
+  }
+
+  try {
+    await page.goto(workspacePath('/nodes'))
+    await authenticateWorkspace(page)
+    await expect.poll(() => listings).toBe(1)
+
+    // Each slow answer must still render while the next poll is pending.
+    await nextPoll(2)
+    first.resolve('Slow host')
+    await expect(nodeRow(page, 'Slow host')).toBeVisible()
+
+    await nextPoll(3)
+    second.resolve('Updated host')
+    await expect(nodeRow(page, 'Updated host')).toBeVisible()
+
+    // Wait for the fourth answer to render before delivering the older third.
+    await nextPoll(4)
+    await expect(nodeRow(page, 'Latest host')).toBeVisible()
+
+    const oldResponse = page.waitForResponse('**/api/nodes')
+    third.resolve('Old answer')
+    const response = await oldResponse
+    expect(await response.finished()).toBeNull()
+    // Let the browser render any stale update before checking the unchanged row.
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
+
+    // Later polls cannot mask a stale overwrite. Release them before route teardown.
+    await nextPoll(5)
+    await expect(nodeRow(page, 'Old answer')).toHaveCount(0)
+    await expect(nodeRow(page, 'Latest host')).toBeVisible()
+  }
+  finally {
+    for (const pending of [first, second, third, later])
+      pending.resolve('Slow host')
+  }
 })
 
 test('a failed refresh is reported on the page and in the panel, then clears', async ({ page, workspace: _workspace }) => {
-  test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const machine = {
     id: randomUUID(),
@@ -1409,6 +1442,8 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
     },
     lastSeen: Date.now(),
   }
+
+  await page.clock.install()
   let failing = false
   await page.route('**/api/nodes', route => failing
     ? route.fulfill({ status: 503, json: { error: 'The manager is restarting.' } })
@@ -1420,11 +1455,18 @@ test('a failed refresh is reported on the page and in the panel, then clears', a
   await panel.getByRole('button', { name: 'Open storage', exact: true }).click()
   await expect(panel.getByRole('heading', { name: 'Storage settings' })).toBeFocused()
   await expect(panel.getByRole('button', { name: 'Free old disks', exact: true })).toBeVisible()
+
+  const warning = panel.getByRole('status').filter({ hasText: 'figures may be out of date' })
   failing = true
-  await expect(panel.getByRole('status').filter({ hasText: 'figures may be out of date' })).toContainText('The manager is restarting.', { timeout: 20000 })
+  await page.clock.fastForward(10_000)
+  await expect(warning).toContainText('The manager is restarting.')
   await expect(panel.getByRole('alert')).toHaveCount(0)
+  await expect(page.getByRole('alert', { includeHidden: true })).toContainText('The manager is restarting.')
+
   failing = false
-  await expect(panel.getByRole('status').filter({ hasText: 'figures may be out of date' })).toHaveCount(0, { timeout: 20000 })
+  await page.clock.fastForward(10_000)
+  await expect(warning).toHaveCount(0)
   await page.keyboard.press('Escape')
+  await expect(panel).toHaveCount(0)
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
