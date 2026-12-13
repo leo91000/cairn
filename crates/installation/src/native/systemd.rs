@@ -818,11 +818,26 @@ pub fn tools(runtime: &str) -> Result<PathBuf> {
 const FREEZER_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 const FREEZER_CONFIRM_INTERVAL: Duration = Duration::from_millis(50);
 
+async fn workload_frozen(group: &Path) -> Result<bool> {
+    let events = tokio::fs::read_to_string(group.join("cgroup.events")).await?;
+    if !events.lines().any(|line| line == "populated 1")
+        || !events.lines().any(|line| line == "frozen 1")
+    {
+        return Ok(false);
+    }
+
+    // An ancestor freeze alone does not establish a request on this unit.
+    let requested = tokio::fs::read_to_string(group.join("cgroup.freeze")).await?;
+    Ok(requested.trim() == "1")
+}
+
 async fn confirm_freezer_state<F, Fut>(
     paused: bool,
     timeout: Duration,
     interval: Duration,
     mut read_state: F,
+    group: &Path,
+    reassert_freeze: impl AsyncFnOnce() -> Result<()>,
 ) -> Result<()>
 where
     F: FnMut() -> Fut,
@@ -831,41 +846,59 @@ where
     let expected = if paused { "frozen" } else { "running" };
     let transitional = if paused { "freezing" } else { "thawing" };
     let previous = if paused { "running" } else { "frozen" };
-    let deadline = tokio::time::Instant::now() + timeout;
+    let mut refresh = Some(reassert_freeze);
 
-    loop {
-        let state = read_state().await?;
-        let state = state.trim();
-        if state == expected {
-            return Ok(());
-        }
-        if state != transitional && state != previous {
-            return Err(Error::unavailable(
-                "Native storage CPU transition was not confirmed.",
-            ));
-        }
+    tokio::time::timeout(timeout, async {
+        loop {
+            let state = read_state().await?;
+            let state = state.trim();
+            if state == expected {
+                return Ok(());
+            }
+            if state != transitional && state != previous {
+                return Err(Error::unavailable(
+                    "Native storage CPU transition was not confirmed.",
+                ));
+            }
 
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(Error::unavailable(
-                "Native storage CPU transition was not confirmed.",
-            ));
+            // systemd 255 can settle on "running" while a delegated tree is
+            // still freezing, then miss the final kernel event. A second freeze
+            // makes it re-read the kernel. Never credit that request as proof.
+            if paused
+                && state == "running"
+                && refresh.is_some()
+                && workload_frozen(group).await?
+                && let Some(reassert) = refresh.take()
+            {
+                reassert().await?;
+            }
+
+            tokio::time::sleep(interval).await;
         }
-        tokio::time::sleep(interval.min(deadline - now)).await;
+    })
+    .await
+    .map_err(|_| Error::unavailable("Native storage CPU transition was not confirmed."))?
+}
+
+async fn request_freezer_state(unit: &str, paused: bool) -> Result<()> {
+    let action = if paused { "freeze" } else { "thaw" };
+    let result = output("/usr/bin/systemctl", &[action, unit]).await?;
+    if !result.status.success() {
+        return Err(Error::unavailable(
+            "Native storage CPU transition was refused.",
+        ));
     }
+    Ok(())
 }
 
 /// Freeze the entire workload, including descendants. An acknowledged command
 /// alone is insufficient: report paused only once systemd confirms the state.
 pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
     let unit = unit(attempt)?;
-    let action = if paused { "freeze" } else { "thaw" };
-    let result = output("/usr/bin/systemctl", &[action, &unit]).await?;
-    if !result.status.success() {
-        return Err(Error::unavailable(
-            "Native storage CPU transition was refused.",
-        ));
-    }
+    let group = Path::new("/sys/fs/cgroup")
+        .join(workload_cgroup()?.trim_start_matches('/'))
+        .join(&unit);
+    request_freezer_state(&unit, paused).await?;
 
     confirm_freezer_state(
         paused,
@@ -884,6 +917,8 @@ pub async fn set_paused(attempt: &str, paused: bool) -> Result<()> {
             }
             Ok(String::from_utf8_lossy(&state.stdout).into_owned())
         },
+        &group,
+        || request_freezer_state(&unit, true),
     )
     .await
 }
@@ -950,6 +985,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_running_state_requires_systemd_to_confirm_the_frozen_workload() {
+        let group = tempfile::tempdir().unwrap();
+        std::fs::write(group.path().join("cgroup.freeze"), "1\n").unwrap();
+        std::fs::write(
+            group.path().join("cgroup.events"),
+            "populated 1\nfrozen 1\n",
+        )
+        .unwrap();
+        let refreshed = std::cell::Cell::new(false);
+
+        confirm_freezer_state(
+            true,
+            Duration::from_millis(500),
+            Duration::from_millis(5),
+            || async {
+                Ok(if refreshed.get() {
+                    "frozen\n"
+                } else {
+                    "running\n"
+                }
+                .to_owned())
+            },
+            group.path(),
+            async || {
+                refreshed.set(true);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(refreshed.get());
+    }
+
+    #[tokio::test]
+    async fn kernel_freeze_alone_cannot_confirm_a_pause() {
+        let group = tempfile::tempdir().unwrap();
+        for (requested, events, should_refresh) in [
+            ("1", "populated 1\nfrozen 1", true),
+            ("0", "populated 1\nfrozen 1", false),
+            ("1", "populated 1\nfrozen 0", false),
+            ("1", "populated 0\nfrozen 1", false),
+            ("1", "populated 1", false),
+        ] {
+            std::fs::write(group.path().join("cgroup.freeze"), requested).unwrap();
+            std::fs::write(group.path().join("cgroup.events"), events).unwrap();
+            let mut refreshed = false;
+            let result = confirm_freezer_state(
+                true,
+                Duration::from_millis(100),
+                Duration::from_millis(5),
+                || async { Ok("running\n".to_owned()) },
+                group.path(),
+                async || {
+                    refreshed = true;
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.unwrap_err().status, 503);
+            assert_eq!(refreshed, should_refresh);
+        }
+    }
+
+    #[tokio::test]
     async fn freezer_confirmation_waits_for_transitional_states_and_fails_closed() {
         let mut freeze_states = ["freezing\n", "freezing\n", "frozen\n"].into_iter();
         confirm_freezer_state(
@@ -960,6 +1059,8 @@ mod tests {
                 let next = freeze_states.next().unwrap_or("frozen\n").to_owned();
                 async move { Ok(next) }
             },
+            Path::new("unused"),
+            async || panic!("Unexpected freeze request"),
         )
         .await
         .unwrap();
@@ -973,6 +1074,8 @@ mod tests {
                 let next = thaw_states.next().unwrap_or("running\n").to_owned();
                 async move { Ok(next) }
             },
+            Path::new("unused"),
+            async || panic!("Unexpected freeze request"),
         )
         .await
         .unwrap();
@@ -982,6 +1085,8 @@ mod tests {
             Duration::from_millis(20),
             Duration::from_millis(5),
             || async { Ok("freezing\n".to_owned()) },
+            Path::new("unused"),
+            async || panic!("Unexpected freeze request"),
         )
         .await;
         assert_eq!(stuck.unwrap_err().status, 503);
@@ -991,6 +1096,8 @@ mod tests {
             Duration::from_secs(5),
             Duration::from_millis(50),
             || async { Ok("unknown\n".to_owned()) },
+            Path::new("unused"),
+            async || panic!("Unexpected freeze request"),
         )
         .await;
         assert_eq!(unexpected.unwrap_err().status, 503);
