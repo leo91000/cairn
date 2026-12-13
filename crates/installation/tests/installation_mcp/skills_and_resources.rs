@@ -2208,3 +2208,124 @@ async fn installation_tools_manage_expiring_conversation_links() {
     let read = client.call("get_chat_share", input).await;
     assert!(result(&read)["publicUrl"].is_null());
 }
+
+#[tokio::test]
+async fn live_sessions_require_the_owner_or_management_authority_on_both_tools() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use rand::{RngCore, SeedableRng};
+
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let input = json!({
+        "chatId": chat,
+        "action": "list",
+    });
+    let expected = json!({
+        "sessions": [],
+        "disabled": true,
+    });
+    let name = "manage_live_session";
+    let denied = public_call(&s, &["read"], name, input.clone()).await;
+    assert_eq!(denied["result"]["isError"], true);
+    let public = public_call(&s, &["read", "manage"], name, input.clone()).await;
+    assert_eq!(result(&public), &expected);
+    assert_eq!(result(&client.call(name, input.clone()).await), &expected);
+
+    let app = common::relay_fixture::router(s.clone()).await.unwrap();
+    let owner = common::RelayContext::new(&common::relay_fixture::context(&s).await);
+    let member =
+        common::RelayContext::new(&common::relay_fixture::member_context(&s, "live-member").await);
+    let request = |caller: &common::RelayContext, body: &Value| {
+        caller
+            .authorize(common::request("POST", &format!("/api/chats/{chat}/live")))
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let response = common::send(&app, request(&owner, &input)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(common::read_json(response).await, expected);
+    let denied = common::send(&app, request(&member, &input)).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    s.store
+        .set("test-live-chat", json!(chat), None)
+        .await
+        .unwrap();
+    for action in ["list", "open", "share", "revoke", "stop"] {
+        let mut command = json!({
+            "chatId": chat,
+            "action": action,
+        });
+        if action != "list" {
+            command["id"] = json!("a".repeat(32));
+        }
+        let http = common::send(&app, request(&owner, &command)).await;
+        assert_eq!(http.status(), StatusCode::OK);
+        let expected = common::read_json(http).await;
+        if action == "list" {
+            assert_eq!(expected["sessions"][0]["kind"], "web");
+        }
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        assert_eq!(result(&public), &expected);
+        assert_eq!(result(&client.call(name, command).await), &expected);
+    }
+
+    // Exercise both representations of a real JPEG near the relay frame budget.
+    // Code mode returns both JSON text and structuredContent within one MiB.
+    let mut pixels = vec![0; 512 * 512 * 3];
+    rand::rngs::StdRng::seed_from_u64(42).fill_bytes(&mut pixels);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 75)
+        .encode(&pixels, 512, 512, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    assert!(
+        (200_000..=360_000).contains(&jpeg.len()),
+        "Unexpected fixture size: {}",
+        jpeg.len()
+    );
+    s.store
+        .set("test-live-jpeg", json!(STANDARD.encode(&jpeg)), None)
+        .await
+        .unwrap();
+    for action in ["frame", "input"] {
+        let mut command = json!({
+            "chatId": chat,
+            "action": action,
+            "id": "b".repeat(32),
+        });
+        if action == "input" {
+            command["event"] = json!({ "action": "key", "key": "Home" });
+        }
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        let internal = client.call(name, command).await;
+        for response in [public, internal] {
+            let frame = STANDARD
+                .decode(result(&response)["jpeg"].as_str().unwrap())
+                .unwrap();
+            assert!(frame == jpeg);
+            let image = image::load_from_memory(&frame).unwrap();
+            assert_eq!((image.width(), image.height()), (512, 512));
+        }
+    }
+
+    let interactive = json!({
+        "action": "open",
+        "chatId": chat,
+        "id": "b".repeat(32),
+    });
+    let display = common::send(&app, request(&owner, &interactive)).await;
+    assert_eq!(display.status(), StatusCode::OK);
+    let public = public_call(&s, &["manage"], name, interactive.clone()).await;
+    assert_eq!(public["result"]["isError"], true);
+    assert_eq!(
+        client.call(name, interactive).await["result"]["isError"],
+        true
+    );
+
+    let mut mismatch = input;
+    mismatch["chatId"] = json!(uuid::Uuid::new_v4());
+    let refused = common::send(&app, request(&owner, &mismatch)).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+}

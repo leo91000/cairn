@@ -51,6 +51,14 @@ Python 3, curl, working `/dev/kvm`, `/dev/net/tun`, io_uring enabled, and at lea
 not the beacon process. Do not give the beacon container privileged mode,
 KVM, the Docker socket or installation volumes.
 
+## Optional Beacon Live
+
+[Live setup](LIVE.md#beacon-operator-setup) covers the dedicated site,
+isolated media relay, private endpoint and three Beacon settings. Configure
+these centrally. Keep both Live listeners separate from the Beacon web origin
+and its database network. The public listener serves untrusted application
+content under a distinct registrable domain.
+
 ## DNS and TLS
 
 In the Cloudflare zone for `cairn.build`, create/update an apex **A** record

@@ -109,6 +109,12 @@ android {
         }
     }
     buildTypes {
+        create("preview") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            matchingFallbacks += "debug"
+        }
         release {
             if (releaseKeystore != null) signingConfig = signingConfigs.getByName("distribution")
             isMinifyEnabled = true

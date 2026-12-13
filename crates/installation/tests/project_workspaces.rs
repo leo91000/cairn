@@ -693,6 +693,10 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
         ),
         ("acquire_exclusive", json!({})),
         ("onepassword", json!({})),
+        (
+            "live_session",
+            json!({"action": "create", "kind": "browser"}),
+        ),
     ] {
         let response = workspace_rpc(
             &s,

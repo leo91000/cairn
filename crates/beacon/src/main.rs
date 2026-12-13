@@ -313,6 +313,19 @@ async fn run() -> Result<(), String> {
         hex::decode_to_slice(value, &mut key).map_err(|_| "Invalid CAIRN_BEACON_WEBHOOK_KEY")?;
         relay = relay.with_webhook_key(key);
     }
+    let setting = |name| env::var(name).ok().filter(|value| !value.is_empty());
+    match (
+        setting("CAIRN_BEACON_LIVE_DOMAIN"),
+        setting("CAIRN_BEACON_LIVE_ORIGIN"),
+        setting("CAIRN_BEACON_LIVE_KEY"),
+    ) {
+        (None, None, None) => {}
+        (Some(domain), Some(control), Some(key)) => {
+            hosts.reserve_endpoint(&control);
+            relay = relay.with_live(&origin_url, &domain, &control, key)?;
+        }
+        _ => return Err("Configure all three Beacon Live settings or leave them empty".into()),
+    }
     relay.set_stun_url(
         env::var("CAIRN_BEACON_STUN_URL").unwrap_or(cairn_beacon::stun::url(&origin)?.to_owned()),
     )?;

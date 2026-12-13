@@ -422,6 +422,12 @@ pub async fn router_and_push_pool(
                 )
                 .route("/api/relay/claim", post(installations::claim))
                 .route(
+                    "/api/relay/{installation}/live",
+                    get(relay::live::available)
+                        .post(relay::live::manage)
+                        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024)),
+                )
+                .route(
                     "/api/relay/{installation}/native-authority",
                     get(sharing::native_authority),
                 )

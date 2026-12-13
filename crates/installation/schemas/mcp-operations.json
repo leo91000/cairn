@@ -134,5 +134,44 @@
       ],
       "additionalProperties": false
     }
+  },
+  {
+    "name": "manage_live_session",
+    "scope": "manage",
+    "description": "List, open, stop or revoke access to conversation Live sessions. Share a web preview for five minutes only on explicit request. Browser and Android control links are reserved for the human viewer. Use frame or input for browser or emulator interaction outside human control. Frames are bounded base64 JPEGs.",
+    "destructive": true,
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "chatId": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "action": {
+          "enum": [
+            "list",
+            "open",
+            "share",
+            "stop",
+            "revoke",
+            "frame",
+            "input"
+          ]
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "event": {
+          "type": "object",
+          "description": "Set action to tap (x,y), swipe (x,y,endX,endY), key (key) or text (text). Browsers support navigate (url). Android also supports dark (enabled), rotate (rotation 0–3), resolution (size 720x1280, 1080x1920 or reset) and location (lat,lon)."
+        }
+      },
+      "required": [
+        "chatId",
+        "action"
+      ],
+      "additionalProperties": false
+    }
   }
 ]

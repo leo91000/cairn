@@ -95,6 +95,7 @@ import ConversationSharing from '../components/ConversationSharing.vue'
 import ConversationSummary from '../components/ConversationSummary.vue'
 import ConversationTechnicalDetails from '../components/ConversationTechnicalDetails.vue'
 import Icon from '../components/Icon.vue'
+import LiveSessions from '../components/LiveSessions.vue'
 import MenuButton from '../components/MenuButton.vue'
 import MessageAttachments from '../components/MessageAttachments.vue'
 import Modal from '../components/Modal.vue'
@@ -268,6 +269,7 @@ const planning = ref(false)
 const history = ref(false)
 const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
+const showLive = ref(false)
 const sharing = ref(false)
 const renaming = ref(false)
 const renameOpener = ref<HTMLElement>()
@@ -1280,6 +1282,16 @@ const conversationActions = computed(() => {
     })
   }
 
+  if (chat && !inactive.value && state.installationRole === 'owner') {
+    actions.push({
+      id: 'live',
+      label: 'Live sessions',
+      icon: Layers,
+      dialog: true,
+      run: () => { showLive.value = true },
+    })
+  }
+
   const node = nodeExecution.value
   if (node?.relevant) {
     actions.push({
@@ -1581,6 +1593,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
 
   openedSubagent.value = null
   history.value = false
+  showLive.value = false
   sharing.value = false
   renaming.value = false
   deletingConversation.value = undefined
@@ -1711,6 +1724,12 @@ function key(event: KeyboardEvent) {
     :chat="deletingConversation"
     @close="closeDeletion"
     @deleted="() => { deletingConversation = undefined; newConversation('', { focus: false }) }"
+  />
+  <LiveSessions
+    v-if="showLive && detail"
+    :key="detail.id"
+    :chat-id="detail.id"
+    @close="showLive = false"
   />
   <ConversationSharing
     v-if="sharing && detail"

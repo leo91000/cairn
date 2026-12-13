@@ -1,5 +1,25 @@
 # Android 0.6.0 / web parity
 
+## Sessions Live
+
+Le propriétaire ouvre les sessions depuis les options de la conversation sur
+les deux plateformes. Beacon gère les sessions des installations connectées.
+Les deux interfaces distinguent le navigateur privé hébergé par Beacon du
+navigateur de test sur le nœud. Elles indiquent quand Live est indisponible
+sur Beacon. La liste, l’ouverture, l’arrêt, le partage temporaire
+d’un aperçu web et la révocation sont disponibles dans les deux applications.
+Le web ouvre un onglet et Android ouvre le navigateur système pour conserver
+les origines isolées. Les gestes et la prise de contrôle se font dans ce
+lecteur commun. Android propose l’installation d’un APK depuis les options
+du fichier avec confirmation système. Le web propose son téléchargement.
+La variante Preview se met à jour depuis les APK de la conversation et
+n’affiche pas les mises à jour réservées à la version stable.
+Les tests de `tests/e2e/deliverables.spec.ts` et `ArtifactPreviewDeviceTest`
+couvrent l’ouverture, le partage, la révocation et l’arrêt avec un relais
+simulé. Le test Android intercepte aussi la demande d’installation pour
+vérifier le type de fichier et le droit de lecture accordé à l’installateur.
+Voir [Cairn Live](../../../docs/LIVE.md).
+
 ## Médias dans les réponses des agents (2026-12-12)
 
 Les deux applications résolvent `![description](artifact:<id>)` parmi les

@@ -52,10 +52,12 @@ class MainActivity : ComponentActivity() {
                     }
                 enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
             }
-            val updates: UpdateViewModel = viewModel()
+            // Preview installs alongside Cairn and has its own signing identity.
+            val updates =
+                if (BuildConfig.BUILD_TYPE == "preview") null else viewModel<UpdateViewModel>()
             CairnTheme(preference) {
                 CompositionLocalProvider(LocalAppUpdates provides updates) {
-                    AppUpdatePrompt(updates)
+                    if (updates != null) AppUpdatePrompt(updates)
                     CairnApp(
                         sharedUrl,
                         consumedShare = {

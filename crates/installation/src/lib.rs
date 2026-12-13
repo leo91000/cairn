@@ -40,6 +40,7 @@ pub mod file_lock;
 pub mod http;
 mod installation_mcp;
 pub mod live;
+mod live_sessions;
 pub mod mcp_client;
 pub mod mcp_oauth;
 pub mod mcp_server;

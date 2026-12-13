@@ -641,3 +641,14 @@ and structured result share this envelope for legacy and current MCP versions.
 
 Native reservations freeze other Cairn workload cgroups and preserve storage
 suspensions. They do not release GPU allocations or stop external host applications.
+
+## Live sessions
+
+Use `manage_live_session` with the `manage` scope to list, open or stop
+sessions, issue or revoke temporary web preview links, and interact with a
+browser or disposable Android emulator outside human control. The `frame` and
+`input` operations return a bounded base64 JPEG. Beacon scopes each session to the connected
+installation. The workspace tool `live_session` appears when Beacon offers
+Live to an eligible agent. Use `browser` for the private browser and
+`nodeBrowser` only for test data on the execution node.
+See [Live permissions and inputs](LIVE.md#agents).

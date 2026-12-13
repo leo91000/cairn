@@ -231,6 +231,7 @@ internal fun ChatPage(
     var submissionId by rememberSaveable(id) { mutableStateOf(savedDraft.submissionId) }
     var submissionKey by rememberSaveable(id) { mutableStateOf(savedDraft.submissionKey) }
     var follow by rememberSaveable(id) { mutableStateOf(true) }
+    var showLive by rememberSaveable(id) { mutableStateOf(false) }
     var gallery by rememberSaveable(id) { mutableStateOf(false) }
     var menu by remember { mutableStateOf(false) }
     var fullscreen by rememberSaveable(id) { mutableStateOf(false) }
@@ -1139,6 +1140,14 @@ internal fun ChatPage(
                                     )
                                     HorizontalDivider()
                                 }
+                                if (chat?.lifecycle == "active" && state.isOwner)
+                                    DropdownMenuItem(
+                                        text = { Text("Sessions Live") },
+                                        onClick = {
+                                            menu = false
+                                            showLive = true
+                                        },
+                                    )
                                 if (chat?.lifecycle == "active" && state.isOwner)
                                     DropdownMenuItem(
                                         text = { Text("Partager la conversation") },
@@ -2385,6 +2394,8 @@ internal fun ChatPage(
                         }
                     } else side.unreachable(itemId, replyEventId)
                 }
+            if (showLive && chat?.lifecycle == "active" && state.isOwner)
+                key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }
             if (renaming && chat != null)

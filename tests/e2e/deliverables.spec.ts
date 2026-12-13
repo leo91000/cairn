@@ -11,6 +11,7 @@ import {
   initializeRepository,
   openChatDetails,
   test,
+  useRelayForHttpMocks,
   workspacePath,
 } from './fixtures'
 
@@ -448,4 +449,82 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await page.getByRole('button', { name: 'Delete permanently' }).click()
   await expect(message.getByText('Before & after · File unavailable')).toBeVisible()
   await expect(image).toHaveCount(0)
+})
+
+test('Live sessions explain an unconfigured Beacon without opening a preview', async ({ page, workspace }) => {
+  const { chat } = await deliverableChat(workspace)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const details = await openChatDetails(page)
+  await details.action('Live sessions').click()
+  const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
+  await expect(dialog).toContainText('Live is unavailable on this Beacon')
+  await expect(dialog.getByRole('button', { name: 'Open' })).toHaveCount(0)
+})
+
+test('Live owner opens, explicitly shares, revokes and stops a preview', async ({ page, workspace }) => {
+  const { chat } = await deliverableChat(workspace)
+  const id = 'a'.repeat(32)
+  const entry = `https://${id}.live.example/_live/enter`
+  const actions: string[] = []
+  let shared = false
+  let stopped = false
+
+  await useRelayForHttpMocks(page)
+  await page.context().route(`${entry}*`, route => route.fulfill({ body: 'Test preview', contentType: 'text/html' }))
+  await page.route(`**/api/chats/${chat.id}/live`, (route) => {
+    const { action, chatId, id: selected } = route.request().postDataJSON()
+    expect(chatId).toBe(chat.id)
+    if (action !== 'list')
+      expect(selected).toBe(id)
+    actions.push(action)
+    if (action === 'list') {
+      const session = {
+        id,
+        title: 'Dashboard',
+        kind: 'web',
+        remaining: 100,
+        ready: true,
+        controlled: false,
+        shared,
+      }
+      return route.fulfill({ json: { sessions: stopped ? [] : [session] } })
+    }
+
+    if (action === 'share' || action === 'open') {
+      shared = action === 'share'
+      return route.fulfill({ json: { url: `${entry}#${action}` } })
+    }
+
+    if (action === 'revoke')
+      shared = false
+    if (action === 'stop')
+      stopped = true
+    return route.fulfill({ json: { ok: true } })
+  })
+
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  const details = await openChatDetails(page)
+  await details.action('Live sessions').click()
+  const dialog = page.getByRole('dialog', { name: 'Live sessions', exact: true })
+  const click = (name: string) => dialog.getByRole('button', { name, exact: true }).click()
+  const opened = page.context().waitForEvent('page')
+  await click('Open')
+  const preview = await opened
+  await expect(preview).toHaveURL(`${entry}#open`)
+  await expect(preview.getByText('Test preview')).toBeVisible()
+  await preview.close()
+  await click('Share')
+  await expect(dialog.getByText(/Anyone with the link/)).toBeVisible()
+  expect(actions).toEqual(['list', 'open'])
+  await click('Create single-use link')
+  await expect(dialog.getByRole('textbox')).toHaveValue(`${entry}#share`)
+  await click('Revoke access')
+  await expect(dialog.getByRole('textbox')).toHaveCount(0)
+  await click('Stop')
+  await expect(dialog).toContainText('Ask the agent')
+  expect(actions).toEqual(['list', 'open', 'share', 'list', 'revoke', 'list', 'stop', 'list'])
 })

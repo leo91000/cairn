@@ -46,6 +46,28 @@ struct Identity {
     token: String,
 }
 
+/// Live uses the same pinned Beacon origin and machine identity as the relay.
+/// No node or browser ever receives the installation bearer.
+pub(crate) async fn live_request(
+    service: &crate::service::Service,
+    method: reqwest::Method,
+) -> Result<Option<reqwest::RequestBuilder>> {
+    let Some(identity) = read_identity(&service.config.data_dir.join("installation-relay")).await?
+    else {
+        return Ok(None);
+    };
+    crate::validation::uuid(&identity.installation_id)?;
+    let url = origin(&identity.origin)?
+        .join(&format!("api/relay/{}/live", identity.installation_id))
+        .map_err(Error::internal)?;
+    Ok(Some(
+        service
+            .http
+            .request(method, url)
+            .bearer_auth(identity.token),
+    ))
+}
+
 pub(crate) async fn task_author_policy(
     service: &crate::service::Service,
 ) -> Result<Option<cairn_protocol::TaskAuthorPolicy>> {
