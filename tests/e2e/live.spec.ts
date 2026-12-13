@@ -554,9 +554,11 @@ test('cached history survives reload, allows a rollback cache to reopen, and cle
 
   expect(await openPreviousCache()).toBe(true)
   await signOutFromMenu(page)
+
+  // The installation can show the sign-in form before the browser reaches the account page.
+  await page.waitForURL(new URL('/', workspace.url).href)
   await expect(page.getByLabel('Email address')).toBeVisible()
-  // The account redirect can replace the execution context while storage is inspected.
-  await expect(async () => expect(await count()).toBe(0)).toPass()
+  await expect.poll(() => count()).toBe(0)
   expect(await openPreviousCache()).toBe(true)
 })
 
