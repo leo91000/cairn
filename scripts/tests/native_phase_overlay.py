@@ -27,6 +27,35 @@ def instrument(source, role):
     if resume_anchor not in source:
         resume_anchor = "            resumed = start(run, measure='nativeLocalRestart')\n"
     insertions = [
+        ("                writes = managed(docker_run) / 'docker-writes'\n", '''                def pool_watch():
+                    group = Path('/sys/fs/cgroup') / owned_group.lstrip('/')
+                    for _ in range(70):
+                        try:
+                            info = {}
+                            for name, aid in [('a', administrator_docker), ('b', administrator_parallel)]:
+                                attempt_group = group.with_name('cairn-native-' + aid + '.service')
+                                def record(suffix):
+                                    file = state / (aid + '.' + suffix)
+                                    return json.loads(file.read_text()) if file.exists() else {}
+                                suspension = record('native-suspension.json')
+                                stopped = record('stop-reason.json')
+                                reason = stopped.get('reason')
+                                events = attempt_group / 'cgroup.events'
+                                info[name] = dict(exited=(state / (aid + '.exit')).exists(),
+                                    stopped=bool(stopped), ready=suspension.get('ready') is True,
+                                    finished=suspension.get('finished') is True, confirmed=suspension.get('confirmed') is True,
+                                    pending=suspension.get('confirmed') is None,
+                                    reason=reason if reason in ('lease_expired', 'storage_protection_failed', 'node_disk_limit', 'time_limit', 'cancelled', 'conversation_disk_limit') else None,
+                                    cgroup=events.exists(), frozen=events.exists() and 'frozen 1' in events.read_text())
+                            space = os.statvfs(state / 'native-data')
+                            info.update(free=space.f_bavail*space.f_frsize, alive=Path('/proc', str(managed_pid)).exists(),
+                                size=writes.stat().st_size if writes.exists() else None)
+                            print('[DEBUG-pool974]', json.dumps(info), flush=True)
+                        except Exception as error:
+                            print('[DEBUG-pool974]', type(error).__name__, flush=True)
+                        time.sleep(1)
+                threading.Thread(target=pool_watch,daemon=True).start()
+'''),
         ("    binary = Path(sys.argv[1]).resolve(strict=True)\n",
          "    from native_phase_diagnostics import start as start_diagnostics\n    " + OBSERVER + " = start_diagnostics(" + repr(role) + ")\n"),
         ("    def progress(phase):\n", "        " + OBSERVER + ".enter(phase)\n"),
