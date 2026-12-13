@@ -8,31 +8,51 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.unit.dp
-import build.cairn.app.data.CairnViewModel
+import build.cairn.app.data.CairnApi
 import build.cairn.app.data.segment
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.*
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
+
+@Serializable
+private data class LiveSession(
+    val id: String,
+    val title: String,
+    val kind: String,
+    val remaining: Int,
+    val ready: Boolean,
+    val controlled: Boolean,
+    val shared: Boolean,
+)
+
+@Serializable
+private data class LiveReply(
+    val sessions: List<LiveSession> = emptyList(),
+    val disabled: Boolean = false,
+    val url: String? = null,
+)
 
 @Composable
-internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit) {
+internal fun LiveSessions(api: () -> CairnApi, chatId: String, close: () -> Unit) {
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
-    var sessions by remember(chatId) { mutableStateOf<List<JsonElement>>(emptyList()) }
+    var sessions by remember(chatId) { mutableStateOf<List<LiveSession>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var disabled by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf(false) }
     var share by remember { mutableStateOf<String?>(null) }
     var link by remember { mutableStateOf<String?>(null) }
 
-    suspend fun call(action: String, id: String? = null): JsonObject {
+    suspend fun call(action: String, id: String? = null): LiveReply {
         val body = buildJsonObject {
             put("chatId", chatId)
             put("action", action)
             if (id != null) put("id", id)
         }
-        val response = vm.api.request("POST", "/chats/${segment(chatId)}/live", body)
-        return Json.parseToJsonElement(response).jsonObject
+        return api().send("POST", "/chats/${segment(chatId)}/live", body)
     }
 
     fun runAction(action: String, id: String? = null) {
@@ -46,8 +66,9 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                 if (action != "list") {
                     val result = call(action, id)
                     if (action == "open" || action == "share") {
-                        val url = result.getValue("url").jsonPrimitive.content
-                        require(url.startsWith("https://$id."))
+                        val url = requireNotNull(result.url)
+                        val destination = url.toHttpUrl()
+                        require(destination.isHttps && destination.host.startsWith("$id."))
                         if (action == "open") {
                             uriHandler.openUri(url)
                             return@launch
@@ -56,8 +77,8 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                     }
                 }
                 val result = call("list")
-                sessions = result.getValue("sessions").jsonArray
-                disabled = result["disabled"]?.jsonPrimitive?.boolean == true
+                sessions = result.sessions
+                disabled = result.disabled
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -93,22 +114,19 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                             "Demandez à l’agent de lancer un aperçu web, un navigateur privé, un navigateur de test ou un émulateur Android."
                         )
                 }
-                sessions.forEach { item ->
-                    val session = item.jsonObject
-                    val id = session.getValue("id").jsonPrimitive.content
-                    val kind = session.getValue("kind").jsonPrimitive.content
-                    val ready = session.getValue("ready").jsonPrimitive.boolean
-                    val controlled = session.getValue("controlled").jsonPrimitive.boolean
-                    val minutes = (session.getValue("remaining").jsonPrimitive.int + 59) / 60
+                sessions.forEach { session ->
+                    val id = session.id
+                    val kind = session.kind
+                    val minutes = (session.remaining + 59) / 60
                     HorizontalDivider()
                     Text(
-                        session.getValue("title").jsonPrimitive.content,
+                        session.title,
                         style = MaterialTheme.typography.titleMedium,
                     )
                     val status =
                         when {
-                            !ready -> "Connexion…"
-                            controlled -> "En cours de contrôle"
+                            !session.ready -> "Connexion…"
+                            session.controlled -> "En cours de contrôle"
                             else -> "Disponible"
                         }
                     val label =
@@ -121,7 +139,10 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                         }
                     Text("$label · $status · $minutes min")
                     Row {
-                        Button({ runAction("open", id) }, enabled = ready && !controlled && !busy) {
+                        Button(
+                            { runAction("open", id) },
+                            enabled = session.ready && !session.controlled && !busy,
+                        ) {
                             Text("Ouvrir")
                         }
                         TextButton({ runAction("stop", id) }, enabled = !busy) { Text("Arrêter") }
@@ -135,11 +156,11 @@ internal fun LiveSessions(vm: CairnViewModel, chatId: String, close: () -> Unit)
                                 Text("Créer un lien à usage unique")
                             }
                         } else {
-                            TextButton({ share = id }, enabled = ready && !busy) {
+                            TextButton({ share = id }, enabled = session.ready && !busy) {
                                 Text("Partager")
                             }
                         }
-                        if (session.getValue("shared").jsonPrimitive.boolean)
+                        if (session.shared)
                             TextButton({ runAction("revoke", id) }, enabled = !busy) {
                                 Text("Révoquer les accès")
                             }

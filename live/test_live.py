@@ -1,26 +1,32 @@
 """Loopback-only qualification of the actual worker, gateway and Chromium."""
+
 import asyncio
+import base64
 import contextlib
+import json
 import os
 import secrets
 import ssl
-import sys
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
-
-from playwright.async_api import async_playwright
+from unittest.mock import patch
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
-
 from browser import Browser
 from display import decode
-from gateway import COOKIE, Gateway, token
+from gateway import COOKIE, Gateway
+from playwright.async_api import Error as BrowserError
+from playwright.async_api import async_playwright
+from sessions import token
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "crates/installation/src/live_sessions"))
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1] / "crates/installation/src/live_sessions")
+)
 import connect
 
 
@@ -39,8 +45,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.id = None
 
     async def call(self, action, status=200, **extra):
-        body = {"action": action, "id": self.id, "scope": self.scope,
-                "chatId": self.chat, **extra}
+        body = {"action": action, "id": self.id, "scope": self.scope, "chatId": self.chat, **extra}
         headers = {"Authorization": "Bearer " + self.secret}
         async with self.manager.post("/manage", json=body, headers=headers) as response:
             self.assertEqual(response.status, status, await response.text())
@@ -49,12 +54,18 @@ class Live(unittest.IsolatedAsyncioTestCase):
 
     async def start(self, kind):
         ticket = token()
-        info = await self.call("create", kind=kind, title="Example", domain="live.example",
-                               id=secrets.token_hex(16), ticket=ticket)
+        info = await self.call(
+            "create",
+            kind=kind,
+            title="Example",
+            domain="live.example",
+            id=secrets.token_hex(16),
+            ticket=ticket,
+        )
         self.assertNotIn("ticket", info)
         self.assertNotIn("scope", info["session"])
         self.id = info["session"]["id"]
-        self.session = self.gateway.sessions[self.id]
+        self.session = self.gateway.registry.sessions[self.id]
         self.host = self.id + ".live.example"
         self.headers = {"Host": self.host, "Origin": self.session.origin}
         headers = {"Host": "live.example", "Authorization": "Bearer " + ticket}
@@ -62,7 +73,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.stack.push_async_callback(socket.close)
         async with asyncio.timeout(12):
             while self.session.worker is None:
-                await asyncio.sleep(.02)
+                await asyncio.sleep(0.02)
         return socket
 
     async def visitor(self, share=False):
@@ -76,6 +87,59 @@ class Live(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replay.status, 403)
         return {**self.headers, "Cookie": COOKIE + "=" + cookie.value}
 
+    async def test_embedded_connector_uses_a_compatible_interpreter(self):
+        # The managed PATH can point at a project Python without aiohttp.
+        # Check the job bootstrap with an actual producer handshake.
+        ticket = token()
+        session_id = secrets.token_hex(16)
+        await self.call(
+            "create",
+            kind="browser",
+            title="Login",
+            domain="live.example",
+            id=session_id,
+            ticket=ticket,
+        )
+        session = self.gateway.registry.sessions[session_id]
+
+        async def route(request):
+            return await self.gateway.connect(request, session)
+
+        app = web.Application()
+        app.router.add_get("/connect", route)
+        server = await self.stack.enter_async_context(TestServer(app))
+        data = {
+            "ticket": ticket,
+            "kind": "browser",
+            "endpoint": str(server.make_url("/connect")).replace("http://", "ws://"),
+        }
+        folder = Path(connect.__file__).parent
+        launcher = (folder / "python.sh").read_text()
+        script = (folder / "connect.py").read_text() + "\nrun()"
+        encoded = base64.b64encode(script.encode()).decode()
+        shell = (
+            f"live_runtime=connector\n{launcher}\n"
+            f'exec "$live_python" -I -c \'import base64; exec(base64.b64decode("{encoded}"))\''
+        )
+        # Native fallback uses the test environment if system Python lacks aiohttp.
+        environment = dict(os.environ, PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin")
+        proc = await asyncio.create_subprocess_exec(
+            "/bin/sh", "-ec", shell, stdin=asyncio.subprocess.PIPE, env=environment
+        )
+        proc.stdin.write(base64.b64encode(json.dumps(data).encode()))
+        proc.stdin.close()
+        try:
+            async with asyncio.timeout(12):
+                while not session.ready:
+                    self.assertIsNone(proc.returncode)
+                    await asyncio.sleep(0.05)
+                await self.call("stop", id=session_id)
+                self.assertEqual(await proc.wait(), 0)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+
     async def test_access(self):
         self.assertEqual((await self.manager.post("/manage")).status, 403)
         await self.start("web")
@@ -87,7 +151,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.call("revoke")
         self.assertEqual((await self.public.get("/", headers=headers)).status, 403)
         await self.call("stop")
-        self.assertFalse(self.gateway.sessions)
+        self.assertFalse(self.gateway.registry.sessions)
 
     async def test_tunnel_generation_partitions_identical_chat_ids(self):
         worker = await self.start("web")
@@ -102,12 +166,20 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.call("open", 404, human=True)
         self.assertEqual((await self.call("list"))["sessions"], [])
         await worker.receive(timeout=4)
-        self.assertFalse(self.gateway.sessions)
+        self.assertFalse(self.gateway.registry.sessions)
 
     async def test_capacity_is_partitioned(self):
         async def create(scope, status=200):
-            return await self.call("create", status, scope=scope, kind="web", title="Example",
-                                   domain="live.example", id=secrets.token_hex(16), ticket=token())
+            return await self.call(
+                "create",
+                status,
+                scope=scope,
+                kind="web",
+                title="Example",
+                domain="live.example",
+                id=secrets.token_hex(16),
+                ticket=token(),
+            )
 
         for _ in range(4):
             await create(self.scope)
@@ -128,13 +200,100 @@ class Live(unittest.IsolatedAsyncioTestCase):
         try:
             async with asyncio.timeout(15):
                 while not self.session.frame:
-                    await asyncio.sleep(.05)
+                    await asyncio.sleep(0.05)
                 url = str(target.make_url("/"))
                 await self.call("input", event={"action": "navigate", "url": url})
                 self.assertEqual(self.session.node_address, url)
                 self.assertIn("jpeg", await self.call("frame"))
                 await self.call("stop")
                 await worker
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_display_not_ready_until_first_frame(self):
+        for kind in ("android", "nodeBrowser"):
+            worker = await self.start(kind)
+            try:
+                self.assertFalse((await self.call("list"))["sessions"][0]["ready"])
+                await self.call("open", 409, human=True, ticket=token())
+            finally:
+                await worker.close()
+
+    async def test_capture_failure_ends_control(self):
+        worker = await self.start("browser")
+        socket = await self.public.ws_connect("/events", headers=await self.visitor())
+        try:
+            await self.state(socket, "watch")
+            await socket.send_json({"action": "take"})
+            await self.state(socket, "control")
+            with patch.object(
+                self.session.browser, "capture", side_effect=BrowserError("lost page")
+            ):
+                async with asyncio.timeout(4):
+                    async for _ in socket:
+                        pass
+                    await worker.receive()
+                self.assertNotIn(self.id, self.gateway.registry.sessions)
+        finally:
+            await socket.close()
+
+    async def test_same_origin_form_submission(self):
+        async def form(request):
+            return web.Response(
+                text='<form method="post"><button>Submit</button></form>', content_type="text/html"
+            )
+
+        async def submit(request):
+            return web.Response(text="Saved")
+
+        app = web.Application()
+        app.router.add_get("/", form)
+        app.router.add_post("/", submit)
+        target = await self.stack.enter_async_context(TestServer(app))
+        socket = await self.start("web")
+        client = await self.stack.enter_async_context(connect.fixed_client())
+        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
+        try:
+            viewer = await self.open_in_chromium()
+            async with viewer.expect_response(
+                lambda r: r.request.method == "POST" and r.url.endswith("/")
+            ) as sent:
+                await viewer.get_by_text("Submit").click()
+            self.assertEqual((await sent.value).status, 200)
+            headers = await self.visitor()
+            headers["Origin"] = "null"
+            self.assertEqual((await self.public.post("/", headers=headers)).status, 403)
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_websocket_stays_on_declared_target(self):
+        unexpected = asyncio.Event()
+
+        async def elsewhere(request):
+            unexpected.set()
+            return web.Response(status=400)
+
+        second = web.Application()
+        second.router.add_get("/", elsewhere)
+        other = await self.stack.enter_async_context(TestServer(second))
+
+        async def redirect(request):
+            raise web.HTTPFound(location=str(other.make_url("/")))
+
+        app = web.Application()
+        app.router.add_get("/updates", redirect)
+        target = await self.stack.enter_async_context(TestServer(app))
+        socket = await self.start("web")
+        client = await self.stack.enter_async_context(connect.fixed_client())
+        worker = asyncio.create_task(connect.proxy(socket, client, target.port))
+        try:
+            headers = await self.visitor()
+            with self.assertRaises(aiohttp.WSServerHandshakeError) as rejected:
+                await self.public.ws_connect("/updates", headers=headers)
+            self.assertEqual(rejected.exception.status, 502)
+            self.assertFalse(unexpected.is_set())
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
@@ -159,8 +318,7 @@ class Live(unittest.IsolatedAsyncioTestCase):
         app.router.add_route("*", "/{tail:.*}", handler)
         target = await self.stack.enter_async_context(TestServer(app))
         socket = await self.start("web")
-        client = await self.stack.enter_async_context(aiohttp.ClientSession(
-            cookie_jar=aiohttp.DummyCookieJar(), auto_decompress=False))
+        client = await self.stack.enter_async_context(connect.fixed_client())
         worker = asyncio.create_task(connect.proxy(socket, client, target.port))
         try:
             headers = await self.visitor()
@@ -171,7 +329,9 @@ class Live(unittest.IsolatedAsyncioTestCase):
                     self.assertNotIn("Set-Cookie", result.headers)
                 async with self.public.get("/events", headers=headers) as result:
                     self.assertEqual(await result.content.readline(), b"data: ready\n")
-                peer = await self.public.ws_connect("/updates", headers=headers, protocols=["vite-hmr"])
+                peer = await self.public.ws_connect(
+                    "/updates", headers=headers, protocols=["vite-hmr"]
+                )
                 self.assertEqual(peer.protocol, "vite-hmr")
                 await peer.send_str("refresh")
                 self.assertEqual(await peer.receive_str(), "refresh")
@@ -213,24 +373,40 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await self.state(socket, "control")
         await socket.close()
         await worker.receive(timeout=10)
-        self.assertFalse(self.gateway.sessions)
+        self.assertFalse(self.gateway.registry.sessions)
 
-    async def test_real_viewer(self):
-        # Terminate TLS on a random loopback port and map it to the session vhost.
-        await self.start("browser")
-        page = self.session.browser.page
-        await page.set_content('<input style="width: 99%; height: 95vh">')
-
+    async def open_in_chromium(self, *, rtc=False):
+        # Translate the test TLS origin only. Preserve null and foreign origins.
         async def route(request):
             headers = dict(request.headers)
-            headers.update(self.headers)
+            headers["Host"] = self.host
+            if headers.get("Origin") == f"https://127.0.0.1:{server.port}":
+                headers["Origin"] = self.session.origin
             return await self.gateway.public(request.clone(headers=headers))
 
         directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         key, cert = directory / "key", directory / "cert"
-        subprocess.run(["openssl", "req", "-x509", "-nodes", "-newkey", "rsa:2048",
-                        "-subj", "/CN=localhost", "-days", "1", "-keyout", key, "-out", cert],
-                       check=True, stderr=subprocess.DEVNULL)
+        await asyncio.to_thread(
+            subprocess.run,
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-nodes",
+                "-newkey",
+                "rsa:2048",
+                "-subj",
+                "/CN=localhost",
+                "-days",
+                "1",
+                "-keyout",
+                key,
+                "-out",
+                cert,
+            ],
+            check=True,
+            stderr=subprocess.DEVNULL,
+        )
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         app = web.Application()
@@ -242,10 +418,56 @@ class Live(unittest.IsolatedAsyncioTestCase):
         chrome = await engine.chromium.launch(chromium_sandbox=True)
         self.stack.push_async_callback(chrome.close)
         viewer = await chrome.new_page(ignore_https_errors=True)
+        if not rtc:
+            # Exercise socket-only viewers too. The full WebRTC journey owns
+            # aiortc's process-global mDNS responder on its own event loop.
+            await viewer.add_init_script("window.RTCPeerConnection = undefined")
         viewer.set_default_timeout(12000)
         ticket = token()
         await self.call("open", human=True, ticket=ticket)
         await viewer.goto(f"https://127.0.0.1:{server.port}/_live/enter#{ticket}")
+        return viewer
+
+    async def test_viewer_restores_the_actual_address(self):
+        await self.start("browser")
+        viewer = await self.open_in_chromium()
+        await viewer.get_by_text("Take control").click()
+        await viewer.get_by_text("You have control", exact=True).wait_for()
+        address = viewer.locator("#url")
+        await address.fill("https://example.test/unsent")
+        await address.blur()
+        self.assertEqual(await address.input_value(), "about:blank")
+        await address.fill("http://example.test/refused")
+        await viewer.get_by_text("Go", exact=True).click()
+        await viewer.get_by_text("Action failed").wait_for()
+        self.assertEqual(await address.input_value(), "about:blank")
+        await self.call("stop")
+
+    async def test_follow_popup_and_return_to_opener(self):
+        await self.start("browser")
+        browser = self.session.browser
+        opener = browser.page
+        await opener.set_content(
+            '<a target="_blank" href="about:blank" style="display:block;height:180px">Login</a>'
+        )
+        async with opener.expect_popup(timeout=3000) as popup:
+            await self.call("input", event={"action": "tap", "x": 20, "y": 20})
+        tab = await popup.value
+        self.assertIs(browser.page, tab)
+        await tab.set_content("<input>")
+        await tab.locator("input").focus()
+        await self.call("input", event={"action": "text", "text": "test"})
+        self.assertEqual(await tab.locator("input").input_value(), "test")
+        await tab.close()
+        self.assertIs(browser.page, opener)
+        self.assertIn("jpeg", await self.call("frame"))
+        await self.call("stop")
+
+    async def test_real_viewer(self):
+        await self.start("browser")
+        page = self.session.browser.page
+        await page.set_content('<input style="width: 99%; height: 95vh">')
+        viewer = await self.open_in_chromium(rtc=True)
         await viewer.get_by_text("Take control").click()
         await viewer.get_by_text("You have control", exact=True).wait_for()
         await viewer.locator("video").wait_for(state="visible")
@@ -258,14 +480,84 @@ class Live(unittest.IsolatedAsyncioTestCase):
         await viewer.get_by_text("Watching", exact=True).wait_for()
         await self.call("stop")
 
+    async def test_rebuild_keeps_streaming_until_a_new_apk_installs(self):
+        path = Path(self.stack.enter_context(tempfile.TemporaryDirectory())) / "app.apk"
+        path.write_bytes(b"first")
+        frames = asyncio.Queue()
+        installed = []
+        rejected = asyncio.Event()
+        resume = asyncio.Event()
+        updated = asyncio.Event()
+
+        class MockAdb:
+            returncode = 0
+
+            def __init__(self, *args, **kwargs):
+                self.install = "install" in args
+
+            async def communicate(self):
+                if not self.install:
+                    return b"\x89PNG", b""
+                installed.append(path.read_bytes())
+                if len(installed) == 2:
+                    self.returncode = 1
+                    rejected.set()
+                    await resume.wait()
+                elif len(installed) == 3:
+                    updated.set()
+                return b"", b""
+
+        class Screen:
+            async def send_bytes(self, frame):
+                await frames.put(frame)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                await updated.wait()
+                raise StopAsyncIteration
+
+        with patch.object(asyncio, "create_subprocess_exec", side_effect=MockAdb):
+            worker = asyncio.create_task(
+                connect.android(
+                    Screen(),
+                    {
+                        "serial": "emulator-5554",
+                        "apk": str(path),
+                    },
+                )
+            )
+            try:
+                async with asyncio.timeout(8):
+                    await frames.get()
+                    path.unlink()
+                    await frames.get()
+                    path.write_bytes(b"next")
+                    await rejected.wait()
+                    while not frames.empty():
+                        frames.get_nowait()
+                    await frames.get()
+                    resume.set()
+                    await worker
+                self.assertEqual(installed, [b"first", b"next", b"next"])
+            finally:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+
     @unittest.skipUnless(os.getenv("LIVE_TEST_EMULATOR"), "requires a disposable emulator")
     async def test_emulator(self):
         socket = await self.start("android")
-        worker = asyncio.create_task(connect.android(socket, {
-            "serial": os.environ["LIVE_TEST_EMULATOR"], "apk": os.getenv("LIVE_TEST_APK")
-        }))
+        worker = asyncio.create_task(
+            connect.android(
+                socket,
+                {"serial": os.environ["LIVE_TEST_EMULATOR"], "apk": os.getenv("LIVE_TEST_APK")},
+            )
+        )
         try:
             async with asyncio.timeout(100):
+                while not (await self.call("list"))["sessions"][0]["ready"]:
+                    await asyncio.sleep(0.1)
                 viewer = await self.public.ws_connect("/events", headers=await self.visitor())
                 await self.state(viewer, "watch")
                 await viewer.send_json({"action": "take"})

@@ -8,7 +8,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde::Deserialize;
+use cairn_protocol::live::{Operation, Request};
 use serde_json::{Value, json};
 use sqlx_core::query_as::query_as;
 use std::{sync::Arc, time::Duration};
@@ -177,18 +177,6 @@ impl Bridge {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub(crate) struct Command {
-    chat_id: String,
-    action: String,
-    id: Option<String>,
-    kind: Option<String>,
-    title: Option<String>,
-    owner_id: Option<String>,
-    event: Option<Value>,
-}
-
 async fn authorize(
     service: &Service,
     installation: &str,
@@ -238,11 +226,82 @@ pub(crate) async fn available(
     })
 }
 
+impl Bridge {
+    async fn dispatch(
+        self: &Arc<Self>,
+        tunnel: &Tunnel,
+        request: Request,
+    ) -> Result<Value, ApiError> {
+        let busy = || ApiError::Http(StatusCode::TOO_MANY_REQUESTS, "Live capacity reached");
+        let _local = tunnel.live_slots.try_acquire().map_err(|_| busy())?;
+        let _global = self.slots.try_acquire().map_err(|_| busy())?;
+        let chat = uuid::Uuid::parse_str(&request.chat_id)
+            .map_err(|_| invalid())?
+            .to_string();
+
+        // Serialize only the typed operation. The owner ID never leaves Beacon.
+        let mut command = json!(request.operation);
+        command["scope"] = json!(tunnel.live_scope);
+        command["chatId"] = json!(chat);
+        let result = match request.operation {
+            Operation::Create { title, .. } => {
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let ticket = random_token();
+                command["id"] = json!(id);
+                command["domain"] = json!(self.domain);
+                command["title"] = title.map_or_else(
+                    || command["kind"].clone(),
+                    |value| json!(value.chars().take(80).collect::<String>()),
+                );
+                command["ticket"] = json!(ticket);
+
+                let response = self.call(&command).await?;
+                if response["session"]["id"] != id {
+                    return Err(unavailable());
+                }
+                let lease = json!({
+                    "action": "renew",
+                    "scope": tunnel.live_scope,
+                    "chatId": chat,
+                    "id": id,
+                });
+                let stop = tunnel.stop.subscribe();
+                let bridge = self.clone();
+                tokio::spawn(async move { bridge.maintain(stop, lease).await });
+                json!({
+                    "session": response["session"],
+                    "ticket": ticket,
+                    "endpoint": format!("wss://{}/connect/{id}", self.domain),
+                })
+            }
+            Operation::Open { id } | Operation::Share { id } => {
+                let ticket = random_token();
+                command["human"] = json!(request.owner_id.is_some());
+                command["ticket"] = json!(ticket);
+                self.call(&command).await?;
+                let host = format!("{}.{}", id.as_str(), self.domain);
+                json!({
+                    "url": format!("https://{host}/_live/enter#{ticket}"),
+                })
+            }
+            Operation::List {}
+            | Operation::Frame { .. }
+            | Operation::Input { .. }
+            | Operation::Stop { .. }
+            | Operation::Revoke { .. } => self.call(&command).await?,
+        };
+        if *tunnel.stop.borrow() {
+            return Err(unavailable());
+        }
+        Ok(result)
+    }
+}
+
 pub(crate) async fn manage(
     State(service): State<Service>,
     Path(installation): Path<String>,
     headers: HeaderMap,
-    Json(input): Json<Command>,
+    Json(input): Json<Request>,
 ) -> Result<Response, ApiError> {
     let (owner, tunnel) = authorize(&service, &installation, &headers).await?;
     if input.owner_id.as_ref().is_some_and(|id| id != &owner) {
@@ -253,88 +312,6 @@ pub(crate) async fn manage(
         .live
         .as_ref()
         .ok_or(ApiError::Http(StatusCode::NOT_IMPLEMENTED, "Live disabled"))?;
-    let busy = || ApiError::Http(StatusCode::TOO_MANY_REQUESTS, "Live capacity reached");
-    let _local = tunnel.live_slots.try_acquire().map_err(|_| busy())?;
-    let _global = bridge.slots.try_acquire().map_err(|_| busy())?;
-    let chat = uuid::Uuid::parse_str(&input.chat_id)
-        .map_err(|_| invalid())?
-        .to_string();
-    let action = input.action.as_str();
-    let mut command = json!({
-        "action": action,
-        "scope": tunnel.live_scope,
-        "chatId": chat,
-    });
-    let id = match action {
-        "create" => uuid::Uuid::new_v4().simple().to_string(),
-        "list" => String::new(),
-        "open" | "share" | "stop" | "revoke" | "input" | "frame" => input
-            .id
-            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(invalid)?,
-        _ => return Err(invalid()),
-    };
-    let ticket = random_token();
-    if action != "list" {
-        command["id"] = json!(id);
-    }
-    match action {
-        "create" => {
-            let kind = input.kind.as_deref().ok_or_else(invalid)?;
-            if !matches!(kind, "web" | "browser" | "nodeBrowser" | "android") {
-                return Err(invalid());
-            }
-            command["domain"] = json!(bridge.domain);
-            command["kind"] = json!(kind);
-            command["title"] = json!(
-                input
-                    .title
-                    .as_deref()
-                    .unwrap_or(kind)
-                    .chars()
-                    .take(80)
-                    .collect::<String>()
-            );
-            command["ticket"] = json!(ticket);
-        }
-        "open" | "share" => {
-            command["human"] = json!(input.owner_id.is_some());
-            command["ticket"] = json!(ticket);
-        }
-        "input" => {
-            command["event"] = input.event.filter(Value::is_object).ok_or_else(invalid)?;
-        }
-        _ => {}
-    }
-    let response = bridge.call(&command).await?;
-    let result = match action {
-        "create" => {
-            if response["session"]["id"] != id {
-                return Err(unavailable());
-            }
-            let lease = json!({
-                "action": "renew",
-                "scope": tunnel.live_scope,
-                "chatId": chat,
-                "id": id,
-            });
-            let stop = tunnel.stop.subscribe();
-            let bridge = bridge.clone();
-            let endpoint = format!("wss://{}/connect/{id}", bridge.domain);
-            tokio::spawn(async move { bridge.maintain(stop, lease).await });
-            json!({
-                "session": response["session"],
-                "ticket": ticket,
-                "endpoint": endpoint,
-            })
-        }
-        "open" | "share" => json!({
-            "url": format!("https://{id}.{}/_live/enter#{ticket}", bridge.domain),
-        }),
-        _ => response,
-    };
-    if *tunnel.stop.borrow() {
-        return Err(unavailable());
-    }
+    let result = bridge.dispatch(&tunnel, input).await?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
 }

@@ -1,9 +1,15 @@
 """Browser control and optional WebRTC video. Input always uses the revocable socket."""
+
 import asyncio
 import io
 
 import av
-from aiortc import RTCConfiguration, RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+from aiortc import (
+    RTCConfiguration,
+    RTCPeerConnection,
+    RTCSessionDescription,
+    VideoStreamTrack,
+)
 
 
 def decode(data):
@@ -19,7 +25,7 @@ class ScreenTrack(VideoStreamTrack):
 
     async def recv(self):
         while self.session.frame is self.last:
-            await asyncio.sleep(.04)
+            await asyncio.sleep(0.04)
         self.last = self.session.frame
         frame = await asyncio.to_thread(decode, self.last)
         frame.pts, frame.time_base = await self.next_timestamp()

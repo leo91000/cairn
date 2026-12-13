@@ -1,4 +1,5 @@
 """Embedded in a supervised job. No inbound listener or manager credentials."""
+
 import asyncio
 import base64
 import json
@@ -10,6 +11,39 @@ import aiohttp
 from yarl import URL
 
 
+def apk_revision(path):
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns
+
+
+async def watch_apk(path, adb, installed):
+    # Gradle may remove the file and write its replacement in several steps.
+    # Require two identical observations. A failed revision gets three tries.
+    previous = applied = None
+    attempts = 0
+    while True:
+        revision = apk_revision(path)
+        if revision != previous:
+            attempts = 0
+        elif revision and revision != applied and attempts < 3:
+            attempts += 1
+            try:
+                await adb("install", "-r", path, timeout=90)
+            except (RuntimeError, TimeoutError):
+                if attempts == 3:
+                    if not installed.is_set():
+                        raise
+                    print("Live APK update failed. Waiting for the next build.", file=sys.stderr)
+            else:
+                installed.set()
+                applied = revision
+        previous = revision
+        await asyncio.sleep(0.5)
+
+
 async def android(ws, config):
     # Never select an attached phone, or an arbitrary adb target.
     serial = config["serial"]
@@ -18,7 +52,8 @@ async def android(ws, config):
 
     async def adb(*args, timeout=6):
         proc = await asyncio.create_subprocess_exec(
-            "adb", "-s", serial, *args, stdout=-1, stderr=-3)
+            "adb", "-s", serial, *args, stdout=-1, stderr=-3
+        )
         try:
             async with asyncio.timeout(timeout):
                 result, _ = await proc.communicate()
@@ -31,18 +66,12 @@ async def android(ws, config):
                 await proc.wait()
 
     async def screen():
-        revision = None
         while True:
-            if apk := config.get("apk"):
-                modified = os.stat(apk).st_mtime_ns
-                if modified != revision:
-                    await adb("install", "-r", os.path.abspath(apk), timeout=90)
-                    revision = modified
             data = await adb("exec-out", "screencap", "-p")
             if not data.startswith(b"\x89PNG") or len(data) > 8_000_000:
                 raise RuntimeError("Invalid emulator frame")
             await ws.send_bytes(data)
-            await asyncio.sleep(.15)
+            await asyncio.sleep(0.15)
 
     async def input_events():
         async for message in ws:
@@ -51,18 +80,36 @@ async def android(ws, config):
             if action == "tap":
                 await adb("shell", "input", "tap", str(int(event["x"])), str(int(event["y"])))
             elif action == "swipe":
-                await adb("shell", "input", "swipe",
-                          *(str(int(event[k])) for k in ("x", "y", "endX", "endY")), "280")
+                await adb(
+                    "shell",
+                    "input",
+                    "swipe",
+                    *(str(int(event[k])) for k in ("x", "y", "endX", "endY")),
+                    "280",
+                )
             elif action == "text" and re.fullmatch(r"[a-zA-Z0-9 ._@+-]{1,256}", event["text"]):
                 await adb("shell", "input", "text", event["text"].replace(" ", "%s"))
             elif action == "key":
-                key = {"Back": "4", "Home": "3", "Enter": "66", "Backspace": "67",
-                       "Tab": "61", "Recents": "187"}.get(event["key"])
+                key = {
+                    "Back": "4",
+                    "Home": "3",
+                    "Enter": "66",
+                    "Backspace": "67",
+                    "Tab": "61",
+                    "Recents": "187",
+                }.get(event["key"])
                 if key:
                     await adb("shell", "input", "keyevent", key)
             elif action == "rotate":
                 await adb("shell", "settings", "put", "system", "accelerometer_rotation", "0")
-                await adb("shell", "settings", "put", "system", "user_rotation", str(int(event["rotation"]) % 4))
+                await adb(
+                    "shell",
+                    "settings",
+                    "put",
+                    "system",
+                    "user_rotation",
+                    str(int(event["rotation"]) % 4),
+                )
             elif action == "resolution":
                 size = event["size"]
                 if size in ("720x1280", "1080x1920", "reset"):
@@ -75,9 +122,38 @@ async def android(ws, config):
                 await adb("shell", "cmd", "uimode", "night", "yes" if event["enabled"] else "no")
 
     async with asyncio.TaskGroup() as group:
-        frames = group.create_task(screen())
+        tasks = []
+        installed = asyncio.Event()
+        if apk := config.get("apk"):
+            tasks.append(group.create_task(watch_apk(os.path.abspath(apk), adb, installed)))
+        else:
+            installed.set()
+
+        async def stream():
+            async with asyncio.timeout(100):
+                await installed.wait()
+            await screen()
+
+        tasks.append(group.create_task(stream()))
         await input_events()
-        frames.cancel()
+        for task in tasks:
+            task.cancel()
+
+
+def fixed_client():
+    # aiohttp follows redirects even during a WebSocket handshake. Neither
+    # a project nor the public ingress can choose another destination.
+    async def reject_redirect(session, context, params):
+        raise aiohttp.ClientError("Live endpoints must not redirect")
+
+    trace = aiohttp.TraceConfig()
+    trace.on_request_redirect.append(reject_redirect)
+    return aiohttp.ClientSession(
+        cookie_jar=aiohttp.DummyCookieJar(),
+        auto_decompress=False,
+        timeout=aiohttp.ClientTimeout(total=None, sock_connect=10),
+        trace_configs=[trace],
+    )
 
 
 async def proxy(ws, client, port):
@@ -98,9 +174,9 @@ async def proxy(ws, client, port):
             target = URL(base + path, encoded=True)
             headers = item["headers"]
             if item["method"] == "WS":
-                async with client.ws_connect(target, headers=headers,
-                                             protocols=item["protocols"],
-                                             max_msg_size=2**20) as peer:
+                async with client.ws_connect(
+                    target, headers=headers, protocols=item["protocols"], max_msg_size=2**20
+                ) as peer:
                     await send(status=101, protocol=peer.protocol)
 
                     async def forward():
@@ -120,9 +196,13 @@ async def proxy(ws, client, port):
                                 await send(data=base64.b64encode(msg.data).decode())
                         relay.cancel()
                 return
-            async with client.request(item["method"], target, headers=headers,
-                                      data=base64.b64decode(item["body"]),
-                                      allow_redirects=False) as response:
+            async with client.request(
+                item["method"],
+                target,
+                headers=headers,
+                data=base64.b64decode(item["body"]),
+                allow_redirects=False,
+            ) as response:
                 await send(status=response.status, headers=list(response.headers.items()))
                 async for chunk in response.content.iter_chunked(65536):
                     await send(data=base64.b64encode(chunk).decode())
@@ -151,12 +231,14 @@ async def proxy(ws, client, port):
 
 
 async def node_browser(ws, browser_factory):
+    from playwright.async_api import Error as BrowserError
+
     async with browser_factory(allow_local=True) as browser:
         address = None
         pending = asyncio.create_task(ws.receive())
         try:
             while not ws.closed:
-                done, _ = await asyncio.wait([pending], timeout=.2)
+                done, _ = await asyncio.wait([pending], timeout=0.2)
                 reference = None
                 failed = False
                 if done:
@@ -168,40 +250,49 @@ async def node_browser(ws, browser_factory):
                     reference = command["reference"]
                     try:
                         await browser.dispatch(command["event"])
-                    except Exception:
+                    except (BrowserError, KeyError, TypeError, ValueError):
                         failed = True
 
                 await ws.send_bytes(await browser.capture())
                 if address != browser.page.url or reference:
                     address = browser.page.url
-                    await ws.send_json(dict(address=address, reference=reference, failed=failed))
+                    await ws.send_json(
+                        {"address": address, "reference": reference, "failed": failed}
+                    )
         finally:
             pending.cancel()
             await asyncio.gather(pending, return_exceptions=True)
 
 
-async def main(config):
-    timeout = aiohttp.ClientTimeout(total=None, sock_connect=10)
-    async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar(), timeout=timeout,
-                                     auto_decompress=False) as client:
-        async with client.ws_connect(config["endpoint"], heartbeat=20, max_msg_size=8_000_000,
-                                     headers={"Authorization": "Bearer " + config["ticket"]}) as ws:
-            if config["kind"] == "web":
-                await proxy(ws, client, int(config["port"]))
-            elif config["kind"] == "android":
-                await android(ws, config)
-            elif config["kind"] == "nodeBrowser":
-                # The manager prepends the same browser implementation used by Live.
-                await node_browser(ws, Browser)
-            else:
-                # The private browser runs on the isolated Live host. Its lifetime
-                # is still coupled to this job and the originating environment.
-                async for _ in ws:
-                    pass
+async def main(config, browser_factory):
+    async with (
+        fixed_client() as client,
+        client.ws_connect(
+            config["endpoint"],
+            heartbeat=20,
+            max_msg_size=8_000_000,
+            headers={"Authorization": "Bearer " + config["ticket"]},
+        ) as ws,
+    ):
+        if config["kind"] == "web":
+            await proxy(ws, client, int(config["port"]))
+        elif config["kind"] == "android":
+            await android(ws, config)
+        elif config["kind"] == "nodeBrowser":
+            await node_browser(ws, browser_factory)
+        else:
+            # The private browser runs on the isolated Live host. Its lifetime
+            # is still coupled to this job and the originating environment.
+            async for _ in ws:
+                pass
 
 
-if __name__ == "__main__":
+def run(browser_factory=None):
     try:
-        asyncio.run(main(json.loads(base64.b64decode(sys.stdin.read()))))
-    except Exception:
-        sys.exit("Live disconnected. Check the target, adb or gateway configuration.")
+        config = json.loads(base64.b64decode(sys.stdin.read()))
+        asyncio.run(main(config, browser_factory))
+    # This process boundary must redact even unexpected third-party errors.
+    except Exception as error:  # noqa: BLE001
+        raise SystemExit(
+            f"Live disconnected ({type(error).__name__}). Check the target, adb or gateway."
+        ) from None

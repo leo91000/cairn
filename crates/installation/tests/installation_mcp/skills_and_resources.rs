@@ -2246,6 +2246,43 @@ async fn live_sessions_require_the_owner_or_management_authority_on_both_tools()
     assert_eq!(common::read_json(response).await, expected);
     let denied = common::send(&app, request(&member, &input)).await;
     assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    s.store
+        .set("test-live-chat", json!(chat), None)
+        .await
+        .unwrap();
+    for action in ["list", "open", "share", "revoke", "stop"] {
+        let mut command = json!({
+            "chatId": chat,
+            "action": action,
+        });
+        if action != "list" {
+            command["id"] = json!("a".repeat(32));
+        }
+        let http = common::send(&app, request(&owner, &command)).await;
+        assert_eq!(http.status(), StatusCode::OK);
+        let expected = common::read_json(http).await;
+        if action == "list" {
+            assert_eq!(expected["sessions"][0]["kind"], "web");
+        }
+        let public = public_call(&s, &["manage"], name, command.clone()).await;
+        assert_eq!(result(&public), &expected);
+        assert_eq!(result(&client.call(name, command).await), &expected);
+    }
+
+    let interactive = json!({
+        "action": "open",
+        "chatId": chat,
+        "id": "b".repeat(32),
+    });
+    let display = common::send(&app, request(&owner, &interactive)).await;
+    assert_eq!(display.status(), StatusCode::OK);
+    let public = public_call(&s, &["manage"], name, interactive.clone()).await;
+    assert_eq!(public["result"]["isError"], true);
+    assert_eq!(
+        client.call(name, interactive).await["result"]["isError"],
+        true
+    );
+
     let mut mismatch = input;
     mismatch["chatId"] = json!(uuid::Uuid::new_v4());
     let refused = common::send(&app, request(&owner, &mismatch)).await;

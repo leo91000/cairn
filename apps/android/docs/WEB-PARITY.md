@@ -12,6 +12,10 @@ Le web ouvre un onglet et Android ouvre le navigateur système pour conserver
 les origines isolées. Les gestes et la prise de contrôle se font dans ce
 lecteur commun. Android propose l’installation d’un APK depuis les options
 du fichier avec confirmation système. Le web propose son téléchargement.
+Les tests de `tests/e2e/deliverables.spec.ts` et `ArtifactPreviewDeviceTest`
+couvrent l’ouverture, le partage, la révocation et l’arrêt avec un relais
+simulé. Le test Android intercepte aussi la demande d’installation pour
+vérifier le type de fichier et le droit de lecture accordé à l’installateur.
 Voir [Cairn Live](../../../docs/LIVE.md).
 
 ## Médias dans les réponses des agents (2026-12-12)

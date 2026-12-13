@@ -194,6 +194,53 @@ pub async fn allow_member(service: &Service, account: &str, agent: &str) {
         .unwrap();
 }
 
+async fn fixture_live(
+    State(service): State<Arc<Service>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response> {
+    use axum::http::StatusCode;
+    if headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        != Some("Bearer fixture-only")
+    {
+        return Ok(StatusCode::UNAUTHORIZED.into_response());
+    }
+    let Some(chat) = service.store.kv("test-live-chat").await? else {
+        return Ok(StatusCode::NOT_IMPLEMENTED.into_response());
+    };
+    if body["chatId"] != chat {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
+    let id = "a".repeat(32);
+    let url = format!("https://{id}.live.example/_live/enter#fixture");
+    let response = match text(&body, "action") {
+        "list" => json!({
+            "sessions": [{
+                "id": id,
+                "kind": "web",
+                "title": "Project",
+                "ready": true,
+                "remaining": 300,
+                "controlled": false,
+                "shared": false,
+            }],
+        }),
+        "open" if body["id"] == "b".repeat(32) => {
+            if body["ownerId"] != "fixture-owner" {
+                return Ok(StatusCode::FORBIDDEN.into_response());
+            }
+            json!({ "url": format!("https://{}.live.example/_live/enter#fixture", "b".repeat(32)) })
+        }
+        _ if body["id"] != id => return Ok(StatusCode::NOT_FOUND.into_response()),
+        "open" | "share" => json!({ "url": url }),
+        "stop" | "revoke" => json!({ "ok": true }),
+        _ => return Ok(StatusCode::BAD_REQUEST.into_response()),
+    };
+    Ok(Json(response).into_response())
+}
+
 async fn fixture_task_authors(
     State(service): State<Arc<Service>>,
     headers: HeaderMap,
@@ -321,17 +368,9 @@ pub async fn claimed(service: &Service) -> Result<()> {
         .await?
         .route(
             "/api/relay/00000000-0000-4000-8000-000000000055/live",
-            any(|headers: HeaderMap| async move {
-                if headers
-                    .get(header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    == Some("Bearer fixture-only")
-                {
-                    axum::http::StatusCode::NOT_IMPLEMENTED
-                } else {
-                    axum::http::StatusCode::UNAUTHORIZED
-                }
-            }),
+            get(|| async { axum::http::StatusCode::NOT_IMPLEMENTED })
+                .post(fixture_live)
+                .with_state(Arc::new(service.clone())),
         )
         .route(
             "/api/relay/00000000-0000-4000-8000-000000000055/task-authors",

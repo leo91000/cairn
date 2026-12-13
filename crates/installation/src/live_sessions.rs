@@ -8,6 +8,7 @@ use crate::{
     validation::{parse, text},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
+use cairn_protocol::live::{Kind, Operation, Request, SessionId};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -53,8 +54,8 @@ pub(crate) async fn offered(s: &Service, run: &Value) -> bool {
         .is_ok_and(|response| response.status() == reqwest::StatusCode::NO_CONTENT)
 }
 
-fn disabled(body: &Value) -> Result<Value> {
-    if body["action"] == "list" {
+fn disabled(body: &Request) -> Result<Value> {
+    if matches!(body.operation, Operation::List {}) {
         return Ok(json!({
             "sessions": [],
             "disabled": true,
@@ -63,7 +64,7 @@ fn disabled(body: &Value) -> Result<Value> {
     Err(unavailable())
 }
 
-async fn gateway(s: &Service, body: &Value) -> Result<Value> {
+async fn gateway(s: &Service, body: &Request) -> Result<Value> {
     let Some(request) = crate::relay::live_request(s, reqwest::Method::POST).await? else {
         return disabled(body);
     };
@@ -76,7 +77,7 @@ async fn gateway(s: &Service, body: &Value) -> Result<Value> {
     match response.status().as_u16() {
         200 => {}
         401 => return Err(Error::unauthorized("Installation identity revoked.")),
-        404 | 501 if body["action"] == "list" => return disabled(body),
+        404 | 501 if matches!(body.operation, Operation::List {}) => return disabled(body),
         403 => return Err(Error::forbidden("Live access refused.")),
         404 => return Err(Error::not_found("Live session expired.")),
         409 => {
@@ -114,14 +115,13 @@ pub(crate) async fn manage(s: &Service, context: ResumeContext, input: Value) ->
         _ => None,
     };
     let auth = Authority::new(s, context, "manage", false).await?;
-    let mut body = parse("mcp:manage_live_session", input)?;
-    let chat = text(&body, "chatId").to_owned();
-    check(s, auth.clone(), chat.clone()).await?;
-    if let Some(owner) = owner {
-        body["ownerId"] = json!(owner);
-    }
+    let input = parse("mcp:manage_live_session", input)?;
+    let mut body: Request =
+        serde_json::from_value(input).map_err(|_| Error::bad("Invalid Live management action."))?;
+    body.owner_id = owner;
+    check(s, auth.clone(), body.chat_id.clone()).await?;
     let response = gateway(s, &body).await?;
-    check(s, auth, chat).await?;
+    check(s, auth, body.chat_id).await?;
     Ok(response)
 }
 
@@ -160,18 +160,19 @@ pub(crate) fn tool() -> Value {
     })
 }
 
-fn target(args: &Value) -> Result<Value> {
-    let kind = text(args, "kind");
+fn target(args: &Value) -> Result<(Kind, Value)> {
+    let kind: Kind = serde_json::from_value(args["kind"].clone())
+        .map_err(|_| Error::bad("Choose a supported Live session kind."))?;
     let mut config = json!({ "kind": kind });
     match kind {
-        "web"
+        Kind::Web
             if args["port"]
                 .as_u64()
                 .is_some_and(|p| (1024..=65535).contains(&p)) =>
         {
             config["port"] = args["port"].clone();
         }
-        "android" => {
+        Kind::Android => {
             let serial = text(args, "serial");
             if !serial.strip_prefix("emulator-").is_some_and(|port| {
                 (4..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit())
@@ -187,28 +188,28 @@ fn target(args: &Value) -> Result<Value> {
                 config["apk"] = apk.clone();
             }
         }
-        "browser" | "nodeBrowser" => {}
-        _ => {
-            return Err(Error::bad(
-                "Choose browser, nodeBrowser, android or web with a development port.",
-            ));
-        }
+        Kind::Browser | Kind::NodeBrowser => {}
+        Kind::Web => return Err(Error::bad("Choose a development port from 1024 to 65535.")),
     }
-    Ok(config)
+    Ok((kind, config))
 }
 
 fn command(config: &Value) -> String {
     // No target or ticket can be interpreted as shell or Python source.
     let connector = include_str!("live_sessions/connect.py");
-    let script = if config["kind"] == "nodeBrowser" {
+    let launcher = include_str!("live_sessions/python.sh");
+    let (runtime, script) = if config["kind"] == "nodeBrowser" {
         let browser = include_str!("../../../live/browser.py");
-        STANDARD.encode(format!("{browser}\n{connector}"))
+        (
+            "browser",
+            STANDARD.encode(format!("{browser}\n{connector}\nrun(Browser)")),
+        )
     } else {
-        STANDARD.encode(connector)
+        ("connector", STANDARD.encode(format!("{connector}\nrun()")))
     };
     let data = STANDARD.encode(config.to_string());
     format!(
-        "exec python3 -c 'import base64; exec(base64.b64decode(\"{script}\"))' <<'CAIRN_LIVE'\n{data}\nCAIRN_LIVE"
+        "live_runtime={runtime}\n{launcher}\nexec \"$live_python\" -I -c 'import base64; exec(base64.b64decode(\"{script}\"))' <<'CAIRN_LIVE'\n{data}\nCAIRN_LIVE"
     )
 }
 
@@ -221,36 +222,40 @@ pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result
         ));
     }
 
-    let action = text(args, "action");
-    if matches!(action, "list" | "stop" | "frame" | "input") {
-        let response = gateway(
-            s,
-            &json!({
-                "chatId": chat,
-                "action": action,
-                "id": args["id"],
-                "event": args["event"],
-            }),
-        )
-        .await?;
+    if args["action"] != "create" {
+        let operation = serde_json::from_value::<Operation>(args.clone())
+            .map_err(|_| Error::bad("Invalid Live workspace action."))?;
+        if !matches!(
+            operation,
+            Operation::List {}
+                | Operation::Stop { .. }
+                | Operation::Frame { .. }
+                | Operation::Input { .. }
+        ) {
+            return Err(Error::forbidden("Live management access is required."));
+        }
+        let request = Request {
+            chat_id: chat.to_owned(),
+            owner_id: None,
+            operation,
+        };
+        let response = gateway(s, &request).await?;
         crate::project_workspaces::authorize(s, bearer).await?;
         return Ok(response);
     }
-    if action != "create" {
-        return Err(Error::bad("Unknown Live action."));
-    }
-    let mut config = target(args)?;
-    let title = args["title"].as_str().unwrap_or(text(args, "kind"));
-    let created = gateway(
-        s,
-        &json!({
-            "action": "create",
-            "chatId": chat,
-            "kind": config["kind"],
-            "title": title,
-        }),
-    )
-    .await?;
+
+    let (kind, mut config) = target(args)?;
+    let mut request = Request {
+        chat_id: chat.to_owned(),
+        owner_id: None,
+        operation: Operation::Create {
+            kind,
+            title: args["title"].as_str().map(str::to_owned),
+        },
+    };
+    let created = gateway(s, &request).await?;
+    let id: SessionId =
+        serde_json::from_value(created["session"]["id"].clone()).map_err(|_| unavailable())?;
     config["endpoint"] = created["endpoint"].clone();
     config["ticket"] = created["ticket"].clone();
     let job = json!({
@@ -261,15 +266,8 @@ pub(crate) async fn workspace(s: &Service, bearer: &str, args: &Value) -> Result
         Ok(started) => started,
         Err(error) => {
             // Even a lost acknowledgement must leave no reachable producer.
-            let _ = gateway(
-                s,
-                &json!({
-                    "action": "stop",
-                    "chatId": chat,
-                    "id": created["session"]["id"],
-                }),
-            )
-            .await;
+            request.operation = Operation::Stop { id };
+            let _ = gateway(s, &request).await;
             return Err(error);
         }
     };
@@ -319,7 +317,10 @@ mod tests {
             "host": "other",
             "human": true,
         });
-        assert_eq!(target(&args).unwrap(), json!({"kind": "web", "port": 5173}));
+        assert_eq!(
+            target(&args).unwrap().1,
+            json!({"kind": "web", "port": 5173})
+        );
         let script = command(&json!({"apk": "/untrusted path.apk"}));
         assert!(!script.contains("untrusted"));
         assert!(script.len() < 128 * 1024);

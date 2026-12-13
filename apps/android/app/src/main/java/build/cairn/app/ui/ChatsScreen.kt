@@ -2395,7 +2395,7 @@ internal fun ChatPage(
                     } else side.unreachable(itemId, replyEventId)
                 }
             if (showLive && chat?.lifecycle == "active" && state.isOwner)
-                key(chat.id) { LiveSessions(vm, chat.id) { showLive = false } }
+                key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }
             if (renaming && chat != null)

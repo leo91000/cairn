@@ -50,6 +50,14 @@ const socket = new WebSocket('wss://' + location.host + '/events')
 const send = event => socket.send(JSON.stringify(event))
 const screen = el('img'), video = el('video'), control = el('#control')
 let active = false, android = false, previous, peer, rotation = 0, dark = false
+let currentAddress = ''
+const address = el('#url')
+function restoreAddress() {
+  address.value = currentAddress
+}
+el('#address').addEventListener('focusout', event => {
+  if (!event.currentTarget.contains(event.relatedTarget)) restoreAddress()
+})
 function clearVideo() {
   peer?.close()
   peer = undefined
@@ -80,9 +88,10 @@ socket.onmessage = ({data}) => {
   }
   const msg = JSON.parse(data)
   if (msg.offer) { negotiate(msg.offer).catch(clearVideo); return }
-  if (msg.error) { el('#status').textContent = msg.error; return }
+  if (msg.error) { restoreAddress(); el('#status').textContent = msg.error; return }
   if (msg.address) {
-    if (document.activeElement !== el('#url')) el('#url').value = msg.address
+    currentAddress = msg.address
+    if (document.activeElement !== address || !active) restoreAddress()
     return
   }
   active = msg.state === 'control'
@@ -92,7 +101,8 @@ socket.onmessage = ({data}) => {
   control.textContent = active ? 'Return control' : 'Take control'
   el('footer').hidden = !active
   el('#address').hidden = android
-  el('#url').readOnly = !active
+  address.readOnly = !active
+  restoreAddress()
   el('#address button').disabled = !active
   document.querySelectorAll('.android').forEach(button => {button.hidden = !android})
   el('#note').textContent = android ? 'Use a test emulator only. The agent can still see this device.' :
@@ -137,8 +147,9 @@ el('#rotate').onclick = () => send({action:'rotate',rotation:++rotation % 4})
 el('#dark').onclick = () => send({action:'dark',enabled:dark = !dark})
 el('#address').onsubmit = e => {
   e.preventDefault()
-  if (active) send({action:'navigate',url:el('#url').value})
-  el('#url').blur()
+  if (active) send({action:'navigate',url:address.value})
+  restoreAddress()
+  address.blur()
 }
 el('#type').onsubmit = e => {
   e.preventDefault()

@@ -29,6 +29,10 @@ Execution node ── outbound WSS, one producer ticket ─┘
 ```
 
 The manager calls `/api/relay/{installation}/live` on its existing Beacon.
+The installation and Beacon share the typed operations in
+`crates/protocol/src/live.rs`. Session lifetime and exclusive control live
+in `live/sessions.py`. The viewer supervises input and display together in
+`live/viewer.py`.
 An authenticated GET advertises availability. A POST carries a conversation
 operation. Beacon verifies the machine credential against the current owner
 and checks that the same installation tunnel is online. It checks the owner's
@@ -72,8 +76,10 @@ emulator serial, never a USB device. The agent retains access to its own
 emulator and development server throughout.
 
 For a login, choose **Private browser on Beacon**, check the remote address and use **Take control** before typing.
-Agent snapshots and input are denied during control. A disappearing controller
+Agent snapshots and input are denied during control. If the controller
+disconnects or its display stops updating due to a capture error, the relay
 ends the session. Returning control lets the agent act as the signed-in user.
+New tabs and sign-in popups become the active display until they close.
 Only use trusted sites and accounts suitable for delegation. The site itself
 and the Live host can see the data. A remote browser cannot directly use a
 phone's local passkeys. There is no persistent profile or recording. Capture
@@ -130,9 +136,11 @@ that default with the comma-separated trusted agent IDs. An explicitly empty
 value disables it for all workspace agents. Planning and read-only turns
 cannot start sessions. Use a private execution environment for each agent.
 
-The manager embeds the connector in a supervised job. The shipped Linux
-guest image includes Python and aiohttp. Native execution environments
-need Python 3.11+ with aiohttp on PATH. The optional node browser also needs
+The manager embeds the connector in a supervised job. The launcher checks
+`/usr/bin/python3` first so project shims cannot mask the guest image's
+bundled aiohttp. It also checks `python3` on PATH if needed. Native execution
+environments need Python 3.11+ with aiohttp available in isolated mode
+(`python3 -I`), for example in a virtual environment on PATH. The optional node browser also needs
 Python Playwright and its Chromium installation on the execution node.
 For Android, provide Android SDK platform-tools, an AVD, an emulator and KVM
 on a suitable disposable node. Check `emulator -accel-check`. Use a dedicated
@@ -184,7 +192,10 @@ conversation artifact. The application ID is `build.cairn.app.preview`.
 Keep the same development signing key for updates. On Android select the
 file and **Installer l’APK** in its options, then confirm in Android. The
 web client offers the same file for download. Only install reviewed builds.
-A watched APK on the emulator is reinstalled when its modification time changes.
+The emulator and node browser become ready once the first frame arrives.
+The APK watcher waits for a stable file and keeps streaming the previous build
+while a replacement is missing or being installed. After three failed attempts
+for one replacement it waits for a new build.
 
 ## Local qualification
 
@@ -192,6 +203,7 @@ Run `python -m unittest discover -s live -v` in the gateway environment.
 OpenSSL generates a loopback-only certificate for the interactive viewer test.
 Set `LIVE_TEST_EMULATOR` to an expendable emulator serial and optionally
 `LIVE_TEST_APK` to a test APK to include the device test. The browser journey
-in `tests/e2e/deliverables.spec.ts` covers an unconfigured Beacon. With a disposable Postgres database, run
+in `tests/e2e/deliverables.spec.ts` covers a disabled Beacon and preview management
+with a simulated endpoint. With a disposable Postgres database, run
 `pnpm test:backend --workspace --test live_sessions --test installation_mcp live`
 to check discovery, owner access, both MCP transports and tunnel revocation.

@@ -1,9 +1,17 @@
 package build.cairn.app.ui
 
 import android.app.Application
+import android.app.Instrumentation
+import android.content.Intent
 import android.graphics.Color
 import androidx.activity.ComponentActivity
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performTouchInput
@@ -14,10 +22,15 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import build.cairn.app.data.CairnApi
 import build.cairn.app.data.CairnViewModel
+import build.cairn.app.data.SessionVault
 import java.io.File
 import java.util.concurrent.TimeUnit
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -27,6 +40,155 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class ArtifactPreviewDeviceTest {
     @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
+
+    @Test
+    fun liveManagementOpensSharesRevokesAndStopsThePreview() {
+        val chatId = "6cc6efab-10af-54c7-a91b-dcff664166a1"
+        val id = "a".repeat(32)
+        val address = "https://$id.live.example/_live/enter#"
+        val actions = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val opened = java.util.concurrent.atomic.AtomicReference<String>()
+        val vault =
+            object : SessionVault {
+                override fun read(origin: String): String? = null
+
+                override fun write(origin: String, cookie: String?) {}
+            }
+        MockWebServer().use { server ->
+            server.dispatcher =
+                object : Dispatcher() {
+                    var shared = false
+                    var stopped = false
+
+                    override fun dispatch(request: RecordedRequest): MockResponse {
+                        val body = org.json.JSONObject(request.body.readUtf8())
+                        if (
+                            request.method != "POST" ||
+                                request.path !=
+                                    "/api/installations/sample/api/chats/$chatId/live" ||
+                                body.getString("chatId") != chatId
+                        )
+                            return MockResponse().setResponseCode(400)
+                        val action = body.getString("action")
+                        if (action != "list" && body.getString("id") != id)
+                            return MockResponse().setResponseCode(400)
+                        actions.add(action)
+                        val result =
+                            when (action) {
+                                "list" ->
+                                    if (stopped) """{"sessions":[]}"""
+                                    else
+                                        """{"sessions":[{"id":"$id","kind":"web","title":"Dashboard","ready":true,"remaining":100,"shared":$shared,"controlled":false}]}"""
+                                "open" -> """{"url":"${address}open"}"""
+                                "share" -> {
+                                    shared = true
+                                    """{"url":"${address}share"}"""
+                                }
+                                "revoke" -> {
+                                    shared = false
+                                    "{}"
+                                }
+                                "stop" -> {
+                                    stopped = true
+                                    "{}"
+                                }
+                                else -> return MockResponse().setResponseCode(400)
+                            }
+                        return MockResponse().setBody(result)
+                    }
+                }
+            server.start()
+            val api = CairnApi(server.url("/"), vault, installationId = "sample")
+            val handler =
+                object : UriHandler {
+                    override fun openUri(uri: String) {
+                        opened.set(uri)
+                    }
+                }
+            compose.setContent {
+                CompositionLocalProvider(LocalUriHandler provides handler) {
+                    CairnTheme("light") { LiveSessions({ api }, chatId) {} }
+                }
+            }
+            fun click(label: String) {
+                val matcher = hasText(label) and isEnabled()
+                compose.waitUntil(10000) {
+                    compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose.onNode(matcher).performScrollTo().performClick()
+            }
+            click("Ouvrir")
+            compose.waitUntil(10000) { opened.get() != null }
+            assertEquals("${address}open", opened.get())
+            click("Partager")
+            assertEquals(listOf("list", "open"), actions.toList())
+            click("Créer un lien à usage unique")
+            click("Révoquer les accès")
+            click("Arrêter")
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Dashboard").fetchSemanticsNodes().isEmpty()
+            }
+            assertEquals(
+                listOf("list", "open", "share", "list", "revoke", "list", "stop", "list"),
+                actions.toList(),
+            )
+        }
+    }
+
+    @Test
+    fun previewApkOffersTheAndroidInstallerWithReadAccess() {
+        val application = ApplicationProvider.getApplicationContext<Application>()
+        val vm =
+            ViewModelProvider(
+                compose.activity,
+                viewModelFactory { initializer { CairnViewModel(application, beaconOrigin = "") } },
+            )[CairnViewModel::class.java]
+        val directory = File(application.cacheDir, "cairn-files").apply { mkdirs() }
+        val apk = File.createTempFile("preview", ".apk", directory).apply { writeText("fixture") }
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val launched = java.util.concurrent.atomic.AtomicReference<Intent>()
+        val monitor =
+            object : Instrumentation.ActivityMonitor() {
+                override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                    if (intent.action != Intent.ACTION_CHOOSER) return null
+                    @Suppress("DEPRECATION")
+                    launched.set(intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT))
+                    return Instrumentation.ActivityResult(0, null)
+                }
+            }
+        instrumentation.addMonitor(monitor)
+        try {
+            compose.setContent {
+                CairnTheme("light") {
+                    FilePreview(
+                        vm,
+                        "",
+                        "preview.apk",
+                        "application/octet-stream",
+                        "file",
+                        apk.path,
+                    ) {}
+                }
+            }
+            compose.onNodeWithContentDescription("Options du fichier").performClick()
+            val install = compose.onNodeWithText("Installer l’APK")
+            compose.waitUntil(10000) {
+                install.fetchSemanticsNode().config.contains(SemanticsActions.OnClick) &&
+                    !install.fetchSemanticsNode().config.contains(SemanticsProperties.Disabled)
+            }
+            install.performClick()
+            compose.waitUntil(10000) { launched.get() != null }
+            val intent = launched.get()
+            assertEquals(Intent.ACTION_VIEW, intent.action)
+            assertEquals("application/vnd.android.package-archive", intent.type)
+            assertEquals("content", intent.data?.scheme)
+            assertTrue(intent.flags and Intent.FLAG_GRANT_READ_URI_PERMISSION != 0)
+            assertEquals(intent.data, intent.clipData?.getItemAt(0)?.uri)
+        } finally {
+            instrumentation.removeMonitor(monitor)
+            apk.delete()
+        }
+    }
 
     @Test
     fun confirmSingleSelectionAndClear() {

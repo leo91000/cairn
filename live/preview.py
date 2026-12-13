@@ -1,4 +1,5 @@
 """One fixed loopback origin per supervised job. No shared HTTP cookie jar."""
+
 import asyncio
 import base64
 import secrets
@@ -6,10 +7,28 @@ import secrets
 from aiohttp import WSMsgType, web
 
 # Keep credentials, hop headers and gateway cookies out of the application.
-REQUEST = {"accept", "accept-language", "content-type", "range", "if-none-match",
-           "if-modified-since", "last-event-id", "user-agent", "origin"}
-RESPONSE = {"content-type", "content-range", "accept-ranges", "etag", "last-modified",
-            "content-encoding", "content-disposition", "location", "vary"}
+REQUEST = {
+    "accept",
+    "accept-language",
+    "content-type",
+    "range",
+    "if-none-match",
+    "if-modified-since",
+    "last-event-id",
+    "user-agent",
+    "origin",
+}
+RESPONSE = {
+    "content-type",
+    "content-range",
+    "accept-ranges",
+    "etag",
+    "last-modified",
+    "content-encoding",
+    "content-disposition",
+    "location",
+    "vary",
+}
 
 
 async def websocket(request, first, receive, send):
@@ -47,10 +66,14 @@ async def websocket(request, first, receive, send):
 
 
 async def preview(request, session, expiry):
-    protocols = [x.strip() for x in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if x]
+    protocols = [
+        x.strip() for x in request.headers.get("Sec-WebSocket-Protocol", "").split(",") if x
+    ]
     upgrade = web.WebSocketResponse(protocols=protocols).can_prepare(request).ok
     origin = request.headers.get("Origin")
-    if (upgrade or request.method not in {"GET", "HEAD", "OPTIONS"} or origin) and origin != session.origin:
+    if (
+        upgrade or request.method not in {"GET", "HEAD", "OPTIONS"} or origin
+    ) and origin != session.origin:
         raise web.HTTPForbidden()
     if request.headers.get("Sec-Fetch-Site") not in {None, "same-origin", "none"}:
         raise web.HTTPForbidden()
@@ -75,10 +98,13 @@ async def preview(request, session, expiry):
 
     try:
         async with asyncio.timeout_at(expiry):
-            await send(method="WS" if upgrade else request.method, path=request.raw_path,
-                       headers={k: v for k, v in request.headers.items() if k.lower() in REQUEST},
-                       protocols=protocols,
-                       body=base64.b64encode(await request.read()).decode())
+            await send(
+                method="WS" if upgrade else request.method,
+                path=request.raw_path,
+                headers={k: v for k, v in request.headers.items() if k.lower() in REQUEST},
+                protocols=protocols,
+                body=base64.b64encode(await request.read()).decode(),
+            )
             first = await asyncio.wait_for(receive(), 30)
             if upgrade:
                 if first.get("status") != 101:
@@ -92,9 +118,13 @@ async def preview(request, session, expiry):
                 if name.lower() in RESPONSE and "\n" not in value and "\r" not in value:
                     response.headers[name] = value
             response.headers["Cache-Control"] = "no-store"
-            response.headers["Referrer-Policy"] = "no-referrer"
+            # Chromium needs the same-origin referrer policy to retain the
+            # Origin on HTML form POSTs. Foreign destinations get no referrer.
+            response.headers["Referrer-Policy"] = "same-origin"
             response.headers["X-Content-Type-Options"] = "nosniff"
-            response.headers["Content-Security-Policy"] = "frame-ancestors 'none'; worker-src 'none'"
+            response.headers["Content-Security-Policy"] = (
+                "frame-ancestors 'none'; worker-src 'none'"
+            )
             response.headers["X-Accel-Buffering"] = "no"
             await response.prepare(request)
             while True:
