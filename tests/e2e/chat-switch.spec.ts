@@ -290,6 +290,9 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await page.clock.fastForward(250)
   await expect(scroller).toHaveJSProperty('scrollTop', 0)
   await expect(previous).toBeInViewport()
+  // Home can reach zero a frame before scrollend. Check that the pause
+  // has settled before starting the independent 300px reading gesture.
+  await expect(scroller.locator('.activity-conversation:not(.defer-layout)')).toBeAttached()
   await scroller.evaluate(element => element.scrollTop = 300)
   await expect.poll(() => scroller.evaluate(element => element.scrollTop)).toBe(300)
   const paragraph = scroller.getByText('Reading paragraph 0.')
@@ -361,6 +364,838 @@ test('a slow conversation opens on a loader, then returns to the previous readin
   await page.locator(`[data-fil-key="chat:${first.id}"]`).click()
   await expect(previous).toBeAttached()
   await expect.poll(readingPositionError).toBeLessThan(2)
+
+  // The same ordering must also save a return to the bottom.
+  await scroller.evaluate((element, id) => {
+    element.scrollTop = element.scrollHeight
+    document.querySelector<HTMLElement>(`[data-fil-key="chat:${id}"] [data-fil-control="open"]`)!.click()
+  }, second.id)
+  await expect(previous).toHaveCount(0)
+  await page.locator(`[data-fil-key="chat:${first.id}"]`).click()
+  await expect(previous).toBeAttached()
+  await expect.poll(() => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeLessThan(2)
+  await expect(latest).toHaveCount(0)
+})
+
+for (const movement of ['already at the end', 'scrolling back down', 'scrolling down as the queue shrinks'] as const) {
+  test(`a growing reply stays in view when ${movement}`, async ({ page, workspace }) => {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    try {
+      await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this reply. fixture:chat-hang' })
+      await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('running')
+
+      const stream = (text: string) => workspace.service.store.event(chat.id, 'item.updated', text, {
+        item: { id: 'stream', type: 'agent_message', text },
+      })
+      stream(['## Results', '', '```text', '+-----+-----+\n'.repeat(40), '```', '', ''].join('\n'))
+      await page.goto(workspacePath(`/chats/${chat.slug}`))
+      await authenticateWorkspace(page)
+      const scroller = page.getByRole('region', { name: 'Activity output' })
+      const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+      const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+      await expect(scroller.locator('pre')).toBeAttached()
+      await expect.poll(gap).toBeLessThan(2)
+
+      if (movement === 'scrolling back down') {
+        // Native anchoring moves the viewport with a growing heading.
+        // Replacing the fence below it should not count that as a scroll.
+        await scroller.evaluate(el => el.scrollTop -= 120)
+        await expect(latest).toHaveCSS('opacity', '1')
+        await scroller.evaluate((el) => {
+          const heading = el.querySelector('h2')!
+          const code = el.querySelector('pre')!
+          const replacement = code.cloneNode(true) as HTMLElement
+          heading.style.height = `${heading.offsetHeight + 180}px`
+          replacement.style.height = `${code.offsetHeight + 200}px`
+          code.replaceWith(replacement)
+        })
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        expect(await gap()).toBeGreaterThan(300)
+        await latest.click()
+        await expect(latest).toHaveCount(0)
+
+        // A temporary shrink must not erase a manual return before the
+        // scroll event has had a chance to resume following.
+        await scroller.evaluate(el => el.scrollTop -= 120)
+        await expect(latest).toHaveCSS('opacity', '1')
+        await scroller.evaluate((el) => {
+          const code = el.querySelector('pre')!
+          el.scrollTop = el.scrollHeight
+          code.style.height = `${code.offsetHeight - 200}px`
+          code.style.height = `${code.offsetHeight + 400}px`
+        })
+        await expect(latest).toHaveCount(0)
+        await expect.poll(gap).toBeLessThan(2)
+
+        // The surviving heading can move with an earlier image while
+        // streaming replaces the entire fenced block.
+        await scroller.evaluate((el) => {
+          const image = document.createElement('img')
+          image.style.cssText = 'display:block;width:200px;height:200px'
+          el.querySelector('h2')!.before(image)
+        })
+        await expect.poll(gap).toBeLessThan(2)
+        await scroller.evaluate(el => el.scrollTop -= 120)
+        await expect(latest).toHaveCSS('opacity', '1')
+        // With layout between the two changes native anchoring can carry
+        // scrollTop past the old end, even during an upward gesture.
+        await scroller.evaluate((el) => {
+          const code = el.querySelector('pre')!
+          const next = code.cloneNode(true) as HTMLElement
+          el.scrollTop -= 30
+          el.querySelector<HTMLImageElement>('.markdown img')!.style.height = '410px'
+          next.style.height = `${code.offsetHeight + 200}px`
+          code.replaceWith(next)
+        })
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        expect(await gap()).toBeGreaterThan(140)
+        await latest.click()
+        await expect(latest).toHaveCount(0)
+        await scroller.evaluate(el => el.scrollTop -= 120)
+        await expect(latest).toHaveCSS('opacity', '1')
+        for (const returning of [false, true]) {
+          await scroller.evaluate((el, returning) => {
+            const code = el.querySelector('pre')!
+            const next = code.cloneNode(true) as HTMLElement
+            next.style.height = `${code.getBoundingClientRect().height + 200}px`
+            el.scrollTop = returning ? el.scrollHeight : el.scrollTop - 50
+            el.querySelector<HTMLImageElement>('.markdown img')!.style.height = returning ? '610px' : '240px'
+            code.replaceWith(next)
+          }, returning)
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+          if (returning) {
+            await expect(latest).toHaveCount(0)
+            await expect.poll(gap).toBeLessThan(2)
+          }
+          else {
+            expect(await gap()).toBeGreaterThan(110)
+            await expect(latest).toBeVisible()
+          }
+        }
+      }
+
+      await page.getByRole('textbox', { name: 'Message', exact: true }).fill('Please check again')
+      await page.getByRole('button', { name: 'Send after this turn', exact: true }).click()
+      await expect(page.getByTestId('queued-message')).toBeVisible()
+      await expect.poll(gap).toBeLessThan(2)
+      const table = ['| Check | Result |', '| --- | --- |', '| A | ✅ |\n| B | 🟠 |\n| C | ❌ |\n'.repeat(5)].join('\n')
+      const paragraphs = movement === 'already at the end' ? 'A paragraph of streaming output.\n\n'.repeat(26) : ''
+      stream(paragraphs ? `${table}\n{"passed":true}\n\n${paragraphs}` : table)
+      await expect(scroller.getByRole('table')).toBeAttached()
+      await expect.poll(gap).toBeLessThan(2)
+
+      if (movement === 'already at the end') {
+        // Growth above the reader can move scrollTop past the old end.
+        // Keep the first visible paragraph stable while the rest changes.
+        const firstParagraph = scroller.locator('.markdown p').filter({ hasText: 'A paragraph of streaming output.' }).first()
+        // Native anchoring can increase scrollTop even for an upward
+        // gesture or a short step down that stops well before the end.
+        for (const delta of [-150, 40]) {
+          await scroller.evaluate(el => el.scrollTop -= 200)
+          await expect(latest).toHaveCSS('opacity', '1')
+          await firstParagraph.evaluate((paragraph, delta) => {
+            const feed = paragraph.closest('.activity-scroll')!
+            feed.scrollTop += delta
+            paragraph.style.height = `${paragraph.getBoundingClientRect().height + 480}px`
+          }, delta)
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+          expect(await gap()).toBeGreaterThan(190 - delta)
+          await latest.click()
+          await expect(latest).toHaveCount(0)
+        }
+
+        // A return can move the first paragraph up while the middle of
+        // the viewport moves down as a later block grows.
+        await scroller.evaluate(el => el.scrollTop -= 120)
+        await expect(latest).toHaveCSS('opacity', '1')
+        await firstParagraph.evaluate((paragraph) => {
+          const feed = paragraph.closest('.activity-scroll')!
+          const viewport = feed.getBoundingClientRect()
+          const later = [...paragraph.parentElement!.querySelectorAll('p')].find(p => p.getBoundingClientRect().top > viewport.top + 140)!
+          feed.scrollTop = feed.scrollHeight
+          later.style.height = `${later.getBoundingClientRect().height + 250}px`
+        })
+        await expect(latest).toHaveCount(0)
+        await expect.poll(gap).toBeLessThan(2)
+
+        for (const replaceTail of [false, true]) {
+          await scroller.evaluate(el => el.scrollTop -= 200)
+          await expect(latest).toHaveCSS('opacity', '1')
+          await firstParagraph.evaluate((paragraph, replaceTail) => {
+            const paragraphs = [...paragraph.parentElement!.querySelectorAll('p')]
+            const viewport = paragraph.closest('.activity-scroll')!.getBoundingClientRect()
+            const belowTop = paragraphs.filter(p => p.getBoundingClientRect().top > viewport.top)
+
+            if (replaceTail) {
+              for (const tail of belowTop.slice(1))
+                tail.replaceWith(tail.cloneNode(true))
+              const last = paragraph.parentElement!.querySelector<HTMLParagraphElement>('p:last-of-type')!
+              last.style.height = `${last.getBoundingClientRect().height + 100}px`
+            }
+            else {
+              const second = belowTop[1]!
+              second.style.height = `${second.getBoundingClientRect().height + 100}px`
+            }
+
+            paragraph.style.height = `${paragraph.getBoundingClientRect().height + 220}px`
+          }, replaceTail)
+          await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+          expect(await gap()).toBeGreaterThan(290)
+          await latest.click()
+          await expect.poll(gap).toBeLessThan(2)
+          await expect(latest).toHaveCount(0)
+        }
+
+        // Reaching the end can decrease scrollTop if an earlier paragraph
+        // shrinks by exactly the amount the tail grows. No resize fires.
+        for (const change of [40, 160]) {
+          await scroller.evaluate(el => el.scrollTop -= 120)
+          await expect(latest).toHaveCSS('opacity', '1')
+          await firstParagraph.evaluate((paragraph, change) => {
+            const feed = paragraph.closest('.activity-scroll')!
+            const last = paragraph.parentElement!.querySelector<HTMLParagraphElement>('p:last-of-type')!
+            const startHeight = paragraph.getBoundingClientRect().height
+            const endHeight = last.getBoundingClientRect().height
+            feed.scrollTop = feed.scrollHeight
+            paragraph.style.height = `${startHeight - change}px`
+            last.style.height = `${endHeight + change}px`
+          }, change)
+          await expect(latest).toHaveCount(0)
+          await expect.poll(gap).toBeLessThan(2)
+        }
+      }
+      else {
+        // With a narrow table the center of the viewport can fall outside
+        // the cells. A row above the reader grows without a downward gesture.
+        await scroller.evaluate(el => el.scrollTop -= 120)
+        await expect(latest).toHaveCSS('opacity', '1')
+
+        // The previous gesture's scrollend can observe the next movement
+        // before its scroll event. A partial return must count only once.
+        await scroller.evaluate((el) => {
+          el.addEventListener('scroll', () => {
+            el.scrollTop += 85
+          }, { once: true })
+          el.scrollTop -= 80
+        })
+        await expect.poll(async () => Math.abs(await gap() - 115)).toBeLessThan(2)
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        await scroller.locator('tbody tr').first().evaluate((row) => {
+          row.style.height = `${row.getBoundingClientRect().height + 160}px`
+        })
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        expect(await gap()).toBeGreaterThan(110)
+        await latest.click()
+        await expect.poll(gap).toBeLessThan(2)
+        await expect(latest).toHaveCount(0)
+
+        if (movement === 'scrolling back down') {
+          await scroller.hover()
+          await page.mouse.wheel(0, -250)
+        }
+        else {
+          // A short return can move the text less than the change in row height.
+          await scroller.evaluate(el => el.scrollTop -= 90)
+        }
+
+        await expect(latest).toBeVisible()
+      }
+
+      // Force two layouts before the scroll event. The end moves either
+      // because another chunk arrived or because the composer shrank.
+      await scroller.evaluate((el, movement) => {
+        const table = el.querySelector('table')!
+        if (movement === 'scrolling back down')
+          table.style.height = `${table.offsetHeight + 100}px`
+        else
+          document.querySelector<HTMLElement>('[data-testid="queued-message"]')!.style.display = 'none'
+        el.scrollTop = el.scrollHeight
+        table.style.height = `${table.offsetHeight + 200}px`
+      }, movement)
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      await expect.poll(gap).toBeLessThan(2)
+      await expect(latest).toHaveCount(0)
+    }
+    finally {
+      await workspace.api(`/api/chats/${chat.id}`, 'DELETE', { confirm: true })
+    }
+  })
+}
+
+test('a rewrite of the whole Markdown answer keeps a pause and honors a return', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Revised reply')
+  const text = ['```text', 'First line\n'.repeat(30), '```', '', 'Paragraph.\n\n'.repeat(30)].join('\n')
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'rewrite', type: 'agent_message', text } })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect(scroller.locator('.markdown pre')).toBeAttached()
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate(el => el.scrollTop -= 120)
+  await expect(latest).toHaveCSS('opacity', '1')
+
+  for (const returning of [false, true]) {
+    // When both ends change Markdown replaces the intervening blocks too.
+    await scroller.evaluate((el, returning) => {
+      const markdown = el.querySelector('.markdown')!
+      const start = markdown.querySelector('pre')!
+      const end = markdown.querySelector<HTMLParagraphElement>('p:last-of-type')!
+      const next = markdown.cloneNode(true) as HTMLElement
+      next.querySelector('pre')!.style.height = `${start.offsetHeight + (returning ? 240 : -160)}px`
+      next.querySelector<HTMLParagraphElement>('p:last-of-type')!.style.height = `${end.offsetHeight + 240}px`
+      if (returning)
+        el.scrollTop = el.scrollHeight
+      markdown.replaceChildren(...next.childNodes)
+    }, returning)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    if (returning) {
+      await expect.poll(gap).toBeLessThan(2)
+      await expect(latest).toHaveCount(0)
+    }
+    else {
+      expect(await gap()).toBeGreaterThan(110)
+      await expect(latest).toBeVisible()
+    }
+  }
+})
+
+test('an image loading within a long paragraph preserves the visible lines', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Image above the reader')
+  const text = 'Detail line.  \n'.repeat(60)
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'media', type: 'agent_message', text } })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const paragraph = scroller.locator('.markdown p').last()
+  await paragraph.evaluate((p) => {
+    const image = document.createElement('img')
+    image.style.cssText = 'display:block;width:200px;height:28px'
+    p.prepend(image)
+  })
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate(el => el.scrollTop -= 120)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await paragraph.locator('img').evaluate(image => image.style.height = '240px')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await gap()).toBeGreaterThan(110)
+  await expect(latest).toBeVisible()
+})
+
+test('a failed video preview does not move a reader to the streamed tail', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Video above the reader')
+  const text = `${'Earlier paragraph.\n\n'.repeat(30)}Clip\n\nDetails.\n\nFinal paragraph.`
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'preview', type: 'agent_message', text } })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const paragraph = scroller.getByText('Clip', { exact: true })
+  await paragraph.evaluate((p) => {
+    const video = document.createElement('video')
+    video.style.cssText = 'display:block;width:300px;height:150px'
+    p.prepend(video)
+    const feed = p.closest('.activity-scroll')!
+    const last = p.parentElement!.querySelector<HTMLParagraphElement>('p:last-of-type')!
+    const afterClip = feed.scrollHeight - (p.getBoundingClientRect().top - feed.getBoundingClientRect().top + feed.scrollTop)
+    last.style.height = `${last.offsetHeight + feed.clientHeight + 240 - afterClip}px`
+  })
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate(el => el.scrollTop -= 160)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await paragraph.evaluate((p) => {
+    const last = p.parentElement!.querySelector<HTMLParagraphElement>('p:last-of-type')!
+    const height = last.offsetHeight
+    p.closest('.activity-scroll')!.scrollTop -= 30
+    p.querySelector('video')!.remove()
+    last.style.height = `${height + 300}px`
+  })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await gap()).toBeGreaterThan(150)
+  await expect(latest).toBeVisible()
+})
+
+for (const motion of ['partial return', 'full return', 'short step down', 'step up'] as const) {
+  test(`a resizing preview preserves a ${motion}`, async ({ page, workspace }) => {
+    const returning = motion === 'full return'
+    const inside = motion === 'short step down' || motion === 'step up'
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.chatRun(chat.id, 'Scroll past a preview')
+    const text = 'Detail paragraph.\n\n'.repeat(50)
+    workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'preview', type: 'agent_message', text } })
+    await page.goto(workspacePath(`/chats/${chat.slug}`))
+    await authenticateWorkspace(page)
+    const scroller = page.getByRole('region', { name: 'Activity output' })
+    const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+    await expect(scroller.locator('.markdown p').last()).toBeAttached()
+    await scroller.evaluate((el, { returning, inside }) => {
+      const blocks = el.querySelectorAll<HTMLParagraphElement>('.markdown p')
+      const image = document.createElement('img')
+      image.style.cssText = `display:block;width:200px;height:${inside ? 300 : returning ? 120 : 40}px`
+      if (inside)
+        el.style.maxHeight = '500px'
+      const preview = blocks[inside ? 37 : 35]!
+      preview.replaceChildren(image)
+      const last = blocks[49]!
+      const afterImage = el.scrollHeight - (preview.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop)
+      // Start 205px inside the tall preview or 40px above the shorter one.
+      const distance = inside ? 455 : 210
+      last.style.height = `${last.offsetHeight + el.clientHeight + distance - afterImage}px`
+    }, { returning, inside })
+    const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+    await expect.poll(gap).toBeLessThan(2)
+    await scroller.evaluate(el => el.scrollTop -= 250)
+    await expect(latest).toHaveCSS('opacity', '1')
+    await scroller.evaluate((el, { returning, inside, motion }) => {
+      const last = el.querySelectorAll<HTMLParagraphElement>('.markdown p')[49]!
+      const height = last.offsetHeight
+      const image = el.querySelector<HTMLImageElement>('.markdown img')!
+      if (inside) {
+        // The text after the preview shifts much farther than the reader.
+        el.scrollTop += motion === 'step up' ? -20 : 20
+        if (motion === 'step up')
+          last.style.height = `${height + 300}px`
+        else
+          el.style.maxHeight = `${el.clientHeight - 100}px`
+        image.style.height = '80px'
+        image.dispatchEvent(new Event('load'))
+        return
+      }
+
+      el.scrollTop += returning ? 250 : 120
+      image.style.height = returning ? '20px' : '260px'
+      if (returning)
+        last.style.height = `${height + 130}px`
+    }, { returning, inside, motion })
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    if (returning) {
+      await expect.poll(gap).toBeLessThan(2)
+      await expect(latest).toHaveCount(0)
+    }
+    else {
+      expect(await gap()).toBeGreaterThan(inside ? 105 : 110)
+      await expect(latest).toBeVisible()
+    }
+  })
+}
+
+for (const motion of [
+  'up',
+  'up before reflow',
+  'up to the old limit',
+  'up by wheel',
+  'up by keyboard',
+  'paused as the queue clears',
+  'up as the queue clears',
+  'to the end by wheel',
+  'to the end as the preview shrinks',
+  'paused during late metadata',
+  'to the end',
+  'to the end before failure',
+] as const) {
+  test(`a composer resize with a changing preview (${motion})`, async ({ page, workspace }) => {
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.chatRun(chat.id, 'Video and composer')
+    const text = 'Detail paragraph.\n\n'.repeat(40)
+    workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'media', type: 'agent_message', text } })
+    await page.goto(workspacePath(`/chats/${chat.slug}`))
+    await authenticateWorkspace(page)
+    const scroller = page.getByRole('region', { name: 'Activity output' })
+    const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+    const clearing = motion === 'paused as the queue clears' || motion === 'up as the queue clears'
+    if (clearing)
+      await scroller.evaluate(el => el.style.maxHeight = '350px')
+    await scroller.locator('.markdown p').first().evaluate((p) => {
+      const video = document.createElement('video')
+      video.style.cssText = 'display:block;width:200px;height:150px'
+      p.prepend(video)
+    })
+    const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+    await expect.poll(gap).toBeLessThan(2)
+    await scroller.evaluate(el => el.scrollTop -= 120)
+    await expect(latest).toHaveCSS('opacity', '1')
+    if (clearing) {
+      await scroller.evaluate((el, up) => {
+        if (up)
+          el.scrollTop -= 30
+        el.querySelector('video')!.style.height = '290px'
+        // Native anchoring moves scrollTop down before the queue clears.
+        void el.scrollTop
+        el.style.maxHeight = '450px'
+      }, motion === 'up as the queue clears')
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      expect(await gap()).toBeGreaterThan(15)
+      await expect(latest).toBeVisible()
+      return
+    }
+
+    if (motion === 'to the end by wheel' || motion === 'to the end as the preview shrinks') {
+      await scroller.hover()
+      await scroller.evaluate((el, shrink) => {
+        const video = el.querySelector('video')!
+        const height = el.clientHeight
+        const gap = el.scrollHeight - height - el.scrollTop
+        el.addEventListener('scroll', function atEnd() {
+          if (el.scrollHeight - height - el.scrollTop >= 2)
+            return
+          el.removeEventListener('scroll', atEnd, true)
+          video.style.height = shrink ? '60px' : `${video.offsetHeight + gap}px`
+          if (shrink)
+            void el.scrollTop
+          el.style.maxHeight = `${height - 80}px`
+          video.dispatchEvent(new Event('loadedmetadata'))
+        }, { capture: true })
+      }, motion === 'to the end as the preview shrinks')
+      await page.mouse.wheel(0, 350)
+      await expect.poll(() => scroller.evaluate(el => el.style.maxHeight)).not.toBe('')
+      await expect.poll(gap).toBeLessThan(2)
+      await expect(latest).toHaveCount(0)
+      return
+    }
+
+    if (motion === 'up by wheel' || motion === 'up by keyboard') {
+      // The preview may already have grown by the time metadata is delivered.
+      await scroller.focus()
+      await scroller.hover()
+      await scroller.evaluate((el) => {
+        el.addEventListener('scroll', () => {
+          const video = el.querySelector('video')!
+          const height = el.clientHeight
+          const gap = el.scrollHeight - height - el.scrollTop
+          video.style.height = `${video.offsetHeight + gap}px`
+          void el.scrollTop
+          el.style.maxHeight = `${height - 110}px`
+          video.dispatchEvent(new Event('loadedmetadata'))
+        }, { capture: true, once: true })
+      })
+      if (motion === 'up by keyboard')
+        await page.keyboard.press('ArrowUp')
+      else
+        await page.mouse.wheel(0, -30)
+      await expect.poll(gap).toBeGreaterThan(220)
+      await expect(latest).toHaveCSS('opacity', '1')
+      expect(await gap()).toBeGreaterThan(220)
+      return
+    }
+
+    await scroller.evaluate(async (el, motion) => {
+      const video = el.querySelector('video')!
+      const height = el.clientHeight
+      if (motion === 'to the end before failure') {
+        // The real error event reaches the reader before the failed preview
+        // is removed. Simulate a return whose scroll event is still pending.
+        await new Promise<void>((resolve) => {
+          window.addEventListener('error', () => el.scrollTop = el.scrollHeight, { capture: true, once: true })
+          video.addEventListener('error', () => {
+            video.remove()
+            void el.scrollTop
+            el.style.maxHeight = `${height - 200}px`
+            resolve()
+          }, { once: true })
+          video.src = 'data:video/mp4,invalid'
+        })
+        return
+      }
+
+      if (motion === 'paused during late metadata') {
+        video.style.height = '270px'
+        void el.scrollTop
+        el.style.maxHeight = `${height - 110}px`
+        video.dispatchEvent(new Event('loadedmetadata'))
+        return
+      }
+
+      el.scrollTop = motion === 'to the end' ? el.scrollHeight : el.scrollTop - 30
+      if (motion === 'up')
+        video.remove()
+      else
+        video.style.height = motion === 'up to the old limit' ? '300px' : '360px'
+      // The browser can anchor to text after the preview before the composer resizes.
+      if (motion === 'up before reflow' || motion === 'up to the old limit') {
+        video.dispatchEvent(new Event('loadedmetadata'))
+        void el.scrollTop
+      }
+
+      el.style.maxHeight = `${height - 200}px`
+    }, motion)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    if (motion.startsWith('to the end')) {
+      await expect.poll(gap).toBeLessThan(2)
+      await expect(latest).toHaveCount(0)
+    }
+    else {
+      expect(await gap()).toBeGreaterThan(150)
+      await expect(latest).toBeVisible()
+    }
+  })
+}
+
+test('a width change keeps a reader paused even if text above reflows', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Responsive reply')
+  const text = 'Review the complete layout and include desktop and phone examples.\n\n'.repeat(7) + 'More details.\n\n'.repeat(24)
+  workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'responsive', type: 'agent_message', text } })
+  await page.setViewportSize({ width: 1500, height: 720 })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  await expect(scroller.locator('.markdown p').last()).toBeAttached()
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate(el => el.scrollTop -= 120)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await scroller.evaluate(el => el.style.width = '430px')
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await gap()).toBeGreaterThan(60)
+  await expect(latest).toBeVisible()
+
+  await latest.click()
+  await expect(latest).toHaveCount(0)
+  await page.setViewportSize({ width: 1500, height: 720 })
+  await scroller.evaluate((el) => {
+    el.style.width = '500px'
+    const last = el.querySelector<HTMLParagraphElement>('.markdown p:last-of-type')!
+    last.style.aspectRatio = '2'
+  })
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate(el => el.scrollTop -= 120)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await scroller.evaluate((el) => {
+    el.scrollTop -= 70
+    el.style.width = '820px'
+  })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await gap()).toBeGreaterThan(60)
+  await expect(latest).toBeVisible()
+})
+
+test('a return just before an older page renders keeps following new output', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Return during pagination')
+  workspace.service.store.seedEvents(chat.id, Array.from({ length: 310 }, (_, index) => {
+    const text = `Pagination example ${index}.`
+    return { type: 'item.completed', text, payload: { item: { id: `line-${index}`, type: 'agent_message', text } } }
+  }))
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  await expect(scroller.getByText('Pagination example 309.', { exact: true })).toBeAttached()
+  await expect(scroller.getByText('Pagination example 0.', { exact: true })).toHaveCount(0)
+
+  // Return in the response task so Vue prepends the page before the scroll event.
+  await scroller.evaluate((el) => {
+    const text = Response.prototype.text
+    Response.prototype.text = async function () {
+      const body = await text.call(this)
+      if (this.url.includes('/history?')) {
+        Response.prototype.text = text
+        el.scrollTop = el.scrollHeight
+      }
+
+      return body
+    }
+
+    el.scrollTop = 100
+  })
+  await expect(scroller.getByText('Pagination example 0.', { exact: true })).toBeAttached()
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.locator('.activity-message').last().evaluate((last) => {
+    last.style.height = `${last.getBoundingClientRect().height + 240}px`
+  })
+  await expect.poll(gap).toBeLessThan(2)
+  await expect(page.getByRole('button', { name: 'Latest messages', exact: true })).toHaveCount(0)
+})
+
+for (const withOutcome of [false, true]) {
+  test(`a folded plan preserves reading with ${withOutcome ? 'a new outcome' : 'a longer reply'}`, async ({ page, workspace }) => {
+    await useRelayForHttpMocks(page)
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.chatRun(chat.id, 'Plan and outcome')
+    const items = Array.from({ length: 10 }, (_, index) => ({ text: `Plan step ${index}`, status: 'pending' }))
+    workspace.service.store.event(chat.id, 'item.updated', '', { item: { id: 'plan', type: 'todo_list', items } })
+    const text = 'Detail paragraph.\n\n'.repeat(withOutcome ? 40 : 16)
+    workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: 'tail', type: 'agent_message', text } })
+
+    // Deliver the plan completion and the reply change in one live update.
+    await page.addInitScript((withOutcome) => {
+      // A pageshow can reopen the stream with a cursor and no plan replay.
+      // Keep the original batch but send the change to the active connection.
+      let deliver: (event: MessageEvent) => boolean
+      window.EventSource = class extends EventSource {
+        constructor(url: string | URL, options?: EventSourceInit) {
+          super(url, options)
+          if (!/\/chats\/[^/]+\/stream\?/.test(this.url))
+            return
+          deliver = this.dispatchEvent.bind(this)
+          this.addEventListener('batch', (event) => {
+            const batch = JSON.parse(event.data)
+            const plan = batch.events.find((entry: any) => entry.payload?.item?.type === 'todo_list')
+            if (!plan || !batch.state?.execution)
+              return
+            window.addEventListener('finish-plan', () => {
+              const id = Number(event.lastEventId) + 1
+              plan.id = id
+              for (const step of plan.payload.item.items)
+                step.status = 'completed'
+              batch.events = [plan]
+              batch.reset = false
+              if (withOutcome) {
+                batch.entries = []
+                batch.state.execution.outcome = {
+                  status: 'blocked',
+                  reason: 'Waiting for approval.\n\n'.repeat(10),
+                  evidence: [],
+                  reportedAt: Date.now(),
+                  messageId: 'message',
+                }
+              }
+              else {
+                const reply = batch.entries.find((change: any) => change.entry?.content.kind === 'agentMessage')
+                reply.entry.revision++
+                reply.entry.content.text += '\n\nMore output.\n\n'.repeat(12)
+                batch.entries = [reply]
+              }
+
+              deliver(new MessageEvent('batch', { lastEventId: String(id), data: JSON.stringify(batch) }))
+            }, { once: true })
+          }, { once: true })
+        }
+      }
+    }, withOutcome)
+    await page.goto(workspacePath(`/chats/${chat.slug}`))
+    await authenticateWorkspace(page)
+    const scroller = page.getByRole('region', { name: 'Activity output' })
+    const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+    await expect(scroller.getByTestId('agent-plan')).toBeAttached()
+    await expect(scroller.locator('.markdown p').last()).toBeAttached()
+    const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+    await expect.poll(gap).toBeLessThan(2)
+    await scroller.evaluate((el, withOutcome) => {
+      const first = el.querySelector('.markdown p')!
+      if (withOutcome)
+        el.scrollTop -= 120
+      else
+        el.scrollTop += first.getBoundingClientRect().top - el.getBoundingClientRect().top + 20
+    }, withOutcome)
+    await expect(latest).toHaveCSS('opacity', '1')
+    await scroller.evaluate((el) => {
+      el.scrollTop -= 120
+      window.dispatchEvent(new Event('finish-plan'))
+    })
+    if (withOutcome)
+      await expect(scroller.getByRole('region', { name: 'Task outcome' })).toBeVisible()
+    else
+      await expect(scroller.getByText('More output.', { exact: true }).first()).toBeAttached()
+    await expect(scroller.getByTestId('agent-plan')).toContainText('Plan complete')
+    await expect(latest).toHaveCSS('opacity', '1')
+    expect(await gap()).toBeGreaterThan(110)
+  })
+}
+
+test('a changing plan preserves a paused reader and follows through a temporary shrink', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this plan' })
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  const items = Array.from({ length: 60 }, (_, index) => ({ text: `Plan step ${index}`, status: 'pending' }))
+  workspace.service.store.event(chat.id, 'item.updated', '', {
+    item: {
+      id: 'plan',
+      type: 'todo_list',
+      explanation: 'Work in order.',
+      items,
+    },
+  })
+  await page.goto(workspacePath(`/chats/${chat.slug}`))
+  await authenticateWorkspace(page)
+  const scroller = page.getByRole('region', { name: 'Activity output' })
+  const latest = page.getByRole('button', { name: 'Latest messages', exact: true })
+  const plan = scroller.getByTestId('agent-plan')
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await expect(plan.getByTestId('plan-step')).toHaveCount(60)
+  await expect.poll(gap).toBeLessThan(2)
+
+  await scroller.evaluate(el => el.scrollTop -= 150)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await plan.locator('p').evaluate((explanation) => {
+    explanation.style.height = `${explanation.getBoundingClientRect().height + 200}px`
+  })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await gap()).toBeGreaterThan(140)
+  await latest.click()
+  await expect(latest).toHaveCount(0)
+
+  // A plan can shrink and force layout before the next chunk arrives.
+  await plan.evaluate((card) => {
+    card.querySelector('p')!.style.height = ''
+    const step = card.querySelector('li:last-child') as HTMLElement
+    step.style.height = `${step.offsetHeight + 300}px`
+  })
+  await expect.poll(gap).toBeLessThan(2)
+  await expect(latest).toHaveCount(0)
+
+  // A taller composer and shorter block can cancel out. A real scroll
+  // up still moves away from the end even as the content gets shorter.
+  await scroller.evaluate((el) => {
+    const step = el.querySelector<HTMLElement>('[data-testid="agent-plan"] li:last-child')!
+    const height = step.offsetHeight
+    el.scrollTop -= 100
+    el.style.maxHeight = `${el.clientHeight - 140}px`
+    step.style.height = `${height - 140}px`
+  })
+  await expect(latest).toHaveCSS('opacity', '1')
+  expect(await gap()).toBeGreaterThan(95)
+
+  // The composer still takes 140px here. A 40px downward movement
+  // reaches the actual end as the viewport regains those 140px.
+  await latest.click()
+  await expect(latest).toHaveCount(0)
+  await scroller.evaluate(el => el.scrollTop -= 180)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await scroller.evaluate((el) => {
+    el.scrollTop += 40
+    el.style.maxHeight = ''
+  })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate((el) => {
+    const step = el.querySelector<HTMLElement>('[data-testid="agent-plan"] li:last-child')!
+    step.style.height = `${step.offsetHeight + 240}px`
+  })
+  await expect.poll(gap).toBeLessThan(2)
+  await expect(latest).toHaveCount(0)
+
+  // Pause across the boundary between the plan and the next reply.
+  // When the steps fold, movement of that reply isn't reader progress.
+  await scroller.evaluate((el) => {
+    const reply = document.createElement('article')
+    reply.style.height = `${el.clientHeight}px`
+    el.querySelector('[data-testid="agent-plan"]')!.after(reply)
+  })
+  await expect.poll(gap).toBeLessThan(2)
+  await scroller.evaluate(el => el.scrollTop -= 150)
+  await expect(latest).toHaveCSS('opacity', '1')
+  await plan.evaluate((card) => {
+    const steps = card.querySelector(':scope > div') as HTMLElement
+    const reply = card.nextElementSibling as HTMLElement
+    const expanded = steps.offsetHeight
+    const feed = card.closest('.activity-scroll')!
+    feed.scrollTop -= 50
+    steps.remove()
+    reply.style.height = `${reply.offsetHeight + expanded + 100}px`
+  })
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  expect(await gap()).toBeGreaterThan(95)
+  await expect(latest).toBeVisible()
 })
 
 test('following stays at the end when an older message shrinks as a reply arrives', async ({ page, workspace }) => {
@@ -373,12 +1208,26 @@ test('following stays at the end when an older message shrinks as a reply arrive
   const messages = scroller.locator('.activity-message')
   await expect(messages.nth(1)).toBeAttached()
 
+  // The old reply briefly fits when the composer shrinks. Force that layout
+  // before more text arrives, without waiting for the clamped scroll event.
+  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
+  await scroller.evaluate((el) => {
+    const conversation = el.querySelector<HTMLElement>('.activity-conversation')!
+    el.style.maxHeight = `${conversation.offsetHeight - 20}px`
+  })
+  await expect.poll(() => scroller.evaluate(el => el.scrollTop)).toBeGreaterThan(10)
+  await scroller.evaluate((el) => {
+    el.style.maxHeight = ''
+    const reply = el.querySelectorAll<HTMLElement>('.activity-message')[1]!
+    reply.style.height = `${el.clientHeight + 200}px`
+  })
+  await expect.poll(gap).toBeLessThan(2)
+
   // Give the browser a visible reply to anchor below an off-screen message.
   await messages.evaluateAll((rows) => {
     rows[0]!.style.height = '1000px'
     rows[1]!.style.height = '500px'
   })
-  const gap = () => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)
   await expect.poll(gap).toBeLessThan(2)
   // Let the browser select its scroll anchor before changing both ends at once.
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
