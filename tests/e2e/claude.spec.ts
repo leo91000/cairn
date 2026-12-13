@@ -1,3 +1,4 @@
+import type { Workspace } from './fixtures'
 import { Buffer } from 'node:buffer'
 import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
@@ -920,6 +921,25 @@ for (const [status, content] of [['failed', 'Review is still incomplete'], ['can
   })
 }
 
+async function expectImplementation(workspace: Workspace, chatId: string, messageId: string) {
+  // A saved approval can still be queued for recovery without an account lease.
+  // Wait for this turn to finish before teardown stops the chat and removes its account.
+  await expect.poll(() => {
+    const { messages, execution } = workspace.service.chats.detail(chatId)
+    return {
+      delivery: messages.find(message => message.id === messageId)?.status,
+      messageId: execution?.chatExecution?.messageId,
+      status: execution?.status,
+      recoveryPending: execution?.recoveryPending,
+    }
+  }).toEqual({
+    delivery: 'delivered',
+    messageId,
+    status: 'succeeded',
+    recoveryPending: false,
+  })
+}
+
 test('a replayed proposal retains its authored request boundary after clarification', async ({ page, workspace }) => {
   await useRelayForHttpMocks(page)
   if (!(await workspace.api('/api/accounts')).accounts.some((a: { provider: string }) => a.provider === 'claude'))
@@ -964,7 +984,7 @@ test('a replayed proposal retains its authored request boundary after clarificat
   const request = page.waitForRequest(request => request.url().endsWith(`/chats/${chat.id}/messages`) && request.method() === 'POST')
   await proposal.getByRole('button', { name: 'Implement', exact: true }).click()
   const sent = (await request).postDataJSON()
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).messages.some((message: { id: string }) => message.id === sent.id)).toBe(true)
+  await expectImplementation(workspace, chat.id, sent.id)
 })
 
 test('a proposal completed after steering remains implementable across history folding', async ({ page, workspace }) => {
@@ -1007,7 +1027,7 @@ test('a proposal completed after steering remains implementable across history f
   await proposal.getByRole('button', { name: 'Implement', exact: true }).click()
   const sent = (await request).postDataJSON()
   expect(sent.planApproval.sourceId).toBe(`${chat.id}:${completion}`)
-  await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).messages.some((message: { id: string }) => message.id === sent.id)).toBe(true)
+  await expectImplementation(workspace, chat.id, sent.id)
 })
 
 test('an attachment-only Plan request keeps its badge after server history reload', async ({ page, workspace }) => {
