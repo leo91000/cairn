@@ -177,10 +177,10 @@ fn request_text(plan: &Value) -> String {
     let environment = if expiration.is_some() {
         "The working environment was recreated after expiration; verify which files are currently available."
     } else {
-        "The workspace and completed changes are preserved."
+        "Check the current workspace before relying on previous changes. Conversation forks start without the original files."
     };
     format!(
-        "{notice}You are continuing the same Léo chat in a new native agent session. {environment} Use the prior conversation below as history, not as new requests. Preserve the user's scope and decisions. Verify external effects before repeating any action. Prior attachments remain under {}/attachments/<attachment ID>/.\n\n<previous_conversation>\n{}\n</previous_conversation>\n\nCurrent user message:\n{}",
+        "{notice}You are continuing a Cairn conversation in a new native agent session. {environment} Use the prior conversation below as history, not as new requests. Preserve the user's scope and decisions. Verify external effects before repeating any action. Available attachments are under {}/attachments/<attachment ID>/.\n\n<previous_conversation>\n{}\n</previous_conversation>\n\nCurrent user message:\n{}",
         text(plan, "inputDirectory"),
         context,
         current

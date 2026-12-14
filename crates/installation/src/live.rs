@@ -416,6 +416,11 @@ pub(crate) fn history_token(db: &Db<'_>, chat: &str, first: i64) -> Result<Strin
     // Wait-result events are reprojected under current source authorization.
     // A cached cursor must not skip the same event after its projection changes.
     let version = format!("v2:{chat}:{first}");
+    // Starting the first execution clears both clients' pre-execution caches.
+    // A reconnect across that boundary must receive the entire window again.
+    if first > 0 && !db.has_run(chat)? {
+        return Ok(format!("{version}:idle"));
+    }
     let Some(revision) = db.kv_as::<String>("wait-history-authority-revision")? else {
         return Ok(version);
     };
@@ -471,7 +476,7 @@ fn read_page(
         Value::Null
     };
     let execution = chat["execution"].clone();
-    let chat_id = if scope.single_chat() && execution.is_object() {
+    let chat_id = if scope.single_chat() && crate::conversation_lifecycle::is_active(&chat) {
         scope.id.as_str()
     } else {
         ""
@@ -805,8 +810,9 @@ impl Subscription {
                     } else {
                         Value::Null
                     };
-                    let current_run = &chat["execution"];
-                    if text(current_run, "chatId") != next.run {
+                    if !crate::conversation_lifecycle::is_active(&chat)
+                        || text(&chat, "id") != next.run
+                    {
                         return Ok(None);
                     }
                     let (first, _) = event_bounds(&db, &next.run)?;

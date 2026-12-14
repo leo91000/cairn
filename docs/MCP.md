@@ -1,5 +1,15 @@
 # MCP, OAuth, and connector setup
 
+## Fork a conversation
+
+Both MCP surfaces expose `fork_chat` with `manage`. Supply `chatId` and a fresh UUID
+`requestId`. Optionally pass the numeric `entry.source` from `read_chat_timeline` as
+`eventId` to include that delivered user message or completed reply and stop there.
+Omit it for the latest committed messages. Retry with the identical request to get
+the same conversation even if more messages have arrived. Reusing the UUID with
+different arguments fails. The returned chat starts idle. Use `send_chat_message`
+to continue. See [what is copied](chats.md#fork-a-conversation).
+
 ## Endpoint and protocol
 
 Use `https://agents.example.com/mcp`. The Rust endpoint implements the
@@ -285,7 +295,7 @@ freely composed ordinary messages.
 | Scope | Conversation operations |
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
-| `manage` | `create_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
+| `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
 | `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and

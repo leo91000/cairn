@@ -355,8 +355,8 @@ fn gate(
                 .as_str()
                 .unwrap_or(crate::config::MAIN_AGENT_ID),
         ),
-        // Deleting a conversation needs its own agent, even for a delegated task.
-        ("DELETE", ["chats", id]) => {
+        // Deleting or forking a conversation needs its own agent, even for a delegated task.
+        ("DELETE", ["chats", id]) | ("POST", ["chats", id, "fork"]) => {
             let chat = required(db.conversation(id)?, "Chat not found")?;
             require_agent(db, identity, &chat.agent_id)
         }

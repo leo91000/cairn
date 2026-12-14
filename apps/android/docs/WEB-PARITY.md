@@ -1,5 +1,18 @@
 # Android 0.6.0 / web parity
 
+## Fork de conversation
+
+Sous chaque message, **Copier le message** copie le texte et **Forker à
+partir de ce message** présélectionne la coupure. Android affiche les actions
+en permanence, comme le web tactile. À la souris et au clavier, elles
+apparaissent au survol ou à la prise de focus. La copie locale utilise le
+même texte que les lectures MCP de la chronologie.
+
+Dans les options, **Forker** sur Android et **Fork conversation** sur le web
+ouvrent un sélecteur natif des messages chargés. Le choix par défaut inclut
+le dernier échange disponible. Les deux clients ouvrent la copie indépendante
+et utilisent la même opération et les mêmes droits que dans [ADR-0098](../../../docs/adr/0098-conversation-forks.md).
+
 ## Sessions Live
 
 Le propriétaire ouvre les sessions depuis les options de la conversation sur

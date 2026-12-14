@@ -67,6 +67,7 @@ import build.cairn.contracts.ChatMessageReference
 import build.cairn.contracts.CreateChatInput
 import build.cairn.contracts.EditChatMessage
 import build.cairn.contracts.EditChatMessageInput
+import build.cairn.contracts.ForkChatInput
 import build.cairn.contracts.PlanApproval
 import build.cairn.contracts.RenameChatInput
 import build.cairn.contracts.ResumeChatInput
@@ -79,6 +80,7 @@ import build.cairn.contracts.createChat
 import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
+import build.cairn.contracts.forkChat
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
 import build.cairn.contracts.resumeChat
@@ -238,6 +240,8 @@ internal fun ChatPage(
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
+    var point by remember(id) { mutableStateOf<Long?>(null) }
+    var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
     var cancelledExpanded by rememberSaveable(id) { mutableStateOf(false) }
     BackHandler(selected && fullscreen) { fullscreen = false }
@@ -1165,6 +1169,18 @@ internal fun ChatPage(
                                             renaming = true
                                         },
                                     )
+                                if (
+                                    chat?.lifecycle == "active" &&
+                                        canUseAgent(state.usableAgents, chat.agentId)
+                                )
+                                    DropdownMenuItem(
+                                        text = { Text("Forker") },
+                                        onClick = {
+                                            menu = false
+                                            point = null
+                                            forking = true
+                                        },
+                                    )
                                 chat
                                     ?.compaction
                                     ?.takeIf {
@@ -1628,7 +1644,7 @@ internal fun ChatPage(
                                             )
                                         }
                                     items(timeline, key = { messageKey(it) }) {
-                                        Box(Modifier.animateItem(arrivalFade, null, null)) {
+                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
@@ -1675,6 +1691,18 @@ internal fun ChatPage(
                                                             attachments.isEmpty() &&
                                                             rejected.isEmpty(),
                                                 )
+                                                if (it.message && it.card != null && chat != null) {
+                                                    MessageActions(
+                                                        it.card,
+                                                        canUseAgent(
+                                                            state.usableAgents,
+                                                            chat.agentId,
+                                                        ) && chat.lifecycle == "active",
+                                                    ) { source ->
+                                                        point = source
+                                                        forking = true
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2398,6 +2426,85 @@ internal fun ChatPage(
                 key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }
+            if (forking && chat != null && !readOnly) {
+                val points =
+                    remember(live.entries) {
+                        live.entries
+                            .asReversed()
+                            .filter { it.canForkHere() }
+                            .map { card ->
+                                val speaker = if (card.userMessage) "Vous" else "Agent"
+                                val preview = card.messageText().take(80).ifBlank { "Pièce jointe" }
+                                card.source to "$speaker · $preview"
+                            }
+                    }
+                var expanded by remember { mutableStateOf(false) }
+                val request = remember(point) { UUID.randomUUID().toString() }
+                AlertDialog(
+                    onDismissRequest = { if (!state.busy) forking = false },
+                    title = { Text("Forker la conversation") },
+                    text = {
+                        Column {
+                            Text(
+                                "Copier les messages livrés et les réponses terminées avec le même agent et le même projet. La session et l’espace de travail seront neufs, avec les réglages de l’agent. Les fichiers et les tâches restent ici."
+                            )
+                            Text("Copier jusqu’au message")
+                            Box {
+                                TextButton({ expanded = true }, enabled = !state.busy) {
+                                    Text(
+                                        points.find { it.first == point }?.second
+                                            ?: "Dernier message"
+                                    )
+                                }
+                                DropdownMenu(expanded, { expanded = false }) {
+                                    DropdownMenuItem(
+                                        { Text("Dernier message") },
+                                        {
+                                            point = null
+                                            expanded = false
+                                        },
+                                    )
+                                    points.forEach { (source, label) ->
+                                        DropdownMenuItem(
+                                            { Text(label) },
+                                            {
+                                                point = source
+                                                expanded = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            if (!state.error.isNullOrBlank())
+                                Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton({ forking = false }, enabled = !state.busy) { Text("Annuler") }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            {
+                                vm.perform {
+                                    val fork =
+                                        api.forkChat(
+                                            ForkChatInput(
+                                                chatId = chat.id,
+                                                eventId = point,
+                                                requestId = request,
+                                            )
+                                        )
+                                    forking = false
+                                    openChat(fork.id)
+                                }
+                            },
+                            enabled = !state.busy,
+                        ) {
+                            Text("Forker")
+                        }
+                    },
+                )
+            }
             if (renaming && chat != null)
                 ConversationRename(chat.title, state.busy, state.error, { renaming = false }) {
                     title,
@@ -2637,6 +2744,52 @@ internal fun ConversationTechnicalDetailsSection(execution: ConversationExecutio
             execution.sessionId
                 ?.takeIf { it.isNotBlank() }
                 ?.let { sessionId -> Code("Session : $sessionId") }
+        }
+    }
+}
+
+// A stopped draft settles on a later event than the last text snapshot.
+private fun TimelineCard.canForkHere(): Boolean =
+    when (val item = content) {
+        is build.cairn.contracts.TimelineContent.A -> true
+        is build.cairn.contracts.TimelineContent.B ->
+            item.state == "done" && source == revision && item.echo != true
+        else -> false
+    }
+
+@Composable
+private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val text = card.messageText()
+    val showFork = canFork && card.canForkHere()
+    if (text.isEmpty() && !showFork) return
+
+    CompositionLocalProvider(
+        LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
+        ) {
+            if (text.isNotEmpty()) {
+                var copied by remember(card.source) { mutableStateOf(false) }
+                if (copied)
+                    LaunchedEffect(Unit) {
+                        kotlinx.coroutines.delay(2000)
+                        copied = false
+                    }
+                ActionIcon(
+                    if (copied) "Message copié" else "Copier le message",
+                    if (copied) Icons.Default.Check else CairnIcons.Copy,
+                ) {
+                    context
+                        .getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("Message", text))
+                    copied = true
+                }
+            }
+            if (showFork)
+                ActionIcon("Forker à partir de ce message", CairnIcons.Branch) { fork(card.source) }
         }
     }
 }

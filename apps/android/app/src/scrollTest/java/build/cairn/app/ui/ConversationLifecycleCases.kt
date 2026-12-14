@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -29,8 +30,20 @@ abstract class ConversationLifecycleCases {
     @Test
     fun deletingWorkingConversationFromFilRequiresConfirmation() = withConversation(true, true)
 
-    private fun withConversation(fromFil: Boolean, working: Boolean = false) {
+    @Test fun forkingOpensTheNewConversation() = withConversation(false, fork = true)
+
+    @Test fun copyAndForkFromAReply() = withConversation(false, fork = true, fromReply = true)
+
+    private fun withConversation(
+        fromFil: Boolean,
+        working: Boolean = false,
+        fork: Boolean = false,
+        fromReply: Boolean = false,
+    ) {
         MockWebServer().use { server ->
+            val forkId = "00000000-0000-4000-8000-000000000100"
+            val opened = CopyOnWriteArrayList<String>()
+            val forks = CopyOnWriteArrayList<String>()
             val deleted = AtomicBoolean(false)
             val deletes = CopyOnWriteArrayList<String>()
             val chat =
@@ -59,11 +72,52 @@ abstract class ConversationLifecycleCases {
                         ) {
                             val current =
                                 chat.copy(lifecycle = if (deleted.get()) "deleted" else "active")
+                            val entries =
+                                if (fork)
+                                    listOf(
+                                        build.cairn.contracts.TimelineChange.A(
+                                            TimelineCard(
+                                                id = "message:7",
+                                                chatId = chat.id,
+                                                position = 7,
+                                                source = 9,
+                                                revision = 9,
+                                                turn = 1,
+                                                attempt = 0,
+                                                createdAt = 1,
+                                                updatedAt = 2,
+                                                content =
+                                                    build.cairn.contracts.TimelineContent.B(
+                                                        itemId = "reply",
+                                                        state = "done",
+                                                        text = "Une réponse",
+                                                    ),
+                                            )
+                                        )
+                                    )
+                                else emptyList()
+                            val batch =
+                                LiveBatch(
+                                    emptyList(),
+                                    LiveState(chat = current),
+                                    true,
+                                    false,
+                                    entries = entries,
+                                )
                             val frame =
-                                "event: batch\nid: 0\ndata: ${wireJson.encodeToString(LiveBatch(emptyList(), LiveState(chat = current), true, false))}\n\n"
+                                "event: batch\nid: ${if (fork) 9 else 0}\ndata: ${wireJson.encodeToString(batch)}\n\n"
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame)
+                        }
+                        if (
+                            path == "/api/installations/fixture/api/chats/${chat.id}/fork" &&
+                                request.method == "POST"
+                        ) {
+                            forks += request.body.readUtf8()
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(wireJson.encodeToString(chat.copy(id = forkId)))
                         }
                         val body =
                             when {
@@ -163,7 +217,7 @@ abstract class ConversationLifecycleCases {
                                 vm,
                                 state,
                                 selected,
-                                openChat = { selected = it },
+                                openChat = { opened += it },
                                 back = { selected = null },
                             )
                     }
@@ -174,6 +228,46 @@ abstract class ConversationLifecycleCases {
                 compose.onAllNodesWithText(chat.title).fetchSemanticsNodes().isNotEmpty()
             }
             val row = compose.onNodeWithText(chat.title)
+            if (fork) {
+                row.performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Copier le message")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                if (fromReply) {
+                    compose.onNodeWithContentDescription("Copier le message").performClick()
+                    compose.onNodeWithContentDescription("Message copié").assertExists()
+                    compose
+                        .onNodeWithContentDescription("Forker à partir de ce message")
+                        .performClick()
+                } else {
+                    compose
+                        .onNodeWithContentDescription("Options de la conversation")
+                        .performClick()
+                    compose.onNodeWithText("Forker").performClick()
+                }
+                val choice = if (fromReply) "Agent · Une réponse" else "Dernier message"
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText(choice).fetchSemanticsNodes().isNotEmpty()
+                }
+                compose
+                    .onNodeWithText("Forker")
+                    .assertIsDisplayed()
+                    .assertIsEnabled()
+                    .performSemanticsAction(SemanticsActions.OnClick)
+                compose.waitUntil(10000) {
+                    // Let the main looper resume the request after the HTTP response.
+                    compose.runOnIdle { opened.isNotEmpty() || vm.state.value.error != null }
+                }
+                assertEquals(vm.state.value.error, listOf(forkId), opened.toList())
+                val input =
+                    wireJson.decodeFromString<build.cairn.contracts.ForkChatInput>(forks.single())
+                assertEquals(chat.id, input.chatId)
+                assertEquals(if (fromReply) 9L else null, input.eventId)
+                return
+            }
             // Swiping right, or releasing a slow drag before the threshold, springs the row back.
             row.performTouchInput { swipeRight() }
             row.performTouchInput {

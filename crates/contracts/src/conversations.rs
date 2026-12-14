@@ -643,6 +643,20 @@ pub struct SendChatMessageInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForkChatInput {
+    pub chat_id: ConversationId,
+    #[serde(deserialize_with = "uuid_string")]
+    #[schemars(with = "uuid::Uuid")]
+    pub request_id: String,
+    /// Inclusive source event of a delivered user or finished assistant timeline card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1_i64, max = 9007199254740991_i64))]
+    #[ts(type = "number | null")]
+    pub event_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RenameChatInput {
     pub chat_id: ConversationId,
     pub revision: String,

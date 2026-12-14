@@ -1381,6 +1381,8 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await page.keyboard.press('ArrowDown')
   await expect(action('Rename conversation')).toBeFocused()
   await page.keyboard.press('ArrowDown')
+  await expect(action('Fork conversation')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
   await expect(action('Compact context')).toBeFocused()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
   await expect(action('Compact context')).toBeDisabled({ timeout: 15000 })
@@ -1571,4 +1573,60 @@ test('returning from Account reconciles a provisional slug draft and reload keep
     hold.resolve()
     await page.unroute(streams, delay)
   }
+})
+
+test('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const first = 'Compare two release strategies'
+  const later = 'Choose the second strategy'
+  for (const text of [first, later]) {
+    const id = randomUUID()
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text })
+    await expect.poll(() => {
+      const { execution } = workspace.service.chats.detail(chat.id)
+      return execution?.status === 'succeeded' && execution.chatExecution?.messageId === id
+    }).toBe(true)
+  }
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const messages = page.locator('.user-bubble')
+  await expect(messages.filter({ hasText: later })).toBeVisible()
+  await (await openChatDetails(page)).action('Fork conversation').click()
+  const dialog = page.getByRole('dialog', { name: 'Fork conversation' })
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText('Latest message')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.copied = value } },
+    })
+  })
+  const reply = page.locator('article.chat-message[data-item-id]').first()
+  await reply.hover()
+  await expect(reply.locator('.message-actions')).toHaveCSS('opacity', '1')
+  await reply.getByRole('button', { name: 'Fork from this message' }).click()
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText(/^Agent · /)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  const original = page.locator('article.chat-message').filter({ has: messages.filter({ hasText: first }) })
+  await original.hover()
+  await expect(original.locator('.message-actions')).toHaveCSS('opacity', '1')
+  await original.getByRole('button', { name: 'Copy message' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', first)
+  await original.getByRole('button', { name: 'Fork from this message' }).click()
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText(`You · ${first}`)
+  await dialog.getByRole('button', { name: 'Fork', exact: true }).click()
+  await expect(page.locator('.chat-header').getByRole('heading')).toHaveText(/^Fork · /)
+  await expect(messages.filter({ hasText: first })).toBeVisible()
+  await expect(messages.filter({ hasText: later })).toHaveCount(0)
+  await page.reload()
+  await expect(messages.filter({ hasText: first })).toBeVisible()
+  const followup = 'Choose the first strategy instead'
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(followup)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(messages.filter({ hasText: followup })).toBeVisible()
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await expect(messages.filter({ hasText: later })).toBeVisible()
+  await expect(messages.filter({ hasText: followup })).toHaveCount(0)
 })

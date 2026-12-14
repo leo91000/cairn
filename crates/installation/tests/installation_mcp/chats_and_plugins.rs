@@ -1187,3 +1187,148 @@ async fn timeline_page_counts_the_complete_wrapper_at_the_byte_limit() {
         assert!(entries.iter().any(|page| page["kind"] == "truncated"));
     }
 }
+
+#[tokio::test]
+async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        let main = enabled_main(&s).await;
+        let (_, client) = active_run(&s, &main).await;
+        let (source, _) = active_run(&s, &main).await;
+        let chat = text(&source, "chatId");
+        let invoke = client.caller(internal, &["manage", "read", "run"]);
+        s.store
+            .change_run_fixture(chat, json!({ "sessionId": "source-session" }))
+            .await
+            .unwrap();
+        s.store
+            .event(
+                chat,
+                &EventKind::ChatUser,
+                "First request",
+                Some(json!({
+                    "messageId": cairn_installation::config::id(),
+                    "text": "First request",
+                    "createdAt": 1,
+                })),
+            )
+            .await
+            .unwrap();
+        s.store
+            .event(
+                chat,
+                &EventKind::ItemCompleted,
+                "Reply",
+                Some(json!({
+                    "item": { "id": "reply", "type": "agent_message", "text": "Reply" },
+                })),
+            )
+            .await
+            .unwrap();
+        s.store
+            .event(
+                chat,
+                &EventKind::ChatUser,
+                "Answered a private question.",
+                Some(json!({
+                    "messageId": cairn_installation::config::id(),
+                    "text": "private value",
+                    "createdAt": 2,
+                })),
+            )
+            .await
+            .unwrap();
+        let question = cairn_installation::config::id();
+        let answer = "My answers to your questions:\n\n[{\"question\":\"Where?\",\"selected\":[],\"comment\":\"Here\"}]";
+        s.store
+            .event(
+                chat,
+                &EventKind::ChatUser,
+                answer,
+                Some(json!({
+                    "messageId": cairn_installation::config::id(),
+                    "questionId": question,
+                    "text": answer,
+                    "createdAt": 3,
+                })),
+            )
+            .await
+            .unwrap();
+        s.chat_send(
+            chat,
+            json!({
+                "id": cairn_installation::config::id(),
+                "text": "Still queued",
+            }),
+        )
+        .await
+        .unwrap();
+
+        let before = s.chat_detail(chat).await.unwrap();
+        let args = json!({ "chatId": chat, "requestId": cairn_installation::config::id() });
+        let denied = public_call(&s, &["run", "read"], "fork_chat", args.clone()).await;
+        assert_eq!(denied["result"]["isError"], true);
+        let created = invoke("fork_chat", args.clone()).await;
+        let fork = text(result(&created), "id");
+        assert_ne!(fork, chat);
+        assert_eq!(result(&invoke("fork_chat", args.clone()).await)["id"], fork);
+        let detail = result(&invoke("get_chat", json!({ "chatId": fork })).await).clone();
+        assert!(detail["chat"]["execution"].is_null());
+        assert!(detail["history"].is_string());
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 3);
+        assert!(
+            s.chat_detail(fork).await.unwrap()["questions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!detail.to_string().contains("private value"));
+        let timeline = invoke("read_chat_timeline", json!({ "chatId": fork })).await;
+        assert_eq!(
+            result(&timeline)["entries"][1]["entry"]["content"]["text"],
+            "Reply"
+        );
+        let copied = &result(&timeline)["entries"][3]["entry"]["content"];
+        assert_eq!(copied["text"], answer);
+        assert!(copied["questionId"].is_string());
+        assert_ne!(copied["questionId"], question);
+
+        let mut invalid = args;
+        invalid["eventId"] = result(&timeline)["entries"][0]["entry"]["source"].clone();
+        assert_eq!(
+            invoke("fork_chat", invalid.clone()).await["result"]["isError"],
+            true
+        );
+        invalid["requestId"] = cairn_installation::config::id().into();
+        assert_eq!(
+            invoke("fork_chat", invalid).await["result"]["isError"],
+            true
+        );
+        assert_eq!(s.chat_detail(chat).await.unwrap(), before);
+
+        s.chat_send(
+            fork,
+            json!({
+                "id": cairn_installation::config::id(),
+                "text": "Continue independently",
+            }),
+        )
+        .await
+        .unwrap();
+        s.chat_tick(&std::collections::HashSet::new())
+            .await
+            .unwrap();
+        let started = invoke("get_chat", json!({ "chatId": fork })).await;
+        assert_ne!(result(&started)["history"], detail["history"]);
+        let execution = s.store.run(fork).await.unwrap();
+        assert!(execution["sessionId"].is_null());
+        let context = text(&execution["chatExecution"], "context");
+        assert!(context.contains("First request") && context.contains("Reply"));
+        assert!(!context.contains("private value") && !context.contains("Still queued"));
+        assert_eq!(
+            s.store.run(chat).await.unwrap()["sessionId"],
+            "source-session"
+        );
+    }
+}

@@ -2817,3 +2817,105 @@ async fn a_follow_up_launch_rechecks_that_the_wait_no_longer_holds_the_queue() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn forks_follow_card_order_exclude_interrupted_drafts_and_keep_native_restrictions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let agent = cairn_contracts::AgentId(uuid::Uuid::new_v4());
+            let mut settings = json!({
+                "name": "Forkable",
+                "provider": "codex",
+                "access": cairn_contracts::AccessPolicy::default(),
+                "exclusiveNodes": [],
+                "plugins": [],
+            });
+            settings["access"]["backend"] = "auto".into();
+            db.save_agent(&crate::agents::new_agent(
+                serde_json::from_value(settings)?,
+                Some(agent),
+            ))?;
+
+            let source = id();
+            db.save_conversation_boundary(&json!({
+                "id": source,
+                "title": "Later topic",
+                "agentId": agent,
+                "nativeProvenanceUnknown": true,
+            }))?;
+            db.add_run_fixture(&json!({
+                "chatId": source,
+                "createdAt": 0,
+                "status": "cancelled",
+                "snapshot": {
+                    "agent": {
+                        "id": agent,
+                        "provider": "codex",
+                        "access": { "backend": "firecracker" },
+                    },
+                },
+            }))?;
+
+            let reply = |item: &str, body: &str| {
+                json!({
+                    "item": { "id": item, "type": "agent_message", "text": body },
+                })
+            };
+            db.event(
+                &source,
+                &EventKind::ItemUpdated,
+                "",
+                Some(&reply("a", "Loading")),
+            )?;
+            db.event(
+                &source,
+                &EventKind::ChatUser,
+                "Steer",
+                Some(&json!({ "messageId": id() })),
+            )?;
+            let steer = db.0.last_insert_rowid();
+            db.event(
+                &source,
+                &EventKind::ItemCompleted,
+                "",
+                Some(&reply("a", "Final")),
+            )?;
+            let answer = db.0.last_insert_rowid();
+            db.event(
+                &source,
+                &EventKind::ItemUpdated,
+                "",
+                Some(&reply("b", "Draft")),
+            )?;
+            db.event(&source, &EventKind::TurnFailed, "Interrupted", None)?;
+
+            let origin = crate::native::policy::Origin::Human(id());
+            let through_steer = "Assistant:\nFinal\n\nUser:\nSteer";
+            for (point, expected) in [
+                (Some(answer), "Assistant:\nFinal"),
+                (Some(steer), through_steer),
+                (None, through_steer),
+            ] {
+                let result = fork(
+                    db,
+                    &json!({
+                        "chatId": source,
+                        "requestId": id(),
+                        "eventId": point,
+                    }),
+                    &origin,
+                )?;
+                assert_eq!(result["nativeProvenanceUnknown"], true);
+                assert_eq!(
+                    text(&result, "title").contains("Later topic"),
+                    point.is_none()
+                );
+                assert_eq!(handoff_context(db, text(&result, "id"))?, expected);
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}

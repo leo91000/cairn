@@ -421,6 +421,14 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
+        ("POST", ["chats", id, "fork"]) => {
+            let mut args = input.body.clone();
+            if !args.is_object() {
+                return Err(Error::bad("Expected a fork request."));
+            }
+            args["chatId"] = (*id).into();
+            chat_command(s, input, "fork_chat", args).await?
+        }
         ("POST", ["chats", id, "compact"]) => {
             chat_command(s, input, "compact_chat", json!({ "chatId": id })).await?
         }

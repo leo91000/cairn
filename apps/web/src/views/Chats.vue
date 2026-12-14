@@ -29,6 +29,7 @@ import { compactChat } from '../../../../packages/contracts/generated/compactCha
 import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
+import { forkChat } from '../../../../packages/contracts/generated/forkChat'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
@@ -125,6 +126,7 @@ import {
   Clock,
   CornerDownRight,
   FolderGit2,
+  GitFork,
   Hourglass,
   Info,
   KeyRound,
@@ -148,6 +150,7 @@ import {
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
 import { modelCatalogs } from '../models'
+import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
 import {
@@ -271,6 +274,73 @@ const deletingConversation = ref<ChatDetail>()
 const deletionOpener = ref<HTMLElement>()
 const showLive = ref(false)
 const sharing = ref(false)
+const forking = ref(false)
+const forkRequest = ref('')
+const forkPoint = ref<number | null>(null)
+const forkError = ref('')
+const forkBusy = ref(false)
+const forkSources = computed(() => {
+  const chat = detail.value
+  if (!chat || inactive.value || !canUseAgent(state.usableAgents, chat.agentId))
+    return undefined
+  const sources = new Map<string, number>()
+  for (const {
+    id,
+    source,
+    revision,
+    content,
+  } of timeline.value) {
+    // A stopped draft settles on a later event than the last text snapshot.
+    if (content.kind === 'userMessage' || (content.kind === 'agentMessage' && content.state === 'done' && source === revision && !content.echo))
+      sources.set(id, source)
+  }
+
+  return sources
+})
+
+const forkPoints = computed(() => timeline.value.flatMap(({ id, source, content }) => {
+  if (!forkSources.value?.has(id))
+    return []
+  if (content.kind === 'userMessage') {
+    const preview = questionAnswerText(content.text, content.questionId).slice(0, 100)
+    return [{ source, label: `You · ${preview || 'Attachment'}` }]
+  }
+
+  if (content.kind === 'agentMessage')
+    return [{ source, label: `Agent · ${content.text.slice(0, 100)}` }]
+  return []
+}).reverse())
+
+function openFork(source: number | null) {
+  forkError.value = ''
+  forkPoint.value = source
+  forkRequest.value = crypto.randomUUID()
+  forking.value = true
+}
+
+watch(forkPoint, () => {
+  forkRequest.value = crypto.randomUUID()
+})
+
+async function createFork() {
+  const chatId = detail.value?.id
+  if (!chatId || forkBusy.value)
+    return
+  forkBusy.value = true
+  forkError.value = ''
+  try {
+    const fork = await forkChat(api, { chatId, eventId: forkPoint.value, requestId: forkRequest.value })
+    if (detail.value?.id === chatId) {
+      forking.value = false
+      await router.push(chatPath(fork))
+    }
+  }
+  catch (e) {
+    forkError.value = (e as Error).message
+  }
+  finally { forkBusy.value = false }
+}
+
 const renaming = ref(false)
 const renameOpener = ref<HTMLElement>()
 const detailsOpen = ref(false)
@@ -1257,6 +1327,16 @@ const conversationActions = computed(() => {
     })
   }
 
+  if (chat && !inactive.value && canUseAgent(state.usableAgents, chat.agentId)) {
+    actions.push({
+      id: 'fork',
+      label: 'Fork conversation',
+      icon: GitFork,
+      dialog: true,
+      run: () => openFork(null),
+    })
+  }
+
   if (chat?.compaction?.supported && !inactive.value && !readOnly.value) {
     actions.push({
       id: 'compact',
@@ -1595,6 +1675,7 @@ function loadConversation(id: string | undefined, previousId: string | undefined
   history.value = false
   showLive.value = false
   sharing.value = false
+  forking.value = false
   renaming.value = false
   deletingConversation.value = undefined
   compacting.value = false
@@ -1737,6 +1818,30 @@ function key(event: KeyboardEvent) {
     :chat-id="detail.id"
     @close="sharing = false"
   />
+  <Modal v-if="forking && detail" title="Fork conversation" @close="!forkBusy && (forking = false)">
+    <form class="grid min-w-0 gap-4 p-6 phone:p-5" @submit.prevent="createFork">
+      <p>Copy delivered messages and finished replies into a new conversation with the same agent and project. It starts with a fresh session, workspace and agent defaults. Files and pending work stay here.</p>
+      <label class="min-w-0">Copy through
+        <select v-model="forkPoint" class="w-full min-w-0" :disabled="forkBusy">
+          <option :value="null">Latest message</option>
+          <option v-for="point in forkPoints" :key="point.source" :value="point.source">
+            {{ point.label }}
+          </option>
+        </select>
+      </label>
+      <p v-if="forkError" role="alert" class="text-sm text-danger">
+        {{ forkError }}
+      </p>
+      <div class="flex justify-end gap-3">
+        <UiButton :disabled="forkBusy" @click="forking = false">
+          Cancel
+        </UiButton>
+        <UiButton type="submit" variant="primary" :disabled="forkBusy">
+          Fork
+        </UiButton>
+      </div>
+    </form>
+  </Modal>
   <ConversationRename
     v-if="renaming && detail"
     :chat="detail"
@@ -2010,7 +2115,7 @@ function key(event: KeyboardEvent) {
               {{ error || detail?.lifecycleError }}
             </UiAlert>
           </div>
-          <div v-else-if="!detail?.execution && !delivery.sending.length" class="flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
+          <div v-else-if="!detail?.execution && !timeline.length && !delivery.sending.length" class="flex min-h-0 flex-1 flex-col overflow-auto px-6 pb-[8vh] pt-8 text-center phone:px-2 phone:py-5">
             <div class="m-auto flex w-full max-w-170 shrink-0 flex-col items-center">
               <AgentAvatar
                 v-if="selectedAgent"
@@ -2136,10 +2241,12 @@ function key(event: KeyboardEvent) {
             :skills="skillNames"
             :subagent-bar="subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
+            :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
             compact-toolbar
             chat
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
             @resume-quota="resumeQuota"
