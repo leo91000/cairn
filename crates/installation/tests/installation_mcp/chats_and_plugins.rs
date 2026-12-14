@@ -1292,6 +1292,8 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
         s.chat_tick(&std::collections::HashSet::new())
             .await
             .unwrap();
+        let started = invoke("get_chat", json!({ "chatId": fork })).await;
+        assert_ne!(result(&started)["history"], detail["history"]);
         let execution = s.store.run(fork).await.unwrap();
         assert!(execution["sessionId"].is_null());
         let context = text(&execution["chatExecution"], "context");

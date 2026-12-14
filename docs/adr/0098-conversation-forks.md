@@ -24,8 +24,9 @@ reste masquée. Les brouillons, activités, propositions de plan, questions,
 attentes, tâches, messages en file et liens de partage restent dans l’original.
 
 La copie garde l’agent et le projet. Sa création exige le droit d’utiliser
-l’agent lui-même, même pour une tâche déléguée. Les accès sont ceux d’une
-nouvelle conversation. L’historique importé exclut la provenance personnelle
+l’agent lui-même, même pour une tâche déléguée. Les accès sont évalués à nouveau. Les restrictions
+natives liées aux auteurs, aux plugins et à la délégation restent applicables
+au texte importé, même si la source utilisait une machine virtuelle. L’historique importé exclut la provenance personnelle
 exclusive requise par [ADR-0075](0075-plugin-hooks-rules-and-scoped-grants.md).
 Un reçu associe durablement l’UUID de requête à la source, au point demandé
 et à la copie. Une répétition ne recrée jamais une copie supprimée.

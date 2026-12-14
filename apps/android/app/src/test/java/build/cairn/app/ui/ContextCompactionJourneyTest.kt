@@ -59,8 +59,6 @@ class ContextCompactionJourneyTest {
         MockWebServer().use { server ->
             val chatId = "00000000-0000-4000-8000-000000000099"
             val calls = CopyOnWriteArrayList<Pair<String, String>>()
-            val forkId = "00000000-0000-4000-8000-000000000100"
-            val opened = CopyOnWriteArrayList<String>()
             val renames = CopyOnWriteArrayList<String>()
             val deleted = AtomicBoolean()
             // The title the installation holds, which another client may have changed.
@@ -182,20 +180,6 @@ class ContextCompactionJourneyTest {
                                 .setResponseCode(404)
                                 .setHeader("Content-Type", "application/json")
                                 .setBody("""{"error":"Chat not found"}""")
-                        if (
-                            method == "POST" &&
-                                path == "/api/installations/fixture/api/chats/$chatId/fork"
-                        ) {
-                            val input =
-                                wireJson.decodeFromString<build.cairn.contracts.ForkChatInput>(
-                                    request.body.readUtf8()
-                                )
-                            assertEquals(chatId, input.chatId)
-                            assertEquals(null, input.eventId)
-                            return MockResponse()
-                                .setHeader("Content-Type", "application/json")
-                                .setBody(wireJson.encodeToString(Chat(id = forkId, title = "Fork")))
-                        }
                         if (method in listOf("POST", "PUT", "DELETE")) calls += method to path
                         if (
                             method == "GET" &&
@@ -322,7 +306,7 @@ class ContextCompactionJourneyTest {
                                         if (accessRevoked) emptyList() else workspace.usableAgents
                                 ),
                                 chatId,
-                                openChat = { opened += it },
+                                openChat = {},
                             )
                         }
                     }
@@ -386,14 +370,6 @@ class ContextCompactionJourneyTest {
                 )
                 // Compaction is never sent as a chat message.
                 assertTrue(calls.none { it.second.endsWith("/messages") })
-
-                compose.onNodeWithContentDescription("Options de la conversation").performClick()
-                compose.onNodeWithText("Forker").performClick()
-                waitText("Forker la conversation")
-                compose.onNodeWithText("Dernier message").assertExists()
-                compose.onNodeWithText("Forker").performClick()
-                compose.waitUntil(10000) { opened.isNotEmpty() }
-                assertEquals(listOf(forkId), opened.toList())
 
                 // Renaming sends the trimmed title with the revision it was read at.
                 compose.onNodeWithContentDescription("Options de la conversation").performClick()

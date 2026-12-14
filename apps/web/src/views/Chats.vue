@@ -277,10 +277,11 @@ const forking = ref(false)
 const forkPoint = ref<number | null>(null)
 const forkError = ref('')
 const forkBusy = ref(false)
-const forkPoints = computed(() => timeline.value.flatMap(({ content, source }) => {
+const forkPoints = computed(() => timeline.value.flatMap(({ content, source, revision }) => {
   if (content.kind === 'userMessage')
     return [{ source, label: `You · ${content.text.slice(0, 100) || 'Attachment'}` }]
-  if (content.kind === 'agentMessage' && content.state === 'done' && !content.echo)
+  // A stopped draft settles on a later event than the last text snapshot.
+  if (content.kind === 'agentMessage' && content.state === 'done' && source === revision && !content.echo)
     return [{ source, label: `Agent · ${content.text.slice(0, 100)}` }]
   return []
 }).reverse())

@@ -29,8 +29,17 @@ abstract class ConversationLifecycleCases {
     @Test
     fun deletingWorkingConversationFromFilRequiresConfirmation() = withConversation(true, true)
 
-    private fun withConversation(fromFil: Boolean, working: Boolean = false) {
+    @Test fun forkingOpensTheNewConversation() = withConversation(false, fork = true)
+
+    private fun withConversation(
+        fromFil: Boolean,
+        working: Boolean = false,
+        fork: Boolean = false,
+    ) {
         MockWebServer().use { server ->
+            val forkId = "00000000-0000-4000-8000-000000000100"
+            val opened = CopyOnWriteArrayList<String>()
+            val forks = CopyOnWriteArrayList<String>()
             val deleted = AtomicBoolean(false)
             val deletes = CopyOnWriteArrayList<String>()
             val chat =
@@ -64,6 +73,15 @@ abstract class ConversationLifecycleCases {
                             return MockResponse()
                                 .setHeader("Content-Type", "text/event-stream")
                                 .setBody(frame)
+                        }
+                        if (
+                            path == "/api/installations/fixture/api/chats/${chat.id}/fork" &&
+                                request.method == "POST"
+                        ) {
+                            forks += request.body.readUtf8()
+                            return MockResponse()
+                                .setHeader("Content-Type", "application/json")
+                                .setBody(wireJson.encodeToString(chat.copy(id = forkId)))
                         }
                         val body =
                             when {
@@ -163,7 +181,7 @@ abstract class ConversationLifecycleCases {
                                 vm,
                                 state,
                                 selected,
-                                openChat = { selected = it },
+                                openChat = { opened += it },
                                 back = { selected = null },
                             )
                     }
@@ -174,6 +192,26 @@ abstract class ConversationLifecycleCases {
                 compose.onAllNodesWithText(chat.title).fetchSemanticsNodes().isNotEmpty()
             }
             val row = compose.onNodeWithText(chat.title)
+            if (fork) {
+                row.performClick()
+                compose.waitUntil(10000) {
+                    compose
+                        .onAllNodesWithContentDescription("Options de la conversation")
+                        .fetchSemanticsNodes()
+                        .isNotEmpty()
+                }
+                compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                compose.onNodeWithText("Forker").performClick()
+                compose.onNodeWithText("Dernier message").assertExists()
+                compose.onNodeWithText("Forker").assertIsEnabled().performClick()
+                compose.waitUntil(10000) { opened.isNotEmpty() || vm.state.value.error != null }
+                assertEquals(vm.state.value.error, listOf(forkId), opened.toList())
+                val input =
+                    wireJson.decodeFromString<build.cairn.contracts.ForkChatInput>(forks.single())
+                assertEquals(chat.id, input.chatId)
+                assertNull(input.eventId)
+                return
+            }
             // Swiping right, or releasing a slow drag before the threshold, springs the row back.
             row.performTouchInput { swipeRight() }
             row.performTouchInput {

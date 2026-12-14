@@ -11,7 +11,8 @@ pub(crate) fn fork(
 ) -> Result<Value> {
     let source = conversation(db, text(args, "chatId"))?;
     require_live(&source)?;
-    crate::native::policy::chat_grant(db, &serde_json::to_value(&source)?, origin)?;
+    let history_grant =
+        crate::native::policy::chat_grant(db, &serde_json::to_value(&source)?, origin)?;
 
     let request = uuid::Uuid::parse_str(text(args, "requestId"))
         .map_err(|_| Error::bad("Invalid fork request ID."))?;
@@ -29,7 +30,7 @@ pub(crate) fn fork(
         return Ok(serde_json::to_value(target)?);
     }
 
-    let created = create_as(
+    let mut created = create_as(
         db,
         json!({
             "agentId": source.agent_id,
@@ -37,19 +38,27 @@ pub(crate) fn fork(
         }),
         origin,
     )?;
+    // Retain every restriction on imported input. Re-evaluate the caller against
+    // the NEW identity too: a run forking itself becomes a delegating parent.
+    crate::native::policy::apply(&mut created, &history_grant);
+    crate::native::policy::authorize_chat(db, &mut created, origin)?;
     let mut target: Conversation = serde_json::from_value(created)?;
     // Imported text can come from other people, agents or automation. It cannot
     // establish the single-person provenance required for hook rule changes.
     record_entry(db, &target.id, &EntryWriter::Unknown)?;
 
+    // A reply keeps its position while it streams. A steering message may
+    // appear below it before the event that completes the reply.
     let mut query = db.0.prepare_cached(
-        "SELECT id FROM timeline_entries WHERE chat_id=? AND kind IN ('userMessage','agentMessage')
-         AND source<=? ORDER BY position",
+        "SELECT t.id FROM timeline_entries t JOIN events e ON e.id=t.source AND e.chat_id=t.chat_id
+         WHERE t.chat_id=?1 AND (t.kind='userMessage' OR (t.kind='agentMessage' AND e.type='item.completed'))
+         AND (?2 IS NULL OR t.position <= (
+             SELECT position FROM timeline_entries WHERE chat_id=?1 AND source=?2
+         )) ORDER BY t.position",
     )?;
-    let cards = query.query_map(
-        rusqlite::params![source.id, cutoff.unwrap_or(i64::MAX)],
-        |row| row.get::<_, String>(0),
-    )?;
+    let cards = query.query_map(rusqlite::params![source.id, cutoff], |row| {
+        row.get::<_, String>(0)
+    })?;
     let mut copied = false;
     let mut found = false;
     for card in cards {

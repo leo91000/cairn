@@ -2421,7 +2421,12 @@ internal fun ChatPage(
                                     is build.cairn.contracts.TimelineContent.A ->
                                         "Vous · " + item.text.take(80).ifBlank { "Pièce jointe" }
                                     is build.cairn.contracts.TimelineContent.B ->
-                                        if (item.state == "done" && item.echo != true)
+                                        // Stopped drafts settle after their last text snapshot.
+                                        if (
+                                            item.state == "done" &&
+                                                card.source == card.revision &&
+                                                item.echo != true
+                                        )
                                             "Agent · " + item.text.take(80)
                                         else null
                                     else -> null
