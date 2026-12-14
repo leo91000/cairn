@@ -117,7 +117,8 @@ byte budget.
 - The web requests `listPages=1` on list streams and on conversations with
   `list=1`. The latter can deliver the conversation with `state.listPending`
   before building the list. A large snapshot uses `list-page` events of up
-  to 256 rows each. The next batch commits them with `state.listCount` and
+  to 256 rows and 4 MiB each. Oversized deltas use a fresh paged snapshot.
+  The next batch commits the pages with `state.listCount` and
   its cursor. A disconnect discards unfinished pages so that they cannot
   trigger deletion of saved conversations. Older clients keep the inline
   list. Switching conversations still uses one subscription per tab.

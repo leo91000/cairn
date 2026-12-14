@@ -85,6 +85,7 @@ const props = withDefaults(defineProps<{
   fil: Fil
   now: number
   selected?: string | null
+  returnKey?: string
   embedded?: boolean
   active?: boolean
   pointerOutsideConversation: boolean
@@ -129,7 +130,7 @@ let peekTarget: HTMLElement | undefined
 const anchorKey = computed(() => filScrollAnchor.value?.key)
 const { rendered, viewport, measure: vMeasure } = useFilWindow(sections, filId, () => {
   const focus = filFocusedControl.value
-  return [cursor.value, props.selected && `chat:${props.selected}`, focus && 'key' in focus ? focus.key : null, anchorKey.value]
+  return [cursor.value, props.returnKey, props.selected && `chat:${props.selected}`, focus && 'key' in focus ? focus.key : null, anchorKey.value]
 })
 
 let peekTimer: ReturnType<typeof setTimeout> | undefined

@@ -264,3 +264,25 @@ it('recovers a stalled list once without publishing a prefix or looping on a slo
   connection.close()
   expect(vi.getTimerCount()).toBe(0)
 })
+
+it('accepts a complete list past 100,000 rows without reopening the stream', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
+  const source = Source.instances[0]
+  const count = 100001
+  for (let offset = 0; offset < count; offset += 256) {
+    const rows = Array.from({ length: Math.min(count - offset, 256) }, (_, index) => ({ id: `chat-${offset + index}` }))
+    source.dispatchEvent(new MessageEvent('list-page', { data: JSON.stringify(rows) }))
+  }
+
+  source.batch('1', JSON.stringify({
+    events: [],
+    more: false,
+    reset: false,
+    state: { listCount: count },
+  }))
+  expect(accept).toHaveBeenCalledTimes(1)
+  expect(accept.mock.calls[0][0].state.chats.at(-1).id).toBe('chat-100000')
+  expect(source.closed).toBe(false)
+  connection.close()
+})

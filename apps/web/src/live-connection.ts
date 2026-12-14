@@ -113,7 +113,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
         return
       try {
         const page = JSON.parse((event as MessageEvent).data)
-        if (!Array.isArray(page) || !page.length || page.length > 256 || rows.length + page.length > 100000)
+        if (!Array.isArray(page) || !page.length || page.length > 256)
           throw new Error('Invalid conversation list page')
         rows.push(...page)
         awaitingList()

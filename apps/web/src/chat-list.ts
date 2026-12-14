@@ -80,7 +80,7 @@ function forgetRemoved(previous: ChatView[], chats: ChatView[], spareRecent = fa
   // A list another tab saved may hold a conversation created after the server list read here:
   // only one older than the newest the server lists, by the server's clock, is gone then. With
   // nothing listed, every saved conversation is gone.
-  const newest = chats.length ? Math.max(...chats.map(chat => chat.createdAt)) : Number.POSITIVE_INFINITY
+  const newest = chats.length ? chats.reduce((latest, chat) => Math.max(latest, chat.createdAt), Number.NEGATIVE_INFINITY) : Number.POSITIVE_INFINITY
   const removed = previous.filter(chat => !listed.has(chat.id) && (!spareRecent || chat.createdAt < newest - RECENT))
   if (!removed.length)
     return

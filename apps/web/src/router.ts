@@ -20,6 +20,7 @@ import {
   workspaceKeyboardReturnParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
+import { preloadQuietly } from './web-update'
 import { newComposerHash } from './workspace-actions'
 import {
   accountDraftReturnParam,
@@ -88,7 +89,7 @@ const loadSettings = () => import('./views/Settings.vue')
 export function preloadWorkspacePages() {
   const load = () => {
     if (!document.hidden && navigator.onLine && state.authenticated && !state.signingOut && !state.redirecting)
-      void Promise.allSettled([loadRules(), loadSettings()])
+      preloadQuietly(loadRules(), loadSettings())
   }
 
   if (window.requestIdleCallback) {

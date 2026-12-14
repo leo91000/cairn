@@ -119,6 +119,60 @@ test('idle routes load ahead and Rules refreshes its previous list in the backgr
   await expect(list).toContainText(definition.name)
 })
 
+for (const late of [false, true]) {
+  test(`phone keyboard return mounts a distant deep link (late list: ${late})`, async ({ page, workspace }) => {
+    workspace.service.seedConversations(120)
+    const chat = (await workspace.api('/api/chats')).find((item: { title: string }) => item.title === 'Performance fixture 00110')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await page.addInitScript(() => localStorage.setItem('cairn.fil.collapsed.recent', '0'))
+    const gate = Promise.withResolvers<void>()
+    if (late) {
+      await useRelayForHttpMocks(page)
+      await page.route('**/api/chats/**/stream?**', async (route) => {
+        await gate.promise
+        await route.continue()
+      })
+    }
+
+    try {
+      await page.goto(workspacePath(`/chats/${chat.slug || chat.id}`))
+      await signIn(page)
+      if (!late)
+        await expect(page.locator('[data-fil-section="recent"]')).toBeAttached()
+      const back = page.getByRole('link', { name: 'Back to the Fil', exact: true })
+      await back.press('Enter')
+      await expect(page).toHaveURL(workspacePath('/'))
+    }
+    finally {
+      gate.resolve()
+    }
+
+    const row = filList(page).getByRole('button', { name: 'Open “Performance fixture 00110”' })
+    await expect(row).toBeFocused()
+    await expect(row).toBeInViewport({ ratio: 1 })
+  })
+}
+
+test('a failed idle import only offers recovery on navigation', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.addEventListener('vite:preloadError', () => {
+      requestAnimationFrame(() => {
+        document.documentElement.dataset.preloadFailed = 'true'
+      })
+    })
+  })
+  await page.route('**/assets/Rules-*.js', route => route.abort())
+  const failed = page.waitForEvent('requestfailed', request => request.url().includes('/assets/Rules-'))
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await failed
+  await expect(page.locator('html')).toHaveAttribute('data-preload-failed', 'true')
+  const recovery = page.getByRole('button', { name: 'Reload Cairn' })
+  await expect(recovery).toHaveCount(0)
+  await page.locator('.sidebar [data-responsive-nav="/rules"]').click()
+  await expect(recovery).toBeVisible()
+})
+
 // Capture the event in the page, excluding the automation round trip. A task
 // queued during the first matching frame runs after layout and paint.
 interface Target {

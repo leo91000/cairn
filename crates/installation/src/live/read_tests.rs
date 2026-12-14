@@ -1,6 +1,25 @@
 use super::*;
 
 #[test]
+fn list_frames_bound_encoded_bytes_even_for_fewer_than_256_changes() {
+    let rows: Vec<_> = (0..200)
+        .map(|id| serde_json::json!({"id": id.to_string(), "wait": "x".repeat(42 * 1024)}))
+        .collect();
+    let changes = ChatChanges::between(&[], &rows).unwrap();
+    assert!(requires_list_pages(changes.upserts.len(), &changes).unwrap());
+    assert!(requires_list_pages(rows.len(), &rows).unwrap());
+    assert!(!requires_list_pages(1, &&rows[..1]).unwrap());
+
+    let mut offset = 0;
+    while offset < rows.len() {
+        let end = list_page_end(&rows, offset).unwrap();
+        assert!(end > offset);
+        assert!(serde_json::to_vec(&rows[offset..end]).unwrap().len() <= LIST_PAGE_BYTES);
+        offset = end;
+    }
+}
+
+#[test]
 fn a_reference_invalidates_the_streamed_reply_baseline() {
     let card = |revision: i64, text: &str| -> TimelineEntry {
         serde_json::from_value(serde_json::json!({

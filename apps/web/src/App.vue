@@ -267,6 +267,18 @@ const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
 const phoneFil = ref<HTMLElement>()
+const returningPhoneRow = ref<string>()
+
+async function restorePhoneFocus(origin: FilConversationOrigin) {
+  // The selected conversation may already be outside the virtual window.
+  const fallback = document.activeElement
+  returningPhoneRow.value = origin.key
+  await nextTick()
+  if (route.path === '/' && phone.value && document.activeElement === fallback)
+    focusPhoneFilOrigin(phoneFil.value, origin)
+  returningPhoneRow.value = undefined
+}
+
 let phoneFilOrigin: { path: string, origin: FilConversationOrigin } | undefined
 let pendingPhoneFilReturn: { id: string, fallback: Element | null } | undefined
 let phoneFilPointerReturn = false
@@ -797,7 +809,7 @@ watch([chats, () => route.path, phone], () => {
   if (conversation) {
     pendingPhoneFilReturn = undefined
     const origin = conversationFilOrigin(conversation.id, filSections(fil.value))!
-    focusPhoneFilOrigin(phoneFil.value, origin)
+    void restorePhoneFocus(origin)
   }
 }, { flush: 'post' })
 
@@ -818,7 +830,7 @@ watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], as
   const conversation = findConversation(id)
   const origin = conversationFilOrigin(conversation?.id, filSections(fil.value), explicitOrigin ?? departingOrigin)
   if (origin)
-    focusPhoneFilOrigin(phoneFil.value, origin)
+    await restorePhoneFocus(origin)
 
   // A direct link can open before the list resolves its slug to the Fil row's ID.
   if (!explicitOrigin && !conversation && !wasListed)
@@ -1192,6 +1204,7 @@ function submitSnooze() {
             :now="filNow"
             :selected="selectedChatId"
             :pointer-outside-conversation="pointerOutsideConversation"
+            :return-key="returningPhoneRow"
             :active="!reading"
           />
         </aside>

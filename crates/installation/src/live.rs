@@ -697,7 +697,7 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
                 return Ok(None);
             };
             if paged {
-                pages.take_list(&mut batch);
+                pages.take_list(&mut batch)?;
             }
             let event = Event::default()
                 .event("batch")
@@ -723,6 +723,27 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
 // Only the final batch carries a cursor. An interrupted page sequence can be
 // discarded without applying removals or advancing the reader's history.
 const LIST_PAGE_ROWS: usize = 256;
+// Leave room in the direct reader's 8 MB frame for the rest of the batch.
+const LIST_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn requires_list_pages(count: usize, payload: &impl Serialize) -> Result<bool> {
+    Ok(count > LIST_PAGE_ROWS || crate::validation::encoded_size(payload)? > LIST_PAGE_BYTES)
+}
+
+fn list_page_end(rows: &[Value], start: usize) -> Result<usize> {
+    let mut bytes = 2; // JSON array brackets
+    let mut end = start;
+    for row in rows[start..].iter().take(LIST_PAGE_ROWS) {
+        bytes += crate::validation::encoded_size(row)? + usize::from(end > start);
+        if end > start && bytes > LIST_PAGE_BYTES {
+            break;
+        }
+        end += 1;
+    }
+    Ok(end)
+}
+
+type ListUpdate = (Option<Arc<Vec<Value>>>, Option<ChatChanges>);
 
 #[derive(Default)]
 struct ListPages {
@@ -732,20 +753,21 @@ struct ListPages {
 }
 
 impl ListPages {
-    fn take_list(&mut self, batch: &mut Batch) {
+    fn take_list(&mut self, batch: &mut Batch) -> Result<()> {
         if let Some(state) = &mut batch.state
             && let Some(chats) = &state.chats
-            && chats.len() > LIST_PAGE_ROWS
+            && requires_list_pages(chats.len(), chats.as_ref())?
         {
             state.list_count = Some(chats.len());
             self.rows = state.chats.take();
             self.offset = 0;
         }
+        Ok(())
     }
 
     fn next(&mut self) -> Result<Option<Event>> {
         if let Some(rows) = &self.rows {
-            let end = (self.offset + LIST_PAGE_ROWS).min(rows.len());
+            let end = list_page_end(rows, self.offset)?;
             let event = Event::default()
                 .event("list-page")
                 .json_data(&rows[self.offset..end])
@@ -837,27 +859,26 @@ impl Subscription {
 
     /// A compact stream compares its state without the list: the connection's first
     /// list is sent whole, later ones only as the conversations that changed.
-    fn take_list(&mut self, state: &mut State) -> (Option<Arc<Vec<Value>>>, Option<ChatChanges>) {
+    fn take_list(&mut self, state: &mut State) -> Result<ListUpdate> {
         let Some(chats) = state.chats.take() else {
-            return (None, None);
+            return Ok((None, None));
         };
         let Some(previous) = self.list.replace(chats.clone()) else {
-            return (Some(chats), None);
+            return Ok((Some(chats), None));
         };
         if Arc::ptr_eq(&previous, &chats) {
-            return (None, None);
+            return Ok((None, None));
         }
         let changes = ChatChanges::between(&previous, &chats);
         // A bulk update can exceed the same event limit as an opening list.
         // Fall back to an atomic paged snapshot, preserving the new order.
         if self.paged
-            && changes
-                .as_ref()
-                .is_some_and(|delta| delta.upserts.len() > LIST_PAGE_ROWS)
+            && let Some(delta) = &changes
+            && requires_list_pages(delta.upserts.len(), delta)?
         {
-            return (Some(chats), None);
+            return Ok((Some(chats), None));
         }
-        (None, changes)
+        Ok((None, changes))
     }
 
     /// Reads the next page; returns a batch when it carries anything new.
@@ -925,7 +946,7 @@ impl Subscription {
             self.cursor = 0;
         }
         self.history = Some(current.history.clone());
-        let (full_list, chat_changes) = self.take_list(&mut current.state);
+        let (full_list, chat_changes) = self.take_list(&mut current.state)?;
         let changed = self.previous.as_ref() != Some(&current.state);
         let state = (changed || full_list.is_some()).then(|| State {
             chats: full_list.or_else(|| current.state.chats.clone()),
