@@ -1147,7 +1147,9 @@ Pending comparisons and deferred
 confirmations stay in rule history and remain eligible on the next scan of that
 page. Account-wide GitHub throttling uses the rule engine's backoff, holds the
 remaining batch, and persists the cooldown for subsequent scheduled reads on the
-same connection. Start or steer the keyed conversation only on confirmation.
+same connection. Repeated limits without a provider deadline increase the
+fallback cooldown up to one hour. Start or steer the keyed conversation only on
+confirmation.
 Remember `event.id` as the active scan before reading. Store `nextCursor`
 after processing the batch only if that event is still the active scan. A retried
 triggering that resumes after a later tick then cannot overwrite newer progress.

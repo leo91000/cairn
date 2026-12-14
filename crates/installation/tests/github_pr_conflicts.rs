@@ -430,7 +430,10 @@ async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
         let mut previous_comparison = viewer_pull(119, "ada", H2, "MERGEABLE", "octo/asset");
         previous_comparison["baseRef"]["target"]["oid"] = json!(B2);
         nodes.extend([
-            viewer_pull(105, "ada", head, "CONFLICTING", "octo/app"),
+            withheld(
+                viewer_pull(105, "ada", head, "CONFLICTING", "octo/app"),
+                "potentialMergeCommit",
+            ),
             viewer_pull(106, "ada", H2, "UNKNOWN", "octo/app"),
             viewer_pull(107, "ada", H2, "CONFLICTING", "other/app"),
             viewer_pull(108, "mallory", H2, "CONFLICTING", "octo/app"),
@@ -448,6 +451,10 @@ async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
             viewer_pull(117, "ada", H2, "CONFLICTING", "octo/app"),
             viewer_pull(118, "ada", H2, "CONFLICTING", "octo/app"),
             previous_comparison,
+            withheld(
+                viewer_pull(120, "ada", H2, "MERGEABLE", "octo/asset"),
+                "potentialMergeCommit",
+            ),
         ]);
         json!({ "user": { "login": "ada" }, "myPulls": nodes, "removeLiveHead": 117,
             "denyPullConfirmation": "repos/octo/app/pulls/118", "liveClean": if clean_base {Some(113)} else {None},
@@ -465,6 +472,7 @@ async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
         .respond("repos/octo/app/pulls/116", &confirmation(H2, B1, None));
     confirm_reply(&f.github, "octo/app", 117, H2, B1, false);
     confirm_reply(&f.github, "octo/asset", 119, H2, B1, false);
+    confirm_reply(&f.github, "octo/asset", 120, H2, B1, true);
     f.run_clock(&clock_rule).await;
     let chats = f.conversations().await;
     assert_eq!(chats.len(), 3, "{chats:?}");
@@ -475,8 +483,8 @@ async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
     let actions = completed_actions(&triggerings[..1]);
     let scan = &actions[0].1;
     assert_eq!(scan["viewer"], "ada");
-    assert_eq!(scan["checked"], 114);
-    assert_eq!(scan["unknown"], 3);
+    assert_eq!(scan["checked"], 115);
+    assert_eq!(scan["unknown"], 4);
     assert_eq!(scan["unreadable"], 2);
     assert_eq!(scan["truncated"], false);
     let confirmations: Vec<_> = actions
@@ -496,7 +504,8 @@ async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
             "pending",
             "unavailable",
             "unavailable",
-            "conflicting"
+            "conflicting",
+            "mergeable"
         ]
     );
 
@@ -693,6 +702,35 @@ async fn scheduled_confirmation_honors_a_secondary_limit_without_timing_headers(
     let triggerings = f.triggerings(&rule).await;
     assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
     assert!(f.github.calls().is_empty(), "{:?}", f.github.calls());
+
+    // Let the recorded secondary cooldown elapse without a real-minute wait.
+    // A headerless GraphQL refusal on the same connection must double it.
+    let instance = f.instance.clone();
+    f.s.store
+        .transaction(move |db| {
+            let keys = db.plugin_storage_keys(&instance)?;
+            let recorded = keys
+                .iter()
+                .find(|key| key.starts_with("pullRequestReadThrottle:"))
+                .unwrap();
+            let (_, delay) = recorded.rsplit_once(':').unwrap();
+            assert_eq!(delay, "60");
+            db.remove_plugin_storage(&instance, recorded)?;
+            let expired = now() / 1000 - 1;
+            db.save_plugin_storage(
+                &instance,
+                &format!("pullRequestReadThrottle:{expired}:{delay}"),
+                &json!(true),
+            )
+        })
+        .await
+        .unwrap();
+    f.github.state(&json!({ "graphqlSecondaryLimited": true }));
+    let start = now();
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
+    assert!(triggerings[0]["resumesAt"].as_i64().unwrap() >= start + 121_000);
 }
 
 #[tokio::test]

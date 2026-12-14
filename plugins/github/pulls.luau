@@ -13,6 +13,8 @@ local DEFAULT_CONFLICT_LIMIT = 20
 local UNAVAILABLE_RETRY = 30
 local THROTTLE_PREFIX = "pullRequestReadThrottle:"
 local THROTTLE_MESSAGE = "GitHub's rate limit for this account is reached."
+local SECONDARY_DELAY = 60
+local SECONDARY_MAX_DELAY = 3600
 
 local FIELDS = [[
 fragment CairnPull on PullRequest {
@@ -82,6 +84,10 @@ query CairnPullRequestRefs($owner: String!, $name: String!, $number: Int!) {
 
 local MERGEABLE = { MERGEABLE = "mergeable", CONFLICTING = "conflicting" }
 local STATES = { OPEN = "open", CLOSED = "closed", MERGED = "merged" }
+local VIEWER_REQUIRED = {
+    number = true, state = true, author = true, repository = true,
+    headRepository = true, headRef = true, baseRef = true,
+}
 
 -- At most `limit` bytes, never splitting a UTF-8 character.
 local function text(value: any, limit: number): string?
@@ -129,7 +135,7 @@ local function secondary_limit(message: any): boolean
 end
 
 -- GraphQL can report rate limits in the error body of an HTTP 200 response.
-local function limited(response: any): number?
+local function limited(response: any): (number?, boolean?)
     local headers = response.headers or {}
     local retry = tonumber(headers["retry-after"])
     local reset = tonumber(headers["x-ratelimit-reset"])
@@ -150,33 +156,36 @@ local function limited(response: any): number?
         if retry or primary then
             return math.max(retry or 0, primary or 0, 1)
         end
-        return 60
+        return SECONDARY_DELAY, true
     end
     return nil
 end
 
-local function throttle_expiry(instance: string?, now: number, prune: boolean?): number
-    local expires = 0
+local function throttle_state(instance: string?, now: number, prune: boolean?): (number, number)
+    local expires, previousDelay = 0, 0
     for _, key in cairn.call("storage.list", { instance = instance, prefix = THROTTLE_PREFIX }) do
-        local deadline = tonumber(string.sub(key, #THROTTLE_PREFIX + 1)) or 0
-        if deadline > now then
-            expires = math.max(expires, deadline)
-        elseif prune then
+        local deadlineText, delayText = string.match(string.sub(key, #THROTTLE_PREFIX + 1), "^(%d+):?(%d*)$")
+        local deadline, delay = tonumber(deadlineText) or 0, tonumber(delayText) or 0
+        expires = math.max(expires, deadline)
+        if delay > 0 and deadline > now - SECONDARY_MAX_DELAY then
+            previousDelay = math.max(previousDelay, delay)
+        elseif prune and deadline <= now then
             cairn.call("storage.delete", { instance = instance, key = key })
         end
     end
-    return expires
+    return expires, previousDelay
 end
 
-local function throttle(seconds: number, shared: boolean?, instance: string?): any
+local function throttle(seconds: number, shared: boolean?, instance: string?, secondary: boolean?): any
     if shared then
         local now = os.time()
-        local existing = throttle_expiry(instance, now, true)
+        local existing, previousDelay = throttle_state(instance, now, true)
+        local secondaryDelay = if secondary then math.min(math.max(SECONDARY_DELAY, previousDelay * 2), SECONDARY_MAX_DELAY) else nil
         -- os.time() truncates the current second. Round up the relative cutoff.
-        local deadline = now + math.ceil(seconds) + 1
-        if deadline > existing then
+        local deadline = now + math.ceil(math.max(seconds, secondaryDelay or 0)) + 1
+        if deadline > existing or secondaryDelay then
             -- One key per deadline, so concurrent calls cannot shorten the cooldown.
-            local key = THROTTLE_PREFIX .. tostring(deadline)
+            local key = THROTTLE_PREFIX .. tostring(deadline) .. (if secondaryDelay then ":" .. tostring(secondaryDelay) else "")
             cairn.call("storage.set", { instance = instance, key = key, value = true })
         end
         seconds = math.max(deadline, existing) - now
@@ -187,7 +196,7 @@ end
 local function request_read(method: string, path: string, body: any, instance: string?, missingAllowed: boolean?, shared: boolean?): (any, any, boolean?)
     if shared then
         local now = os.time()
-        local remaining = throttle_expiry(instance, now) - now
+        local remaining = throttle_state(instance, now) - now
         if remaining > 0 then
             return nil, { retryAfter = remaining, error = THROTTLE_MESSAGE }, true
         end
@@ -206,9 +215,9 @@ local function request_read(method: string, path: string, body: any, instance: s
         end
         cairn.fail(github.problem(nil, code) or "GitHub is unavailable.")
     end
-    local wait = limited(response)
+    local wait, secondary = limited(response)
     if wait then
-        return nil, throttle(wait, shared, instance), true
+        return nil, throttle(wait, shared, instance, secondary), true
     end
     if response.status >= 500 then
         return nil, { retryAfter = UNAVAILABLE_RETRY, error = "GitHub is unavailable." }
@@ -249,10 +258,11 @@ local function read(query: string, variables: any, instance: string?, options: {
         local inNode = path[1] == root and path[2] == "pullRequests" and path[3] == "nodes" and #path >= 4
         if author and (problem.type == "FORBIDDEN" or problem.type == "NOT_FOUND") then
             return nil, nil, {}
-        elseif inNode and (#path == 4 or root == "viewer") then
+        elseif inNode and (#path == 4 or (root == "viewer" and VIEWER_REQUIRED[path[5]])) then
             withheld[path[4]] = true
         elseif inPull or inNode then
-            -- A field of a pull request that came back: shape() reads it as absent.
+            -- Optional fields stay absent; without a test merge, a clean result
+            -- is sent for direct confirmation instead of skipping the pull request.
         elseif problem.type == "NOT_FOUND" then
             cairn.fail("GitHub could not find this repository or pull request, or this account can't read it.")
         else

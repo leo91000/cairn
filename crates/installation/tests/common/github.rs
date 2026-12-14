@@ -179,6 +179,13 @@ async fn answer(root: &Path, calls: &Mutex<Vec<Value>>, request: Request<Body>) 
             .into_response();
     }
 
+    if path == "graphql" && state["graphqlSecondaryLimited"] == true {
+        return json_response(
+            StatusCode::OK,
+            &json!({ "errors": [{ "message": "You have exceeded a secondary rate limit." }] }),
+        );
+    }
+
     if path == "graphql" && state["graphqlPrimaryLimited"] == true {
         let reset = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
