@@ -156,6 +156,77 @@ for (const late of [false, true]) {
   })
 }
 
+for (const modal of ['Snooze conversation', 'Search and commands']) {
+  test(`${modal} returns focus to a Fil row after a shorter resize`, async ({ page, workspace }) => {
+    workspace.service.seedConversations(120)
+    await page.setViewportSize({ width: 1440, height: 1600 })
+    await page.goto(workspacePath('/'))
+    await signIn(page)
+    await showWholeFil(page)
+    const more = filList(page).getByRole('button', { name: 'More actions for “Performance fixture 00018”', exact: true })
+    await expect(more).toBeInViewport()
+    if (modal === 'Snooze conversation') {
+      await more.click()
+      await page.getByRole('menuitem', { name: 'Snooze until…', exact: true }).click()
+    }
+    else {
+      await more.press('Control+k')
+    }
+
+    const dialog = page.getByRole('dialog', { name: modal, exact: true })
+    await expect(dialog).toBeVisible()
+    await page.setViewportSize({ width: 1440, height: 700 })
+    await expect(page.locator('[data-fil-key]').filter({ hasText: 'Performance fixture 00020' })).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(more).toBeFocused()
+    await expect(more).toBeInViewport()
+  })
+}
+
+test('Installation previews the version while refreshing clients and audit from scratch', async ({ workspace, page }) => {
+  await useRelayForHttpMocks(page)
+  const settings = await workspace.api('/api/settings')
+  const gate = Promise.withResolvers<void>()
+  let refresh = false
+  await page.route(/\/(api\/settings|tokens|api\/audit)$/, async (route) => {
+    const next = refresh
+    if (next)
+      await gate.promise
+    const label = next ? 'Current' : 'Previous'
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/settings'))
+      return route.fulfill({ json: { ...settings, version: `${label} version` } })
+    if (path.endsWith('/tokens'))
+      return route.fulfill({ json: [{ id: 'one', label: `${label} client`, scopes: ['read'] }] })
+    await route.fulfill({ json: { entries: [{ id: 'one', action: `${label} audit`, createdAt: Date.now() }] } })
+  })
+
+  await page.goto(workspacePath('/settings/installation'))
+  await signIn(page)
+  const sections = page.getByRole('navigation', { name: 'Settings sections' })
+  for (const field of ['version', 'client', 'audit'])
+    await expect(page.getByText(`Previous ${field}`, { exact: true })).toBeVisible()
+  await sections.getByRole('link', { name: 'Account', exact: true }).click()
+  await expect(page.getByText('Previous version')).toHaveCount(0)
+  refresh = true
+  try {
+    const started = page.waitForRequest('**/api/settings')
+    await sections.getByRole('link', { name: 'Installation', exact: true }).click()
+    await started
+    await expect(page.getByText('Previous version')).toBeVisible()
+    await expect(page.getByText('Loading clients…')).toBeVisible()
+    await expect(page.getByText(/Previous (client|audit)/)).toHaveCount(0)
+  }
+  finally {
+    gate.resolve()
+  }
+
+  for (const field of ['version', 'client', 'audit'])
+    await expect(page.getByText(`Current ${field}`, { exact: true })).toBeVisible()
+  await expect(page.getByText('Previous version')).toHaveCount(0)
+})
+
 test('committing a delayed list keeps a title saved after the conversation opened', async ({ workspace, page }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
   const detail = workspace.service.chats.detail(chat.id)

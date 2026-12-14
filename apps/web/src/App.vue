@@ -84,6 +84,7 @@ import {
   focusPhoneFilOrigin,
   focusResponsiveNav,
   focusWorkspaceReturn,
+  menuTrigger,
   plainLinkActivation,
   responsiveNavKey,
   restoreUnclaimedFocus,
@@ -120,6 +121,23 @@ const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
+const dialogRow = ref<string>()
+
+// A dialog owns focus while open. Keep its Fil opener mounted across
+// scroll, resizing and live reordering until the dialog returns focus.
+watch([paletteOpen, shortcutsOpen, filSnoozing], async ([palette, shortcuts, snoozing]) => {
+  if (palette || shortcuts || snoozing) {
+    const active = document.activeElement
+    const opener = menuTrigger(active) ?? active
+    dialogRow.value = snoozing?.key ?? opener?.closest<HTMLElement>('[data-fil-key]')?.dataset.filKey ?? dialogRow.value
+    return
+  }
+
+  await nextTick()
+  if (!paletteOpen.value && !shortcutsOpen.value && !filSnoozing.value)
+    dialogRow.value = undefined
+})
+
 const conversationView = ref<InstanceType<typeof Chats>>()
 const mainLandmark = ref<HTMLElement>()
 const mainScroller = ref<HTMLElement>()
@@ -978,8 +996,10 @@ function snoozeReturnFocus() {
   if (key) {
     const row = visibleFil.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
     const more = row?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
-    if (more?.getClientRects().length)
+    if (more?.getClientRects().length) {
+      more.scrollIntoView({ block: 'nearest' })
       return more
+    }
   }
 
   const toggle = visibleFil.querySelector<HTMLButtonElement>('[data-fil-section] button[aria-expanded]:not(:disabled)')
@@ -1082,6 +1102,7 @@ function submitSnooze() {
             :fil="fil"
             :now="filNow"
             :selected="selectedChatId"
+            :return-key="dialogRow"
             :pointer-outside-conversation="pointerOutsideConversation"
           />
         </div>
@@ -1204,7 +1225,7 @@ function submitSnooze() {
             :now="filNow"
             :selected="selectedChatId"
             :pointer-outside-conversation="pointerOutsideConversation"
-            :return-key="returningPhoneRow"
+            :return-key="returningPhoneRow ?? dialogRow"
             :active="!reading"
           />
         </aside>
