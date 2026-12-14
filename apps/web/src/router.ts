@@ -81,8 +81,8 @@ export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: b
   return to.fullPath
 }
 
-// Vite remembers a stylesheet as seen before it finishes loading. Reuse
-// the whole import so navigation waits for its CSS and sees any failure.
+// Navigation shares the idle import and reports its failure if the user
+// actually opens that page.
 function workspacePage<T>(load: () => Promise<T>) {
   let request: Promise<T> | undefined
   return () => request ??= load()

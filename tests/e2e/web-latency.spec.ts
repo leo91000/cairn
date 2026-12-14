@@ -5,6 +5,7 @@ import process from 'node:process'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   expect,
+  openAgentSection,
   openChatDetails,
   signIn,
   isolatedWorkspaceTest as test,
@@ -394,27 +395,39 @@ test('a saved rule cannot be enabled before a successful list refresh', async ({
   await expect(toggle).toBeEnabled()
 })
 
-for (const extension of ['js', 'css']) {
-  test(`a failed idle ${extension} import only offers recovery on navigation`, async ({ page }) => {
-    await page.addInitScript(() => {
-      window.addEventListener('vite:preloadError', () => {
-        requestAnimationFrame(() => {
-          document.documentElement.dataset.preloadFailed = 'true'
-        })
+test('agent switches keep their styles when idle route stylesheets are unavailable', async ({ page }) => {
+  // Vite marks a stylesheet as seen before it finishes loading. An idle
+  // failure must not leave the next route with an unstyled control.
+  await page.route('**/assets/UiSwitch-*.css', route => route.abort())
+  const preloaded = page.waitForEvent('requestfinished', request => /\/assets\/Settings-.*\.js$/.test(request.url()))
+  await page.goto(workspacePath('/agents'))
+  await signIn(page)
+  await preloaded
+  await page.getByRole('link', { name: 'New agent', exact: true }).click()
+  await openAgentSection(page, 'Elevated rights')
+  const power = page.getByRole('switch', { name: 'Installation management', exact: true })
+  await expect(power).toHaveCSS('width', '38px')
+})
+
+test('a failed idle js import only offers recovery on navigation', async ({ page }) => {
+  await page.addInitScript(() => {
+    window.addEventListener('vite:preloadError', () => {
+      requestAnimationFrame(() => {
+        document.documentElement.dataset.preloadFailed = 'true'
       })
     })
-    await page.route(`**/assets/Rules-*.${extension}`, route => route.abort())
-    const failed = page.waitForEvent('requestfailed', request => request.url().includes('/assets/Rules-') && request.url().endsWith(`.${extension}`))
-    await page.goto(workspacePath('/'))
-    await signIn(page)
-    await failed
-    await expect(page.locator('html')).toHaveAttribute('data-preload-failed', 'true')
-    const recovery = page.getByRole('button', { name: 'Reload Cairn' })
-    await expect(recovery).toHaveCount(0)
-    await page.locator('.sidebar [data-responsive-nav="/rules"]').click()
-    await expect(recovery).toBeVisible()
   })
-}
+  await page.route('**/assets/Rules-*.js', route => route.abort())
+  const failed = page.waitForEvent('requestfailed', request => request.url().includes('/assets/Rules-') && request.url().endsWith('.js'))
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await failed
+  await expect(page.locator('html')).toHaveAttribute('data-preload-failed', 'true')
+  const recovery = page.getByRole('button', { name: 'Reload Cairn' })
+  await expect(recovery).toHaveCount(0)
+  await page.locator('.sidebar [data-responsive-nav="/rules"]').click()
+  await expect(recovery).toBeVisible()
+})
 
 // Capture the event in the page, excluding the automation round trip. A task
 // queued during the first matching frame runs after layout and paint.
