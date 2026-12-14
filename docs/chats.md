@@ -2,6 +2,22 @@
 
 The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antigravity** per message. Changing coding agents preserves the same chat and files, and starts a fresh native session with the visible conversation context. Queued messages retain their coding agent; the current turn finishes before a switch. See [Claude Code](CLAUDE-CODE.md) for context limits and recovery behavior.
 
+## Fork a conversation
+
+Open **⋯ → Fork conversation** and choose the latest message or a loaded message
+under **Copy through**. Scroll up first for older choices. Cairn opens a separate
+chat with the same agent and project. The original can keep running. Only delivered
+user text and completed replies are copied. Private answers stay masked. Pending
+messages, questions, waits, jobs, plans, tool logs, files, attachments, artifacts
+and sharing links stay behind. Links written in messages remain text.
+
+The first new message uses the current agent defaults unless you choose otherwise.
+It starts a fresh workspace and native session with bounded conversation context.
+Reattach files and push any project changes needed in the fork. Deleting either
+conversation leaves the other intact. See [ADR-0098](adr/0098-conversation-forks.md).
+
+## Deliverables
+
 Agents can now publish [persistent deliverables](DELIVERABLES.md): screenshots, videos, audio, PDFs, Markdown, code and downloadable files. Open a card beside a response, or **Files** for the complete gallery. Versions, image comparison and a mobile fullscreen reader remain available after the VM stops.
 
 Chats and task activity use [resumable live streams](STREAMING.md). Multiple browsers can follow the same conversation; refresh and network recovery replay missed events without restarting the agent.

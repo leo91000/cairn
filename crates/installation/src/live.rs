@@ -471,7 +471,7 @@ fn read_page(
         Value::Null
     };
     let execution = chat["execution"].clone();
-    let chat_id = if scope.single_chat() && execution.is_object() {
+    let chat_id = if scope.single_chat() && crate::conversation_lifecycle::is_active(&chat) {
         scope.id.as_str()
     } else {
         ""
@@ -805,8 +805,9 @@ impl Subscription {
                     } else {
                         Value::Null
                     };
-                    let current_run = &chat["execution"];
-                    if text(current_run, "chatId") != next.run {
+                    if !crate::conversation_lifecycle::is_active(&chat)
+                        || text(&chat, "id") != next.run
+                    {
                         return Ok(None);
                     }
                     let (first, _) = event_bounds(&db, &next.run)?;

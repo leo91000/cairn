@@ -4800,6 +4800,34 @@
       ],
       "type": "object"
     },
+    "ForkChatInput": {
+      "additionalProperties": false,
+      "properties": {
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "eventId": {
+          "description": "Inclusive source event of a delivered user or finished assistant timeline card.",
+          "format": "int64",
+          "maximum": 9007199254740991,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "requestId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "chatId",
+        "requestId"
+      ],
+      "type": "object"
+    },
     "GetChatInput": {
       "additionalProperties": false,
       "properties": {
@@ -11925,6 +11953,7 @@
     "ExecutionState": "serialize",
     "ExportSkillArchiveInput": "deserialize",
     "ForgetSkillSourceOutput": "deserialize",
+    "ForkChatInput": "deserialize",
     "GetChatInput": "deserialize",
     "GetChatOutput": "deserialize",
     "GetChatPlanSettingsInput": "deserialize",

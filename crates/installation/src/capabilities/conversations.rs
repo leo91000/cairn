@@ -43,6 +43,8 @@ crate::capabilities::operations! {
         "List active conversations with pagination and optional agent/project filters. Returns metadata including accountWaitReason and accountRequired for quota waits, without messages or marking chats read. unread and preview describe the Cairn account that authorized this connection; executions receive none. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
     "get_chat", "read", GetChatInput => GetChatOutput,
         "Read conversation metadata and a bounded page of user/queued messages in chronological order, plus the retained history token when execution history exists. Use read_chat_timeline or read_chat_history for assistant replies and activity. Continue with nextOffset while hasMore. Use read_chat_content for records marked truncated. Private answers are redacted. Includes environmentExpired, environmentExpiredAt and environmentError; after expiration, a new message starts a fresh environment using preserved history.";
+    "fork_chat", "manage", ForkChatInput => Chat,
+        "Create an independent conversation with the same agent and project. Copy delivered user text and finished replies through eventId (a timeline card's source, inclusive), defaulting to the latest. Supply a stable UUID requestId for retries. Fresh session, workspace and agent defaults. No files, access grants, queues or scheduled work. Send separately to continue.";
     "create_chat", "manage", CreateChatInput => Chat,
         "Create an empty conversation for an agent and optional project. Send a message separately to start execution.";
     "send_chat_message", "run", SendChatMessageInput => ChatMessage,
@@ -243,6 +245,10 @@ impl ChatOperation {
                 }
                 serde_json::to_value(input)?
             }
+            "fork_chat" => {
+                let input: ForkChatInput = decode(input)?;
+                serde_json::to_value(input)?
+            }
             "create_chat" => {
                 let input: CreateChatInput = decode(input)?;
                 serde_json::to_value(input)?
@@ -372,6 +378,7 @@ impl ChatOperation {
         if matches!(
             self.name,
             "create_chat"
+                | "fork_chat"
                 | "rename_chat"
                 | "set_chat_paused"
                 | "stop_chat"

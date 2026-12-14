@@ -5,6 +5,10 @@ pub(crate) mod wait_activity;
 use crate::worker::checkpoint::RunCheckpoint;
 use cairn_contracts::EventKind;
 
+mod fork;
+
+pub(crate) use fork::fork;
+
 mod handoff;
 pub(crate) mod question_storage;
 pub(crate) mod questions;
@@ -641,7 +645,11 @@ pub(crate) fn history_run(db: &Db<'_>, id: &str) -> Result<String> {
     let chat = conversation(db, id)?;
     Ok(
         if chat.lifecycle == cairn_contracts::ConversationLifecycle::Active
-            && db.has_run(&chat.id)?
+            && (db.has_run(&chat.id)?
+                || db
+                    .0
+                    .prepare_cached("SELECT 1 FROM events WHERE chat_id=? LIMIT 1")?
+                    .exists([id])?)
         {
             chat.id
         } else {

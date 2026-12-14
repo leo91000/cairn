@@ -119,6 +119,9 @@ Ensemble des fichiers, outils installés et données conservés pour le travail 
 **Expiration de l’environnement** :
 Suppression de l’environnement de travail d’une conversation, après inactivité, lors d’un changement de node, de la révocation de sa node ou d’une migration du stockage. La conversation conserve son historique, ses pièces jointes et ses artefacts ; son prochain tour démarre un environnement vide.
 
+**Fork de conversation** :
+Nouvelle conversation indépendante qui reprend les échanges visibles d’une autre jusqu’au message choisi inclus. Chaque conversation a ensuite sa propre suite et son propre environnement de travail.
+
 **Conversation supprimée** :
 Une conversation que l’utilisateur a supprimée, masquée immédiatement pendant l’effacement définitif de ses données associées. La suppression est irréversible : il n’existe ni corbeille ni récupération.
 _Avoid_ : corbeille, conversation à la corbeille

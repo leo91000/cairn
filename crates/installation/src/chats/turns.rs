@@ -1003,6 +1003,12 @@ pub(super) fn launch_turn(
         text(&run, "chatId").to_owned()
     } else {
         crate::native::policy::apply(&mut snapshot, &serde_json::to_value(&chat)?);
+        // A fork already has delivered history, but no execution or native checkpoint.
+        let mut execution = execution;
+        let history = handoff_context(db, chat_id)?;
+        if !history.is_empty() {
+            execution.context = Some(history);
+        }
         snapshot["chatExecution"] = serde_json::to_value(execution)?;
         if let Some(seed) = db.kv(&crate::delegation::snapshot::key(&chat.id))? {
             snapshot["delegatedProject"] = json!({ "project": seed["project"] });

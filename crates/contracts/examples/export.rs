@@ -315,6 +315,7 @@ fn main() {
         ResumeChatWaitInput,
         ChatMessageInput,
         SendChatMessageInput,
+        ForkChatInput,
         RenameChatInput,
         SetChatPausedInput,
         ConfirmChatInput,
@@ -373,6 +374,7 @@ fn main() {
         POST "/chats/{chatId}/messages" => sendChatMessage(SendChatMessageInput) -> ChatMessage, {"bodyField": "message"};
         PUT "/chats/{chatId}/messages/{messageId}" => editChatMessage(EditChatMessageInput) -> ChatMessage, {"bodyField": "message"};
         DELETE "/chats/{chatId}/messages/{messageId}" => deleteChatMessage(ChatMessageReference) -> DeleteChatMessageOutput;
+        POST "/chats/{chatId}/fork" => forkChat(ForkChatInput) -> Chat;
         PUT "/chats/{chatId}" => renameChat(RenameChatInput) -> Chat;
         POST "/chats/{chatId}/pause" => setChatPaused(SetChatPausedInput) -> Chat;
         POST "/chats/{chatId}/stop" => stopChat(ChatInput) -> Chat;

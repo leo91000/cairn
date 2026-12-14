@@ -213,7 +213,7 @@ fn detail(db: &Db<'_>, args: &Value, reader: Option<&str>) -> Result<Value> {
     }
     crate::reads::Reads::load_for(db, reader)?
         .chats(db, std::slice::from_mut(&mut detail["chat"]))?;
-    let history = if db.run_state(chat_id)?.is_some() {
+    let history = if !chats::history_run(db, chat_id)?.is_empty() {
         let (first, _) = crate::live::event_bounds(db, chat_id)?;
         Some(crate::live::history_token(db, chat_id, first)?)
     } else {
@@ -427,7 +427,7 @@ pub(crate) async fn invoke(
             "create_chat" => {
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
-            "send_chat_message" | "edit_chat_message" => {
+            "fork_chat" | "send_chat_message" | "edit_chat_message" => {
                 crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
             }
             _ if control => {
@@ -458,7 +458,7 @@ pub(crate) async fn invoke(
                     crate::agent_access::authorize_member_agent_in(db, &account, &agent)
                 })
             }
-            "delete_chat" => {
+            "delete_chat" | "fork_chat" => {
                 let chat_id = text(&args, "chatId").to_owned();
                 authorize.with_guard(move |db: &Db<'_>| {
                     crate::agent_access::authorize_member_chat_agent_in(db, &account, &chat_id)
@@ -752,6 +752,7 @@ pub(crate) async fn invoke(
             commit_authority.authorize(db)?;
             let id = text(&args, "chatId");
             match name.as_str() {
+                "fork_chat" => chats::fork(db, &args, &origin),
                 "create_chat" => chats::create_as(db, args, &origin),
                 "send_chat_message" => chats::send_with_delivery(
                     db,

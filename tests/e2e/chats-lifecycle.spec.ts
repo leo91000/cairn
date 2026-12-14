@@ -1572,3 +1572,39 @@ test('returning from Account reconciles a provisional slug draft and reload keep
     await page.unroute(streams, delay)
   }
 })
+
+test('fork a conversation at a delivered message and continue independently', async ({ page, workspace }) => {
+  test.setTimeout(60000)
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const first = 'Compare two release strategies'
+  const later = 'Choose the second strategy'
+  for (const text of [first, later]) {
+    const id = randomUUID()
+    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text })
+    await expect.poll(() => {
+      const { execution } = workspace.service.chats.detail(chat.id)
+      return execution?.status === 'succeeded' && execution.chatExecution?.messageId === id
+    }).toBe(true)
+  }
+
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const messages = page.locator('.user-bubble')
+  await expect(messages.filter({ hasText: later })).toBeVisible()
+  await (await openChatDetails(page)).action('Fork conversation').click()
+  const dialog = page.getByRole('dialog', { name: 'Fork conversation' })
+  await dialog.getByRole('combobox').selectOption({ label: `You · ${first}` })
+  await dialog.getByRole('button', { name: 'Fork', exact: true }).click()
+  await expect(page.locator('.chat-header').getByRole('heading')).toHaveText(/^Fork · /)
+  await expect(messages.filter({ hasText: first })).toBeVisible()
+  await expect(messages.filter({ hasText: later })).toHaveCount(0)
+  await page.reload()
+  await expect(messages.filter({ hasText: first })).toBeVisible()
+  const followup = 'Choose the first strategy instead'
+  await page.getByRole('textbox', { name: 'Message', exact: true }).fill(followup)
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await expect(messages.filter({ hasText: followup })).toBeVisible()
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await expect(messages.filter({ hasText: later })).toBeVisible()
+  await expect(messages.filter({ hasText: followup })).toHaveCount(0)
+})

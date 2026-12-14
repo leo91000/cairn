@@ -1,5 +1,12 @@
 # Android 0.6.0 / web parity
 
+## Fork de conversation
+
+Dans les options, **Forker** sur Android et **Fork conversation** sur le web
+ouvrent un sélecteur natif des messages chargés. Le choix par défaut inclut
+le dernier échange disponible. Les deux clients ouvrent la copie indépendante
+et utilisent la même opération et les mêmes droits que dans [ADR-0098](../../../docs/adr/0098-conversation-forks.md).
+
 ## Sessions Live
 
 Le propriétaire ouvre les sessions depuis les options de la conversation sur

@@ -67,6 +67,7 @@ import build.cairn.contracts.ChatMessageReference
 import build.cairn.contracts.CreateChatInput
 import build.cairn.contracts.EditChatMessage
 import build.cairn.contracts.EditChatMessageInput
+import build.cairn.contracts.ForkChatInput
 import build.cairn.contracts.PlanApproval
 import build.cairn.contracts.RenameChatInput
 import build.cairn.contracts.ResumeChatInput
@@ -79,6 +80,7 @@ import build.cairn.contracts.createChat
 import build.cairn.contracts.deleteChatArtifacts
 import build.cairn.contracts.deleteChatMessage
 import build.cairn.contracts.editChatMessage
+import build.cairn.contracts.forkChat
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
 import build.cairn.contracts.resumeChat
@@ -238,6 +240,7 @@ internal fun ChatPage(
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
+    var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
     var cancelledExpanded by rememberSaveable(id) { mutableStateOf(false) }
     BackHandler(selected && fullscreen) { fullscreen = false }
@@ -1163,6 +1166,17 @@ internal fun ChatPage(
                                         onClick = {
                                             menu = false
                                             renaming = true
+                                        },
+                                    )
+                                if (
+                                    chat?.lifecycle == "active" &&
+                                        canUseAgent(state.usableAgents, chat.agentId)
+                                )
+                                    DropdownMenuItem(
+                                        text = { Text("Forker") },
+                                        onClick = {
+                                            menu = false
+                                            forking = true
                                         },
                                     )
                                 chat
@@ -2398,6 +2412,91 @@ internal fun ChatPage(
                 key(chat.id) { LiveSessions({ vm.api }, chat.id) { showLive = false } }
             if (sharing && chat != null && state.isOwner)
                 ConversationSharingDialog(vm, chat.id) { sharing = false }
+            if (forking && chat != null && !readOnly) {
+                val points =
+                    remember(live.entries) {
+                        live.entries.asReversed().mapNotNull { card ->
+                            val label =
+                                when (val item = card.content) {
+                                    is build.cairn.contracts.TimelineContent.A ->
+                                        "Vous · " + item.text.take(80).ifBlank { "Pièce jointe" }
+                                    is build.cairn.contracts.TimelineContent.B ->
+                                        if (item.state == "done" && item.echo != true)
+                                            "Agent · " + item.text.take(80)
+                                        else null
+                                    else -> null
+                                }
+                            label?.let { card.source to it }
+                        }
+                    }
+                var point by remember { mutableStateOf<Long?>(null) }
+                var expanded by remember { mutableStateOf(false) }
+                val request = remember(point) { UUID.randomUUID().toString() }
+                AlertDialog(
+                    onDismissRequest = { if (!state.busy) forking = false },
+                    title = { Text("Forker la conversation") },
+                    text = {
+                        Column {
+                            Text(
+                                "Copier les messages livrés et les réponses terminées avec le même agent et le même projet. La session et l’espace de travail seront neufs, avec les réglages de l’agent. Les fichiers et les tâches restent ici."
+                            )
+                            Text("Copier jusqu’au message")
+                            Box {
+                                TextButton({ expanded = true }, enabled = !state.busy) {
+                                    Text(
+                                        points.find { it.first == point }?.second
+                                            ?: "Dernier message"
+                                    )
+                                }
+                                DropdownMenu(expanded, { expanded = false }) {
+                                    DropdownMenuItem(
+                                        { Text("Dernier message") },
+                                        {
+                                            point = null
+                                            expanded = false
+                                        },
+                                    )
+                                    points.forEach { (source, label) ->
+                                        DropdownMenuItem(
+                                            { Text(label) },
+                                            {
+                                                point = source
+                                                expanded = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            if (!state.error.isNullOrBlank())
+                                Text(state.error.orEmpty(), color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton({ forking = false }, enabled = !state.busy) { Text("Annuler") }
+                    },
+                    confirmButton = {
+                        TextButton(
+                            {
+                                vm.perform {
+                                    val fork =
+                                        api.forkChat(
+                                            ForkChatInput(
+                                                chatId = chat.id,
+                                                eventId = point,
+                                                requestId = request,
+                                            )
+                                        )
+                                    forking = false
+                                    openChat(fork.id)
+                                }
+                            },
+                            enabled = !state.busy,
+                        ) {
+                            Text("Forker")
+                        }
+                    },
+                )
+            }
             if (renaming && chat != null)
                 ConversationRename(chat.title, state.busy, state.error, { renaming = false }) {
                     title,
