@@ -150,6 +150,7 @@ import {
 } from '../icons'
 import { connectionTone, installationKey, routeLabel } from '../installation-context'
 import { modelCatalogs } from '../models'
+import { questionAnswerText } from '../question-answer'
 import { useReadWhileOpen } from '../reads'
 import { useRetryState } from '../run-retry'
 import {
@@ -278,26 +279,37 @@ const forkRequest = ref('')
 const forkPoint = ref<number | null>(null)
 const forkError = ref('')
 const forkBusy = ref(false)
-const forkPoints = computed(() => timeline.value.flatMap(({
-  id,
-  content,
-  source,
-  revision,
-}) => {
-  if (content.kind === 'userMessage')
-    return [{ id, source, label: `You · ${content.text.slice(0, 100) || 'Attachment'}` }]
-  // A stopped draft settles on a later event than the last text snapshot.
-  if (content.kind === 'agentMessage' && content.state === 'done' && source === revision && !content.echo)
-    return [{ id, source, label: `Agent · ${content.text.slice(0, 100)}` }]
-  return []
-}).reverse())
-
 const forkSources = computed(() => {
   const chat = detail.value
   if (!chat || inactive.value || !canUseAgent(state.usableAgents, chat.agentId))
     return undefined
-  return new Map(forkPoints.value.map(point => [point.id, point.source]))
+  const sources = new Map<string, number>()
+  for (const {
+    id,
+    source,
+    revision,
+    content,
+  } of timeline.value) {
+    // A stopped draft settles on a later event than the last text snapshot.
+    if (content.kind === 'userMessage' || (content.kind === 'agentMessage' && content.state === 'done' && source === revision && !content.echo))
+      sources.set(id, source)
+  }
+
+  return sources
 })
+
+const forkPoints = computed(() => timeline.value.flatMap(({ id, source, content }) => {
+  if (!forkSources.value?.has(id))
+    return []
+  if (content.kind === 'userMessage') {
+    const preview = questionAnswerText(content.text, content.questionId).slice(0, 100)
+    return [{ source, label: `You · ${preview || 'Attachment'}` }]
+  }
+
+  if (content.kind === 'agentMessage')
+    return [{ source, label: `Agent · ${content.text.slice(0, 100)}` }]
+  return []
+}).reverse())
 
 function openFork(source: number | null) {
   forkError.value = ''

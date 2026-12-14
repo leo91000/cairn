@@ -71,6 +71,7 @@ pub(crate) fn fork(
                 mut text,
                 attachments,
                 sent_at,
+                question_id,
                 ..
             } => {
                 if !attachments.is_empty() {
@@ -83,12 +84,17 @@ pub(crate) fn fork(
                     "status": "delivered",
                     "createdAt": sent_at,
                 }))?)?;
-                let payload = json!({
+                let mut payload = json!({
                     "messageId": message.id,
                     "text": text,
                     "createdAt": sent_at,
                     "attachments": [],
                 });
+                // Both clients use this marker to render a structured answer.
+                // Keep it local to the event, with no live question or source ID.
+                if question_id.is_some() {
+                    payload["questionId"] = id().into();
+                }
                 db.event_at(
                     &target.id,
                     &EventKind::ChatUser,

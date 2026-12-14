@@ -1239,6 +1239,22 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
             )
             .await
             .unwrap();
+        let question = cairn_installation::config::id();
+        let answer = "My answers to your questions:\n\n[{\"question\":\"Where?\",\"selected\":[],\"comment\":\"Here\"}]";
+        s.store
+            .event(
+                chat,
+                &EventKind::ChatUser,
+                answer,
+                Some(json!({
+                    "messageId": cairn_installation::config::id(),
+                    "questionId": question,
+                    "text": answer,
+                    "createdAt": 3,
+                })),
+            )
+            .await
+            .unwrap();
         s.chat_send(
             chat,
             json!({
@@ -1260,13 +1276,24 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
         let detail = result(&invoke("get_chat", json!({ "chatId": fork })).await).clone();
         assert!(detail["chat"]["execution"].is_null());
         assert!(detail["history"].is_string());
-        assert_eq!(detail["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 3);
+        assert!(
+            s.chat_detail(fork).await.unwrap()["questions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert!(!detail.to_string().contains("private value"));
         let timeline = invoke("read_chat_timeline", json!({ "chatId": fork })).await;
         assert_eq!(
             result(&timeline)["entries"][1]["entry"]["content"]["text"],
             "Reply"
         );
+        let copied = &result(&timeline)["entries"][3]["entry"]["content"];
+        assert_eq!(copied["text"], answer);
+        assert!(copied["questionId"].is_string());
+        assert_ne!(copied["questionId"], question);
+
         let mut invalid = args;
         invalid["eventId"] = result(&timeline)["entries"][0]["entry"]["source"].clone();
         assert_eq!(

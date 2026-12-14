@@ -1381,6 +1381,8 @@ test('context usage shows the latest request and an explicit compaction keeps th
   await page.keyboard.press('ArrowDown')
   await expect(action('Rename conversation')).toBeFocused()
   await page.keyboard.press('ArrowDown')
+  await expect(action('Fork conversation')).toBeFocused()
+  await page.keyboard.press('ArrowDown')
   await expect(action('Compact context')).toBeFocused()
   await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'fixture:chat-hang' })
   await expect(action('Compact context')).toBeDisabled({ timeout: 15000 })
