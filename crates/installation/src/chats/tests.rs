@@ -2841,6 +2841,7 @@ async fn forks_follow_card_order_exclude_interrupted_drafts_and_keep_native_rest
             let source = id();
             db.save_conversation_boundary(&json!({
                 "id": source,
+                "title": "Later topic",
                 "agentId": agent,
                 "nativeProvenanceUnknown": true,
             }))?;
@@ -2907,6 +2908,10 @@ async fn forks_follow_card_order_exclude_interrupted_drafts_and_keep_native_rest
                     &origin,
                 )?;
                 assert_eq!(result["nativeProvenanceUnknown"], true);
+                assert_eq!(
+                    text(&result, "title").contains("Later topic"),
+                    point.is_none()
+                );
                 assert_eq!(handoff_context(db, text(&result, "id"))?, expected);
             }
             Ok(())

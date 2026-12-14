@@ -3,6 +3,7 @@ package build.cairn.app.ui
 import android.app.Application
 import androidx.compose.runtime.*
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -201,9 +202,19 @@ abstract class ConversationLifecycleCases {
                         .isNotEmpty()
                 }
                 compose.onNodeWithContentDescription("Options de la conversation").performClick()
+                // The header can open before the conversation stream has loaded its actions.
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Forker").fetchSemanticsNodes().isNotEmpty()
+                }
                 compose.onNodeWithText("Forker").performClick()
-                compose.onNodeWithText("Dernier message").assertExists()
-                compose.onNodeWithText("Forker").assertIsEnabled().performClick()
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Dernier message").fetchSemanticsNodes().isNotEmpty()
+                }
+                compose
+                    .onNodeWithText("Forker")
+                    .assertIsDisplayed()
+                    .assertIsEnabled()
+                    .performSemanticsAction(SemanticsActions.OnClick)
                 compose.waitUntil(10000) { opened.isNotEmpty() || vm.state.value.error != null }
                 assertEquals(vm.state.value.error, listOf(forkId), opened.toList())
                 val input =

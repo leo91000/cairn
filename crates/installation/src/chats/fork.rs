@@ -129,7 +129,13 @@ pub(crate) fn fork(
         ));
     }
 
-    target.title = format!("Fork · {}", source.title)
+    // A summary of the entire source may reveal topics after the selected point.
+    let label = if cutoff.is_some() {
+        &target.slug
+    } else {
+        &source.title
+    };
+    target.title = format!("Fork · {label}")
         .chars()
         .take(TITLE_CHARS)
         .collect();

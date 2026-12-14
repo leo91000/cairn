@@ -19,7 +19,10 @@ La transaction de création lit la conversation active sans l’arrêter. Elle
 copie le texte des messages livrés et des réponses terminées, dans l’ordre
 affiché, jusqu’à la source de la carte choisie incluse. Sans sélection elle
 prend le dernier état validé. Elle refuse une sélection périmée, étrangère
-ou sans message copiable. Les identifiants sont neufs. Une réponse privée
+ou sans message copiable. Les identifiants sont neufs.
+Une coupure explicite utilise le nom court de la copie dans le titre pour
+ne pas dévoiler un sujet plus tardif. Sans coupure, le titre reprend celui
+de la source. Une réponse privée
 reste masquée. Les brouillons, activités, propositions de plan, questions,
 attentes, tâches, messages en file et liens de partage restent dans l’original.
 
