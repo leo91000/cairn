@@ -331,6 +331,7 @@ let pausedEnd: {
   top: number
   height: number
   end: number
+  firstBottom: number
   visible: Map<HTMLElement, number>
   anchors: {
     element: HTMLElement
@@ -488,6 +489,17 @@ function anchorOffset(anchor: HTMLElement, top: number, bottom: boolean) {
   return offset
 }
 
+function canAnchorTo(block: HTMLElement, scroller: HTMLElement) {
+  for (let ancestor: HTMLElement | null = block; ancestor; ancestor = ancestor.parentElement) {
+    if (getComputedStyle(ancestor).overflowAnchor !== 'auto')
+      return false
+    if (ancestor === scroller)
+      return true
+  }
+
+  return false
+}
+
 // As Android's canScrollForward: a resize can leave nothing below without a scroll event.
 function measureEnd() {
   const el = scroller.value
@@ -552,6 +564,7 @@ function measureEnd() {
     top,
     height,
     end,
+    firstBottom: (anchors[0]?.element.getBoundingClientRect().bottom ?? viewportTop) - viewportTop,
     visible,
     anchors,
   }
@@ -801,20 +814,31 @@ function reachedPausedEnd(el: HTMLElement, top: number, height: number, toleranc
   // the old end, the edge measures how far the reader actually scrolled.
   const first = pausedEnd.anchors[0]
   if (first?.element.isConnected && top !== pausedEnd.top) {
-    const viewportTop = el.getBoundingClientRect().top
+    const viewport = el.getBoundingClientRect()
+    const firstShrank = first.height > first.element.offsetHeight
     for (const [element, offset] of pausedEnd.visible) {
       if (!element.isConnected)
         continue
       const bounds = element.getBoundingClientRect()
-      if (bounds.top > viewportTop)
-        break
-      if (bounds.bottom <= viewportTop)
+      if (bounds.bottom <= viewport.top)
         continue
+      if (bounds.top > viewport.top) {
+        // A return can land in a margin after a shrinking preview.
+        // Use the text below it when anchoring is enabled, the viewport
+        // size is stable, and the movement clears the old preview.
+        const pastPreview = top - pausedEnd.top > pausedEnd.firstBottom
+        if (resized || !firstShrank || !pastPreview || bounds.top >= viewport.bottom)
+          break
+        const previous = element.previousElementSibling
+        if (!previous || previous.getBoundingClientRect().bottom > viewport.top || !canAnchorTo(element, el))
+          break
+      }
+
       const progress = offset - anchorOffset(element, top, false)
       // When the preview straddling the top shrinks, the next paragraph
       // can move much farther than the reader. A short step can look like
       // a near return. Require an exact match or check the leading edge.
-      if (first.height > first.element.offsetHeight) {
+      if (firstShrank) {
         if (atPreviousEnd)
           break
         return progress > 1 && Math.abs(end - pausedEnd.top - progress) <= 1
