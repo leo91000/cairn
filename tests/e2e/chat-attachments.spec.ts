@@ -259,6 +259,9 @@ test('uploads images and files, previews them and preserves attachments while ed
   // Acknowledgement replaces the optimistic row. Measure the settled image, since a
   // detached image can remain complete while its bounding rectangle is 0 × 0.
   await expect(singleMessage.getByRole('status')).toHaveCount(0)
+  // Scrolling into view can resume following. Let the reply finish before revealing
+  // the thumbnail so the growing reply cannot scroll it out of view.
+  await expectChatReady(page)
   // The installation records the picture's 1440 × 1000 size, so the placeholder and the
   // picture take the same box: the conversation does not move when the preview loads.
   const box = /^width: 15rem; height: 10\.416\d*rem;$/
@@ -270,7 +273,6 @@ test('uploads images and files, previews them and preserves attachments while ed
   await expect(single.locator('img')).toHaveAttribute('style', box)
   const loaded = await single.locator('img').evaluate(img => img.getBoundingClientRect().width / img.getBoundingClientRect().height)
   expect(loaded).toBeCloseTo(1.44, 2)
-  await expectChatReady(page)
   // A file over 10 MB stays in the draft with its reason and blocks sending until it is removed.
   await page.getByLabel('Attach files', { exact: true }).setInputFiles([{ name: 'large.dat', mimeType: 'application/octet-stream', buffer: Buffer.alloc(10 * 1024 * 1024 + 1) }])
   await expect(tray.getByText('Too large (10.0 MB > 10 MB)', { exact: true })).toBeVisible()
