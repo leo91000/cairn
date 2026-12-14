@@ -44,6 +44,14 @@ export default defineConfig({
     outDir: fileURLToPath(new URL('../../dist', import.meta.url)),
     emptyOutDir: true,
     chunkSizeWarningLimit: 400,
+    // WebKit can retain a failed modulepreload across reloads. Let import()
+    // fetch its own entry so recovery retries the request. Keep its dependencies
+    // and the initial document's preloads parallel.
+    modulePreload: {
+      resolveDependencies: (entry, deps, { hostType }) => hostType === 'js'
+        ? deps.filter(dep => dep !== entry)
+        : deps,
+    },
     rolldownOptions: {
       input: { default: fileURLToPath(new URL('index.html', import.meta.url)), beacon: fileURLToPath(new URL('beacon.html', import.meta.url)) },
       output: {
