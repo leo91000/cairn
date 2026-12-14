@@ -1114,10 +1114,49 @@ have their own conversation per pull request. A pull request from a fork the age
 cannot push to reaches it like any other: add a condition on `headRepository` to
 keep only those of the repository itself. Overlapping triggerings deliver each pair
 once but not necessarily in commit order, so the prompt asks the agent to check the
-current state first. Cairn adds no
-periodic scan. Clock rules cannot bind keys, and no other entry point runs a plugin
-rule on demand: pull requests already in conflict are found by the next push to their
-target branch or event of their own.
+current state first. The webhook template adds no periodic scan: it detects existing
+conflicts on the next push to the target branch or event on the pull request itself.
+
+#### Scan the connected account's pull requests on a schedule
+
+Use a Clock rule when repository webhooks are unavailable. Grant both
+`github_my_pull_request_conflicts` and `github_confirm_pull_request_conflict` to the
+execution agent. Both tools require account-level grants and are limited to the
+connected account's own pull requests. The scan takes
+`owners`, a list of the organizations or users whose repositories to include. It
+reads pages of the account's own open pull requests and returns candidates with
+both branch commits. Closed pull requests, archived repositories, and missing branches cannot
+dispatch work. The result also reports the effective `viewer` login, how many active
+pull requests were `checked`, an `unknown` count while GitHub computes mergeability,
+and `unreadable` for pull requests with incomplete data. A changed head or a test
+merge whose parents differ from the live tips contributes to `unknown`. These
+pull requests are included as candidates for direct confirmation. Each batch stops
+between complete pages at its candidate, page or time limit. When `truncated` is true, `nextCursor` continues
+from that point, including when a later page was deferred by GitHub.
+
+For a half-hourly scan, use `*/30 * * * *`, call the tool with an explicit `limit`,
+check `viewer`, and inspect completeness (`truncated` and `unreadable`). With
+two ticks per hour and a limit of 20, allow at least 40 conversation actions an
+hour for two complete batches. For each returned pull request,
+call `github_confirm_pull_request_conflict` with the repository, number, author and
+both commits. It reads the pull request directly from GitHub and returns `confirmed`
+only for an open pull request reported in conflict with both refs at the expected
+commits before and after the direct request. GitHub compares asynchronously, and
+the repair agent verifies the actual conflict before mutating the branch.
+Pending comparisons and deferred
+confirmations stay in rule history and remain eligible on the next scan of that
+page. Account-wide GitHub throttling uses the rule engine's backoff, holds the
+remaining batch, and persists the cooldown for subsequent scheduled reads on the
+same connection. Repeated limits without a provider deadline increase the
+fallback cooldown up to one hour. Start or steer the keyed conversation only on
+confirmation.
+Remember `event.id` as the active scan before reading. Store `nextCursor`
+after processing the batch only if that event is still the active scan. A retried
+triggering that resumes after a later tick then cannot overwrite newer progress.
+Pass the stored cursor as `cursor` on the next run. An empty cursor starts a new
+scan. The agent should re-read the pull request before updating
+the branch. To verify coverage without starting an agent, use a Clock rule with
+only the scan tool call and select **Run now**.
 
 Plugin HTTP follows no redirects: a repository renamed or transferred on GitHub answers
 with a redirect, which the package reports as unavailable. Register the project again

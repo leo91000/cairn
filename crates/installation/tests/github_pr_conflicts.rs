@@ -8,7 +8,7 @@ use axum::{body::Body, http::StatusCode};
 use cairn_installation::{
     api::dispatch,
     auth::{InstallationIdentity, InstallationRole},
-    config::MAIN_AGENT_ID,
+    config::{MAIN_AGENT_ID, now},
     http::Input,
     plugins::{connections::Connection, registry, runtime},
     rules::engine,
@@ -112,6 +112,8 @@ impl Fixture {
             ("hook", "pushed"),
             ("tool", "github_pull_request"),
             ("tool", "github_open_pull_requests"),
+            ("tool", "github_my_pull_request_conflicts"),
+            ("tool", "github_confirm_pull_request_conflict"),
         ]
         .into_iter()
         .map(|(kind, name)| json!({ "kind": kind, "name": name, "resources": resources }))
@@ -166,6 +168,58 @@ impl Fixture {
             .await;
         assert_eq!(status, StatusCode::OK, "{rule}");
         text(&rule, "id").to_owned()
+    }
+
+    async fn clock_rule(&self, steps: Value) -> String {
+        let (status, rule) = self
+            .call(
+                "POST",
+                "/api/hook-rules",
+                json!({ "definition": {
+                    "name": "Scan my pull requests each half hour",
+                    "trigger": { "type": "clock", "at": now() + 3_600_000, "timezone": "UTC" },
+                    "executionAgentId": MAIN_AGENT_ID,
+                    "steps": steps,
+                    "limits": { "triggeringsPerHour": 10, "conversationsPerHour": 40 },
+                } }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{rule}");
+        text(&rule, "id").to_owned()
+    }
+
+    async fn run_clock(&self, rule: &str) {
+        let (status, receipt) = self
+            .call(
+                "POST",
+                &format!("/api/hook-rules/{rule}/run"),
+                json!({ "ruleId": rule }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        self.settle().await;
+    }
+
+    async fn allow_account_scan(&self) {
+        let current = self
+            .grants("GET", json!({ "agentId": MAIN_AGENT_ID }))
+            .await;
+        self.grants(
+            "PUT",
+            json!({
+                "agentId": MAIN_AGENT_ID,
+                "revision": current["revision"],
+                "grants": [{
+                    "instanceId": self.instance,
+                    "access": { "type": "selected", "contributions": [
+                        { "kind": "tool", "name": "github_my_pull_request_conflicts", "resources": [] },
+                        { "kind": "tool", "name": "github_confirm_pull_request_conflict", "resources": [] },
+                    ] },
+                }],
+                "runCredentialInstances": [],
+            }),
+        )
+        .await;
     }
 
     /// Installs the GitHub package's pull request conflict template for `ada`, and
@@ -330,6 +384,471 @@ impl Fixture {
             })
             .count()
     }
+}
+
+#[tokio::test]
+async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
+    let f = fixture().await;
+    let clock_rule = f
+        .clock_rule(with_instance(
+            json!([
+                { "type": "action", "id": "scan", "action": {
+                    "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+                    "input": { "owners": { "type": "literal", "value": ["octo"] } },
+                } },
+                { "type": "forEach", "id": "conflicts", "itemName": "pr",
+                    "items": formula("steps.scan.pullRequests"),
+                    "body": [confirm_candidate(), {
+                        "type": "if", "id": "confirmed", "condition": {
+                            "type": "formula", "expression": "steps.confirm.confirmed"
+                        }, "then": resolve("start", "pr")["then"], "otherwise": [],
+                    }],
+                },
+            ]),
+            &f.instance,
+        ))
+        .await;
+
+    // A grant limited to one repository does not authorize an account-wide tool.
+    f.run_clock(&clock_rule).await;
+    assert_eq!(f.triggerings(&clock_rule).await[0]["status"], "failed");
+    assert!(f.conversations().await.is_empty());
+
+    f.allow_account_scan().await;
+    let visible = |head, clean_base| {
+        let mut nodes: Vec<_> = (1..=104)
+            .map(|number| viewer_pull(number, "ada", H1, "MERGEABLE", "octo/app"))
+            .collect();
+        let mut archived = viewer_pull(109, "ada", H2, "CONFLICTING", "octo/archive");
+        archived["repository"]["isArchived"] = json!(true);
+        let mut stale = viewer_pull(111, "ada", H2, "CONFLICTING", "octo/app");
+        stale["headRef"]["target"]["oid"] = json!(H3);
+        let mut changed_base = viewer_pull(113, "ada", H2, "CONFLICTING", "octo/app");
+        changed_base["baseRef"]["target"]["oid"] = json!(B2);
+        let mut incomplete = viewer_pull(114, "ada", H2, "CONFLICTING", "octo/app");
+        incomplete["baseRef"] = json!({});
+        let mut previous_comparison = viewer_pull(119, "ada", H2, "MERGEABLE", "octo/asset");
+        previous_comparison["baseRef"]["target"]["oid"] = json!(B2);
+        nodes.extend([
+            withheld(
+                viewer_pull(105, "ada", head, "CONFLICTING", "octo/app"),
+                "potentialMergeCommit",
+            ),
+            viewer_pull(106, "ada", H2, "UNKNOWN", "octo/app"),
+            viewer_pull(107, "ada", H2, "CONFLICTING", "other/app"),
+            viewer_pull(108, "mallory", H2, "CONFLICTING", "octo/app"),
+            archived,
+            viewer_pull(110, "ada", H2, "CONFLICTING", "octo/asset"),
+            stale,
+            withheld(
+                viewer_pull(112, "ada", H2, "CONFLICTING", "octo/app"),
+                "headRef",
+            ),
+            changed_base,
+            incomplete,
+            viewer_pull(115, "ada", H2, "CONFLICTING", "octo/app"),
+            viewer_pull(116, "ada", H2, "CONFLICTING", "octo/app"),
+            viewer_pull(117, "ada", H2, "CONFLICTING", "octo/app"),
+            viewer_pull(118, "ada", H2, "CONFLICTING", "octo/app"),
+            previous_comparison,
+            withheld(
+                viewer_pull(120, "ada", H2, "MERGEABLE", "octo/asset"),
+                "potentialMergeCommit",
+            ),
+        ]);
+        json!({ "user": { "login": "ada" }, "myPulls": nodes, "removeLiveHead": 117,
+            "denyPullConfirmation": "repos/octo/app/pulls/118", "liveClean": if clean_base {Some(113)} else {None},
+            "liveConflict": 119 })
+    };
+    f.github.state(&visible(H2, true));
+    confirm_reply(&f.github, "octo/app", 105, H2, B1, false);
+    confirm_reply(&f.github, "octo/asset", 110, H2, B1, false);
+    confirm_reply(&f.github, "octo/app", 113, H2, B1, false);
+    let mut archived_after_scan = confirmation(H2, B1, Some(false));
+    archived_after_scan["base"]["repo"]["archived"] = json!(true);
+    f.github
+        .respond("repos/octo/app/pulls/115", &archived_after_scan);
+    f.github
+        .respond("repos/octo/app/pulls/116", &confirmation(H2, B1, None));
+    confirm_reply(&f.github, "octo/app", 117, H2, B1, false);
+    confirm_reply(&f.github, "octo/asset", 119, H2, B1, false);
+    confirm_reply(&f.github, "octo/asset", 120, H2, B1, true);
+    f.run_clock(&clock_rule).await;
+    let chats = f.conversations().await;
+    assert_eq!(chats.len(), 3, "{chats:?}");
+    assert_eq!(chats[0].0, "github:octo/app#105");
+    assert_eq!(chats[1].0, "github:octo/asset#110");
+    assert_eq!(chats[2].0, "github:octo/asset#119");
+    let triggerings = f.triggerings(&clock_rule).await;
+    let actions = completed_actions(&triggerings[..1]);
+    let scan = &actions[0].1;
+    assert_eq!(scan["viewer"], "ada");
+    assert_eq!(scan["checked"], 115);
+    assert_eq!(scan["unknown"], 4);
+    assert_eq!(scan["unreadable"], 2);
+    assert_eq!(scan["truncated"], false);
+    let confirmations: Vec<_> = actions
+        .iter()
+        .filter(|(step, _)| step == "confirm")
+        .map(|(_, result)| text(result, "status"))
+        .collect();
+    assert_eq!(
+        confirmations,
+        [
+            "conflicting",
+            "unavailable",
+            "conflicting",
+            "unavailable",
+            "pending",
+            "unavailable",
+            "pending",
+            "unavailable",
+            "unavailable",
+            "conflicting",
+            "mergeable"
+        ]
+    );
+
+    confirm_reply(&f.github, "octo/app", 113, H2, B2, true);
+    f.run_clock(&clock_rule).await;
+    assert_eq!(f.conversations().await, chats);
+    assert_eq!(f.messages(&chats[0].1).await.len(), 1);
+    assert_eq!(f.messages(&chats[1].1).await.len(), 1);
+
+    f.github.state(&visible(H3, true));
+    confirm_reply(&f.github, "octo/app", 105, H3, B1, false);
+    f.run_clock(&clock_rule).await;
+    assert_eq!(f.conversations().await, chats);
+    assert_eq!(f.messages(&chats[0].1).await.len(), 2);
+    assert_eq!(f.messages(&chats[1].1).await.len(), 1);
+    // Both live refs match and GitHub now reports a conflict, although REST's base SHA is still old.
+    f.github.state(&visible(H3, false));
+    confirm_reply(&f.github, "octo/app", 113, H2, B1, false);
+    f.run_clock(&clock_rule).await;
+    assert!(
+        f.conversations()
+            .await
+            .iter()
+            .any(|(key, _)| key == "github:octo/app#113")
+    );
+}
+
+#[tokio::test]
+async fn scheduled_scan_continues_across_read_and_conflict_limits() {
+    let f = fixture().await;
+    f.allow_account_scan().await;
+    let clock_rule = f
+        .clock_rule(with_instance(
+            json!([
+                { "type": "action", "id": "scan", "action": {
+                    "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+                    "input": {
+                        "owners": { "type": "literal", "value": ["octo"] },
+                        "cursor": formula("'cursor' in values ? values.cursor : ''"),
+                        "limit": { "type": "literal", "value": 30 },
+                    },
+                } },
+                { "type": "action", "id": "advance", "action": {
+                    "type": "storeValue", "scope": "rule", "name": "cursor",
+                    "value": formula("steps.scan.nextCursor"),
+                } },
+            ]),
+            &f.instance,
+        ))
+        .await;
+    let nodes: Vec<_> = (1..=1101)
+        .map(|number| {
+            let repo = if number <= 1000 {
+                "other/app"
+            } else {
+                "octo/app"
+            };
+            viewer_pull(number, "ada", H2, "CONFLICTING", repo)
+        })
+        .collect();
+    f.github
+        .state(&json!({ "user": { "login": "ada" }, "myPulls": nodes }));
+
+    for (count, next, first) in [
+        (0, "600", None),
+        (30, "1030", Some(1001)),
+        (30, "1060", Some(1031)),
+        (30, "1090", Some(1061)),
+        (11, "", Some(1091)),
+        (0, "600", None),
+    ] {
+        f.run_clock(&clock_rule).await;
+        let triggerings = f.triggerings(&clock_rule).await;
+        assert_eq!(triggerings[0]["status"], "completed", "{triggerings:?}");
+        let scan = &completed_actions(&triggerings[..1])[0].1;
+        assert_eq!(scan["nextCursor"], next);
+        assert_eq!(scan["truncated"], !next.is_empty());
+        assert_eq!(scan["pullRequests"].as_array().unwrap().len(), count);
+        assert_eq!(scan["pullRequests"][0]["number"].as_u64(), first);
+    }
+}
+
+#[tokio::test]
+async fn scheduled_scan_resumes_after_a_deferred_page_with_bounded_dispatch() {
+    let f = fixture().await;
+    f.allow_account_scan().await;
+    let rule = f.clock_rule(with_instance(json!([
+        { "type": "action", "id": "scan", "action": {
+            "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+            "input": {
+                "owners": { "type": "literal", "value": ["octo"] },
+                "limit": { "type": "literal", "value": 2 },
+                "cursor": formula("'cursor' in values ? values.cursor : ''"),
+            },
+        } },
+        { "type": "forEach", "id": "candidates", "itemName": "pr",
+            "items": formula("steps.scan.pullRequests"),
+            "body": [confirm_candidate(), {
+                "type": "if", "id": "confirmed", "condition": {
+                    "type": "formula", "expression": "steps.confirm.confirmed"
+                }, "then": [resolve("start", "pr")], "otherwise": [],
+            }],
+        },
+        { "type": "action", "id": "advance", "action": {
+            "type": "storeValue", "scope": "rule", "name": "cursor",
+            "value": formula("steps.scan.nextCursor"),
+        } },
+    ]), &f.instance)).await;
+    let nodes: Vec<_> = (1..=5)
+        .map(|number| {
+            let state = if number <= 2 {
+                "MERGEABLE"
+            } else {
+                "CONFLICTING"
+            };
+            viewer_pull(number, "ada", H2, state, "octo/app")
+        })
+        .collect();
+    for number in 3..=5 {
+        confirm_reply(&f.github, "octo/app", number, H2, B1, false);
+    }
+    for (defer, total, next) in [(Some(2), 0, "2"), (None, 2, "4"), (None, 3, "")] {
+        f.github.state(
+            &json!({ "user": { "login": "ada" }, "myPulls": nodes, "myPullDeferCursor": defer,
+                "throttleFirstPullConfirmation": "repos/octo/app/pulls/3" }),
+        );
+        f.run_clock(&rule).await;
+        if total == 2 {
+            common::eventually(
+                std::time::Duration::from_secs(12),
+                std::time::Duration::from_millis(50),
+                async || {
+                    engine::tick(&f.s).await.unwrap();
+                    (f.triggerings(&rule).await[0]["status"] == "completed").then_some(())
+                },
+            )
+            .await;
+            let calls = f.github.calls();
+            let confirmations: Vec<_> = calls
+                .iter()
+                .filter_map(|call| call["path"].as_str())
+                .filter(|path| path.starts_with("repos/octo/app/pulls/"))
+                .collect();
+            assert_eq!(
+                confirmations,
+                [
+                    "repos/octo/app/pulls/3",
+                    "repos/octo/app/pulls/3",
+                    "repos/octo/app/pulls/4"
+                ]
+            );
+        }
+        let triggers = f.triggerings(&rule).await;
+        assert_eq!(triggers[0]["status"], "completed", "{triggers:?}");
+        let scan = &completed_actions(&triggers[..1])[0].1;
+        assert_eq!(scan["nextCursor"], next);
+        assert_eq!(scan["deferredSeconds"].as_i64(), defer.map(|_| 30));
+        assert_eq!(f.conversations().await.len(), total);
+    }
+}
+
+#[tokio::test]
+async fn scheduled_confirmation_honors_a_secondary_limit_without_timing_headers() {
+    let f = fixture().await;
+    f.allow_account_scan().await;
+    let rule = f.clock_rule(with_instance(json!([
+        { "type": "action", "id": "scan", "action": {
+            "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+            "input": { "owners": { "type": "literal", "value": ["octo"] } },
+        } },
+        { "type": "forEach", "id": "candidates", "itemName": "pr",
+            "items": formula("steps.scan.pullRequests"), "body": [confirm_candidate()],
+        },
+    ]), &f.instance)).await;
+    f.github.state(&json!({
+        "user": { "login": "ada" },
+        "myPulls": [viewer_pull(12, "ada", H2, "CONFLICTING", "octo/app"),
+            viewer_pull(13, "ada", H2, "CONFLICTING", "octo/app")],
+        "secondaryPullConfirmationLimit": "repos/octo/app/pulls/12",
+    }));
+    let start = now();
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
+    assert!(triggerings[0]["resumesAt"].as_i64().unwrap() >= start + 61_000);
+    assert!(
+        !f.github
+            .calls()
+            .iter()
+            .any(|call| call["path"] == "repos/octo/app/pulls/13")
+    );
+    f.github.clear_calls();
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
+    assert!(f.github.calls().is_empty(), "{:?}", f.github.calls());
+
+    // Let the recorded secondary cooldown elapse without a real-minute wait.
+    // A headerless GraphQL refusal on the same connection must double it.
+    let instance = f.instance.clone();
+    f.s.store
+        .transaction(move |db| {
+            let keys = db.plugin_storage_keys(&instance)?;
+            let recorded = keys
+                .iter()
+                .find(|key| key.starts_with("pullRequestReadThrottle:"))
+                .unwrap();
+            let (_, delay) = recorded.rsplit_once(':').unwrap();
+            assert_eq!(delay, "60");
+            db.remove_plugin_storage(&instance, recorded)?;
+            let expired = now() / 1000 - 1;
+            db.save_plugin_storage(
+                &instance,
+                &format!("pullRequestReadThrottle:{expired}:{delay}"),
+                &json!(true),
+            )
+        })
+        .await
+        .unwrap();
+    f.github.state(&json!({ "graphqlSecondaryLimited": true }));
+    let start = now();
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
+    assert!(triggerings[0]["resumesAt"].as_i64().unwrap() >= start + 121_000);
+}
+
+#[tokio::test]
+async fn scheduled_scan_honors_the_later_of_primary_reset_and_retry_after() {
+    let f = fixture().await;
+    f.allow_account_scan().await;
+    let rule = f.clock_rule(with_instance(json!([
+        { "type": "action", "id": "scan", "action": {
+            "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+            "input": { "owners": { "type": "literal", "value": ["octo"] } },
+        } },
+    ]), &f.instance)).await;
+    f.github.state(&json!({ "graphqlPrimaryLimited": true }));
+    let start = now();
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
+    assert!(triggerings[0]["resumesAt"].as_i64().unwrap() >= start + 899_000);
+
+    // An in-flight request can finish after the long reset was recorded.
+    let instance = f.instance.clone();
+    let short = now() / 1000 + 5;
+    f.s.store
+        .transaction(move |db| {
+            db.save_plugin_storage(
+                &instance,
+                &format!("pullRequestReadThrottle:{short}"),
+                &json!(true),
+            )
+        })
+        .await
+        .unwrap();
+    f.github.clear_calls();
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "retrying", "{triggerings:?}");
+    assert!(triggerings[0]["resumesAt"].as_i64().unwrap() >= start + 899_000);
+    assert!(f.github.calls().is_empty(), "{:?}", f.github.calls());
+}
+
+#[tokio::test]
+async fn scheduled_confirmation_requires_account_scope_and_the_connected_author() {
+    let f = fixture().await;
+    let mut action = confirm_candidate();
+    action["action"]["input"] = json!({
+        "repository": { "type": "literal", "value": "octo/app" },
+        "number": { "type": "literal", "value": 12 },
+        "headSha": { "type": "literal", "value": H2 },
+        "baseSha": { "type": "literal", "value": B1 },
+        "author": { "type": "literal", "value": "mallory" },
+    });
+    let rule = f
+        .clock_rule(with_instance(json!([action]), &f.instance))
+        .await;
+    f.github.state(&json!({
+        "user": { "login": "ada" },
+        "myPulls": [viewer_pull(12, "mallory", H2, "CONFLICTING", "octo/app")],
+    }));
+    confirm_reply(&f.github, "octo/app", 12, H2, B1, false);
+    f.github.clear_calls();
+    f.run_clock(&rule).await;
+    assert_eq!(f.triggerings(&rule).await[0]["status"], "failed");
+    assert!(f.github.calls().is_empty(), "{:?}", f.github.calls());
+
+    f.allow_account_scan().await;
+    f.run_clock(&rule).await;
+    let triggerings = f.triggerings(&rule).await;
+    assert_eq!(triggerings[0]["status"], "completed", "{triggerings:?}");
+    assert_eq!(
+        completed_actions(&triggerings[..1])[0].1,
+        json!({ "confirmed": false, "status": "unavailable" })
+    );
+    assert!(
+        !f.github
+            .calls()
+            .iter()
+            .any(|call| call["path"] == "repos/octo/app/pulls/12"),
+        "{:?}",
+        f.github.calls()
+    );
+}
+
+fn confirm_candidate() -> Value {
+    json!({ "type": "action", "id": "confirm", "action": {
+        "type": "callTool", "instanceId": "", "tool": "github_confirm_pull_request_conflict",
+        "input": {
+            "repository": formula("pr.repository"), "number": formula("pr.number"),
+            "headSha": formula("pr.headSha"), "baseSha": formula("pr.baseSha"),
+            "author": formula("pr.authorLogin"),
+        },
+    }})
+}
+
+fn confirm_reply(github: &Github, repo: &str, pr: u64, head: &str, base: &str, mergeable: bool) {
+    github.respond(
+        &format!("repos/{repo}/pulls/{pr}"),
+        &confirmation(head, base, Some(mergeable)),
+    );
+}
+
+fn confirmation(head: &str, base: &str, mergeable: Option<bool>) -> Value {
+    json!({
+        "state": "open", "user": { "login": "ada" }, "mergeable": mergeable,
+        "head": { "sha": head, "repo": { "archived": false } },
+        "base": { "sha": base, "repo": { "archived": false } },
+    })
+}
+
+fn viewer_pull(number: u64, author: &str, head: &str, mergeable: &str, repo: &str) -> Value {
+    let mut pr = pull(number, author, head, B1, mergeable);
+    pr["repository"] = json!({ "nameWithOwner": repo, "isArchived": false });
+    pr["headRepository"]["isArchived"] = json!(false);
+    pr["headRef"] = json!({ "target": { "oid": head } });
+    if mergeable == "MERGEABLE" {
+        pr["potentialMergeCommit"] =
+            json!({ "parents": { "nodes": [{ "oid": B1 }, { "oid": head }] } });
+    }
+    pr
 }
 
 /// A pull request as GitHub's GraphQL API answers. Its recorded base commit is the

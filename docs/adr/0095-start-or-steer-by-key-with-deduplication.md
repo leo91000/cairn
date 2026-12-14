@@ -43,8 +43,9 @@ qui exigent une clé et restent génériques :
 Le reste d’ADR-0075 est inchangé : les clés appartiennent au créateur de la règle,
 `steerConversation` et le démarrage par défaut échouent toujours sur une conversation
 en pause ou dont le dernier tour a échoué, et un autre refus (accès, profondeur,
-autorité native, plafond) arrête le déclenchement. L’Horloge ne lie
-pas de clé et n’utilise donc aucun de ces réglages.
+autorité native, plafond) arrête le déclenchement. Dans l’éditeur complet une règle
+Horloge peut utiliser ce démarrage par clé. L’éditeur rapide de programmation
+continue à ouvrir une nouvelle conversation à chaque déclenchement.
 
 ## Conséquences
 

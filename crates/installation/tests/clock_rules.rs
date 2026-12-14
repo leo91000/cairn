@@ -197,14 +197,87 @@ async fn clock_rejects_dates_outside_the_rfc3339_year_range() {
 }
 
 #[tokio::test]
-async fn clock_rules_cannot_bind_or_steer_a_conversation_for_reuse() {
+async fn clock_rules_start_or_reuse_a_keyed_conversation_once_per_revision() {
+    let app = App::new().await;
+    let mut definition = schedule_rule_definition(
+        "Check pull requests every half hour",
+        &json!({ "type": "clock", "at": now() + 3_600_000, "timezone": "UTC" }),
+    );
+    definition["steps"] = json!([{
+        "type": "action",
+        "id": "start_agent",
+        "action": {
+            "type": "startAgent",
+            "agentId": MAIN_AGENT_ID,
+            "prompt": { "type": "literal", "value": "Resolve the confirmed conflict." },
+            "key": { "type": "literal", "value": "github:owner/repository#12" },
+            "ifBound": "steer",
+            "deduplicationKey": { "type": "literal", "value": "head-a:base-a" }
+        }
+    }]);
+    let (status, created) = app
+        .request(
+            &app.owner,
+            "POST",
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let rule_id = text(&created, "id").to_owned();
+    let rule_path = format!("/api/hook-rules/{rule_id}");
+    let run_path = format!("{rule_path}/run");
+    let run_now = async || {
+        let (status, receipt) = app
+            .request(&app.owner, "POST", &run_path, json!({ "ruleId": rule_id }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        cairn_installation::rules::engine::tick(&app.service)
+            .await
+            .unwrap();
+    };
+    let counts = async || {
+        let rule_id = rule_id.clone();
+        app.service
+            .store
+            .read(move |db| {
+                Ok(db.0.query_row(
+                    "SELECT count(DISTINCT k.chat_id), count(m.id) \
+                     FROM hook_rule_conversations k JOIN chat_messages m ON m.chat_id=k.chat_id \
+                     WHERE k.rule_id=? AND k.key='github:owner/repository#12'",
+                    [&rule_id],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    run_now().await;
+    run_now().await;
+    assert_eq!(counts().await, (1, 1));
+
+    definition["steps"][0]["action"]["deduplicationKey"]["value"] = "head-b:base-a".into();
+    let (status, edited) = app
+        .request(
+            &app.owner,
+            "PUT",
+            &rule_path,
+            json!({ "ruleId": rule_id, "revision": created["revision"], "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    run_now().await;
+    assert_eq!(counts().await, (1, 2));
+}
+
+#[tokio::test]
+async fn clock_rules_cannot_directly_steer_a_conversation() {
     let app = App::new().await;
     let mut definition = schedule_rule_definition(
         "Fresh daily conversation",
         &json!({ "type": "clock", "cron": "0 9 * * *", "timezone": "UTC" }),
     );
     let key = json!({ "type": "literal", "value": "daily" });
-    definition["steps"][0]["then"][0]["action"]["key"] = key.clone();
     definition["steps"].as_array_mut().unwrap().push(json!({
         "type": "action",
         "id": "steer_daily",
@@ -224,13 +297,10 @@ async fn clock_rules_cannot_bind_or_steer_a_conversation_for_reuse() {
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{validation}");
-    let problems = validation["problems"].as_array().unwrap();
-    for path in ["/steps/0/then/0/action/key", "/steps/1/action"] {
-        assert!(
-            problems.iter().any(|problem| problem["path"] == path),
-            "{validation}"
-        );
-    }
+    assert_eq!(
+        validation["problems"][0]["path"], "/steps/1/action",
+        "{validation}"
+    );
     let (status, result) = app
         .request(&app.owner, "POST", "/api/hook-rules", input)
         .await;
