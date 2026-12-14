@@ -11,6 +11,7 @@ import {
   reloadWebApp,
   startWebUpdates,
   webUpdate,
+  whenPageIdle,
 } from '../src/web-update'
 
 const buildId = 'a'.repeat(64)
@@ -138,6 +139,32 @@ it('does not describe application errors as an update', async () => {
   await expect(router.push('/tasks')).rejects.toBe(failure)
   expect(webUpdate.loadFailed).toBe(false)
   expect(errorLog).toHaveBeenCalledWith(failure)
+})
+
+it('preloads once after a hidden tab becomes visible and reconnects, unless unmounted', () => {
+  const network = { onLine: true }
+  vi.stubGlobal('navigator', network)
+  const load = vi.fn()
+  document.hidden = true
+  const stop = whenPageIdle(load)
+  vi.advanceTimersByTime(4000)
+  expect(load).not.toHaveBeenCalled()
+  document.hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  network.onLine = false
+  browser.dispatchEvent(new Event('offline'))
+  vi.advanceTimersByTime(4000)
+  expect(load).not.toHaveBeenCalled()
+  network.onLine = true
+  browser.dispatchEvent(new Event('online'))
+  vi.advanceTimersByTime(1000)
+  expect(load).toHaveBeenCalledTimes(1)
+  const cancel = whenPageIdle(load)
+  cancel()
+  browser.dispatchEvent(new Event('online'))
+  vi.advanceTimersByTime(4000)
+  expect(load).toHaveBeenCalledTimes(1)
+  stop()
 })
 
 it('only ignores the failed speculative import, even when navigation needs that chunk later', async () => {

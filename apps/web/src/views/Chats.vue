@@ -170,7 +170,12 @@ import {
   resumeSelectionReasoning,
   resumeSelectionSpeed,
 } from '../speeds'
-import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
+import {
+  delegatedChatsKey,
+  indexDelegatedChats,
+  openSubagentKey,
+  subagentState,
+} from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
@@ -438,7 +443,8 @@ provide(openSubagentKey, openSubagent)
 // Calls, folded runs and subagent steps open from the conversation's own history.
 provide(activityPathKey, () => streamPath.value)
 provide(expandFoldedKey, live.expandFolded)
-const delegatedChats = computed(() => new Map(chats.value.map(chat => [chat.id, chat])))
+const waitingForList = computed(() => live.restored.value || !!live.snapshot.value?.listPending)
+const delegatedChats = computed(() => indexDelegatedChats(chats.value, waitingForList.value))
 provide(delegatedChatsKey, delegatedChats)
 const runActive = computed(() => detail.value?.execution?.status === 'running')
 const subagentTeam = computed(() => activity.value?.teams.find(team => team.some(agent => agent.id === openedSubagent.value)))

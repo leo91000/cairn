@@ -71,7 +71,7 @@ type Command = {
   keywords?: string
 } & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
 
-const commands = computed<Command[]>(() => {
+const actions = computed<Command[]>(() => {
   const items: Command[] = [
     {
       id: 'new',
@@ -154,6 +154,35 @@ const commands = computed<Command[]>(() => {
     }
   }
 
+  return items
+})
+
+const recentChats = computed(() => chatList.value.toSorted((a, b) => b.updatedAt - a.updatedAt))
+
+function conversationCommands(limit = Number.POSITIVE_INFINITY) {
+  const items: Command[] = []
+  const needs = new Set(props.unread.map(item => item.key))
+  for (const chat of recentChats.value) {
+    if (needs.has(`chat:${chat.id}`))
+      continue
+    items.push({
+      id: `chat-${chat.id}`,
+      group: 'Conversations',
+      label: chat.title || 'New conversation',
+      hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
+      avatar: { name: chat.agentName, key: chat.agentId },
+      to: chatPath(chat),
+    })
+    if (items.length === limit)
+      break
+  }
+
+  return items
+}
+
+// Only build the full search index once the user enters a query.
+const commands = computed<Command[]>(() => {
+  const items = [...actions.value]
   for (const item of props.unread) {
     items.push({
       id: `need-${item.key}`,
@@ -165,19 +194,8 @@ const commands = computed<Command[]>(() => {
     })
   }
 
-  const needs = new Set(props.unread.map(item => item.key))
-  for (const chat of [...chatList.value].sort((a, b) => b.updatedAt - a.updatedAt)) {
-    if (!needs.has(`chat:${chat.id}`)) {
-      items.push({
-        id: `chat-${chat.id}`,
-        group: 'Conversations',
-        label: chat.title || 'New conversation',
-        hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
-        avatar: { name: chat.agentName, key: chat.agentId },
-        to: chatPath(chat),
-      })
-    }
-  }
+  for (const chat of conversationCommands())
+    items.push(chat)
 
   // Members start conversations only with the agents they may use.
   for (const agent of state.agents.filter(agent => canStartChatAs(agent.id))) {
@@ -231,13 +249,8 @@ function score(command: Command, text: string, matchWord: boolean) {
 
 const results = computed(() => {
   const text = query.value.trim().toLowerCase()
-  if (!text) {
-    return [
-      ...commands.value.filter(item => item.group === 'Actions').slice(0, 4),
-      ...commands.value.filter(item => item.group === 'Needs you'),
-      ...commands.value.filter(item => item.group === 'Conversations').slice(0, 5),
-    ]
-  }
+  if (!text)
+    return [...actions.value.slice(0, 4), ...conversationCommands(5)]
 
   // A sanitized word cannot contain a space or punctuation. Keep only the
   // first screen of each score, preserving the original order of ties.

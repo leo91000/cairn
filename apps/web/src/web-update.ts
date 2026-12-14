@@ -18,6 +18,47 @@ export function preloadQuietly(...imports: Promise<unknown>[]) {
   }
 }
 
+/** Wait for idle time in a visible, online tab, even if it opened in the background. */
+export function whenPageIdle(load: () => void) {
+  let cancel: (() => void) | undefined
+
+  function stop() {
+    cancel?.()
+    document.removeEventListener('visibilitychange', schedule)
+    window.removeEventListener('online', schedule)
+    window.removeEventListener('offline', schedule)
+  }
+
+  function run() {
+    cancel = undefined
+    if (document.hidden || !navigator.onLine)
+      return
+    stop()
+    load()
+  }
+
+  function schedule() {
+    cancel?.()
+    cancel = undefined
+    if (document.hidden || !navigator.onLine)
+      return
+    if (window.requestIdleCallback) {
+      const id = window.requestIdleCallback(run, { timeout: 3000 })
+      cancel = () => window.cancelIdleCallback(id)
+      return
+    }
+
+    const timer = setTimeout(run, 1000)
+    cancel = () => clearTimeout(timer)
+  }
+
+  document.addEventListener('visibilitychange', schedule)
+  window.addEventListener('online', schedule)
+  window.addEventListener('offline', schedule)
+  schedule()
+  return stop
+}
+
 function moduleLoadError(error: unknown) {
   return error instanceof Error && /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|not a valid JavaScript MIME type for module script|Unable to preload CSS/i.test(error.message)
 }

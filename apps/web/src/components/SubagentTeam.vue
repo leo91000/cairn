@@ -52,14 +52,14 @@ const elapsed = (agent: ActivityArtifact) => subagentElapsed(agent, props.active
 const states = computed(() => props.agents.map(state))
 const running = computed(() => states.value.filter(value => value === 'running').length)
 const failed = computed(() => states.value.filter(value => value === 'failed').length)
-const open = computed(() => toggled.value ?? (running.value > 0 || failed.value > 0))
+const open = computed(() => toggled.value ?? (running.value > 0 || failed.value > 0 || states.value.includes('loading')))
 // Delegated tasks are conversations of their own; native subagents work inside this one.
 const heading = computed(() => {
   const delegated = props.agents.filter(agent => agent.subagent?.delegation).length
   const noun = delegated === props.agents.length ? 'delegated task' : 'subagent'
   return props.agents.length === 1 ? `1 ${noun}` : `${props.agents.length} ${noun}s`
 })
-const counts = computed(() => (['running', 'done', 'failed', 'stopped'] as const)
+const counts = computed(() => (['loading', 'running', 'done', 'failed', 'stopped'] as const)
   .map(value => ({ state: value, count: states.value.filter(item => item === value).length }))
   .filter(item => item.count))
 

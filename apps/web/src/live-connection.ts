@@ -22,12 +22,16 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
   let watchdog: ReturnType<typeof setTimeout> | undefined
   let listDeadline: ReturnType<typeof setTimeout> | undefined
   let retriedOpening = false
+  let receivingList = false
+  let upgradeAfterList = false
   let stopped = false
   let failures = 0
   let resetConsumer = false
   let abort: AbortController | undefined
 
   function disconnect() {
+    receivingList = false
+    upgradeAfterList = false
     abort?.abort()
     abort = undefined
     source?.close()
@@ -115,6 +119,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
         const page = JSON.parse((event as MessageEvent).data)
         if (!Array.isArray(page) || !page.length || page.length > 256)
           throw new Error('Invalid conversation list page')
+        receivingList = true
         rows.push(...page)
         awaitingList()
         alive()
@@ -137,8 +142,11 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       const accepted = () => {
         if (source !== current || stopped)
           return
-        if (batch.state?.chats)
+        if (batch.state?.chats) {
           retriedOpening = false
+          receivingList = false
+        }
+
         resetConsumer = false
         const transport = (current as EventSource & { transportRoute?: 'direct' | 'relay' }).transportRoute
         if (transport)
@@ -148,6 +156,8 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
         failures = 0
         status('live')
         alive()
+        if (upgradeAfterList && batch.state?.chats)
+          connect()
       }
 
       const rejected = () => {
@@ -197,10 +207,13 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
 
       rows = []
       alive()
-      if (batch.state?.chats)
+      if (batch.state?.chats) {
         clearTimeout(listDeadline)
-      else if (batch.state?.listPending)
+      }
+      else if (batch.state?.listPending) {
+        receivingList = true
         awaitingList()
+      }
 
       const id = event.lastEventId
       const result = pending ? pending.then(() => process(id, batch)) : process(id, batch)
@@ -219,6 +232,18 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
     }
   }
 
+  // A direct connection may become ready during the initial relay snapshot.
+  // Finish that list before switching so a slow second read cannot leave
+  // the Fil empty. Failures and the delivery deadline still reconnect.
+  function transportChanged() {
+    if (receivingList && !retriedOpening && state.transportRoute === 'direct') {
+      upgradeAfterList = true
+      return
+    }
+
+    connect()
+  }
+
   function visible() {
     if (!document.hidden)
       connect()
@@ -230,7 +255,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
   }
 
   const stopNavigation = watch(() => [state.redirecting, documentLifetime.value.signal.aborted], connect, { flush: 'sync' })
-  window.addEventListener('cairn-transport-change', connect)
+  window.addEventListener('cairn-transport-change', transportChanged)
   window.addEventListener('online', connect)
   window.addEventListener('offline', offline)
   window.addEventListener('pageshow', visible)
@@ -242,7 +267,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       stopped = true
       disconnect()
       stopNavigation()
-      window.removeEventListener('cairn-transport-change', connect)
+      window.removeEventListener('cairn-transport-change', transportChanged)
       window.removeEventListener('online', connect)
       window.removeEventListener('offline', offline)
       window.removeEventListener('pageshow', visible)

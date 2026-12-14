@@ -20,7 +20,7 @@ import {
   workspaceKeyboardReturnParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
-import { preloadQuietly } from './web-update'
+import { preloadQuietly, whenPageIdle } from './web-update'
 import { newComposerHash } from './workspace-actions'
 import {
   accountDraftReturnParam,
@@ -94,18 +94,10 @@ const loadSettings = workspacePage(() => import('./views/Settings.vue'))
 // Use the same imports as the router. A failed speculative import leaves
 // navigation and the normal chunk recovery path in control.
 export function preloadWorkspacePages() {
-  const load = () => {
-    if (!document.hidden && navigator.onLine && state.authenticated && !state.signingOut && !state.redirecting)
+  return whenPageIdle(() => {
+    if (state.authenticated && !state.signingOut && !state.redirecting)
       preloadQuietly(loadRules(), loadSettings())
-  }
-
-  if (window.requestIdleCallback) {
-    const id = window.requestIdleCallback(load, { timeout: 3000 })
-    return () => window.cancelIdleCallback(id)
-  }
-
-  const timer = window.setTimeout(load, 1000)
-  return () => window.clearTimeout(timer)
+  })
 }
 
 export function workspaceRouter(base = '/') {

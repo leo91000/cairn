@@ -26,6 +26,7 @@ class Source extends EventTarget {
 beforeEach(() => {
   vi.useFakeTimers()
   state.redirecting = false
+  state.transportRoute = 'relay'
   Source.instances = []
   vi.stubGlobal('EventSource', Source)
   vi.stubGlobal('window', new EventTarget())
@@ -255,6 +256,22 @@ it('does not retry a delivered list while an earlier batch is still loading cont
   gate.resolve()
   await vi.advanceTimersByTimeAsync(0)
   expect(accept.mock.calls[1][0].state.chats).toEqual([])
+  connection.close()
+})
+
+it('finishes the opening list before switching a healthy relay to direct', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const relay = Source.instances[0]
+  relay.batch('1', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+  relay.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"chat"}]' }))
+  state.transportRoute = 'direct'
+  window.dispatchEvent(new Event('cairn-transport-change'))
+  expect(relay.closed).toBe(false)
+  relay.batch('2', '{"events":[],"reset":false,"more":false,"state":{"listCount":1}}')
+  expect(accept.mock.calls[1][0].state.chats).toEqual([{ id: 'chat' }])
+  expect(relay.closed).toBe(true)
+  expect(Source.instances[1].url).toContain('after=2')
   connection.close()
 })
 

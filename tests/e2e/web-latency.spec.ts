@@ -203,6 +203,44 @@ test('committing a delayed list keeps a title saved after the conversation opene
   await expect(header).toHaveText('Saved before the Fil arrived')
 })
 
+test('a delegated task stays visible while its list entry is pending', async ({ workspace, page }) => {
+  const parent = workspace.service.queueChat({}, 'Review the queue', 'Review the queue')
+  await expect.poll(() => workspace.service.chats.detail(parent.id).execution?.status).toBe('succeeded')
+  workspace.service.store.event(parent.id, 'chat.delegated', '', {
+    chatId: randomUUID(),
+    title: 'Review on another coding agent',
+    agentId: MAIN_AGENT_ID,
+    agentName: 'Reviewer',
+    provider: 'codex',
+    model: 'gpt-fixture-mini',
+    task: 'Review the queue.',
+  })
+  const chat = workspace.service.chats.detail(parent.id)
+  const events = workspace.service.store.events(parent.id)
+  const state = {
+    chat,
+    execution: chat.execution,
+    artifacts: [],
+    listPending: true,
+  }
+  await useRelayForHttpMocks(page)
+  await page.route('**/api/chats/**/stream?**', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: ${events.at(-1)!.id}\nevent: batch\ndata: ${JSON.stringify({
+      events,
+      state,
+      reset: true,
+      more: false,
+    })}\n\n`,
+  }))
+  await page.goto(workspacePath(`/chats/${parent.id}`))
+  await signIn(page)
+  const team = page.getByTestId('subagent-team')
+  await expect(team.getByRole('link')).toContainText('Checking conversation status')
+  await expect(team).not.toContainText('Conversation deleted')
+  await expect(team).not.toContainText('stopped')
+})
+
 test('the conversation has its current Plan setting while the Fil is still loading', async ({ workspace, page }) => {
   const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
   await useRelayForHttpMocks(page)
