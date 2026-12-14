@@ -274,19 +274,38 @@ const deletionOpener = ref<HTMLElement>()
 const showLive = ref(false)
 const sharing = ref(false)
 const forking = ref(false)
+const forkRequest = ref('')
 const forkPoint = ref<number | null>(null)
 const forkError = ref('')
 const forkBusy = ref(false)
-const forkPoints = computed(() => timeline.value.flatMap(({ content, source, revision }) => {
+const forkPoints = computed(() => timeline.value.flatMap(({
+  id,
+  content,
+  source,
+  revision,
+}) => {
   if (content.kind === 'userMessage')
-    return [{ source, label: `You · ${content.text.slice(0, 100) || 'Attachment'}` }]
+    return [{ id, source, label: `You · ${content.text.slice(0, 100) || 'Attachment'}` }]
   // A stopped draft settles on a later event than the last text snapshot.
   if (content.kind === 'agentMessage' && content.state === 'done' && source === revision && !content.echo)
-    return [{ source, label: `Agent · ${content.text.slice(0, 100)}` }]
+    return [{ id, source, label: `Agent · ${content.text.slice(0, 100)}` }]
   return []
 }).reverse())
 
-const forkRequest = ref('')
+const forkSources = computed(() => {
+  const chat = detail.value
+  if (!chat || inactive.value || !canUseAgent(state.usableAgents, chat.agentId))
+    return undefined
+  return new Map(forkPoints.value.map(point => [point.id, point.source]))
+})
+
+function openFork(source: number | null) {
+  forkError.value = ''
+  forkPoint.value = source
+  forkRequest.value = crypto.randomUUID()
+  forking.value = true
+}
+
 watch(forkPoint, () => {
   forkRequest.value = crypto.randomUUID()
 })
@@ -1302,12 +1321,7 @@ const conversationActions = computed(() => {
       label: 'Fork conversation',
       icon: GitFork,
       dialog: true,
-      run: () => {
-        forkError.value = ''
-        forkPoint.value = null
-        forkRequest.value = crypto.randomUUID()
-        forking.value = true
-      },
+      run: () => openFork(null),
     })
   }
 
@@ -2215,10 +2229,12 @@ function key(event: KeyboardEvent) {
             :skills="skillNames"
             :subagent-bar="subagentBar"
             :can-ask="!readOnly && !!detail?.canAskSideQuestion"
+            :fork-sources="forkSources"
             :side-questions="sideQuestionCounts"
             compact-toolbar
             chat
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"
             @resume-quota="resumeQuota"

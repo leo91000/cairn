@@ -240,6 +240,7 @@ internal fun ChatPage(
     var queueExpanded by rememberSaveable(id) { mutableStateOf(false) }
     var compacting by remember(id) { mutableStateOf(false) }
     var sharing by remember(id) { mutableStateOf(false) }
+    var point by remember(id) { mutableStateOf<Long?>(null) }
     var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
     var cancelledExpanded by rememberSaveable(id) { mutableStateOf(false) }
@@ -1176,6 +1177,7 @@ internal fun ChatPage(
                                         text = { Text("Forker") },
                                         onClick = {
                                             menu = false
+                                            point = null
                                             forking = true
                                         },
                                     )
@@ -1642,7 +1644,7 @@ internal fun ChatPage(
                                             )
                                         }
                                     items(timeline, key = { messageKey(it) }) {
-                                        Box(Modifier.animateItem(arrivalFade, null, null)) {
+                                        Column(Modifier.animateItem(arrivalFade, null, null)) {
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
@@ -1689,6 +1691,18 @@ internal fun ChatPage(
                                                             attachments.isEmpty() &&
                                                             rejected.isEmpty(),
                                                 )
+                                                if (it.message && it.card != null && chat != null) {
+                                                    MessageActions(
+                                                        it.card,
+                                                        canUseAgent(
+                                                            state.usableAgents,
+                                                            chat.agentId,
+                                                        ) && chat.lifecycle == "active",
+                                                    ) { source ->
+                                                        point = source
+                                                        forking = true
+                                                    }
+                                                }
                                             }
                                         }
                                     }
@@ -2415,26 +2429,15 @@ internal fun ChatPage(
             if (forking && chat != null && !readOnly) {
                 val points =
                     remember(live.entries) {
-                        live.entries.asReversed().mapNotNull { card ->
-                            val label =
-                                when (val item = card.content) {
-                                    is build.cairn.contracts.TimelineContent.A ->
-                                        "Vous · " + item.text.take(80).ifBlank { "Pièce jointe" }
-                                    is build.cairn.contracts.TimelineContent.B ->
-                                        // Stopped drafts settle after their last text snapshot.
-                                        if (
-                                            item.state == "done" &&
-                                                card.source == card.revision &&
-                                                item.echo != true
-                                        )
-                                            "Agent · " + item.text.take(80)
-                                        else null
-                                    else -> null
-                                }
-                            label?.let { card.source to it }
-                        }
+                        live.entries
+                            .asReversed()
+                            .filter { it.canForkHere() }
+                            .map { card ->
+                                val speaker = if (card.userMessage) "Vous" else "Agent"
+                                val preview = card.messageText().take(80).ifBlank { "Pièce jointe" }
+                                card.source to "$speaker · $preview"
+                            }
                     }
-                var point by remember { mutableStateOf<Long?>(null) }
                 var expanded by remember { mutableStateOf(false) }
                 val request = remember(point) { UUID.randomUUID().toString() }
                 AlertDialog(
@@ -2741,6 +2744,52 @@ internal fun ConversationTechnicalDetailsSection(execution: ConversationExecutio
             execution.sessionId
                 ?.takeIf { it.isNotBlank() }
                 ?.let { sessionId -> Code("Session : $sessionId") }
+        }
+    }
+}
+
+// A stopped draft settles on a later event than the last text snapshot.
+private fun TimelineCard.canForkHere(): Boolean =
+    when (val item = content) {
+        is build.cairn.contracts.TimelineContent.A -> true
+        is build.cairn.contracts.TimelineContent.B ->
+            item.state == "done" && source == revision && item.echo != true
+        else -> false
+    }
+
+@Composable
+private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val text = card.messageText()
+    val showFork = canFork && card.canForkHere()
+    if (text.isEmpty() && !showFork) return
+
+    CompositionLocalProvider(
+        LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
+        ) {
+            if (text.isNotEmpty()) {
+                var copied by remember(card.source) { mutableStateOf(false) }
+                if (copied)
+                    LaunchedEffect(Unit) {
+                        kotlinx.coroutines.delay(2000)
+                        copied = false
+                    }
+                ActionIcon(
+                    if (copied) "Message copié" else "Copier le message",
+                    if (copied) Icons.Default.Check else CairnIcons.Copy,
+                ) {
+                    context
+                        .getSystemService(android.content.ClipboardManager::class.java)
+                        .setPrimaryClip(android.content.ClipData.newPlainText("Message", text))
+                    copied = true
+                }
+            }
+            if (showFork)
+                ActionIcon("Forker à partir de ce message", CairnIcons.Branch) { fork(card.source) }
         }
     }
 }

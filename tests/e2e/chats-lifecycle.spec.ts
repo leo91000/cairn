@@ -1593,7 +1593,27 @@ test('fork a conversation at a delivered message and continue independently', as
   await expect(messages.filter({ hasText: later })).toBeVisible()
   await (await openChatDetails(page)).action('Fork conversation').click()
   const dialog = page.getByRole('dialog', { name: 'Fork conversation' })
-  await dialog.getByRole('combobox').selectOption({ label: `You · ${first}` })
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText('Latest message')
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.copied = value } },
+    })
+  })
+  const reply = page.locator('article.chat-message[data-item-id]').first()
+  await reply.hover()
+  await expect(reply.locator('.message-actions')).toHaveCSS('opacity', '1')
+  await reply.getByRole('button', { name: 'Fork from this message' }).click()
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText(/^Agent · /)
+  await dialog.getByRole('button', { name: 'Cancel' }).click()
+  const original = page.locator('article.chat-message').filter({ has: messages.filter({ hasText: first }) })
+  await original.hover()
+  await expect(original.locator('.message-actions')).toHaveCSS('opacity', '1')
+  await original.getByRole('button', { name: 'Copy message' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', first)
+  await original.getByRole('button', { name: 'Fork from this message' }).click()
+  await expect(dialog.getByRole('combobox').locator('option:checked')).toHaveText(`You · ${first}`)
   await dialog.getByRole('button', { name: 'Fork', exact: true }).click()
   await expect(page.locator('.chat-header').getByRole('heading')).toHaveText(/^Fork · /)
   await expect(messages.filter({ hasText: first })).toBeVisible()

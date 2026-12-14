@@ -4,6 +4,11 @@ The composer lets you choose **Codex**, **Claude Code**, **OpenCode** or **Antig
 
 ## Fork a conversation
 
+Hover over a message or focus its actions with the keyboard. **Copy message**
+copies the visible text, including Markdown. **Fork from this message** opens
+the fork dialog with that message selected. Touch screens show the buttons
+directly. A partial reply can be copied while it streams.
+
 Open **⋯ → Fork conversation** and choose the latest message or a loaded message
 under **Copy through**. Scroll up first for older choices. Cairn opens a separate
 chat with the same agent and project. The original can keep running. Only delivered

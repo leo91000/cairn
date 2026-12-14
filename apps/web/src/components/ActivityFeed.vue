@@ -52,6 +52,7 @@ import ChatQuotaRecovery from './ChatQuotaRecovery.vue'
 import ChatWaitCard from './ChatWaitCard.vue'
 import ContextCompaction from './ContextCompaction.vue'
 import Icon from './Icon.vue'
+import MessageActions from './MessageActions.vue'
 import MessageAttachments from './MessageAttachments.vue'
 import PlanCard from './PlanCard.vue'
 import PlanUpdate from './PlanUpdate.vue'
@@ -87,6 +88,7 @@ const props = defineProps<{
   wakeup?: LiveWait
   quota?: ChatQuota | null
   chatId?: string
+  forkSources?: Map<string, number>
   codingAgentSwitch?: { provider: Provider, error: string | null } | null
   canManageAccounts?: boolean
   busy?: boolean
@@ -107,6 +109,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   load: []
+  fork: [source: number]
   position: [value: ReadingPosition, key?: string]
   pauseWait: []
   /** Stop the turn blocking a ready wait and continue with its result. */
@@ -1167,6 +1170,12 @@ defineExpose({
                     <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
                     <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                   </p>
+                  <MessageActions
+                    v-if="chat && !entry.delivery"
+                    :text="entry.text"
+                    :source="forkSources?.get(entry.id)"
+                    @fork="emit('fork', $event)"
+                  />
                 </article>
                 <article
                   v-else-if="entry.kind === 'message'"
@@ -1195,6 +1204,12 @@ defineExpose({
                     </span>
                   </p>
                   <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
+                  <MessageActions
+                    v-if="chat && !entry.delivery"
+                    :text="entry.text"
+                    :source="forkSources?.get(entry.id)"
+                    @fork="emit('fork', $event)"
+                  />
                 </article>
                 <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
                   <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
