@@ -38,6 +38,7 @@ struct Scope {
     /// A conversation's stream also carries the list, so a browser tab reading a
     /// conversation keeps a single stream within its account's stream capacity.
     with_list: bool,
+    defer_list: bool,
 }
 
 impl Scope {
@@ -46,6 +47,7 @@ impl Scope {
             id: id.to_owned(),
             account: account.to_owned(),
             with_list: false,
+            defer_list: false,
         }
     }
 
@@ -59,7 +61,7 @@ impl Scope {
     }
 
     fn carries_list(&self) -> bool {
-        self.list() || (self.single_chat() && self.with_list)
+        self.list() || (self.with_list && !self.defer_list)
     }
 }
 
@@ -213,6 +215,9 @@ struct State {
     /// With listPages=1 a conversation arrives before its subscription's list.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     list_pending: bool,
+    /// The active requester's agent while the subscriber is waiting for its list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_agent_id: Option<String>,
     /// Number of rows sent as list-page events immediately before this batch.
     #[serde(skip_serializing_if = "Option::is_none")]
     list_count: Option<usize>,
@@ -562,8 +567,18 @@ fn read_page(
     if let Some(chat) = chat.as_object_mut() {
         chat.remove("execution");
     }
+    // Delegated conversations can also be directed through their requester.
+    // Resolve it in the same read as the detail, without waiting for the list.
+    let requester_agent_id = if scope.defer_list
+        && let Some(id) = chat["requester"]["chatId"].as_str()
+    {
+        db.conversation(id)?.map(|requester| requester.agent_id)
+    } else {
+        None
+    };
     let state = State {
         list_pending: false,
+        requester_agent_id,
         list_count: None,
         plan_turns_enabled: crate::chat_plan_settings::view(db)?.enabled,
         artifacts: artifacts(db, chat_id)?,
@@ -668,9 +683,7 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
     };
     let paged = input.query.get("listPages").is_some_and(|v| v == "1");
     let mut opening = scope.clone();
-    if paged {
-        opening.with_list = false;
-    }
+    opening.defer_list = paged && scope.with_list && scope.single_chat();
     let first = page(&s, opening, request).await?;
     let subscription = Subscription {
         s,

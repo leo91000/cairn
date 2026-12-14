@@ -492,6 +492,6 @@ function cancel() {
 /* A solid tint avoids blurring the entire workspace on each results resize. */
 .command-palette::backdrop { background: light-dark(#16151d61, #000000ad); }
 .command-palette[open] { animation: palette-in 0.24s var(--ease-spring); }
-@keyframes palette-in { from { opacity: 0; transform: translateY(-8px) scale(0.97); } }
+@keyframes palette-in { from { transform: translateY(-8px) scale(0.97); } }
 @media (prefers-reduced-motion: reduce) { .command-palette[open] { animation: none; } }
 </style>

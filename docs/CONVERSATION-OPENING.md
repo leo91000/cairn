@@ -116,7 +116,9 @@ byte budget.
   anchor can keep individual rows mounted beyond that margin.
 - The web requests `listPages=1` on list streams and on conversations with
   `list=1`. The latter can deliver the conversation with `state.listPending`
-  before building the list. A large snapshot uses `list-page` events of up
+  before building the list. A delegated opening includes the active requester's
+  agent so members can direct the conversation while the list loads.
+  A large snapshot uses `list-page` events of up
   to 256 rows and 4 MiB each. Oversized deltas use a fresh paged snapshot.
   The next batch commits the pages with `state.listCount` and
   its cursor. A disconnect discards unfinished pages so that they cannot

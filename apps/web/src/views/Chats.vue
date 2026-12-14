@@ -41,6 +41,7 @@ import { activityPathKey, expandFoldedKey } from '../activity-details'
 import {
   canDirectChat,
   canUseAgent,
+  chatAccessList,
   defaultAgent,
   readOnlyNotice,
 } from '../agent-use'
@@ -460,7 +461,8 @@ function switcherAnchor() {
 }
 
 // A member without access to the conversation's agent reads it but cannot direct it.
-const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, chats.value))
+const accessList = computed(() => chatAccessList(chats.value, detail.value?.requester?.chatId, live.snapshot.value))
+const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, accessList.value))
 const error = ref('')
 const dismissedError = ref(false)
 // A turn whose message went back to its author is over: sending it again is the way on.
@@ -699,7 +701,7 @@ watch(timeline, (cards) => {
     outgoing.value = null
 })
 const selectedAgent = computed(() => state.agents.find(agent => agent.id === (detail.value?.agentId || agentId.value)))
-const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, chats.value) : '')
+const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, accessList.value) : '')
 // A conversation still loading names no agent yet; a new one names the agent it will start with.
 const headerAgent = computed(() => route.params.id && !heading.value ? '' : heading.value?.agentName || selectedAgent.value?.name || 'Main agent')
 // The phone title button's description carries what its subtitle shows, then the harness and route.

@@ -792,6 +792,33 @@ async fn idle_streams_refresh_lists_after_external_database_writes() {
 }
 
 #[tokio::test]
+async fn a_delegated_opening_identifies_the_requesting_agent_before_the_list() {
+    let f = Fixture::new().await;
+    let parent = f.service.chat_create(json!({})).await.unwrap();
+    let child = f.service.chat_create(json!({})).await.unwrap();
+    let id = text(&child, "id");
+    let mut stored = f.service.conversation_boundary(id).await.unwrap();
+    stored["requestedBy"] = json!({ "chatId": parent["id"], "requestId": null });
+    f.service
+        .store
+        .save_conversation_boundary(stored)
+        .await
+        .unwrap();
+    let path = format!("/api/chats/{id}/stream?window=1&list=1&listPages=1");
+    let mut stream = f.open_path(&path, None).await;
+    let (_, first) = stream.batch().await;
+    assert_eq!(first["state"]["listPending"], true);
+    assert!(first["state"]["requesterAgentId"].is_string());
+    assert_eq!(first["state"]["requesterAgentId"], parent["agentId"]);
+    let (_, second) = stream.batch().await;
+    assert!(second["state"].get("requesterAgentId").is_none());
+    let rows = second["state"]["chats"].as_array().unwrap();
+    for chat in [parent, child] {
+        assert!(rows.iter().any(|row| row["id"] == chat["id"]));
+    }
+}
+
+#[tokio::test]
 async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
     async fn paused_list(stream: &mut Stream, first: Option<Value>) {
         tokio::time::timeout(Duration::from_secs(2), async {

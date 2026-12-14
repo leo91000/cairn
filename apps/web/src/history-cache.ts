@@ -177,7 +177,12 @@ function parse(text: string | undefined) {
  * `writeChatList`, and without its chat's execution, which is the state's own `execution`.
  */
 function saved(value: CachedHistory): CachedHistory {
-  const { chats: _chats, listPending: _pending, ...state } = value.state
+  const {
+    chats: _chats,
+    listPending: _pending,
+    requesterAgentId: _requester,
+    ...state
+  } = value.state
   return {
     ...value,
     state: { ...state, chat: state.chat && { ...state.chat, execution: undefined as never } },

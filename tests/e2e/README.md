@@ -102,7 +102,8 @@ machine using one Chromium worker with a disposable Postgres database.
 CAIRN_MEASURE_WEB=1 pnpm exec playwright test --project=measure-web --workers=1 --reporter=list
 ```
 
-The test seeds 100, 1,000 and 10,000 conversations in separate workspaces.
+The functional cases run in `journeys-web-latency` during browser CI.
+The timing test seeds 100, 1,000 and 10,000 conversations in separate workspaces.
 For each size it takes 20 samples per action and checks nearest-rank percentiles.
 Each test writes raw samples to `latency.json` in its Playwright output directory.
 Use the same hardware, browser and Rust build profile for comparisons.
@@ -115,7 +116,8 @@ Use the same hardware, browser and Rust build profile for comparisons.
 | Open a conversation URL in a fresh browser context | | < 800 ms |
 
 The browser times each click or input through the task following the first
-frame containing the destination. This approximates paint and excludes
+frame with a visible, nontransparent destination whose on-screen center
+is not obscured. This approximates paint and excludes
 Playwright polling. Conversation timings require the target message. A
 performance mark verifies the actual cache hit or miss. Cold timing starts at
 navigation with a signed-in test account, empty browser caches and no service

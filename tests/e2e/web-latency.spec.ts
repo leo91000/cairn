@@ -320,11 +320,24 @@ function timeDestination({ target, event }: { target: Target, event?: 'click' | 
   const start = (input?: Event) => {
     const at = input?.timeStamp ?? 0
 
+    function visible(node: HTMLElement) {
+      if (!node.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true }))
+        return false
+      const rect = node.getBoundingClientRect()
+      const left = Math.max(0, rect.left)
+      const right = Math.min(innerWidth, rect.right)
+      const top = Math.max(0, rect.top)
+      const bottom = Math.min(innerHeight, rect.bottom)
+      if (right <= left || bottom <= top)
+        return false
+      return node.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2))
+    }
+
     function frame() {
       const nodes = [...document.querySelectorAll<HTMLElement>(target.selector)]
       const ready = (target.exactCount === undefined || nodes.length === target.exactCount)
         && (!target.path || location.pathname.endsWith(target.path))
-        && nodes.some(node => (!target.text || node.textContent?.includes(target.text)) && node.getClientRects().length)
+        && nodes.some(node => (!target.text || node.textContent?.includes(target.text)) && visible(node))
       if (!ready) {
         requestAnimationFrame(frame)
         return

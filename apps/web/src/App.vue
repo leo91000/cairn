@@ -1374,7 +1374,7 @@ function submitSnooze() {
 .sidebar-item-current { background: var(--color-surface); color: var(--color-ink); font-weight: 600; box-shadow: var(--shadow-arcade); }
 /* Each place rises in as it opens. */
 .page:not(.page-fil):not(.page-chat) > :deep(*) { animation: page-in 0.32s var(--ease-signal) both; }
-@keyframes page-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes page-in { from { transform: translateY(6px); } }
 @media (prefers-reduced-motion: reduce) {
   .dock-pill { transition: none; }
   .page > :deep(*) { animation: none; }
