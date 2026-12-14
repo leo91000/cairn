@@ -737,7 +737,13 @@ function switchedCodingAgent(value: Provider) {
 }
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
-const planEnabled = chatPlanEnabled
+// A current conversation may arrive before the first page of the Fil.
+const planEnabled = computed(() => {
+  const snapshot = live.snapshot.value
+  return !live.restored.value && snapshot?.listPending
+    ? snapshot.planTurnsEnabled ?? chatPlanEnabled.value
+    : chatPlanEnabled.value
+})
 // An accepted queued Plan request can still be edited without dropping its boundary.
 const planAllowed = computed(() => planEnabled.value || pending.value.some(message => message.id === editing.value && message.plan))
 const planAvailable = computed(() => providers[chosenProvider.value].planTurns)

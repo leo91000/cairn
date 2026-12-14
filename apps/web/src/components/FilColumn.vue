@@ -620,11 +620,12 @@ watch(() => props.active, async (active) => {
   restoreScroll()
 })
 
-function focusFilElement(target: HTMLElement | null | undefined) {
+function focusFilElement(target: HTMLElement | null | undefined, reveal = true) {
   if (!target)
     return false
   target.focus({ preventScroll: true })
-  target.scrollIntoView({ block: 'nearest' })
+  if (reveal)
+    target.scrollIntoView({ block: 'nearest' })
   return true
 }
 
@@ -695,14 +696,14 @@ watch(sections, async () => {
         : `button[data-fil-control="${control}"]`
       const target = nextRow.querySelector<HTMLButtonElement>(selector)
         ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
-      focusFilElement(target)
+      focusFilElement(target, visibleBeforeUpdate)
       return
     }
 
     const destination = sections.value.find(section => section.items.some(entry => entry.key === key))
     if (destination) {
       const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${destination.key}"] button[aria-expanded]:not(:disabled)`)
-      if (focusFilElement(toggle))
+      if (focusFilElement(toggle, visibleBeforeUpdate))
         return
     }
 

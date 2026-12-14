@@ -1,6 +1,8 @@
 import type { Page, TestInfo } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
 import process from 'node:process'
+import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   expect,
   signIn,
@@ -153,25 +155,109 @@ for (const late of [false, true]) {
   })
 }
 
-test('a failed idle import only offers recovery on navigation', async ({ page }) => {
-  await page.addInitScript(() => {
-    window.addEventListener('vite:preloadError', () => {
-      requestAnimationFrame(() => {
-        document.documentElement.dataset.preloadFailed = 'true'
-      })
-    })
-  })
-  await page.route('**/assets/Rules-*.js', route => route.abort())
-  const failed = page.waitForEvent('requestfailed', request => request.url().includes('/assets/Rules-'))
+test('the conversation has its current Plan setting while the Fil is still loading', async ({ workspace, page }) => {
+  const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })
+  await useRelayForHttpMocks(page)
+  const opening = {
+    events: [],
+    state: {
+      chat: workspace.service.chats.detail(chat.id),
+      execution: null,
+      artifacts: [],
+      planTurnsEnabled: true,
+      listPending: true,
+    },
+    reset: true,
+    more: false,
+  }
+  await page.route('**/api/chats/**/stream?**', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: `id: 0\nevent: batch\ndata: ${JSON.stringify(opening)}\n\n`,
+  }))
+  await page.goto(workspacePath(`/chats/${chat.slug || chat.id}`))
+  await signIn(page)
+  const plan = page.getByRole('button', { name: 'Plan first', exact: true })
+  await plan.click({ timeout: 7000 })
+  await expect(plan).toHaveAttribute('aria-pressed', 'true')
+  await expect(filList(page).locator('[data-fil-key]')).toHaveCount(0)
+})
+
+test('a focused row moving to Running leaves the distant viewport in place', async ({ workspace, page }) => {
+  workspace.service.seedConversations(120)
+  const chat = (await workspace.api('/api/chats')).find((item: { title: string }) => item.title === 'Performance fixture 00000')
   await page.goto(workspacePath('/'))
   await signIn(page)
-  await failed
-  await expect(page.locator('html')).toHaveAttribute('data-preload-failed', 'true')
-  const recovery = page.getByRole('button', { name: 'Reload Cairn' })
-  await expect(recovery).toHaveCount(0)
-  await page.locator('.sidebar [data-responsive-nav="/rules"]').click()
-  await expect(recovery).toBeVisible()
+  await showWholeFil(page)
+  const list = filList(page)
+  const first = list.getByRole('button', { name: 'Open “Performance fixture 00000”' })
+  const last = list.getByRole('button', { name: 'Open “Performance fixture 00119”' })
+  await first.focus()
+  await list.evaluate(list => list.scrollTop = list.scrollHeight)
+  await expect(last).toBeInViewport()
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Keep working. fixture:chat-hang' })
+  await expect(list.getByRole('region', { name: 'Running', exact: true }).locator('[data-fil-control="open"]')).toBeFocused()
+  await expect(last).toBeInViewport()
 })
+
+test('a saved rule cannot be enabled before a successful list refresh', async ({ workspace, page }) => {
+  const { definition } = await rulesFixture(workspace)
+  await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  const rules = page.locator('.sidebar [data-responsive-nav="/rules"]')
+  const toggle = page.getByTestId('rules').getByRole('switch', { name: `Enable ${definition.name}` })
+  await rules.click()
+  await expect(toggle).toBeEnabled()
+  await page.locator('.sidebar [data-responsive-nav="/chats"]').click()
+  await expect(toggle).toHaveCount(0)
+
+  const gate = Promise.withResolvers<void>()
+  await page.route('**/hook-rules', async (route) => {
+    await gate.promise
+    await route.fulfill({ status: 400, json: { error: 'Refresh unavailable' } })
+  })
+  try {
+    const refreshing = page.waitForRequest('**/hook-rules')
+    await rules.click()
+    await refreshing
+    await expect(toggle).toBeVisible()
+    await expect(toggle).toBeDisabled()
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await expect(page.getByText('Refresh unavailable')).toBeVisible()
+  await expect(toggle).toBeDisabled()
+  await page.unroute('**/hook-rules')
+  await page.locator('.sidebar [data-responsive-nav="/chats"]').click()
+  await expect(toggle).toHaveCount(0)
+  await rules.click()
+  await expect(toggle).toBeEnabled()
+})
+
+for (const extension of ['js', 'css']) {
+  test(`a failed idle ${extension} import only offers recovery on navigation`, async ({ page }) => {
+    await page.addInitScript(() => {
+      window.addEventListener('vite:preloadError', () => {
+        requestAnimationFrame(() => {
+          document.documentElement.dataset.preloadFailed = 'true'
+        })
+      })
+    })
+    await page.route(`**/assets/Rules-*.${extension}`, route => route.abort())
+    const failed = page.waitForEvent('requestfailed', request => request.url().includes('/assets/Rules-') && request.url().endsWith(`.${extension}`))
+    await page.goto(workspacePath('/'))
+    await signIn(page)
+    await failed
+    await expect(page.locator('html')).toHaveAttribute('data-preload-failed', 'true')
+    const recovery = page.getByRole('button', { name: 'Reload Cairn' })
+    await expect(recovery).toHaveCount(0)
+    await page.locator('.sidebar [data-responsive-nav="/rules"]').click()
+    await expect(recovery).toBeVisible()
+  })
+}
 
 // Capture the event in the page, excluding the automation round trip. A task
 // queued during the first matching frame runs after layout and paint.

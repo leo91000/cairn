@@ -81,8 +81,15 @@ export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: b
   return to.fullPath
 }
 
-const loadRules = () => import('./views/Rules.vue')
-const loadSettings = () => import('./views/Settings.vue')
+// Vite remembers a stylesheet as seen before it finishes loading. Reuse
+// the whole import so navigation waits for its CSS and sees any failure.
+function workspacePage<T>(load: () => Promise<T>) {
+  let request: Promise<T> | undefined
+  return () => request ??= load()
+}
+
+const loadRules = workspacePage(() => import('./views/Rules.vue'))
+const loadSettings = workspacePage(() => import('./views/Settings.vue'))
 
 // Use the same imports as the router. A failed speculative import leaves
 // navigation and the normal chunk recovery path in control.

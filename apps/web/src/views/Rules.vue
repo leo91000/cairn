@@ -42,6 +42,7 @@ const catalog = ref<HookRuleCatalog | null>(null)
 const shownRule = ref<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
+const listConfirmed = ref(false)
 const catalogError = ref('')
 const catalogLoading = ref(false)
 const query = ref('')
@@ -171,6 +172,7 @@ async function load() {
       return
     rulePreview.save(output.rules, scope)
     rules.value = output.rules
+    listConfirmed.value = true
     error.value = ''
   }
   catch (e) {
@@ -220,7 +222,7 @@ function closeSheet() {
 const toggling = ref(false)
 
 async function toggle(rule: HookRuleSummary) {
-  if (toggling.value)
+  if (!listConfirmed.value || toggling.value)
     return
   const scope = listScope.value
   const enabled = !!rule.blocks.length
@@ -273,6 +275,8 @@ async function changed(rule: HookRule | null) {
 watch(listScope, () => {
   listRequest++
   detailRequest++
+  // Cached permissions and enabled states can have changed in another tab.
+  listConfirmed.value = false
   const preview = rulePreview.read(listScope.value)
   rules.value = preview ?? []
   shownRule.value = null
@@ -465,7 +469,7 @@ onBeforeUnmount(() => {
           :catalog="catalog"
           :selected="wide ? shownId : undefined"
           :overview="overview"
-          :busy="toggling"
+          :busy="!listConfirmed || toggling"
           @select="select"
           @toggle="toggle"
         />
