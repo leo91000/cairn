@@ -13,7 +13,7 @@ mod common;
 use cairn_installation::{
     config::MAIN_AGENT_ID,
     execution,
-    plugins::{connections, device_flow, registry, run_credentials},
+    plugins::{agents, connections, device_flow, registry, run_credentials},
     project_workspaces, run_output,
     service::Service,
     validation::text,
@@ -381,6 +381,44 @@ async fn each_agent_runs_with_one_account_and_tokens_are_masked() {
     );
     assert_eq!(output, "pushed with [redacted] and [redacted]");
     run_output::set_plugin_secret_patterns(Vec::new());
+}
+
+#[tokio::test]
+async fn scheduled_pull_tools_use_one_connection_for_reads_and_cooldown() {
+    let f = fixture().await;
+    let agent =
+        f.s.agent_fixture(restricted("Watcher"), None)
+            .await
+            .unwrap();
+    let agent_id = text(&agent, "id");
+    github::instance(&f.s, "First", "fixture-first", &[agent_id]).await;
+    github::instance(&f.s, "Second", "fixture-second", &[agent_id]).await;
+    let run = run(&f.s, agent_id).await;
+    let run_id = text(&run, "chatId");
+    f.s.store
+        .change_run(
+            run_id,
+            cairn_installation::runs::RunChanges::status(cairn_contracts::RunStatus::Running),
+        )
+        .await
+        .unwrap();
+    let run = f.s.store.run(run_id).await.unwrap();
+    let config = f.s.mcps.run_configuration(&f.s, &run).await.unwrap();
+    let bearer = text(&config["env"], "CAIRN_MCP_RUN_TOKEN");
+
+    f.github.state(&json!({ "graphqlPrimaryLimited": true }));
+    f.github.clear_calls();
+    let input = json!({ "owners": ["mona-cat_octo"] });
+    for _ in 0..2 {
+        let output = agents::call_tool(&f.s, bearer, "github_my_pull_request_conflicts", &input)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output["retryAfter"].as_u64().unwrap() >= 890);
+    }
+    let calls = f.github.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["path"], "graphql");
 }
 
 #[tokio::test]

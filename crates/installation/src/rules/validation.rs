@@ -800,15 +800,7 @@ impl Checker {
                     self.value(prompt, &prompt_path, scope);
                 }
                 if let Some(key) = key {
-                    let key_path = format!("{path}/key");
-                    if self.clock {
-                        self.problem(
-                            &key_path,
-                            "Clock rules start a new conversation without a key.",
-                        );
-                    } else {
-                        self.key(key, &key_path, scope);
-                    }
+                    self.key(key, &format!("{path}/key"), scope);
                 }
                 if let Some(author) = author {
                     self.author(author, &format!("{path}/author"), scope);

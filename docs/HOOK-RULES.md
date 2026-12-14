@@ -273,8 +273,9 @@ the key receives each value at most once, whichever rule or triggering sends it.
 repeat succeeds without effect and, like a held conversation, does not count against
 the conversation cap. Cairn
 keeps the 100 newest values of each conversation and forgets them with the
-conversation or its keys. Both settings need a key; Clock rules have none
-([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)).
+conversation or its keys. Both settings need a key, including for Clock rules that
+opt into this action. The quick scheduling form still starts a fresh conversation
+for each run ([ADR-0095](adr/0095-start-or-steer-by-key-with-deduplication.md)).
 
 Values remembered on a conversation (`storeValue` with the conversation scope) are
 shared by every rule that reaches it, at most 64 KiB each and 256 KiB per conversation,
