@@ -91,7 +91,7 @@ import {
   workspaceShortcutDestination,
 } from './navigation-focus'
 import { localReads } from './reads'
-import { startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
+import { preloadWorkspacePages, startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
 import { scheduledTimestamp } from './schedule-time'
 import {
   focusSettingsDestinationKey,
@@ -772,7 +772,11 @@ function findConversation(id: string | undefined) {
 
 const listedConversation = computed(() => findConversation(routeChatId.value))
 const selectedChatId = computed(() => listedConversation.value?.id ?? routeChatId.value)
-const fil = computed(() => filOf(chats.value, localReads, undefined, state.usableAgents))
+const filNow = ref(Date.now())
+const filClock = window.setInterval(() => filNow.value = Date.now(), 30000)
+onBeforeUnmount(() => clearInterval(filClock))
+const fil = computed(() => filOf(chats.value, localReads, filNow.value, state.usableAgents))
+const unread = computed(() => filViews(fil.value).unread)
 const selectedFilOrigin = computed(() => conversationFilOrigin(selectedChatId.value, filSections(fil.value)))
 
 // A return from Beacon starts a new document. The Fil can mount before its conversation list.
@@ -821,7 +825,7 @@ watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], as
     pendingPhoneFilReturn = { id, fallback: document.activeElement }
 }, { flush: 'post' })
 
-const toRead = computed(() => filViews(fil.value).unread.length)
+const toRead = computed(() => unread.value.length)
 const needsYou = computed(() => 0)
 // The Fil's badge: coral when something needs the user, the accent when work only waits to be read.
 const filBadge = computed(() => needsYou.value || toRead.value)
@@ -838,8 +842,11 @@ function visible() {
 }
 
 useWorkspaceRefresh()
+let cancelPreload: (() => void) | undefined
+onBeforeUnmount(() => cancelPreload?.())
 
 onMounted(() => {
+  cancelPreload = preloadWorkspacePages()
   phoneQuery.addEventListener('change', onPhone)
   document.addEventListener('keydown', key)
   document.addEventListener('pointerdown', trackConversationPointer, true)
@@ -1060,7 +1067,8 @@ function submitSnooze() {
             v-if="!phone"
             class="min-h-0 flex-1 short:h-auto short:flex-none"
             embedded
-            :chats="chats"
+            :fil="fil"
+            :now="filNow"
             :selected="selectedChatId"
             :pointer-outside-conversation="pointerOutsideConversation"
           />
@@ -1180,7 +1188,8 @@ function submitSnooze() {
           aria-label="Fil"
         >
           <FilColumn
-            :chats="chats"
+            :fil="fil"
+            :now="filNow"
             :selected="selectedChatId"
             :pointer-outside-conversation="pointerOutsideConversation"
             :active="!reading"
@@ -1321,6 +1330,7 @@ function submitSnooze() {
   </Transition>
   <CommandPalette
     v-if="paletteOpen"
+    :unread="unread"
     @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"

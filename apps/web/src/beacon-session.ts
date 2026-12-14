@@ -79,6 +79,22 @@ async function accountRequestOnce(route: string, csrf: string, body: unknown, sc
   return value
 }
 
+// Start the direct conversation's account reads while its lazy route loads.
+// The shell takes each result once. Retries always make fresh requests.
+export function preloadBeaconAccount() {
+  const reads = new Map(['session', 'options'].map((route) => {
+    const request = beaconAccountRequest(route, '')
+    // A failure can precede mounting. loadSession handles the original rejection.
+    void request.catch(() => {})
+    return [route, request] as const
+  }))
+  return (route: string) => {
+    const request = reads.get(route)
+    reads.delete(route)
+    return request
+  }
+}
+
 export async function beaconAccountRequest(route: string, csrf: string, body?: unknown) {
   const scope = clientPerformance.capture()
   const finish = clientPerformance.begin(body === undefined ? 'API_READ' : 'API_WRITE', scope)

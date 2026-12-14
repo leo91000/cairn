@@ -1,0 +1,322 @@
+import type { Page, TestInfo } from '@playwright/test'
+import { writeFile } from 'node:fs/promises'
+import process from 'node:process'
+import {
+  expect,
+  signIn,
+  isolatedWorkspaceTest as test,
+  useRelayForHttpMocks,
+  workspacePath,
+} from './fixtures'
+import { filList, showWholeFil } from './navigation'
+import { rulesFixture } from './rules-fixture'
+
+test('the Fil reaches the entire list and retains offscreen focus', async ({ workspace, page }) => {
+  workspace.service.seedConversations(1000)
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await expect(filList(page).locator('section').first()).toBeVisible({ timeout: 30000 })
+  await showWholeFil(page)
+  const list = filList(page)
+  const rows = list.locator('[data-fil-key]')
+  await expect(list.getByRole('button', { name: 'Recent 1000' })).toBeVisible()
+  expect(await rows.count()).toBeLessThan(50)
+  const first = list.getByRole('button', { name: 'Open “Performance fixture 00000”' })
+  const last = list.getByRole('button', { name: 'Open “Performance fixture 00999”' })
+  await first.focus()
+  await list.evaluate(list => list.scrollTop = list.scrollHeight)
+  await expect(last).toBeInViewport()
+  await expect(first).toBeFocused()
+  await workspace.api('/api/chats', 'POST', {})
+  await expect(list.getByRole('button', { name: 'Recent 1001' })).toBeVisible()
+  await expect(last).toBeInViewport()
+  await expect(first).toBeFocused()
+  await last.press('k')
+  const previous = list.getByRole('button', { name: 'Open “Performance fixture 00998”' })
+  await expect(previous).toBeFocused()
+  await expect(previous).toBeInViewport()
+  await page.getByRole('button', { name: 'Filter the Fil' }).click()
+  const filter = page.getByLabel('Filter conversations')
+  await filter.fill('00500')
+  await expect(rows).toHaveCount(1)
+  await expect(rows).toContainText('Performance fixture 00500')
+  await filter.fill('')
+  await expect(first).toBeInViewport()
+  expect(await rows.count()).toBeLessThan(50)
+})
+
+test('a direct conversation starts account reads before the route finishes loading', async ({ workspace, page }) => {
+  const message = 'Waiting for the chat module'
+  const chat = workspace.service.queueChat({}, message, message)
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+
+  let held = false
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/assets/Chats-*.js', async (route) => {
+    held = true
+    await gate
+    await route.continue()
+  })
+  const reads: string[] = []
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname
+    if (path === '/api/account/session' || path === '/api/account/options')
+      reads.push(path)
+  })
+  try {
+    await page.goto(workspacePath(`/chats/${chat.slug}`), { waitUntil: 'commit' })
+    await expect.poll(() => held && reads.length === 2).toBe(true)
+  }
+  finally {
+    release()
+  }
+
+  await expect(page.locator('.activity-message').filter({ hasText: message }).first()).toBeVisible()
+  expect(reads.toSorted()).toEqual(['/api/account/options', '/api/account/session'])
+})
+
+test('idle routes load ahead and Rules refreshes its previous list in the background', async ({ workspace, page }) => {
+  const { definition } = await rulesFixture(workspace)
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath('/'))
+  await signIn(page)
+  await expect.poll(() => page.evaluate(() => {
+    const files = performance.getEntriesByType('resource').map(entry => new URL(entry.name).pathname)
+    return ['Rules', 'Settings'].every(name => files.some(path => path.includes(`/assets/${name}-`) && path.endsWith('.js')))
+  })).toBe(true)
+
+  const rules = page.locator('.sidebar [data-responsive-nav="/rules"]')
+  const list = page.getByTestId('rules')
+  await rules.click()
+  await expect(list).toContainText('No rules yet')
+  await page.locator('.sidebar [data-responsive-nav="/chats"]').click()
+  await expect(list).toHaveCount(0)
+  await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
+
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  await page.route('**/hook-rules', async (route) => {
+    await gate
+    await route.continue()
+  })
+  try {
+    const refreshing = page.waitForRequest('**/hook-rules')
+    await rules.click()
+    await refreshing
+    await expect(list).toContainText('No rules yet')
+  }
+  finally {
+    release()
+  }
+
+  await expect(list).toContainText(definition.name)
+})
+
+// Capture the event in the page, excluding the automation round trip. A task
+// queued during the first matching frame runs after layout and paint.
+interface Target {
+  selector: string
+  text?: string
+  path?: string
+  exactCount?: number
+}
+
+function timeDestination({ target, event }: { target: Target, event?: 'click' | 'input' }) {
+  const start = (input?: Event) => {
+    const at = input?.timeStamp ?? 0
+
+    function frame() {
+      const nodes = [...document.querySelectorAll<HTMLElement>(target.selector)]
+      const ready = (target.exactCount === undefined || nodes.length === target.exactCount)
+        && (!target.path || location.pathname.endsWith(target.path))
+        && nodes.some(node => (!target.text || node.textContent?.includes(target.text)) && node.getClientRects().length)
+      if (!ready) {
+        requestAnimationFrame(frame)
+        return
+      }
+
+      setTimeout(() => performance.measure('destination', { start: at, end: performance.now() }))
+    }
+
+    requestAnimationFrame(frame)
+  }
+
+  performance.clearMeasures('destination')
+  if (event)
+    document.addEventListener(event, start, { once: true, capture: true })
+  else
+    start()
+}
+
+async function duration(page: Page) {
+  await page.waitForFunction(() => performance.getEntriesByName('destination').length, undefined, { timeout: 10000 })
+  return page.evaluate(() => performance.getEntriesByName('destination')[0]!.duration)
+}
+
+async function measure(page: Page, selector: string, target: Target, input?: string) {
+  const event: 'click' | 'input' = input === undefined ? 'click' : 'input'
+  await page.evaluate(timeDestination, { target, event } as const)
+  const control = page.locator(selector)
+  if (input === undefined)
+    await control.click({ timeout: 5000 })
+  else
+    await control.fill(input, { timeout: 5000 })
+  return duration(page)
+}
+
+const local = { p50: 30, p95: 100 }
+const budgets = {
+  palette: local,
+  search: local,
+  filter: local,
+  restore: local,
+  draft: local,
+  rules: local,
+  settings: local,
+  cached: { p95: 100 },
+  uncached: { p95: 300 },
+  cold: { p95: 800 },
+}
+
+type Action = keyof typeof budgets
+
+const samples = 20
+
+async function report(info: TestInfo, size: number, series: Map<Action, number[]>) {
+  const path = info.outputPath('latency.json')
+  await writeFile(path, JSON.stringify(Object.fromEntries(series)))
+  await info.attach('latency-ms', { path, contentType: 'application/json' })
+  for (const action of series.keys()) {
+    const times = series.get(action)!.sort((a, b) => a - b)
+    expect(times.length).toBe(samples)
+    const budget = budgets[action]
+    const p50 = times[Math.ceil(samples * 0.50) - 1]!
+    const p95 = times[Math.ceil(samples * 0.95) - 1]!
+    process.stdout.write(`${JSON.stringify({
+      size,
+      action,
+      p50,
+      p95,
+    })}\n`)
+    if ('p50' in budget)
+      expect.soft(p50, action).toBeLessThan(budget.p50)
+    expect.soft(p95, action).toBeLessThan(budget.p95)
+  }
+}
+
+for (const size of [100, 1000, 10000]) {
+  test(`web latency with ${size} conversations`, async ({ page, workspace }, info) => {
+    test.skip(process.env.CAIRN_MEASURE_WEB !== '1', 'Run with CAIRN_MEASURE_WEB=1 and one worker.')
+    test.setTimeout(300000)
+    const series = new Map<Action, number[]>()
+
+    function record(action: Action, elapsed: number) {
+      const times = series.get(action) ?? []
+      times.push(elapsed)
+      series.set(action, times)
+    }
+
+    const conversations = []
+    for (let i = 0; i < samples; i++) {
+      const message = `Read performance sample #${100 + i}`
+      const chat = workspace.service.queueChat({}, message, message)
+      conversations.push({ id: chat.id, message })
+    }
+
+    for (const chat of conversations)
+      await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status, { timeout: 60000 }).toBe('succeeded')
+    workspace.service.seedConversations(size - conversations.length)
+    await page.goto(workspacePath('/'))
+    await signIn(page)
+    await expect(filList(page).locator('section').first()).toBeVisible({ timeout: 30000 })
+    await showWholeFil(page)
+    const list = filList(page)
+    await expect(list.getByRole('button', { name: `Recent ${size}`, exact: true })).toBeVisible({ timeout: 15000 })
+    const filter = '#fil-search input'
+    const row = '[data-fil-key]'
+    const nav = (name: string) => `.sidebar [data-responsive-nav="${name}"]`
+    const open = (id: string) => `[data-fil-key="chat:${id}"] [data-fil-control="open"]`
+    const output = (text: string) => ({ selector: '.activity-message', text })
+    for (let i = 0; i < samples; i++) {
+      await page.locator(nav('fil-filter')).click({ timeout: 5000 })
+      record('filter', await measure(page, filter, { selector: row, exactCount: 1, text: 'Performance fixture 00001' }, 'fixture 00001'))
+      record('restore', await measure(page, filter, { selector: row, text: 'Read performance sample' }, ''))
+      await page.locator(filter).press('Escape')
+      record('palette', await measure(page, nav('workspace-search'), { selector: '[data-command-palette][open] input:focus' }))
+      record('search', await measure(page, '[data-command-palette] input', { selector: '#command-results [role=option]', text: 'Performance fixture 00001' }, 'fixture 00001'))
+      await page.keyboard.press('Escape')
+      if (await page.locator('[data-command-palette][open]').count())
+        await page.keyboard.press('Escape')
+      record('draft', await measure(page, nav('/chats'), { selector: 'textarea[aria-label="Message"]:enabled', path: '/chats' }))
+      record('rules', await measure(page, nav('/rules'), { selector: '[data-testid=rules]', text: 'No rules yet' }))
+      record('settings', await measure(page, nav('/settings'), { selector: 'main h2', text: 'Account' }))
+      await page.locator(nav('back-to-cairn')).click()
+      await expect(list).toBeVisible()
+    }
+
+    // Completed fixtures are the first 20 rows. Reading can reorder them.
+    // Bring an unmounted destination into the window before timing its click.
+    async function locate(id: string) {
+      const selector = open(id)
+      if (!await page.locator(selector).count()) {
+        await page.mouse.move(0, 0)
+        await list.evaluate(list => list.scrollTop = list.scrollTop > list.clientHeight ? 0 : list.clientHeight * 1.5)
+        await expect(page.locator(selector)).toBeAttached()
+      }
+
+      return selector
+    }
+
+    const source = () => page.evaluate(() => (performance.getEntriesByName('cairn:conversation-source')[0] as PerformanceMark)?.detail)
+    for (const chat of conversations.toReversed()) {
+      record('uncached', await measure(page, await locate(chat.id), output(chat.message)))
+      expect(await source()).toBe('uncached')
+    }
+
+    for (let i = 0; i < samples; i++) {
+      const chat = conversations[i % 2 + 1]!
+      record('cached', await measure(page, await locate(chat.id), output(chat.message)))
+      expect(await source()).toBe('cached')
+    }
+
+    expect(series.size).toBe(Object.keys(budgets).length - 1)
+    await report(info, size, series)
+  })
+
+  test(`cold start with ${size} conversations`, async ({ page, workspace, browser }, info) => {
+    test.skip(process.env.CAIRN_MEASURE_WEB !== '1', 'Run with CAIRN_MEASURE_WEB=1 and one worker.')
+    test.setTimeout(180000)
+    const message = 'Cold document navigation'
+    const chat = workspace.service.queueChat({}, message, message)
+    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
+    workspace.service.seedConversations(size - 1)
+    await page.goto(workspacePath('/'))
+    await signIn(page)
+    const times: number[] = []
+    const cookies = await page.context().cookies()
+    await page.close()
+    for (let i = 0; i < samples; i++) {
+      const context = await browser.newContext({ viewport: { width: 1440, height: 900 }, serviceWorkers: 'block' })
+      try {
+        await context.addCookies(cookies)
+        const cold = await context.newPage()
+        await cold.addInitScript(timeDestination, { target: { selector: '.activity-message', text: message } })
+        await cold.goto(workspace.url + workspacePath(`/chats/${chat.slug}`))
+        times.push(await duration(cold))
+        // Let this subscription finish its list before the next navigation.
+        // Closing at first paint would stack abandoned server reads.
+        await expect(filList(cold).getByRole('button', { name: `Recent ${size}`, exact: true })).toBeVisible({ timeout: 30000 })
+      }
+      finally { await context.close() }
+    }
+
+    await report(info, size, new Map([['cold', times]]))
+  })
+}

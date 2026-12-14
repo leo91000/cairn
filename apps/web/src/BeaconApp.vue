@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import type { AccountSession, BeaconInstallation, DeviceReview } from './beacon-session'
+import type {
+  AccountSession,
+  BeaconInstallation,
+  DeviceReview,
+  preloadBeaconAccount,
+} from './beacon-session'
 import {
   computed,
   defineAsyncComponent,
@@ -92,7 +97,7 @@ import {
   workspaceDraftStorageScope,
 } from './workspace-drafts'
 
-const props = defineProps<{ accountDraftReturn?: string }>()
+const props = defineProps<{ accountDraftReturn?: string, initialRead?: ReturnType<typeof preloadBeaconAccount> }>()
 let pendingAccountDraftReturn = props.accountDraftReturn
 let restoredDraftScope = ''
 const PrivacyPolicy = defineAsyncComponent(() => import('./views/PrivacyPolicy.vue'))
@@ -333,13 +338,14 @@ async function loadSession() {
   busy.value = true
   error.value = ''
   try {
-    const request = accountRequest('session').then((account: AccountSession | null) => {
+    const read = (route: string) => props.initialRead?.(route) ?? accountRequest(route)
+    const request = read('session').then((account: AccountSession | null) => {
       const current = account === null ? signedOutSession : account
       if (current?.authenticated === false && current.account === null)
         endUnauthenticatedBeaconSession({ preserveOAuthReturns: true })
       return current
     })
-    const [account, available] = await Promise.all([request, accountRequest('options')])
+    const [account, available] = await Promise.all([request, read('options')])
     session.value = account
     options.value = available
     ready.value = true

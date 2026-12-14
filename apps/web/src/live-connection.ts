@@ -1,3 +1,4 @@
+import type { ChatView } from '../../../packages/contracts/chats'
 import type { LiveBatch } from '../../../packages/contracts/live'
 import { watch } from 'vue'
 import { apiUrl, installationTransport, state } from './api'
@@ -19,6 +20,8 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
   let source: EventSource | undefined
   let timer: ReturnType<typeof setTimeout> | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
+  let listDeadline: ReturnType<typeof setTimeout> | undefined
+  let retriedOpening = false
   let stopped = false
   let failures = 0
   let resetConsumer = false
@@ -31,6 +34,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
     source = undefined
     clearTimeout(timer)
     clearTimeout(watchdog)
+    clearTimeout(listDeadline)
   }
 
   function retry() {
@@ -85,13 +89,52 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       if (source === current && !stopped)
         alive()
     })
-    const process = (event: MessageEvent): void | Promise<void> => {
+
+    // Never publish a partial list. A reconnect drops any uncommitted pages,
+    // so history eviction cannot mistake interrupted delivery for deletions.
+    // A transport handover can stall after the conversation arrives. Pings
+    // show the connection is alive but cannot complete a missing list. Give
+    // a slow installation the normal watchdog after one early reconnect.
+    function awaitingList() {
+      clearTimeout(listDeadline)
+      if (!retriedOpening) {
+        listDeadline = setTimeout(() => {
+          retriedOpening = true
+          retry()
+        }, 12000)
+      }
+    }
+
+    if (query.includes('&listPages=1'))
+      awaitingList()
+    let rows: ChatView[] = []
+    current.addEventListener('list-page', (event) => {
+      if (source !== current || stopped)
+        return
+      try {
+        const page = JSON.parse((event as MessageEvent).data)
+        if (!Array.isArray(page) || !page.length || page.length > 256 || rows.length + page.length > 100000)
+          throw new Error('Invalid conversation list page')
+        rows.push(...page)
+        awaitingList()
+        alive()
+      }
+      catch { retry() }
+    })
+    const process = (event: MessageEvent, pages: ChatView[]): void | Promise<void> => {
       if (source !== current || stopped)
         return
       try {
         if (!/^\d+$/.test(event.lastEventId))
           throw new Error('Invalid stream cursor')
         const batch = JSON.parse(event.data) as LiveBatch
+        if (pages.length || batch.state?.listCount !== undefined) {
+          if (!batch.state || !pages.length || batch.state.listCount !== pages.length || batch.state.chats)
+            throw new Error('Incomplete conversation list')
+          batch.state.chats = pages
+          delete batch.state.listCount
+        }
+
         if (!Array.isArray(batch.events) || typeof batch.reset !== 'boolean' || typeof batch.more !== 'boolean')
           throw new Error('Invalid stream batch')
         if (history && !batch.history) {
@@ -100,9 +143,16 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
           throw new Error('Server no longer supports history validation')
         }
 
+        if (batch.state?.chats)
+          clearTimeout(listDeadline)
+        else if (batch.state?.listPending)
+          awaitingList()
+
         const accepted = () => {
           if (source !== current || stopped)
             return
+          if (batch.state?.chats)
+            retriedOpening = false
           resetConsumer = false
           const transport = (current as EventSource & { transportRoute?: 'direct' | 'relay' }).transportRoute
           if (transport)
@@ -142,7 +192,9 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
     current.addEventListener('batch', (event) => {
       if (source !== current || stopped)
         return
-      const result = pending ? pending.then(() => process(event)) : process(event)
+      const pages = rows
+      rows = []
+      const result = pending ? pending.then(() => process(event, pages)) : process(event, pages)
       if (result) {
         const task = Promise.resolve(result)
         pending = task

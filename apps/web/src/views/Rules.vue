@@ -31,6 +31,7 @@ import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { CalendarClock, Plus, Search } from '../icons'
 import { focusAndReveal } from '../navigation-focus'
+import { pageSession, rulePreview } from '../page-previews'
 import { captureRuleDetailFocus, findRuleDetailFocus } from '../rule-detail-focus'
 
 // Rules open beside the list on wide screens and in a sheet on phones.
@@ -72,7 +73,7 @@ const listInput = computed(() => ({
   ...(typeof route.query.agent === 'string' ? { agentId: route.query.agent } : {}),
   ...(typeof route.query.instance === 'string' ? { instanceId: route.query.instance } : {}),
 }))
-const listScope = computed(() => JSON.stringify([state.installationId, state.accountId, listInput.value]))
+const listScope = computed(() => JSON.stringify([pageSession.value, listInput.value]))
 const scoped = computed(() => rules.value)
 const filters = computed(() => [
   { value: 'all' as const, label: 'All', count: scoped.value.length },
@@ -168,6 +169,7 @@ async function load() {
     const output = await listHookRules(api, listInput.value)
     if (!current())
       return
+    rulePreview.save(output.rules, scope)
     rules.value = output.rules
     error.value = ''
   }
@@ -240,6 +242,7 @@ async function toggle(rule: HookRuleSummary) {
 }
 
 async function changed(rule: HookRule | null) {
+  rulePreview.clear()
   // Responses started before a confirmed mutation must never restore its old state.
   listRequest++
   detailRequest++
@@ -270,11 +273,13 @@ async function changed(rule: HookRule | null) {
 watch(listScope, () => {
   listRequest++
   detailRequest++
-  rules.value = []
+  const preview = rulePreview.read(listScope.value)
+  rules.value = preview ?? []
   shownRule.value = null
   error.value = ''
-  loading.value = true
-  void load()
+  loading.value = !preview
+  if (state.authenticated && !state.signingOut)
+    void load()
 }, { immediate: true, flush: 'sync' })
 
 watch([selectedId, listScope], () => {

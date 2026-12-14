@@ -80,6 +80,26 @@ export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: b
   return to.fullPath
 }
 
+const loadRules = () => import('./views/Rules.vue')
+const loadSettings = () => import('./views/Settings.vue')
+
+// Use the same imports as the router. A failed speculative import leaves
+// navigation and the normal chunk recovery path in control.
+export function preloadWorkspacePages() {
+  const load = () => {
+    if (!document.hidden && navigator.onLine && state.authenticated && !state.signingOut && !state.redirecting)
+      void Promise.allSettled([loadRules(), loadSettings()])
+  }
+
+  if (window.requestIdleCallback) {
+    const id = window.requestIdleCallback(load, { timeout: 3000 })
+    return () => window.cancelIdleCallback(id)
+  }
+
+  const timer = window.setTimeout(load, 1000)
+  return () => window.clearTimeout(timer)
+}
+
 export function workspaceRouter(base = '/') {
   const router = createRouter({
     history: createWebHistory(base),
@@ -92,7 +112,7 @@ export function workspaceRouter(base = '/') {
       { path: '/mcps', component: () => import('./views/Mcps.vue') },
       { path: '/mcps/callback', component: () => import('./views/McpCallback.vue') },
       { path: '/mcps/:id', component: () => import('./views/McpPage.vue') },
-      { path: '/rules', component: () => import('./views/Rules.vue') },
+      { path: '/rules', component: loadRules },
       { path: '/rules/new', component: () => import('./views/RuleEditor.vue') },
       { path: '/rules/:id/edit', component: () => import('./views/RuleEditor.vue') },
       {
@@ -113,7 +133,7 @@ export function workspaceRouter(base = '/') {
         component: () => import('./views/Connections.vue'),
       },
       { path: '/nodes', component: () => import('./views/Nodes.vue') },
-      { path: '/settings/:section(account|installation|sensitive)?', component: () => import('./views/Settings.vue') },
+      { path: '/settings/:section(account|installation|sensitive)?', component: loadSettings },
       { path: '/settings/coding-agents/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
       // Consent belongs to the account, not an installation: Beacon's page shows the signed-in
       // account and the installation it last used.

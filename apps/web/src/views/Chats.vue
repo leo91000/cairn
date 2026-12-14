@@ -19,6 +19,7 @@ import {
   onBeforeUnmount,
   provide,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -189,7 +190,7 @@ import { chatPath } from '../workspace-links'
 const router = useRouter()
 const route = useRoute()
 const workspaceActions = inject(workspaceActionsKey)
-const detail = ref<ChatDetail | null>(null)
+const detail = shallowRef<ChatDetail | null>(null)
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
 const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')

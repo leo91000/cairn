@@ -8,7 +8,7 @@ import { state } from '../src/api'
 import {
   cacheScope,
   clearHistoryCache,
-  readHistory,
+  peekHistory,
   writeHistory,
 } from '../src/history-cache'
 import { warmHistory } from '../src/use-live-run'
@@ -26,23 +26,27 @@ vi.mock('../src/api', () => ({
 vi.mock('../src/live-connection', () => ({
   liveConnection: vi.fn(() => ({ close: vi.fn(), reconnect: vi.fn() })),
 }))
-vi.mock('../src/history-cache', async original => ({
-  ...await original<typeof import('../src/history-cache')>(),
-  readHistory: vi.fn((await original<typeof import('../src/history-cache')>()).readHistory),
-}))
+
+function watchStorage() {
+  const open = vi.fn(() => {
+    throw new Error('Storage unavailable')
+  })
+  vi.stubGlobal('indexedDB', { deleteDatabase: vi.fn(), open })
+  return open
+}
 
 afterEach(async () => {
   Object.assign(state, { authenticated: true, signingOut: false })
   await clearHistoryCache()
-  vi.mocked(readHistory).mockClear()
+  vi.unstubAllGlobals()
 })
 
 it('reads a conversation from storage only when the page does not hold it', async () => {
+  const open = watchStorage()
   await warmHistory('/chats/a/stream')
   const scope = await cacheScope('test-session')
-  expect(readHistory).toHaveBeenCalledWith(scope, '/chats/a/stream')
+  expect(open).toHaveBeenCalledTimes(1)
 
-  vi.mocked(readHistory).mockClear()
   await writeHistory(scope, '/chats/b/stream', {
     version: 2,
     cursor: 0,
@@ -52,12 +56,15 @@ it('reads a conversation from storage only when the page does not hold it', asyn
     events: [],
     savedAt: Date.now(),
   })
+  open.mockClear()
   await warmHistory('/chats/b/stream')
-  expect(readHistory).not.toHaveBeenCalled()
+  expect(open).not.toHaveBeenCalled()
+  expect(peekHistory(scope, '/chats/b/stream')?.history).toBe('v2:r:1')
 })
 
 it('reads nothing once signed out', async () => {
+  const open = watchStorage()
   Object.assign(state, { signingOut: true })
   await warmHistory('/chats/a/stream')
-  expect(readHistory).not.toHaveBeenCalled()
+  expect(open).not.toHaveBeenCalled()
 })

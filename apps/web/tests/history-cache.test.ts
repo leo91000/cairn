@@ -11,6 +11,7 @@ import {
   forgetHistory,
   knownScope,
   peekHistory,
+  prepareHistory,
   readChatList,
   readHistory,
   writeChatList,
@@ -238,4 +239,30 @@ it('drops copies saved before calls arrived summarized, keeping summarized copie
   finally {
     vi.unstubAllGlobals()
   }
+})
+
+it('takes a prepared copy once and invalidates it on replacement, expiry and deletion', async () => {
+  vi.useFakeTimers()
+  const path = '/chats/target/stream'
+  await writeHistory('s', path, record())
+  expect(await prepareHistory('s', path)).toBe(true)
+  const parse = vi.spyOn(JSON, 'parse')
+  try {
+    const first = peekHistory('s', path)!
+    expect(parse).not.toHaveBeenCalled()
+    first.events[0].text = 'reader edit'
+    expect(peekHistory('s', path)?.events[0].text).toBe('saved')
+  }
+  finally { parse.mockRestore() }
+
+  await prepareHistory('s', path)
+  await writeHistory('s', path, { ...record(), cursor: 9 })
+  expect(peekHistory('s', path)?.cursor).toBe(9)
+  await prepareHistory('s', path)
+  vi.advanceTimersByTime(8 * 86400000)
+  expect(peekHistory('s', path)).toBeUndefined()
+  await writeHistory('s', path, record())
+  await prepareHistory('s', path)
+  await forgetHistory('s', path)
+  expect(peekHistory('s', path)).toBeUndefined()
 })

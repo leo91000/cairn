@@ -96,6 +96,7 @@ impl Fixture {
             response,
             pending: String::new(),
             received: 0,
+            list_pages: Vec::new(),
         }
     }
 
@@ -417,6 +418,7 @@ struct Stream {
     pending: String,
     /// Bytes read from the response body so far.
     received: usize,
+    list_pages: Vec<usize>,
 }
 
 impl Stream {
@@ -429,6 +431,16 @@ impl Stream {
             loop {
                 if let Some(end) = self.pending.find("\n\n") {
                     let frame: String = self.pending.drain(..end + 2).collect();
+                    if frame.lines().any(|l| l == "event: list-page") {
+                        assert!(!frame.lines().any(|l| l.starts_with("id: ")));
+                        let data = frame
+                            .lines()
+                            .find_map(|l| l.strip_prefix("data: "))
+                            .unwrap();
+                        let rows: Vec<Value> = serde_json::from_str(data).unwrap();
+                        self.list_pages.push(rows.len());
+                        continue;
+                    }
                     if !frame.lines().any(|l| l == "event: batch") {
                         continue;
                     }
@@ -806,6 +818,20 @@ async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
     assert_eq!(batch["state"]["chat"]["id"], chat["id"]);
     assert!(batch["state"].get("chats").is_none());
 
+    // New clients ask for the conversation first. The list still follows
+    // without waiting for another write, on that same subscription.
+    let mut paged = f
+        .open_path(&format!("{path}&list=1&listPages=1"), None)
+        .await;
+    let (_, first) = paged.batch().await;
+    assert_eq!(first["state"]["chat"]["id"], chat["id"]);
+    assert_eq!(first["state"]["listPending"], true);
+    assert!(first["state"].get("chats").is_none());
+    let (_, second) = paged.batch().await;
+    assert_eq!(second["state"]["chats"][0]["id"], chat["id"]);
+    assert!(second["state"].get("listPending").is_none());
+    drop(paged);
+
     // A browser tab reading a conversation follows the list on the same stream.
     let mut carrying = f.open_path(&format!("{path}&list=1"), None).await;
     let (_, batch) = carrying.batch().await;
@@ -825,6 +851,40 @@ async fn a_conversation_stream_carries_the_conversation_list_only_on_request() {
         paused_list(&mut carrying, Some(batch)),
         paused_list(&mut list, None)
     );
+}
+
+#[tokio::test]
+async fn paged_lists_commit_only_after_all_rows_on_open_and_bulk_updates() {
+    let f = Fixture::new().await;
+    let seed = || {
+        f.service.store.transaction(move |db| {
+            let start = now();
+            for index in 0..257 {
+                let time = start - index * 60000;
+                db.save_conversation_boundary(&json!({
+                    "id": id(),
+                    "agentId": MAIN_AGENT_ID,
+                    "title": format!("Performance fixture {index:05}"),
+                    "createdAt": time,
+                    "updatedAt": time,
+                }))?;
+            }
+            Ok(())
+        })
+    };
+    seed().await.unwrap();
+    let mut list = f.open_path("/api/chats/stream?listPages=1", None).await;
+    let (_, first) = list.batch().await;
+    assert_eq!(list.list_pages, [256, 2]);
+    assert_eq!(first["state"]["listCount"], 258);
+    assert!(first["state"].get("chats").is_none());
+
+    list.list_pages.clear();
+    seed().await.unwrap();
+    let (_, second) = list.batch().await;
+    assert_eq!(list.list_pages, [256, 256, 3]);
+    assert_eq!(second["state"]["listCount"], 515);
+    assert!(second.get("chatChanges").is_none());
 }
 
 #[tokio::test]

@@ -213,3 +213,54 @@ it('suspends live streams during navigation and resumes even when direct remains
   state.redirecting = false
   expect(Source.instances).toHaveLength(2)
 })
+
+it('publishes paged lists atomically and drops unfinished pages on reconnect', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn())
+  const page = (source: Source, id: string) => source.dispatchEvent(new MessageEvent('list-page', { data: JSON.stringify([{ id }]) }))
+  const batch = JSON.stringify({
+    events: [],
+    more: false,
+    reset: false,
+    state: { listCount: 2 },
+  })
+  page(Source.instances[0], 'abandoned')
+  connection.reconnect()
+  const source = Source.instances[1]
+  page(source, 'first')
+  page(source, 'last')
+  expect(accept).not.toHaveBeenCalled()
+  source.batch('7', batch)
+  expect(accept.mock.calls[0][0].state).toEqual({ chats: [{ id: 'first' }, { id: 'last' }] })
+  page(source, 'incomplete')
+  source.batch('8', batch)
+  expect(accept).toHaveBeenCalledTimes(1)
+  expect(source.closed).toBe(true)
+  vi.advanceTimersByTime(500)
+  expect(Source.instances[2].url).toContain('after=7')
+  connection.close()
+})
+
+it('recovers a stalled list once without publishing a prefix or looping on a slow server', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const first = Source.instances[0]
+  first.batch('5', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+  vi.advanceTimersByTime(9000)
+  first.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"partial"}]' }))
+  vi.advanceTimersByTime(9000)
+  expect(first.closed).toBe(false)
+  first.dispatchEvent(new MessageEvent('ping'))
+  vi.advanceTimersByTime(3500)
+  expect(first.closed).toBe(true)
+  expect(Source.instances[1].url).toContain('after=5')
+  expect(accept).toHaveBeenCalledTimes(1)
+  vi.advanceTimersByTime(15000)
+  expect(Source.instances[1].closed).toBe(false)
+  Source.instances[1].batch('6', '{"events":[],"reset":false,"more":false,"state":{"chats":[]}}')
+  expect(accept.mock.calls[1][0].state.chats).toEqual([])
+  vi.advanceTimersByTime(15000)
+  expect(Source.instances[1].closed).toBe(false)
+  connection.close()
+  expect(vi.getTimerCount()).toBe(0)
+})

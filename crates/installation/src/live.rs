@@ -210,6 +210,12 @@ struct State {
     execution: Value,
     chat: Value,
     artifacts: Vec<Value>,
+    /// With listPages=1 a conversation arrives before its subscription's list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    list_pending: bool,
+    /// Number of rows sent as list-page events immediately before this batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list_count: Option<usize>,
     /// The revision of saved history, which deletion leaves unchanged.
     history_revision: Value,
     #[serde(
@@ -557,6 +563,8 @@ fn read_page(
         chat.remove("execution");
     }
     let state = State {
+        list_pending: false,
+        list_count: None,
         plan_turns_enabled: crate::chat_plan_settings::view(db)?.enabled,
         artifacts: artifacts(db, chat_id)?,
         execution,
@@ -658,10 +666,16 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         recent,
         resume: true,
     };
-    let first = page(&s, scope.clone(), request).await?;
+    let paged = input.query.get("listPages").is_some_and(|v| v == "1");
+    let mut opening = scope.clone();
+    if paged {
+        opening.with_list = false;
+    }
+    let first = page(&s, opening, request).await?;
     let subscription = Subscription {
         s,
         scope,
+        paged,
         window,
         changes,
         cursor: after,
@@ -673,10 +687,27 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         read_at: Instant::now(),
         list_refresh_at: None,
     };
-    let stream = futures_util::stream::try_unfold(subscription, |mut subscription| async move {
-        let event = subscription.next().await?;
-        Ok::<_, Error>(event.map(|event| (event, subscription)))
-    });
+    let stream = futures_util::stream::try_unfold(
+        (subscription, ListPages::default()),
+        move |(mut subscription, mut pages)| async move {
+            if let Some(event) = pages.next()? {
+                return Ok::<_, Error>(Some((event, (subscription, pages))));
+            }
+            let Some(mut batch) = subscription.next().await? else {
+                return Ok(None);
+            };
+            if paged {
+                pages.take_list(&mut batch);
+            }
+            let event = Event::default()
+                .event("batch")
+                .id(subscription.cursor.to_string())
+                .json_data(batch)
+                .map_err(Error::internal)?;
+            pages.commit = Some(event);
+            Ok(pages.next()?.map(|event| (event, (subscription, pages))))
+        },
+    );
     Ok((
         [("x-accel-buffering", "no")],
         Sse::new(stream).keep_alive(
@@ -688,9 +719,51 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         .into_response())
 }
 
+// Keep a single list snapshot across the stream's credit-controlled frames.
+// Only the final batch carries a cursor. An interrupted page sequence can be
+// discarded without applying removals or advancing the reader's history.
+const LIST_PAGE_ROWS: usize = 256;
+
+#[derive(Default)]
+struct ListPages {
+    rows: Option<Arc<Vec<Value>>>,
+    offset: usize,
+    commit: Option<Event>,
+}
+
+impl ListPages {
+    fn take_list(&mut self, batch: &mut Batch) {
+        if let Some(state) = &mut batch.state
+            && let Some(chats) = &state.chats
+            && chats.len() > LIST_PAGE_ROWS
+        {
+            state.list_count = Some(chats.len());
+            self.rows = state.chats.take();
+            self.offset = 0;
+        }
+    }
+
+    fn next(&mut self) -> Result<Option<Event>> {
+        if let Some(rows) = &self.rows {
+            let end = (self.offset + LIST_PAGE_ROWS).min(rows.len());
+            let event = Event::default()
+                .event("list-page")
+                .json_data(&rows[self.offset..end])
+                .map_err(Error::internal)?;
+            self.offset = end;
+            if end == rows.len() {
+                self.rows = None;
+            }
+            return Ok(Some(event));
+        }
+        Ok(self.commit.take())
+    }
+}
+
 struct Subscription {
     s: Arc<Service>,
     scope: Scope,
+    paged: bool,
     window: bool,
     changes: tokio::sync::watch::Receiver<u64>,
     cursor: i64,
@@ -718,7 +791,7 @@ impl Subscription {
         page(&self.s, self.scope.clone(), request).await
     }
 
-    async fn next(&mut self) -> Result<Option<Event>> {
+    async fn next(&mut self) -> Result<Option<Batch>> {
         loop {
             if self.s.shutdown.is_cancelled() {
                 return Ok(None);
@@ -734,18 +807,19 @@ impl Subscription {
                 self.changes.borrow_and_update();
             }
             let opening = self.pending.is_some();
-            if let Some((batch, has_backlog)) = self.poll().await? {
-                let event = Event::default()
-                    .event("batch")
-                    .id(self.cursor.to_string())
-                    .json_data(batch)
-                    .map_err(Error::internal)?;
+            if let Some((mut batch, has_backlog)) = self.poll().await? {
+                if self.scope.with_list
+                    && self.list.is_none()
+                    && let Some(state) = &mut batch.state
+                {
+                    state.list_pending = true;
+                }
                 // Coalesce live updates without delaying the opening page or
                 // throttling pages already stored for replay.
                 if !opening && !has_backlog {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                return Ok(Some(event));
+                return Ok(Some(batch));
             }
             tokio::select! {
                 () = self.s.shutdown.cancelled() => return Ok(None),
@@ -773,7 +847,17 @@ impl Subscription {
         if Arc::ptr_eq(&previous, &chats) {
             return (None, None);
         }
-        (None, ChatChanges::between(&previous, &chats))
+        let changes = ChatChanges::between(&previous, &chats);
+        // A bulk update can exceed the same event limit as an opening list.
+        // Fall back to an atomic paged snapshot, preserving the new order.
+        if self.paged
+            && changes
+                .as_ref()
+                .is_some_and(|delta| delta.upserts.len() > LIST_PAGE_ROWS)
+        {
+            return (Some(chats), None);
+        }
+        (None, changes)
     }
 
     /// Reads the next page; returns a batch when it carries anything new.
@@ -994,6 +1078,7 @@ pub async fn opening(s: Arc<Service>, id: &str, input: &Input) -> Result<Value> 
         changes: s.store.subscribe(),
         s,
         scope,
+        paged: false,
         window: true,
         cursor: 0,
         pending: Some(first),

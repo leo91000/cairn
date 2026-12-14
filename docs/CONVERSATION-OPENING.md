@@ -107,6 +107,24 @@ byte budget.
 
 ### Web
 
+- On a direct conversation URL the account session and sign-in options start
+  loading alongside the chat module. The shell consumes those requests once.
+- The Fil keeps every conversation available for filtering, keyboard navigation
+  and unread counts. For sections longer than 48 rows it mounts the visible
+  rows with a 420 px margin. Measured row heights replace estimates as they
+  become available. Focus, selection, the keyboard cursor and the scroll
+  anchor can keep individual rows mounted beyond that margin.
+- The web requests `listPages=1` on list streams and on conversations with
+  `list=1`. The latter can deliver the conversation with `state.listPending`
+  before building the list. A large snapshot uses `list-page` events of up
+  to 256 rows each. The next batch commits them with `state.listCount` and
+  its cursor. A disconnect discards unfinished pages so that they cannot
+  trigger deletion of saved conversations. Older clients keep the inline
+  list. Switching conversations still uses one subscription per tab.
+- The web prepares one deserialized history for the next opening. Its first
+  reader takes ownership. Replacing or evicting the serialized entry also
+  drops the prepared copy. The ordered timeline can render immediately and
+  builds its indexes when an update, expansion or older page needs them.
 - Switching shows the selected conversation only. A saved copy opens in the same task as
   the click when it was read in this page; hovering, focusing or pressing a Fil row reads
   it from storage first. A copy the Fil shows as outdated (another turn, work in progress

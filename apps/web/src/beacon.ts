@@ -5,6 +5,7 @@ import {
   installationHost,
   rememberAccountDraftReturn,
 } from './beacon-location'
+import { preloadBeaconAccount } from './beacon-session'
 import BeaconApp from './BeaconApp.vue'
 import { prepareDraftTransfer } from './draft-transfer'
 import { workspaceRouter } from './router'
@@ -42,7 +43,8 @@ if (window.location.pathname === '/browser/drafts' && installationHost) {
 }
 else {
   startWebUpdates(router)
-  const app = createApp(BeaconApp, { accountDraftReturn }).use(router)
+  const initialRead = installationRoute && window.location.pathname.startsWith(`${base}chats/`) ? preloadBeaconAccount() : undefined
+  const app = createApp(BeaconApp, { accountDraftReturn, initialRead }).use(router)
   // A failed initial lazy import still needs the shell and its recovery notice.
   const mount = () => {
     app.mount('#app')

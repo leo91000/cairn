@@ -37,7 +37,12 @@ export function savedIsCurrent(saved: CachedHistory, chats: ChatView[]) {
 }
 
 // Serialized entries: a read parses its own copy, and trimming needs no re-serialization.
-const memory = new Map<string, { text: string, size: number }>()
+interface MemoryEntry { text: string, size: number, prepared?: CachedHistory }
+
+const memory = new Map<string, MemoryEntry>()
+// The next reader takes ownership of a single pre-parsed snapshot. Replacing
+// or evicting its serialized entry also invalidates the prepared copy.
+let preparedKey: string | undefined
 // Conversations deleted while this page is open: a reader leaving one never saves it again.
 const forgotten = new Set<string>()
 const scopes = new Map<string, string>()
@@ -172,16 +177,21 @@ function parse(text: string | undefined) {
  * `writeChatList`, and without its chat's execution, which is the state's own `execution`.
  */
 function saved(value: CachedHistory): CachedHistory {
-  const { chats: _chats, ...state } = value.state
+  const { chats: _chats, listPending: _pending, ...state } = value.state
   return {
     ...value,
     state: { ...state, chat: state.chat && { ...state.chat, execution: undefined as never } },
   }
 }
 
-/** Whether a conversation is held in this page, without reading it. */
-export function inMemory(scope: string, path: string) {
-  return memory.has(`${scope}:${path}`)
+/** Prepare the row under the pointer without handing a mutable copy to two readers. */
+export async function prepareHistory(scope: string, path: string) {
+  const key = `${scope}:${path}`
+  const current = memory.get(key)
+  if (current?.prepared && Date.now() - current.prepared.savedAt < TTL)
+    return true
+
+  return !!await loadHistory(key, true)
 }
 
 /** A conversation read in this page, available without waiting for storage. */
@@ -189,15 +199,25 @@ export function peekHistory(scope: string, path: string): CachedHistory | undefi
   if (forgotten.has(`${scope}:${path}`))
     return undefined
   try {
-    return parse(memory.get(`${scope}:${path}`)?.text)
+    const entry = memory.get(`${scope}:${path}`)
+    if (entry?.prepared) {
+      const value = entry.prepared
+      delete entry.prepared
+      return Date.now() - value.savedAt < TTL ? value : undefined
+    }
+
+    return parse(entry?.text)
   }
   catch {
     return undefined
   }
 }
 
-export async function readHistory(scope: string, path: string): Promise<CachedHistory | undefined> {
-  const key = `${scope}:${path}`
+export function readHistory(scope: string, path: string) {
+  return loadHistory(`${scope}:${path}`, false)
+}
+
+async function loadHistory(key: string, prepare: boolean): Promise<CachedHistory | undefined> {
   const current = epoch
   // A read started before its deletion must not bring the copy back.
   if (forgotten.has(key))
@@ -214,10 +234,21 @@ export async function readHistory(scope: string, path: string): Promise<CachedHi
   }
 
   try {
+    // A stream write during the disk read wins.
+    text = memory.get(key)?.text ?? text
     const value = parse(text)
     if (current !== epoch || !value || forgotten.has(key))
       return undefined
     remember(key, text!)
+    const entry = memory.get(key)
+    if (prepare && entry) {
+      const previous = preparedKey && memory.get(preparedKey)
+      if (previous)
+        delete previous.prepared
+      preparedKey = key
+      entry.prepared = value
+    }
+
     return value
   }
   catch {
@@ -325,6 +356,7 @@ export function removeHistory(scope: string, path: string) {
 
 export function clearHistoryCache() {
   epoch++
+  preparedKey = undefined
   memory.clear()
   forgotten.clear()
   return enqueue(() => {

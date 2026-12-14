@@ -22,9 +22,9 @@ import { api, ApiError, state } from './api'
 import {
   cacheScope,
   clearHistoryCache,
-  inMemory,
   knownScope,
   peekHistory,
+  prepareHistory,
   readHistory,
   removeHistory,
   writeHistory,
@@ -51,8 +51,8 @@ export async function warmHistory(path: string) {
     return
   const session = cacheSession()
   const scope = knownScope(session) ?? await cacheScope(session).catch(() => undefined)
-  if (scope && !inMemory(scope, path))
-    await readHistory(scope, path)
+  if (scope)
+    await prepareHistory(scope, path)
 }
 
 /** What a conversation's stream would send first, read ahead of opening it. */
@@ -127,7 +127,7 @@ export async function readAhead(path: string, chatId: string) {
   const scope = knownScope(session) ?? await cacheScope(session).catch(() => undefined)
   if (!scope || turn !== aheadTurn)
     return
-  const saved = peekHistory(scope, path) ?? await readHistory(scope, path)
+  const saved = await prepareHistory(scope, path)
   if (saved || turn !== aheadTurn)
     return
 
@@ -142,6 +142,8 @@ export async function readAhead(path: string, chatId: string) {
     if (peekHistory(scope, path))
       return
     await writeHistory(scope, path, { ...record, position: undefined })
+    if (turn === aheadTurn)
+      await prepareHistory(scope, path)
   }
   catch { /* Opening reads the stream as before. */ }
   finally {
@@ -202,10 +204,12 @@ export interface LiveRunOptions {
 // A view shows its own stream only: switching paths clears the previous data at once, so
 // a saved conversation shows immediately and anything else waits for its first snapshot.
 export function useLiveRun(path: () => string | undefined, options: LiveRunOptions = {}) {
-  const snapshot = ref<LiveState>()
-  const events = ref<ChatEvent[]>([])
+  // Each accepted batch publishes a new immutable snapshot. Proxying every event
+  // and timeline card on first display only repeats that work on revalidation.
+  const snapshot = shallowRef<LiveState>()
+  const events = shallowRef<ChatEvent[]>([])
   /** Timeline cards, in the order they first appeared. */
-  const timeline = ref<TimelineEntry[]>([])
+  const timeline = shallowRef<TimelineEntry[]>([])
   const status = ref<LiveStatus>('connecting')
   const slow = ref(false)
   // The saved copy shown until the stream completes it. Whether it is outdated is decided again
@@ -276,7 +280,13 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         return
     }
 
-    let accumulator = new LiveTimeline()
+    if (options.list) {
+      // A bounded diagnostic for the most recent opening. Keep IDs and content out.
+      performance.clearMarks('cairn:conversation-source')
+      performance.mark('cairn:conversation-source', { detail: cached ? 'cached' : 'uncached' })
+    }
+
+    let accumulator: LiveTimeline | undefined
     let detail = cached?.state
     let cursor = cached?.cursor ?? 0
     let history = cached?.history
@@ -288,10 +298,21 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     let replacements = 0
     let storedPosition = cached?.position
     position.value = storedPosition
-    accumulator.restore(cached?.events ?? [], cursor, cached?.entries ?? [])
+
+    // A saved window is already ordered for display. Index it only if the
+    // stream changes the timeline or the reader requests another page.
+    function changes() {
+      if (accumulator)
+        return accumulator.copy()
+      const next = new LiveTimeline()
+      next.restore(events.value, cursor, timeline.value)
+      return next
+    }
 
     function show() {
-      events.value = accumulator.events.slice()
+      if (!accumulator)
+        return
+      events.value = accumulator.events
       timeline.value = accumulator.entries()
     }
 
@@ -320,8 +341,8 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         cursor,
         history,
         state: detail,
-        events: accumulator.events.slice(),
-        entries: accumulator.entries(),
+        events: events.value,
+        entries: timeline.value,
         oldest,
         hasOlder: older,
         savedAt: Date.now(),
@@ -347,7 +368,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
           return
         if (page.hasOlder && page.oldest >= before)
           throw new Error('Invalid history page')
-        const candidate = accumulator.copy()
+        const candidate = changes()
         candidate.merge(events, [...page.entries, ...large])
         accumulator = candidate
         oldest = page.oldest
@@ -373,10 +394,10 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         return
       // The history was replaced meanwhile: expand the run if it is still folded there, as
       // Android does, or say so.
-      const stillFolded = accumulator.events.some(event => event.id === folded.eventId && event.type === 'activity.folded')
+      const stillFolded = (accumulator?.events ?? events.value).some(event => event.id === folded.eventId && event.type === 'activity.folded')
       if (replacements !== baseline && !stillFolded)
         throw new Error('The history changed. Try again.')
-      const candidate = accumulator.copy()
+      const candidate = changes()
       candidate.expand(folded.eventId, calls)
       accumulator = candidate
       // A copy shown while the stream completes it opens as well; the stream shows the rest.
@@ -394,7 +415,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     if (ahead?.path === value)
       cancelReadAhead()
     connection = liveConnection(value, (batch, accepted, signal) => {
-      const apply = (large: TimelineEntry[], events = batch.events) => {
+      const apply = (large: TimelineEntry[], incoming = batch.events) => {
         if (signal?.aborted || disposed || current !== generation)
           return
         const revision = batch.state?.historyRevision
@@ -428,12 +449,16 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         }
 
         // Persist a complete snapshot only. An interrupted catch-up cannot corrupt it.
-        const candidate = accumulator.copy()
-        candidate.apply(events, [...(batch.entries ?? []), ...large.map(entry => ({ kind: 'upsert' as const, entry }))], accepted)
-        accumulator = candidate
+        const changed = reset || incoming.length || batch.entries?.length || large.length || accepted !== cursor
+        if (changed) {
+          const candidate = changes()
+          candidate.apply(incoming, [...(batch.entries ?? []), ...large.map(entry => ({ kind: 'upsert' as const, entry }))], accepted)
+          accumulator = candidate
+        }
+
         detail = nextLiveState(detail, batch.state, batch.chatChanges)
         served ||= !!batch.state || !!batch.chatChanges
-        carriesList.value = !!options.list && !!detail?.chats
+        carriesList.value = !!options.list && !!(detail?.chats || detail?.listPending)
 
         cursor = accepted
         history = batch.history
@@ -452,7 +477,8 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
           if (served)
             restored.value = false
           snapshot.value = detail
-          show()
+          if (changed || accumulator?.events !== events.value)
+            show()
           catchingUp.value = false
           scheduleSave()
         }
@@ -493,7 +519,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
             saved().forEach(path => void removeHistory(scope, path))
         }
       }).finally(() => { checking = false })
-    }, cached ? { cursor: cached.cursor, history: cached.history } : undefined, () => position.value?.follow ?? true, options.list ? '&list=1' : '')
+    }, cached ? { cursor: cached.cursor, history: cached.history } : undefined, () => position.value?.follow ?? true, options.list ? '&list=1&listPages=1' : value === '/chats/stream' ? '&listPages=1' : '')
   }
 
   watch([path, () => state.authenticated && !state.signingOut, () => state.csrf], ([value, enabled]) => {
