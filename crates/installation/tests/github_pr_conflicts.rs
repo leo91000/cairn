@@ -171,6 +171,10 @@ impl Fixture {
     }
 
     async fn clock_rule(&self, steps: Value) -> String {
+        self.clock_rule_with_budget(steps, 10).await
+    }
+
+    async fn clock_rule_with_budget(&self, steps: Value, triggerings: usize) -> String {
         let (status, rule) = self
             .call(
                 "POST",
@@ -180,7 +184,7 @@ impl Fixture {
                     "trigger": { "type": "clock", "at": now() + 3_600_000, "timezone": "UTC" },
                     "executionAgentId": MAIN_AGENT_ID,
                     "steps": steps,
-                    "limits": { "triggeringsPerHour": 10, "conversationsPerHour": 40 },
+                    "limits": { "triggeringsPerHour": triggerings, "conversationsPerHour": 40 },
                 } }),
             )
             .await;
@@ -589,29 +593,33 @@ fn scheduled_scan_stops_at_the_first_page_or_time_limit() {
 #[tokio::test]
 async fn scheduled_scan_continues_across_read_and_conflict_limits() {
     const FILTERED: usize = 1000;
+    const TOTAL: usize = FILTERED + 101;
+    const LIMIT: usize = 30;
 
     let f = fixture().await;
     f.allow_account_scan().await;
+    let steps = with_instance(
+        json!([
+            { "type": "action", "id": "scan", "action": {
+                "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+                "input": {
+                    "owners": { "type": "literal", "value": ["octo"] },
+                    "cursor": formula("'cursor' in values ? values.cursor : ''"),
+                    "limit": { "type": "literal", "value": LIMIT },
+                },
+            } },
+            { "type": "action", "id": "advance", "action": {
+                "type": "storeValue", "scope": "rule", "name": "cursor",
+                "value": formula("steps.scan.nextCursor"),
+            } },
+        ]),
+        &f.instance,
+    );
+    // Allow one invocation per page, plus one to check that the scan restarts.
     let clock_rule = f
-        .clock_rule(with_instance(
-            json!([
-                { "type": "action", "id": "scan", "action": {
-                    "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
-                    "input": {
-                        "owners": { "type": "literal", "value": ["octo"] },
-                        "cursor": formula("'cursor' in values ? values.cursor : ''"),
-                        "limit": { "type": "literal", "value": 30 },
-                    },
-                } },
-                { "type": "action", "id": "advance", "action": {
-                    "type": "storeValue", "scope": "rule", "name": "cursor",
-                    "value": formula("steps.scan.nextCursor"),
-                } },
-            ]),
-            &f.instance,
-        ))
+        .clock_rule_with_budget(steps, TOTAL.div_ceil(LIMIT) + 1)
         .await;
-    let nodes: Vec<_> = (1..=FILTERED + 101)
+    let nodes: Vec<_> = (1..=TOTAL)
         .map(|number| {
             let repo = if number <= FILTERED {
                 "other/app"
@@ -647,7 +655,7 @@ async fn scheduled_scan_continues_across_read_and_conflict_limits() {
             let after = (offset > 0).then(|| offset.to_string());
             assert_eq!(variables["after"], json!(after));
 
-            let first = 30 - expected.len();
+            let first = LIMIT - expected.len();
             assert!(first > 0 && offset < nodes.len());
             assert_eq!(variables["first"], first);
             let end = (offset + first).min(nodes.len());
@@ -664,7 +672,7 @@ async fn scheduled_scan_continues_across_read_and_conflict_limits() {
         assert_eq!(numbers, expected);
 
         let more = offset < nodes.len();
-        if more && expected.len() < 30 && calls.len() < 20 {
+        if more && expected.len() < LIMIT && calls.len() < 20 {
             assert!(elapsed >= 15, "scan stopped early after {elapsed}s");
         }
         let next = if more {
