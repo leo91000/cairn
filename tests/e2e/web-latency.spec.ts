@@ -5,6 +5,7 @@ import process from 'node:process'
 import { MAIN_AGENT_ID } from '../../packages/contracts/constants'
 import {
   expect,
+  openChatDetails,
   signIn,
   isolatedWorkspaceTest as test,
   useRelayForHttpMocks,
@@ -154,6 +155,53 @@ for (const late of [false, true]) {
     await expect(row).toBeInViewport({ ratio: 1 })
   })
 }
+
+test('committing a delayed list keeps a title saved after the conversation opened', async ({ workspace, page }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  const detail = workspace.service.chats.detail(chat.id)
+  await useRelayForHttpMocks(page)
+  const gate = Promise.withResolvers<void>()
+  let opening = true
+  await page.route('**/api/chats/**/stream?**', async (route) => {
+    const first = opening
+    opening = false
+    if (!first)
+      await gate.promise
+    const state = {
+      chat: detail,
+      execution: null,
+      artifacts: [],
+      ...(first ? { listPending: true } : { listCount: 1 }),
+    }
+    const rows = first ? '' : `event: list-page\ndata: ${JSON.stringify([chat])}\n\n`
+    await route.fulfill({
+      contentType: 'text/event-stream',
+      body: `${rows}id: 0\nevent: batch\ndata: ${JSON.stringify({
+        events: [],
+        state,
+        reset: first,
+        more: false,
+      })}\n\n`,
+    })
+  })
+  const header = page.locator('.chat-header').getByRole('heading')
+  try {
+    await page.goto(workspacePath(`/chats/${chat.slug || chat.id}`))
+    await signIn(page)
+    await (await openChatDetails(page)).action('Rename conversation').click()
+    const title = page.getByRole('dialog', { name: 'Rename conversation' }).getByRole('textbox', { name: 'Title' })
+    await title.fill('Saved before the Fil arrived')
+    await title.press('Enter')
+    await expect(header).toHaveText('Saved before the Fil arrived')
+  }
+  finally {
+    gate.resolve()
+  }
+
+  await showWholeFil(page)
+  await expect(filList(page).locator(`[data-fil-key="chat:${chat.id}"]`)).toBeAttached()
+  await expect(header).toHaveText('Saved before the Fil arrived')
+})
 
 test('the conversation has its current Plan setting while the Fil is still loading', async ({ workspace, page }) => {
   const chat = await workspace.api('/api/chats', 'POST', { agentId: MAIN_AGENT_ID })

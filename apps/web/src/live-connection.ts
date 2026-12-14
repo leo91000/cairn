@@ -121,80 +121,89 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       }
       catch { retry() }
     })
-    const process = (event: MessageEvent, pages: ChatView[]): void | Promise<void> => {
+
+    // Apply history and cursor changes in order, even when earlier content
+    // needs a separate download before it can be accepted.
+    const process = (id: string, batch: LiveBatch): void | Promise<void> => {
       if (source !== current || stopped)
         return
-      try {
-        if (!/^\d+$/.test(event.lastEventId))
-          throw new Error('Invalid stream cursor')
-        const batch = JSON.parse(event.data) as LiveBatch
-        if (pages.length || batch.state?.listCount !== undefined) {
-          if (!batch.state || !pages.length || batch.state.listCount !== pages.length || batch.state.chats)
-            throw new Error('Incomplete conversation list')
-          batch.state.chats = pages
-          delete batch.state.listCount
-        }
+      if (history && !batch.history) {
+        cursor = '0'
+        history = undefined
+        retry()
+        return
+      }
 
-        if (!Array.isArray(batch.events) || typeof batch.reset !== 'boolean' || typeof batch.more !== 'boolean')
-          throw new Error('Invalid stream batch')
-        if (history && !batch.history) {
-          cursor = '0'
-          history = undefined
-          throw new Error('Server no longer supports history validation')
-        }
-
+      const accepted = () => {
+        if (source !== current || stopped)
+          return
         if (batch.state?.chats)
-          clearTimeout(listDeadline)
-        else if (batch.state?.listPending)
-          awaitingList()
+          retriedOpening = false
+        resetConsumer = false
+        const transport = (current as EventSource & { transportRoute?: 'direct' | 'relay' }).transportRoute
+        if (transport)
+          observeTransport(transport, path, 'STREAM', Number(id))
+        cursor = id
+        history = batch.history
+        failures = 0
+        status('live')
+        alive()
+      }
 
-        const accepted = () => {
-          if (source !== current || stopped)
-            return
-          if (batch.state?.chats)
-            retriedOpening = false
-          resetConsumer = false
-          const transport = (current as EventSource & { transportRoute?: 'direct' | 'relay' }).transportRoute
-          if (transport)
-            observeTransport(transport, path, 'STREAM', Number(event.lastEventId))
-          cursor = event.lastEventId
-          history = batch.history
-          failures = 0
-          status('live')
-          alive()
-        }
+      const rejected = () => {
+        if (source !== current || stopped)
+          return
+        cursor = '0'
+        history = undefined
+        resetConsumer = true
+        retry()
+      }
 
-        const rejected = () => {
-          if (source !== current || stopped)
-            return
-          cursor = '0'
-          history = undefined
-          resetConsumer = true
-          retry()
-        }
-
-        try {
-          const result = accept(resetConsumer ? { ...batch, reset: true } : batch, Number(event.lastEventId), controller.signal)
-          if (result)
-            return result.then(accepted).catch(rejected)
-          accepted()
-        }
-        catch {
-          rejected()
-        }
+      try {
+        const result = accept(resetConsumer ? { ...batch, reset: true } : batch, Number(id), controller.signal)
+        if (result)
+          return result.then(accepted).catch(rejected)
+        accepted()
       }
       catch {
-        if (source === current && !stopped)
-          retry()
+        rejected()
       }
     }
 
     current.addEventListener('batch', (event) => {
       if (source !== current || stopped)
         return
-      const pages = rows
+      // The list deadline measures delivery, independently of any pending
+      // content download. Capture this batch's pages before queuing it.
+      let batch: LiveBatch
+      try {
+        if (!/^\d+$/.test(event.lastEventId))
+          throw new Error('Invalid stream cursor')
+        batch = JSON.parse(event.data) as LiveBatch
+        if (rows.length || batch.state?.listCount !== undefined) {
+          if (!batch.state || !rows.length || batch.state.listCount !== rows.length || batch.state.chats)
+            throw new Error('Incomplete conversation list')
+          batch.state.chats = rows
+          delete batch.state.listCount
+        }
+
+        if (!Array.isArray(batch.events) || typeof batch.reset !== 'boolean' || typeof batch.more !== 'boolean')
+          throw new Error('Invalid stream batch')
+      }
+      catch {
+        retry()
+        return
+      }
+
       rows = []
-      const result = pending ? pending.then(() => process(event, pages)) : process(event, pages)
+      alive()
+      if (batch.state?.chats)
+        clearTimeout(listDeadline)
+      else if (batch.state?.listPending)
+        awaitingList()
+
+      const id = event.lastEventId
+      const result = pending ? pending.then(() => process(id, batch)) : process(id, batch)
       if (result) {
         const task = Promise.resolve(result)
         pending = task

@@ -241,6 +241,23 @@ it('publishes paged lists atomically and drops unfinished pages on reconnect', (
   connection.close()
 })
 
+it('does not retry a delivered list while an earlier batch is still loading content', async () => {
+  const gate = Promise.withResolvers<void>()
+  const accept = vi.fn().mockReturnValueOnce(gate.promise)
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const source = Source.instances[0]
+  source.batch('1', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+  source.batch('2', '{"events":[],"reset":false,"more":false,"state":{"chats":[]}}')
+  await vi.advanceTimersByTimeAsync(13000)
+  expect(source.closed).toBe(false)
+  expect(accept.mock.calls[0][2].aborted).toBe(false)
+  expect(accept).toHaveBeenCalledTimes(1)
+  gate.resolve()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(accept.mock.calls[1][0].state.chats).toEqual([])
+  connection.close()
+})
+
 it('recovers a stalled list once without publishing a prefix or looping on a slow server', () => {
   const accept = vi.fn()
   const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')

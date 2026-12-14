@@ -909,9 +909,16 @@ watch([draft, planning], () => {
   }
 }, { flush: 'sync' })
 watch(agentId, validateProject, { flush: 'sync' })
-// A list-only batch reuses the previous chat. Reapplying it would undo a title
-// already saved here while its new conversation snapshot is still in flight.
-watch(() => live.snapshot.value?.chat, (chat) => {
+// A full list can repeat the previous conversation after a rename has
+// already succeeded. Keep the saved title until the server advances it.
+watch(() => live.snapshot.value?.chat, (chat, previous) => {
+  const local = detail.value
+  if (chat && previous?.id === chat.id && local?.id === chat.id
+    && chat.revision === previous.revision && chat.title === previous.title && local.title !== chat.title) {
+    detail.value = { ...chat, title: local.title }
+    return
+  }
+
   detail.value = chat ?? null
 }, { immediate: true })
 watch(live.snapshot, (value) => {
