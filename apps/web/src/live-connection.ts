@@ -21,6 +21,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
   let timer: ReturnType<typeof setTimeout> | undefined
   let watchdog: ReturnType<typeof setTimeout> | undefined
   let listDeadline: ReturnType<typeof setTimeout> | undefined
+  const pagedList = query.includes('&listPages=1')
   let retriedOpening = false
   let receivingList = false
   let upgradeAfterList = false
@@ -97,19 +98,18 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
     // Never publish a partial list. A reconnect drops any uncommitted pages,
     // so history eviction cannot mistake interrupted delivery for deletions.
     // A transport handover can stall after the conversation arrives. Pings
-    // show the connection is alive but cannot complete a missing list. Give
-    // a slow installation the normal watchdog after one early reconnect.
+    // show the connection is alive but cannot complete a missing list.
+    // After one early reconnect allow 45 seconds between pages, even if
+    // pings keep refreshing the separate connection watchdog.
     function awaitingList() {
       clearTimeout(listDeadline)
-      if (!retriedOpening) {
-        listDeadline = setTimeout(() => {
-          retriedOpening = true
-          retry()
-        }, 12000)
-      }
+      listDeadline = setTimeout(() => {
+        retriedOpening = true
+        retry()
+      }, retriedOpening ? 45000 : 12000)
     }
 
-    if (query.includes('&listPages=1'))
+    if (pagedList)
       awaitingList()
     let rows: ChatView[] = []
     current.addEventListener('list-page', (event) => {
@@ -153,7 +153,9 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
           observeTransport(transport, path, 'STREAM', Number(id))
         cursor = id
         history = batch.history
-        failures = 0
+        // A conversation can arrive on every attempt while its list fails.
+        if (!pagedList || batch.state?.chats)
+          failures = 0
         status('live')
         alive()
         if (upgradeAfterList && batch.state?.chats)
@@ -210,7 +212,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       if (batch.state?.chats) {
         clearTimeout(listDeadline)
       }
-      else if (batch.state?.listPending) {
+      else if (batch.state?.listPending && !receivingList) {
         receivingList = true
         awaitingList()
       }

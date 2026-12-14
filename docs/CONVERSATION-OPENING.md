@@ -124,6 +124,10 @@ byte budget.
   its cursor. A disconnect discards unfinished pages so that they cannot
   trigger deletion of saved conversations. Older clients keep the inline
   list. Switching conversations still uses one subscription per tab.
+  A list that stops progressing gets one early reconnect after 12 seconds.
+  Subsequent attempts allow 45 seconds between pages. Pings and repeated
+  pending notices do not extend that deadline. Only acceptance of a complete
+  snapshot clears the retry backoff for a paged subscription.
 - The web prepares one deserialized history for the next opening. Its first
   reader takes ownership. Replacing or evicting the serialized entry also
   drops the prepared copy. The ordered timeline can render immediately and

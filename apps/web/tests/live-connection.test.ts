@@ -299,6 +299,54 @@ it('recovers a stalled list once without publishing a prefix or looping on a slo
   expect(vi.getTimerCount()).toBe(0)
 })
 
+it('requires list progress on subsequent attempts even while pings and pending batches arrive', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  vi.advanceTimersByTime(12500)
+  const second = Source.instances[1]
+  const pending = '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}'
+  second.batch('5', pending)
+  vi.advanceTimersByTime(35000)
+  second.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"abandoned"}]' }))
+  for (let i = 0; i < 4; i++) {
+    vi.advanceTimersByTime(10000)
+    second.dispatchEvent(new MessageEvent('ping'))
+  }
+
+  expect(second.closed).toBe(false)
+  vi.advanceTimersByTime(5000)
+  expect(second.closed).toBe(true)
+  vi.advanceTimersByTime(1000)
+  const third = Source.instances[2]
+  third.batch('6', pending)
+  vi.advanceTimersByTime(30000)
+  third.batch('7', pending)
+  vi.advanceTimersByTime(15000)
+  expect(third.closed).toBe(true)
+  expect(accept.mock.calls.every(([batch]) => !batch.state.chats)).toBe(true)
+  connection.close()
+})
+
+it('backs off after interrupted lists until one is accepted', () => {
+  const connection = liveConnection('/chats/c/stream', vi.fn(), vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  for (const delay of [500, 1000, 2000]) {
+    const source = Source.instances.at(-1)!
+    source.batch('1', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+    source.onerror?.()
+    vi.advanceTimersByTime(delay - 1)
+    expect(Source.instances.at(-1)).toBe(source)
+    vi.advanceTimersByTime(1)
+    expect(Source.instances.at(-1)).not.toBe(source)
+  }
+
+  const recovered = Source.instances.at(-1)!
+  recovered.batch('2', '{"events":[],"reset":false,"more":false,"state":{"chats":[]}}')
+  recovered.onerror?.()
+  vi.advanceTimersByTime(500)
+  expect(Source.instances.at(-1)).not.toBe(recovered)
+  connection.close()
+})
+
 it('accepts a complete list past 100,000 rows without reopening the stream', () => {
   const accept = vi.fn()
   const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
