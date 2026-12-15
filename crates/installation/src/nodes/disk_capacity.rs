@@ -288,12 +288,13 @@ impl ExclusivePoolUsage {
     }
 
     pub(crate) fn start_backing(&self, used: u64, free: u64, grants: u64) -> u64 {
-        let unowned = self
-            .xfs_start
-            .and_then(|budget| budget.unowned_bytes(grants))
-            .unwrap_or(self.unowned_pool_bytes)
-            .min(self.unowned_pool_bytes);
-        self.backing_after(used, free, unowned)
+        self.xfs_start_backing(used, free, grants)
+            .unwrap_or_else(|| self.backed_bytes(used, free))
+    }
+
+    fn xfs_start_backing(&self, used: u64, free: u64, grants: u64) -> Option<u64> {
+        let unowned = self.xfs_start?.unowned_bytes(grants)?;
+        Some(self.backing_after(used, free, unowned.min(self.unowned_pool_bytes)))
     }
 
     fn backing_after(&self, used: u64, free: u64, unowned: u64) -> u64 {
@@ -611,6 +612,14 @@ fn pending_stages(
     Ok(charge)
 }
 
+/// Only a reconciled start can use its admission credit to justify early
+/// retirement. Background reserves and older reports keep the quota floor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReflinkBacking {
+    bytes: u64,
+    verified_start: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Model {
     Exclusive(PreparationCharges),
@@ -628,7 +637,7 @@ pub(super) enum Model {
     Reflink {
         preparations: PreparationCharges,
         reusable_bytes: u64,
-        backed_bytes: Option<u64>,
+        backing: Option<ReflinkBacking>,
         observed_free_bytes: Option<u64>,
     },
 }
@@ -689,12 +698,12 @@ impl Model {
             Self::Reflink {
                 preparations,
                 reusable_bytes,
-                backed_bytes,
+                backing,
                 observed_free_bytes,
             } => Self::Reflink {
                 preparations: charge(preparations),
                 reusable_bytes,
-                backed_bytes,
+                backing,
                 observed_free_bytes,
             },
         }
@@ -711,13 +720,11 @@ impl Model {
 
     /// Honor durable reservations on a reflink pool, where a rewrite within
     /// quota may allocate new blocks. Use observed free space and let the
-    /// caller add just the incoming run's mandatory staging. A reconciled
-    /// XFS inventory includes conservative costs for shared extents and
-    /// metadata. Those costs cannot justify deleting a retained environment.
+    /// caller add just the incoming run's mandatory staging.
     pub(super) fn reflink_pressure_floor(self, free_bytes: u64) -> Option<Self> {
         let Self::Reflink {
             reusable_bytes,
-            backed_bytes,
+            backing,
             ..
         } = self
         else {
@@ -726,7 +733,7 @@ impl Model {
         Some(Self::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes,
-            backed_bytes,
+            backing,
             observed_free_bytes: Some(free_bytes),
         })
     }
@@ -787,7 +794,10 @@ impl Model {
                 preparations,
                 reusable_bytes,
                 observed_free_bytes,
-                backed_bytes: Some(basis.backed_bytes(sample.used_bytes, sample.free_bytes)),
+                backing: Some(ReflinkBacking {
+                    bytes: basis.backed_bytes(sample.used_bytes, sample.free_bytes),
+                    verified_start: false,
+                }),
             };
         }
         let Self::Exclusive(preparations) = self else {
@@ -807,12 +817,12 @@ impl Model {
             Self::Reflink {
                 preparations,
                 observed_free_bytes,
-                backed_bytes,
+                backing,
                 ..
             } => Self::Reflink {
                 preparations,
                 reusable_bytes,
-                backed_bytes,
+                backing,
                 observed_free_bytes,
             },
             _ => self,
@@ -927,25 +937,43 @@ impl PressureSample {
         incoming: u64,
     ) -> Model {
         let mut model = self.model(node, attempts);
+        let reuse = reusable_bytes(&self.reclaimable, node, attempts, sample, run);
+
         // Only a reconciled inventory has a backing bound. Include every live
         // promise, even a new reservation absent from the controller sample.
         if self.reflink_pool_verified
             && let Model::Reflink {
-                backed_bytes: Some(backed),
+                backing: Some(backing),
                 ..
             } = &mut model
             && let Some(basis) = &self.exclusive_pool_usage
+            && let Some(bytes) = basis.xfs_start_backing(
+                sample.used_bytes,
+                sample.free_bytes,
+                active_bytes(node, attempts).saturating_add(incoming),
+            )
         {
-            let grants = active_bytes(node, attempts).saturating_add(incoming);
-            *backed = basis.start_backing(sample.used_bytes, sample.free_bytes, grants);
+            backing.bytes = bytes;
+            // Never authorize an early retirement from the pool-wide fallback,
+            // an unseen reservation or a stale measurement of the resuming run.
+            // A zero footprint can also mean the controller found a mount
+            // and cannot start this retained generation.
+            backing.verified_start = basis.consistent_reads(sample.used_bytes, sample.free_bytes)
+                && (reuse > 0 || sample.retained_bytes.get(run).copied().unwrap_or(0) == 0)
+                && self.retained_busy_since.is_none()
+                && attempts
+                    .iter()
+                    .filter(|attempt| {
+                        attempt.node_id == node["id"] && super::is_active_attempt(attempt)
+                    })
+                    .all(|attempt| {
+                        attempt.created_at < sample.captured_at
+                            && basis.matched_attempts.contains(&attempt.id)
+                            && self.prepared_work_attempts.contains(&attempt.id)
+                            && sample.owned_bytes.contains_key(&attempt.id)
+                    });
         }
-        model.with_reusable_bytes(reusable_bytes(
-            &self.reclaimable,
-            node,
-            attempts,
-            sample,
-            run,
-        ))
+        model.with_reusable_bytes(reuse)
     }
 }
 
@@ -1026,7 +1054,7 @@ fn model(
         Model::Reflink {
             preparations: charges,
             reusable_bytes: 0,
-            backed_bytes: None,
+            backing: None,
             observed_free_bytes: None,
         }
     } else {
@@ -1695,7 +1723,7 @@ fn shortfall(
         // sampled ownership can also subtract unrelated retained data.
         Model::Exclusive(_) => (sample.used_bytes, active().saturating_add(additional)),
         Model::Reflink {
-            backed_bytes: Some(backed),
+            backing: Some(backing),
             observed_free_bytes: Some(_),
             ..
         } => {
@@ -1704,15 +1732,23 @@ fn shortfall(
             // reservation-based deletion is justified until a fresh sample.
             let remaining = unused(attempts, node, sample).0;
             let grants = active();
-            if backed > grants.saturating_sub(remaining) {
+            let charged = grants.saturating_sub(remaining);
+            if backing.bytes > charged {
                 (sample.used_bytes.max(grants), additional)
+            } else if backing.verified_start {
+                // A logical charge for shared extents is not physical backing.
+                // Use exactly the credit that blocked this start.
+                (
+                    sample.used_bytes,
+                    (grants - backing.bytes).saturating_add(allowance),
+                )
             } else {
                 (sample.used_bytes, remaining.saturating_add(allowance))
             }
         }
-        Model::Reflink { backed_bytes, .. } => {
+        Model::Reflink { backing, .. } => {
             let (remaining, _) =
-                unused_with_credit(attempts, node, sample, backed_bytes.unwrap_or(0));
+                unused_with_credit(attempts, node, sample, backing.map_or(0, |b| b.bytes));
             (sample.used_bytes, remaining.saturating_add(allowance))
         }
         Model::VerifiedPressure { .. } => (sample.used_bytes.max(active()), additional),
@@ -2091,7 +2127,8 @@ mod tests {
         .unwrap();
         let attempts = [
             crate::attempt_fixture::attempt(&json!({
-                "id": "one", "runId": "other", "nodeId": "node", "resources": { "diskMiB": 98304 }
+                "id": "one", "runId": "other", "nodeId": "node", "createdAt": 1,
+                "resources": { "diskMiB": 98304 }
             }))
             .unwrap(),
             crate::attempt_fixture::attempt(&json!({
@@ -2104,9 +2141,16 @@ mod tests {
             let model = pressure.admission_model(&node, &attempts, &sample, "resume", incoming);
             admission_deficit(&node, &attempts, &sample, "resume", incoming, true, model)
         };
+        let reclamation = |pressure: &PressureSample, incoming| {
+            let model = pressure.admission_model(&node, &attempts, &sample, "resume", incoming);
+            let floor = model.reflink_pressure_floor(sample.free_bytes).unwrap();
+            admission_deficit(&node, &attempts, &sample, "resume", incoming, true, floor)
+        };
+        pressure.prepared_work_attempts.insert("one".into());
         let legacy = deficit(&pressure, 32 * gib);
         assert_eq!(legacy.budget, 4_407_415_271);
         assert_eq!(legacy.physical, 1_760_157_696);
+        assert_eq!(reclamation(&pressure, 32 * gib).bytes(), 0);
         // Keep all non-active projects, allocated and exceptional inodes, and indexes.
         // Model the new report separately from the original Titan sample.
         pressure.exclusive_pool_usage.as_mut().unwrap().xfs_start = Some(XfsStartBudget {
@@ -2115,9 +2159,29 @@ mod tests {
             inode_bytes: 363_331_584 * 512,
         });
         assert_eq!(deficit(&pressure, 32 * gib).bytes(), 0);
-        assert!(deficit(&pressure, 40 * gib).bytes() > 0);
+        assert_eq!(reclamation(&pressure, 32 * gib).bytes(), 0);
+        let blocked = deficit(&pressure, 40 * gib);
+        assert!(blocked.bytes() > 0);
+        assert_eq!(reclamation(&pressure, 40 * gib).budget, blocked.budget);
+        assert_eq!(reclamation(&pressure, 40 * gib).physical, blocked.physical);
+
+        pressure.prepared_work_attempts.clear();
+        assert_eq!(reclamation(&pressure, 40 * gib).bytes(), 0);
+        pressure.prepared_work_attempts.insert("one".into());
+        pressure.reclaimable.get_mut("resume").unwrap().attempt_id = "superseded".into();
+        assert_eq!(reclamation(&pressure, 40 * gib).bytes(), 0);
+        // A mounted resume reports the current generation but zero usable bytes.
+        pressure.reclaimable.insert(
+            "resume".into(),
+            ReclaimableFootprint {
+                attempt_id: "old".into(),
+                bytes: 0,
+            },
+        );
+        assert_eq!(reclamation(&pressure, 40 * gib).bytes(), 0);
         pressure.reclaimable.clear();
         assert!(deficit(&pressure, 32 * gib).bytes() > 0);
+        assert_eq!(reclamation(&pressure, 40 * gib).bytes(), 0);
     }
 
     #[tokio::test]
@@ -3234,7 +3298,7 @@ mod tests {
             Model::Reflink {
                 preparations: PreparationCharges::default(),
                 reusable_bytes: 0,
-                backed_bytes: None,
+                backing: None,
                 observed_free_bytes: None,
             }
         ));
@@ -3289,7 +3353,7 @@ mod tests {
         let reflink = Model::Reflink {
             preparations: PreparationCharges::default(),
             reusable_bytes: credit,
-            backed_bytes: None,
+            backing: None,
             observed_free_bytes: None,
         };
         assert!(admission_fits(
