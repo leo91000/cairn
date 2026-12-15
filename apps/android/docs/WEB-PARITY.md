@@ -4,7 +4,9 @@
 
 Sous chaque message, **Copier le message** copie le texte et **Forker à
 partir de ce message** présélectionne la coupure. Android affiche les actions
-en permanence, comme le web tactile. À la souris et au clavier, elles
+en permanence, comme le web tactile. Sur Android, les icônes de 16 dp
+occupent chacune 32 × 32 dp et Compose étend la zone tactile autour de
+chaque bouton. À la souris et au clavier, les actions
 apparaissent au survol ou à la prise de focus. La copie locale utilise le
 même texte que les lectures MCP de la chronologie.
 

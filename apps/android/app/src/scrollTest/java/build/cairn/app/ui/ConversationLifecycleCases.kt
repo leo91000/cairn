@@ -6,6 +6,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.test.core.app.ApplicationProvider
 import build.cairn.app.data.*
@@ -33,6 +34,20 @@ abstract class ConversationLifecycleCases {
     @Test fun forkingOpensTheNewConversation() = withConversation(false, fork = true)
 
     @Test fun copyAndForkFromAReply() = withConversation(false, fork = true, fromReply = true)
+
+    private fun messageAction(label: String): SemanticsNodeInteraction {
+        compose
+            .onNodeWithContentDescription(label, useUnmergedTree = true)
+            .assertWidthIsEqualTo(16.dp)
+            .assertHeightIsEqualTo(16.dp)
+
+        return compose
+            .onNodeWithContentDescription(label)
+            .assertWidthIsEqualTo(32.dp)
+            .assertHeightIsEqualTo(32.dp)
+            .assertTouchWidthIsEqualTo(48.dp)
+            .assertTouchHeightIsEqualTo(48.dp)
+    }
 
     private fun withConversation(
         fromFil: Boolean,
@@ -237,11 +252,9 @@ abstract class ConversationLifecycleCases {
                         .isNotEmpty()
                 }
                 if (fromReply) {
-                    compose.onNodeWithContentDescription("Copier le message").performClick()
-                    compose.onNodeWithContentDescription("Message copié").assertExists()
-                    compose
-                        .onNodeWithContentDescription("Forker à partir de ce message")
-                        .performClick()
+                    messageAction("Copier le message").performClick()
+                    messageAction("Message copié")
+                    messageAction("Forker à partir de ce message").performClick()
                 } else {
                     compose
                         .onNodeWithContentDescription("Options de la conversation")

@@ -2765,7 +2765,7 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
     if (text.isEmpty() && !showFork) return
 
     CompositionLocalProvider(
-        LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant
+        LocalContentColor provides MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
     ) {
         Row(
             Modifier.fillMaxWidth(),
@@ -2781,6 +2781,7 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
                 ActionIcon(
                     if (copied) "Message copié" else "Copier le message",
                     if (copied) Icons.Default.Check else CairnIcons.Copy,
+                    compact = true,
                 ) {
                     context
                         .getSystemService(android.content.ClipboardManager::class.java)
@@ -2788,8 +2789,15 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
                     copied = true
                 }
             }
-            if (showFork)
-                ActionIcon("Forker à partir de ce message", CairnIcons.Branch) { fork(card.source) }
+            if (showFork) {
+                ActionIcon(
+                    "Forker à partir de ce message",
+                    CairnIcons.Branch,
+                    compact = true,
+                ) {
+                    fork(card.source)
+                }
+            }
         }
     }
 }
