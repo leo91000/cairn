@@ -514,7 +514,14 @@ impl Controller {
                     // Both observations exclude pending preparations. Charging those
                     // before bounding the credit would let staging back a live grant.
                     basis.outside_pool_bytes = outside;
-                    let backed = basis.backed_bytes(charged, free);
+                    let backed = match &start {
+                        Some(start) => basis.start_backing(
+                            charged,
+                            free,
+                            promised.saturating_add(start.granted),
+                        ),
+                        None => basis.backed_bytes(charged, free),
+                    };
                     let remaining = promised.saturating_sub(backed);
                     (
                         i128::from(limit) - i128::from(charged) - i128::from(remaining),

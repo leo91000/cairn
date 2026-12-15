@@ -238,6 +238,27 @@ impl StagingCommitment {
     }
 }
 
+/// Cost of non-active projects and metadata before new inode chunks.
+/// The manager knows which additional grants still overlap a proposed start.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct XfsStartBudget {
+    pub fixed_bytes: u64,
+    pub pool_bytes: u64,
+    pub inode_bytes: u64,
+}
+
+impl XfsStartBudget {
+    fn unowned_bytes(self, grants: u64) -> Option<u64> {
+        if self.pool_bytes == 0 || self.inode_bytes == 0 || grants > self.pool_bytes {
+            return None;
+        }
+        let growth = (u128::from(grants) * u128::from(self.inode_bytes))
+            .div_ceil(u128::from(self.pool_bytes));
+        self.fixed_bytes.checked_add(u64::try_from(growth).ok()?)
+    }
+}
+
 /// Space outside the matched active projects. XFS charges all other
 /// projects in full, even where they share physical blocks.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -247,6 +268,8 @@ pub(crate) struct ExclusivePoolUsage {
     pub outside_pool_bytes: u64,
     pub usable_pool_bytes: u64,
     pub matched_attempts: HashSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xfs_start: Option<XfsStartBudget>,
 }
 
 impl ExclusivePoolUsage {
@@ -261,11 +284,22 @@ impl ExclusivePoolUsage {
     /// A quota sample alone does not establish physical ownership. Independently
     /// bound the credit on both sides of the non-atomic statvfs reads.
     pub(crate) fn backed_bytes(&self, used: u64, free: u64) -> u64 {
+        self.backing_after(used, free, self.unowned_pool_bytes)
+    }
+
+    pub(crate) fn start_backing(&self, used: u64, free: u64, grants: u64) -> u64 {
+        let unowned = self
+            .xfs_start
+            .and_then(|budget| budget.unowned_bytes(grants))
+            .unwrap_or(self.unowned_pool_bytes)
+            .min(self.unowned_pool_bytes);
+        self.backing_after(used, free, unowned)
+    }
+
+    fn backing_after(&self, used: u64, free: u64, unowned: u64) -> u64 {
         let pool_used = used.saturating_sub(self.outside_pool_bytes);
         let unavailable = self.usable_pool_bytes.saturating_sub(free);
-        pool_used
-            .min(unavailable)
-            .saturating_sub(self.unowned_pool_bytes)
+        pool_used.min(unavailable).saturating_sub(unowned)
     }
 }
 
@@ -890,15 +924,28 @@ impl PressureSample {
         attempts: &[super::attempts::Attempt],
         sample: &Observation,
         run: &str,
+        incoming: u64,
     ) -> Model {
-        self.model(node, attempts)
-            .with_reusable_bytes(reusable_bytes(
-                &self.reclaimable,
-                node,
-                attempts,
-                sample,
-                run,
-            ))
+        let mut model = self.model(node, attempts);
+        // Only a reconciled inventory has a backing bound. Include every live
+        // promise, even a new reservation absent from the controller sample.
+        if self.reflink_pool_verified
+            && let Model::Reflink {
+                backed_bytes: Some(backed),
+                ..
+            } = &mut model
+            && let Some(basis) = &self.exclusive_pool_usage
+        {
+            let grants = active_bytes(node, attempts).saturating_add(incoming);
+            *backed = basis.start_backing(sample.used_bytes, sample.free_bytes, grants);
+        }
+        model.with_reusable_bytes(reusable_bytes(
+            &self.reclaimable,
+            node,
+            attempts,
+            sample,
+            run,
+        ))
     }
 }
 
@@ -1495,6 +1542,8 @@ pub(super) fn admission_capacity<'a>(
             if baseline.matched_attempts != current.matched_attempts {
                 return None;
             }
+            // The tighter bound belongs to one inventory, never a mix of epochs.
+            baseline.xfs_start = None;
             baseline.unowned_pool_bytes =
                 baseline.unowned_pool_bytes.max(current.unowned_pool_bytes);
             baseline.outside_pool_bytes =
@@ -1600,6 +1649,14 @@ impl DiskDeficit {
     }
 }
 
+fn active_bytes(node: &Value, attempts: &[super::attempts::Attempt]) -> u64 {
+    attempts
+        .iter()
+        .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
+        .map(|attempt| attempt.resources.disk_mi_b.saturating_mul(MIB))
+        .fold(0, u64::saturating_add)
+}
+
 fn shortfall(
     node: &Value,
     attempts: &[super::attempts::Attempt],
@@ -1609,13 +1666,7 @@ fn shortfall(
     model: Model,
 ) -> DiskDeficit {
     let limit = limit_bytes(node);
-    let active = || {
-        attempts
-            .iter()
-            .filter(|attempt| attempt.node_id == node["id"] && super::is_active_attempt(attempt))
-            .map(|attempt| attempt.resources.disk_mi_b.saturating_mul(MIB))
-            .fold(0, u64::saturating_add)
-    };
+    let active = || active_bytes(node, attempts);
     if let Model::Partitioned {
         preparations,
         unowned,
@@ -2011,6 +2062,63 @@ fn persist_grant(
 mod tests {
     use super::*;
     use crate::common::run_fixture::DbRunFixture;
+
+    #[test]
+    fn titan_resume_bounds_xfs_inode_growth_by_the_live_and_incoming_grants() {
+        let gib = 1024 * MIB;
+        let mut node = node();
+        node["limits"]["diskMiB"] = (700 * 1024).into();
+        let sample = Observation {
+            captured_at: now(),
+            used_bytes: 637_628_596_711,
+            free_bytes: 116_637_937_664,
+            owned_bytes: HashMap::from([("one".into(), 81_200_324_608)]),
+            retained_bytes: HashMap::from([("resume".into(), 20_368_101_376)]),
+            ..Observation::default()
+        };
+        node["diskCapacity"] = serde_json::to_value(&sample).unwrap();
+        let mut pressure: PressureSample = serde_json::from_value(json!({
+            "stamp": {"bootId": "test", "bootMs": 1},
+            "reflinkPool": true, "reflinkPoolVerified": true,
+            "measuringReclaimable": false, "canMeasureReclaimable": true,
+            "reclaimable": {"resume": {"bytes": 19_040_858_112_u64, "attemptId": "old"}},
+            "preparationBytes": {},
+            "exclusivePoolUsage": {
+                "matchedAttempts": ["one"], "outsidePoolBytes": 2_916_741_607_u64,
+                "usablePoolBytes": 751_349_792_768_u64, "unownedPoolBytes": 745_300_083_000_u64,
+            },
+        }))
+        .unwrap();
+        let attempts = [
+            crate::attempt_fixture::attempt(&json!({
+                "id": "one", "runId": "other", "nodeId": "node", "resources": { "diskMiB": 98304 }
+            }))
+            .unwrap(),
+            crate::attempt_fixture::attempt(&json!({
+                "id": "old", "runId": "resume", "nodeId": "node",
+                "createdAt": 1, "released": true, "releasedAt": 2, "diskMaterialized": true
+            }))
+            .unwrap(),
+        ];
+        let deficit = |pressure: &PressureSample, incoming| {
+            let model = pressure.admission_model(&node, &attempts, &sample, "resume", incoming);
+            admission_deficit(&node, &attempts, &sample, "resume", incoming, true, model)
+        };
+        let legacy = deficit(&pressure, 32 * gib);
+        assert_eq!(legacy.budget, 4_407_415_271);
+        assert_eq!(legacy.physical, 1_760_157_696);
+        // Keep all non-active projects, allocated and exceptional inodes, and indexes.
+        // Model the new report separately from the original Titan sample.
+        pressure.exclusive_pool_usage.as_mut().unwrap().xfs_start = Some(XfsStartBudget {
+            fixed_bytes: 591_000_000_000,
+            pool_bytes: 751_350_841_344,
+            inode_bytes: 363_331_584 * 512,
+        });
+        assert_eq!(deficit(&pressure, 32 * gib).bytes(), 0);
+        assert!(deficit(&pressure, 40 * gib).bytes() > 0);
+        pressure.reclaimable.clear();
+        assert!(deficit(&pressure, 32 * gib).bytes() > 0);
+    }
 
     #[tokio::test]
     async fn background_measurement_hints_yield_to_admission_and_survive_it() {
@@ -2689,6 +2797,7 @@ mod tests {
         // The original report alone cannot distinguish a fully shared clone.
         assert_eq!(deficit(fallback), 43_891_896_832);
         let mut basis = ExclusivePoolUsage {
+            xfs_start: None,
             matched_attempts: sample.owned_bytes.keys().cloned().collect(),
             // Includes an allowance for indexes and future inode chunks.
             unowned_pool_bytes: 238_000_000_000,
@@ -2718,6 +2827,7 @@ mod tests {
         }))
         .unwrap()];
         let basis = ExclusivePoolUsage {
+            xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
             unowned_pool_bytes: 30 * gib,
             outside_pool_bytes: 0,
@@ -2771,6 +2881,7 @@ mod tests {
         }))
         .unwrap()];
         let basis = ExclusivePoolUsage {
+            xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
             unowned_pool_bytes: 80 * gib,
             outside_pool_bytes: 0,
@@ -2805,6 +2916,7 @@ mod tests {
         }))
         .unwrap()];
         let basis = ExclusivePoolUsage {
+            xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
             unowned_pool_bytes: 67 * gib, // Includes 7 GiB of conservative overhead.
             outside_pool_bytes: 0,
@@ -2831,6 +2943,7 @@ mod tests {
     fn transient_allocations_during_either_pool_read_withhold_reservation_pressure() {
         let gib = 1024 * MIB;
         let basis = ExclusivePoolUsage {
+            xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
             unowned_pool_bytes: 80 * gib,
             outside_pool_bytes: 2 * gib,
@@ -2880,6 +2993,7 @@ mod tests {
             unowned_pool_bytes: 0,
             outside_pool_bytes: 0,
             usable_pool_bytes: 100 * gib,
+            xfs_start: None,
             matched_attempts: HashSet::from(["one".into()]),
         };
         let conservative = Model::Exclusive(PreparationCharges::default());

@@ -1,7 +1,7 @@
 //! Kernel project quotas for native directories, including their managed tmp and Docker data.
 use crate::{
     error::{Error, Result},
-    nodes::disk_capacity::WorkQuotaGeometry,
+    nodes::disk_capacity::{WorkQuotaGeometry, XfsStartBudget},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -637,7 +637,7 @@ fn xfs_overhead(
     attributed: u64,
     work: WorkQuotaGeometry,
     exceptional: u64,
-) -> Result<Option<u64>> {
+) -> Result<Option<(u64, XfsStartBudget)>> {
     const XFS_IOC_FSCOUNTS: libc::c_ulong = 0x8020_5871;
     let geometry = xfs_geometry(pool)?;
     let block = u64::from(geometry.block_size);
@@ -652,8 +652,10 @@ fn xfs_overhead(
     let quota_files = quotas.files.iter().fold(0u64, |total, file| {
         total.saturating_add(file.blocks_512.saturating_mul(512))
     });
-    let reserved = xfs_metadata_reserve(&geometry, work, counts[3], exceptional, attributed);
-    Ok(Some(reserved.saturating_add(quota_files)))
+    let (reserved, mut start) =
+        xfs_metadata_reserve(&geometry, work, counts[3], exceptional, attributed);
+    start.fixed_bytes = start.fixed_bytes.saturating_add(quota_files);
+    Ok(Some((reserved.saturating_add(quota_files), start)))
 }
 
 fn xfs_metadata_reserve(
@@ -662,19 +664,39 @@ fn xfs_metadata_reserve(
     allocated: u64,
     exceptional: u64,
     attributed: u64,
-) -> u64 {
+) -> (u64, XfsStartBudget) {
     let block = u64::from(geometry.block_size);
-    // allocino includes free inodes in allocated chunks. Reserve index space
-    // even for single-block extents: two free-space records (8 bytes each)
-    // and a refcount record (12) per physical block, a reverse mapping (24)
-    // per charged block, plus room for splits, internal nodes and AG roots.
-    let inodes = inode_reserve(work, u64::from(geometry.inode_size), allocated, exceptional);
+    let inode_size = u64::from(geometry.inode_size);
+    // Keep the pool-wide bound for growth, copies and older observations.
+    let inodes = inode_reserve(work, inode_size, allocated, exceptional);
     let groups = u64::from(geometry.group_count).saturating_mul(super::disk::MIB);
-    let indexes = geometry
-        .data_blocks
-        .saturating_mul(128)
-        .saturating_add(attributed.div_ceil(block).saturating_mul(128));
-    inodes.saturating_add(groups).saturating_add(indexes)
+    // Reverse mappings can overlap on reflink. Charge every logical block.
+    let common = groups.saturating_add(attributed.div_ceil(block).saturating_mul(128));
+    let reserved = common
+        .saturating_add(inodes)
+        .saturating_add(geometry.data_blocks.saturating_mul(128));
+
+    // A physical block cannot be both free (two 8-byte records) and
+    // refcounted (one 12-byte record). Keep 96 bytes per block for those
+    // trees including splits, internal nodes and alignment. The separate
+    // reverse mapping allowance above still includes all shared copies.
+    // Charge all allocated chunks, including free inodes, plus exceptional
+    // migrated limits. Add ordinary future chunks once the grants are known.
+    let fixed_bytes = common
+        .saturating_add(geometry.data_blocks.saturating_mul(96))
+        .saturating_add(
+            allocated
+                .saturating_add(exceptional)
+                .saturating_mul(inode_size),
+        );
+    (
+        reserved,
+        XfsStartBudget {
+            fixed_bytes,
+            pool_bytes: work.total_bytes,
+            inode_bytes: work.workload_inodes.saturating_mul(inode_size),
+        },
+    )
 }
 
 /// Inventory every other project, including project zero, independently of
@@ -768,6 +790,7 @@ pub(super) fn exclusive_usage_with_storage(
         };
         requested = next;
     }
+    let mut xfs_start = None;
     let unattributed = match kind {
         Pool::Ext4 => {
             let Some(extra) = sampled_pool_bytes
@@ -785,11 +808,15 @@ pub(super) fn exclusive_usage_with_storage(
             let Some(work) = work else {
                 return Ok(None);
             };
-            let Some(overhead) = xfs_overhead(&pool, &quotas, attributed, work, exceptional)?
+            let Some((overhead, mut start)) =
+                xfs_overhead(&pool, &quotas, attributed, work, exceptional)?
             else {
                 return Ok(None);
             };
-            overhead.max(sampled_pool_bytes.saturating_sub(attributed))
+            let unknown = sampled_pool_bytes.saturating_sub(attributed);
+            start.fixed_bytes = unowned.saturating_add(start.fixed_bytes.max(unknown));
+            xfs_start = Some(start);
+            overhead.max(unknown)
         }
     };
     if matched.is_empty() || !owners.is_empty() {
@@ -805,6 +832,7 @@ pub(super) fn exclusive_usage_with_storage(
         unowned_pool_bytes: unowned.saturating_add(unattributed),
         usable_pool_bytes: usable,
         matched_attempts: matched,
+        xfs_start,
         outside_pool_bytes: 0,
     }))
 }
@@ -1347,10 +1375,57 @@ mod tests {
         };
         // Assume a million allocated inodes, 100 GB of other projects,
         // 2 GB outside, and another 100 MB for internal quota files.
-        let overhead = xfs_metadata_reserve(&geometry, work, 1_000_000, 0, 291 * gb);
+        let (overhead, _) = xfs_metadata_reserve(&geometry, work, 1_000_000, 0, 291 * gb);
         let reserved = 100 * gb + 100_000_000 + overhead;
         assert!(reserved + 2 * gb + (248 + 32) * gib <= 512 * gib);
         assert!(291 * gb - reserved >= 44 * gb);
+    }
+
+    #[test]
+    fn titan_start_accounts_for_all_chunks_and_grants_on_both_pool_reads() {
+        use crate::nodes::disk_capacity::ExclusivePoolUsage;
+        let gib = 1024 * super::super::disk::MIB;
+        let geometry = XfsGeometry {
+            block_size: 4096,
+            inode_size: 512,
+            group_count: 4,
+            data_blocks: 700 * gib / 4096,
+            ..XfsGeometry::default()
+        };
+        let work = WorkQuotaGeometry {
+            total_bytes: 751_350_841_344,
+            workload_inodes: 363_331_584,
+            allocation_unit: 4096,
+        };
+        // Replay the observed aggregate with a combined ten million allocated
+        // and exceptional inodes. The old heartbeat did not split those terms.
+        let (old, mut start) =
+            xfs_metadata_reserve(&geometry, work, 9_000_000, 1_000_000, 630 * gib);
+        let unowned_pool_bytes = 745_300_083_000;
+        start.fixed_bytes += unowned_pool_bytes - old;
+        let basis = ExclusivePoolUsage {
+            matched_attempts: ["one".into()].into(),
+            unowned_pool_bytes,
+            outside_pool_bytes: 2_916_741_607,
+            usable_pool_bytes: 751_349_792_768,
+            xfs_start: Some(start),
+        };
+
+        let used = 637_628_596_711;
+        let free = 116_637_937_664;
+        let grants = (96 + 32) * gib;
+        let credit = basis.start_backing(used, free, grants);
+        assert_eq!(basis.backed_bytes(used, free), 0);
+        assert!(credit > 4_430_000_000);
+        assert!(credit < 81_200_324_608);
+        assert_eq!(basis.start_backing(used - gib, free, grants), credit - gib);
+        assert_eq!(basis.start_backing(used, free + gib, grants), credit - gib);
+        assert_eq!(basis.start_backing(used, free, work.total_bytes), 0);
+        let (_, without_exception) = xfs_metadata_reserve(&geometry, work, 9_000_000, 0, 630 * gib);
+        assert_eq!(
+            start.fixed_bytes - (unowned_pool_bytes - old) - without_exception.fixed_bytes,
+            512_000_000
+        );
     }
 
     #[test]
