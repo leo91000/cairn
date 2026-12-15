@@ -901,17 +901,6 @@ impl Snapshot {
                     continue;
                 }
             }
-            let model = current.map_or(
-                DiskModel::Exclusive(super::disk_capacity::PreparationCharges::default()),
-                |(pressure, sample)| {
-                    pressure.admission_model(
-                        &admission_node,
-                        &self.attempts,
-                        sample,
-                        request.run_id(),
-                    )
-                },
-            );
             let Some(resources) = request.resources_for(node) else {
                 let requested = request.run["resources"]["diskMiB"]
                     .as_u64()
@@ -951,6 +940,18 @@ impl Snapshot {
             let allowance = resources
                 .disk_mi_b
                 .saturating_mul(super::disk_capacity::MIB);
+            let model = current.map_or(
+                DiskModel::Exclusive(super::disk_capacity::PreparationCharges::default()),
+                |(pressure, sample)| {
+                    pressure.admission_model(
+                        &admission_node,
+                        &self.attempts,
+                        sample,
+                        request.run_id(),
+                        allowance,
+                    )
+                },
+            );
             let deficit = if native {
                 let Some(sample) = sample.as_ref() else {
                     full.push(format!("{name} is measuring disk capacity"));
@@ -1591,7 +1592,8 @@ impl Snapshot {
                 .saturating_mul(super::disk_capacity::MIB);
             let peak = preparation.direct().unwrap_or(preparation);
             let staging = self.preparation_capacity(request, node, pressure, allowance, peak);
-            let model = pressure.admission_model(node, &self.attempts, sample, request.run_id());
+            let model =
+                pressure.admission_model(node, &self.attempts, sample, request.run_id(), allowance);
             let shortfall = |model| {
                 super::disk_capacity::admission_shortfall(
                     node,

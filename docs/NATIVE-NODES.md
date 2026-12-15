@@ -196,6 +196,13 @@ therefore bounds quota credit by an independent project inventory.
   grants with 191 GB of verified backing still need 75 GB. A 32 GiB start
   adds about 34 GB before staging. Shared blocks and metadata can reduce the
   credit below 191 GB.
+  For a new start or resume, the controller reports the fixed cost of
+  other projects, indexes, quota files, allocated inode chunks and exceptional
+  migrated limits. The manager bounds new inode chunks using the sum of all
+  live grants on the node and the full incoming grant. The controller repeats
+  the calculation under its storage lock. A missing breakdown or a combined
+  pre-deletion inventory keeps the pool-wide bound. Growth and independent
+  copies also retain that bound. Existing workspace quotas never shrink.
 - A reconciled ext4 inventory partitions the pool into other usage and active
   grants. Each grant counts once against usable capacity. The incoming bytes
   must also fit in the currently free blocks.
