@@ -1743,7 +1743,12 @@ fn shortfall(
                     (grants - backing.bytes).saturating_add(allowance),
                 )
             } else {
-                (sample.used_bytes, remaining.saturating_add(allowance))
+                // Without a verified start, only pressure that survives full
+                // reuse can justify expiry. Admission still charges the peak.
+                (
+                    sample.used_bytes,
+                    remaining.saturating_add(additional.min(allowance)),
+                )
             }
         }
         Model::Reflink { backing, .. } => {

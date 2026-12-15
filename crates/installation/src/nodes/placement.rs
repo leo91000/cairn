@@ -3211,6 +3211,20 @@ mod tests {
                 let mut admission = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION].clone();
                 admission["waitUntil"] = 0.into();
                 db.update_run_boundary(&waiting, &json!({(MEASUREMENT_ADMISSION): admission}))?;
+
+                // A concurrent preparation raises the peak above 110 GiB.
+                // With full reuse, only 64 + 12.4 + 30 + 3 GiB is durable.
+                record["limits"]["diskMiB"] = (110 * 1024).into();
+                sample["stamp"]["bootMs"] = 11.into();
+                sample["otherPreparationBytes"] = (2 * gib).into();
+                sample["exclusivePoolUsage"]["xfsStart"]["fixedBytes"] = (44 * gib).into();
+                sample["exclusivePoolUsage"]["xfsStart"]["inodeBytes"] = gib.into();
+                report(db, &mut record, &sample)?;
+                db.put_node_fixture(&record)?;
+                let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, None);
+
                 // Even with all 2 GiB reused and the live grant fully backed,
                 // 64 + 30 GiB exceeds 92 GiB. The 20 GiB victim covers the peak.
                 record["limits"]["diskMiB"] = (92 * 1024).into();
