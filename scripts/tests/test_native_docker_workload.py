@@ -110,30 +110,27 @@ else:
 
     def test_mount_inspection_observes_live_threads_after_the_leader_exits(self):
         import select
-        import sys
-        import tempfile
         import time
-        child = '''import ctypes, os, threading
-def worker():
-    print('ready', flush=True)
-    os.read(0, 1)
-    os._exit(0)
-threading.Thread(target=worker).start()
-ctypes.CDLL(None).pthread_exit(None)
-'''
+
         with tempfile.TemporaryDirectory(prefix='native-thread-root-') as temporary:
             marker = Path(temporary) / 'mounted'
             marker.touch()
-            process = subprocess.Popen([sys.executable, '-c', child], stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            # Join the leader in a native worker before announcing readiness.
+            # Exiting Python's main thread via ctypes bypasses interpreter cleanup.
+            source = Path(__file__).with_name('native_thread_root_fixture.c')
+            child = Path(temporary) / 'thread-root'
+            subprocess.run(['cc', '-pthread', '-Wall', '-Wextra', '-Werror', source, '-o', child],
+                           check=True, timeout=30)
+
+            process = subprocess.Popen([child], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
             try:
                 self.assertTrue(select.select([process.stdout], [], [], 3)[0])
                 self.assertEqual(process.stdout.readline().strip(), 'ready')
-                leader = Path('/proc', str(process.pid), 'root') / marker.relative_to('/')
+                leader = Path('/proc', str(process.pid), 'root')
                 deadline = time.monotonic() + 3
                 while leader.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
-                self.assertFalse(leader.exists(), 'Leader did not exit in the owned fixture')
+                self.assertFalse(leader.exists(), 'Leader root remained visible after pthread_join')
                 roots = network.live_thread_roots(process.pid)
                 self.assertTrue(any((root / marker.relative_to('/')).exists() for root in roots),
                                 'A live thread still sees the marker despite the missing leader root')
