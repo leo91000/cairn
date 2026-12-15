@@ -119,7 +119,10 @@ byte budget.
   before building the list. A delegated opening includes the active requester's
   agent so members can direct the conversation while the list loads.
   A large snapshot uses `list-page` events of up
-  to 256 rows and 4 MiB each. Oversized deltas use a fresh paged snapshot.
+  to 256 rows and 4 MiB each. A single larger row travels as consecutive
+  `{index, data, last}` fragments in the same event type. The reader joins
+  their UTF-8 JSON text in zero-based order before counting that row.
+  Oversized deltas use a fresh paged snapshot.
   The next batch commits the pages with `state.listCount` and
   its cursor. A disconnect discards unfinished pages so that they cannot
   trigger deletion of saved conversations. Older clients keep the inline

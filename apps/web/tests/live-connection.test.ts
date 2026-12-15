@@ -347,6 +347,35 @@ it('backs off after interrupted lists until one is accepted', () => {
   connection.close()
 })
 
+it('assembles a split row between pages and rejects missing or interrupted pieces', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
+  const page = (data: unknown) => Source.instances.at(-1)!.dispatchEvent(new MessageEvent('list-page', { data: JSON.stringify(data) }))
+  const first = { index: 0, last: false, data: '{"id":"large","text":"🚀' }
+  const last = { index: 1, last: true, data: 'end"}' }
+  page(first)
+  connection.reconnect()
+  page(last)
+  expect(Source.instances.at(-1)!.closed).toBe(true)
+  connection.reconnect()
+  page(first)
+  Source.instances.at(-1)!.batch('1')
+  expect(Source.instances.at(-1)!.closed).toBe(true)
+  connection.reconnect()
+  page(first)
+  page([{ id: 'unexpected' }])
+  expect(Source.instances.at(-1)!.closed).toBe(true)
+  connection.reconnect()
+  page([{ id: 'before' }])
+  page(first)
+  page(last)
+  page([{ id: 'after' }])
+  expect(accept).not.toHaveBeenCalled()
+  Source.instances.at(-1)!.batch('2', '{"events":[],"reset":false,"more":false,"state":{"listCount":3}}')
+  expect(accept.mock.calls[0][0].state.chats).toEqual([{ id: 'before' }, { id: 'large', text: '🚀end' }, { id: 'after' }])
+  connection.close()
+})
+
 it('accepts a complete list past 100,000 rows without reopening the stream', () => {
   const accept = vi.fn()
   const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')

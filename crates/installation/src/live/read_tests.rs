@@ -19,6 +19,54 @@ fn list_frames_bound_encoded_bytes_even_for_fewer_than_256_changes() {
     }
 }
 
+#[tokio::test]
+async fn one_oversized_row_is_split_without_losing_unicode_or_neighboring_rows() {
+    let rows = vec![
+        serde_json::json!({"id": "first"}),
+        serde_json::json!({"id": "large", "wait": "界🚀\"\\".repeat(800_000)}),
+        serde_json::json!({"id": "last"}),
+    ];
+    let mut pages = ListPages {
+        rows: Some(Arc::new(rows.clone())),
+        commit: Some(Event::default().event("batch").data("done")),
+        ..Default::default()
+    };
+    let mut decoded = Vec::new();
+    let mut fragments = Vec::new();
+    while let Some(event) = pages.next().unwrap() {
+        let response =
+            Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) })).into_response();
+        let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
+            .await
+            .unwrap();
+        let frame = std::str::from_utf8(&body).unwrap();
+        if frame.starts_with("event: batch") {
+            assert!(decoded == rows);
+            assert!(pages.next().unwrap().is_none());
+            return;
+        }
+        let data = frame
+            .strip_prefix("event: list-page\ndata: ")
+            .unwrap()
+            .trim_end();
+        assert!(data.len() <= LIST_PAGE_BYTES);
+        let page: Value = serde_json::from_str(data).unwrap();
+        if let Some(items) = page.as_array() {
+            assert!(fragments.is_empty());
+            decoded.extend_from_slice(items);
+        } else {
+            assert_eq!(page["index"], fragments.len());
+            fragments.push(page["data"].as_str().unwrap().to_owned());
+            if page["last"] == true {
+                assert!(fragments.len() > 2);
+                decoded.push(serde_json::from_str(&fragments.concat()).unwrap());
+                fragments.clear();
+            }
+        }
+    }
+    panic!("missing list commit");
+}
+
 #[test]
 fn a_reference_invalidates_the_streamed_reply_baseline() {
     let card = |revision: i64, text: &str| -> TimelineEntry {

@@ -748,7 +748,7 @@ fn list_page_end(rows: &[Value], start: usize) -> Result<usize> {
     let mut end = start;
     for row in rows[start..].iter().take(LIST_PAGE_ROWS) {
         bytes += crate::validation::encoded_size(row)? + usize::from(end > start);
-        if end > start && bytes > LIST_PAGE_BYTES {
+        if bytes > LIST_PAGE_BYTES {
             break;
         }
         end += 1;
@@ -758,8 +758,37 @@ fn list_page_end(rows: &[Value], start: usize) -> Result<usize> {
 
 type ListUpdate = (Option<Arc<Vec<Value>>>, Option<ChatChanges>);
 
+// A single grouped wait can contain many large observations. Only that row
+// needs a second serialization buffer, retained until its last fragment.
+struct SplitRow {
+    json: String,
+    offset: usize,
+    index: usize,
+}
+
+impl SplitRow {
+    fn next_part(&mut self) -> Result<Event> {
+        // Compact JSON contains no raw control characters. Embedding it as
+        // a JSON string can at most double the bytes (quotes, backslashes).
+        const PART_BYTES: usize = (LIST_PAGE_BYTES - 128) / 2;
+        let end = self.json.floor_char_boundary(self.offset + PART_BYTES);
+        let event = Event::default()
+            .event("list-page")
+            .json_data(serde_json::json!({
+                "index": self.index,
+                "data": &self.json[self.offset..end],
+                "last": end == self.json.len(),
+            }))
+            .map_err(Error::internal)?;
+        self.offset = end;
+        self.index += 1;
+        Ok(event)
+    }
+}
+
 #[derive(Default)]
 struct ListPages {
+    split: Option<SplitRow>,
     rows: Option<Arc<Vec<Value>>>,
     offset: usize,
     commit: Option<Event>,
@@ -779,19 +808,43 @@ impl ListPages {
     }
 
     fn next(&mut self) -> Result<Option<Event>> {
-        if let Some(rows) = &self.rows {
+        let Some(rows) = &self.rows else {
+            return Ok(self.commit.take());
+        };
+
+        let mut split = if let Some(split) = self.split.take() {
+            split
+        } else {
             let end = list_page_end(rows, self.offset)?;
-            let event = Event::default()
-                .event("list-page")
-                .json_data(&rows[self.offset..end])
-                .map_err(Error::internal)?;
-            self.offset = end;
-            if end == rows.len() {
+            if end > self.offset {
+                let event = Event::default()
+                    .event("list-page")
+                    .json_data(&rows[self.offset..end])
+                    .map_err(Error::internal)?;
+                self.offset = end;
+                if end == rows.len() {
+                    self.rows = None;
+                }
+                return Ok(Some(event));
+            }
+
+            SplitRow {
+                json: serde_json::to_string(&rows[self.offset]).map_err(Error::internal)?,
+                offset: 0,
+                index: 0,
+            }
+        };
+
+        let event = split.next_part()?;
+        if split.offset < split.json.len() {
+            self.split = Some(split);
+        } else {
+            self.offset += 1;
+            if self.offset == rows.len() {
                 self.rows = None;
             }
-            return Ok(Some(event));
         }
-        Ok(self.commit.take())
+        Ok(Some(event))
     }
 }
 

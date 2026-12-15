@@ -111,16 +111,34 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
 
     if (pagedList)
       awaitingList()
+    // A row larger than one page arrives as indexed pieces of its JSON.
+    // Keep them local to this source, just like complete uncommitted rows.
+    const fragments: string[] = []
     let rows: ChatView[] = []
     current.addEventListener('list-page', (event) => {
       if (source !== current || stopped)
         return
       try {
         const page = JSON.parse((event as MessageEvent).data)
-        if (!Array.isArray(page) || !page.length || page.length > 256)
-          throw new Error('Invalid conversation list page')
+        if (Array.isArray(page)) {
+          if (fragments.length || !page.length || page.length > 256)
+            throw new Error('Invalid conversation list page')
+          rows.push(...page)
+        }
+        else {
+          if (page?.index !== fragments.length || typeof page.data !== 'string' || !page.data || typeof page.last !== 'boolean')
+            throw new Error('Invalid conversation list fragment')
+          fragments.push(page.data)
+          if (page.last) {
+            const row = JSON.parse(fragments.join(''))
+            if (typeof row?.id !== 'string')
+              throw new Error('Invalid conversation list row')
+            rows.push(row)
+            fragments.length = 0
+          }
+        }
+
         receivingList = true
-        rows.push(...page)
         awaitingList()
         alive()
       }
@@ -189,6 +207,8 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       // content download. Capture this batch's pages before queuing it.
       let batch: LiveBatch
       try {
+        if (fragments.length)
+          throw new Error('Incomplete conversation list row')
         if (!/^\d+$/.test(event.lastEventId))
           throw new Error('Invalid stream cursor')
         batch = JSON.parse(event.data) as LiveBatch
