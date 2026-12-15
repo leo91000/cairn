@@ -961,6 +961,7 @@ internal fun ActionIcon(
     label: String,
     icon: ImageVector,
     enabled: Boolean = true,
+    compact: Boolean = false,
     onClick: () -> Unit,
 ) {
     TooltipBox(
@@ -968,7 +969,13 @@ internal fun ActionIcon(
         tooltip = { PlainTooltip { Text(label) } },
         state = rememberTooltipState(),
     ) {
-        IconButton(onClick = onClick, enabled = enabled) { Icon(icon, label, Modifier.size(22.dp)) }
+        IconButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = if (compact) Modifier.size(32.dp) else Modifier,
+        ) {
+            Icon(icon, label, Modifier.size(if (compact) 16.dp else 22.dp))
+        }
     }
 }
 
