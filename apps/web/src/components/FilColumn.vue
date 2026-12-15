@@ -22,11 +22,6 @@ import {
   collapsedFilSections,
   filFilter,
   filFocusedControl,
-  filPreviewContainsPoint,
-  filPreviewCoversFocus,
-  filPreviewFocusBounds,
-  filPreviewOwnsFocus,
-  filPreviewPlacement,
   filRowDescription,
   filRowShortcut,
   filScrollAnchor,
@@ -35,7 +30,6 @@ import {
   filSearchOpen,
   filSearchSelection,
   keepFilFilterOpen,
-  keepFilPreviewOnScroll,
   openFilSnooze,
   restoredFilScrollTop,
   revealFocusedFilControl,
@@ -71,6 +65,7 @@ import {
   isUnread,
   shortAge,
 } from '../signal'
+import { useFilPreview } from '../use-fil-preview'
 import { readAhead, warmHistory } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
 import AgentAvatar from './AgentAvatar.vue'
@@ -123,115 +118,21 @@ const sections = computed(() => filSections(props.fil).map((section) => {
 }).filter(section => !query.value || section.rows.length))
 const flat = computed(() => sections.value.flatMap(section => section.rows.map(row => row.item)))
 
-// Previewing a result leaves its read mark untouched.
-const peeked = ref<{ item: FilItem, placement: NonNullable<ReturnType<typeof filPreviewPlacement>> } | null>(null)
-const peekCard = ref<HTMLElement>()
-let peekTarget: HTMLElement | undefined
 const anchorKey = computed(() => filScrollAnchor.value?.key)
 const { rendered, viewport, measure: vMeasure } = useFilWindow(sections, filId, () => {
   const focus = filFocusedControl.value
   return [cursor.value, props.returnKey, props.selected && `chat:${props.selected}`, focus && 'key' in focus ? focus.key : null, anchorKey.value]
 })
 
-let peekTimer: ReturnType<typeof setTimeout> | undefined
-let hidePeekTimer: ReturnType<typeof setTimeout> | undefined
-let peekPointer: { x: number, y: number } | undefined
-const hoverable = typeof matchMedia === 'function' && matchMedia('(hover: hover)').matches
-onBeforeUnmount(unpeek)
-
-function positionPreview(item: FilItem) {
-  const target = peekTarget
-  const row = target?.closest('[data-fil-key]')
-  const focusedBounds = target && filPreviewFocusBounds(target, innerWidth, innerHeight)
-  const placement = row && filPreviewPlacement(row.getBoundingClientRect(), innerWidth, innerHeight, focusedBounds)
-  if (placement)
-    peeked.value = { item, placement }
-  else
-    unpeek()
-}
-
-function peek(item: FilItem, event: MouseEvent | FocusEvent) {
-  const target = event.currentTarget as HTMLElement
-  // Keyboard focus owns its preview until it moves or Escape dismisses it.
-  if (event instanceof MouseEvent && peekTarget !== target
-    && (peekTarget?.matches(':focus') || filPreviewContainsPoint(peekCard.value?.getBoundingClientRect(), event.clientX, event.clientY))) {
-    return
-  }
-
-  if (event instanceof MouseEvent)
-    peekPointer = { x: event.clientX, y: event.clientY }
-  if (event.type === 'focus' && peekTarget && !filPreviewOwnsFocus(peekTarget, target))
-    unpeek()
-  if (!item.preview || !hoverable) {
-    if (!peekTarget?.matches(':hover, :focus'))
-      unpeek()
-    return
-  }
-
-  clearTimeout(peekTimer)
-  keepPeek()
-  if (peekTarget !== target)
-    peeked.value = null
-  peekTarget = target
-  window.addEventListener('scroll', onExternalScroll, { capture: true, passive: true })
-  peekTimer = setTimeout(() => {
-    peekTimer = undefined
-    positionPreview(item)
-  }, 350)
-}
-
-function unpeek() {
-  window.removeEventListener('scroll', onExternalScroll, true)
-  clearTimeout(peekTimer)
-  clearTimeout(hidePeekTimer)
-  peekTimer = undefined
-  hidePeekTimer = undefined
-  peekTarget = undefined
-  peekPointer = undefined
-  peeked.value = null
-}
-
-function onExternalScroll(event: Event) {
-  // The Fil handles its own scroll ownership. A pending card measures focus when it opens.
-  if (!props.active || event.target === activeScroller() || !peekTarget || !peeked.value || !peekCard.value)
-    return
-
-  if (filPreviewCoversFocus(peekCard.value.getBoundingClientRect(), peekTarget, innerWidth, innerHeight))
-    positionPreview(peeked.value.item)
-}
-
-function keepPeek() {
-  clearTimeout(hidePeekTimer)
-  hidePeekTimer = undefined
-}
-
-function leavePeek() {
-  // Preserve focus/hover ownership and allow the pointer to cross the gap to the card.
-  if (peekTarget?.matches(':hover, :focus') || hidePeekTimer !== undefined)
-    return
-  clearTimeout(peekTimer)
-  peekTimer = undefined
-  keepPeek()
-  hidePeekTimer = setTimeout(unpeek, 150)
-}
-
-function movePeekPointer(event: MouseEvent) {
-  if (!peekTarget)
-    return
-  peekPointer = { x: event.clientX, y: event.clientY }
-  if (!peeked.value)
-    return
-  // Keep the text hoverable by position without taking pointer hits from the Fil.
-  if (filPreviewContainsPoint(peekCard.value?.getBoundingClientRect(), event.clientX, event.clientY))
-    keepPeek()
-  else
-    leavePeek()
-}
-
-function dismissPeekOnFocus(event: FocusEvent) {
-  if (peekTarget && !filPreviewOwnsFocus(peekTarget, event.target))
-    unpeek()
-}
+const {
+  peeked,
+  peekCard,
+  peek,
+  unpeek,
+  leavePeek,
+  scrollPreview,
+  isPreviewing,
+} = useFilPreview(sections, flat, () => props.active, activeScroller)
 
 // The agents at work, once each, for the header's stack of avatars.
 const working = computed(() => [...new Map(views.value.all
@@ -434,7 +335,7 @@ function key(event: KeyboardEvent) {
 
   if (!props.active)
     return
-  if (!event.defaultPrevented && event.key === 'Escape' && (peeked.value || peekTimer)) {
+  if (!event.defaultPrevented && event.key === 'Escape' && isPreviewing()) {
     event.preventDefault()
     unpeek()
     return
@@ -578,16 +479,7 @@ async function onScroll(event: Event) {
   if (menuReturnTarget)
     settleMenuReturnFocus(menuReturnTarget)
 
-  if (peekTarget) {
-    if (!keepFilPreviewOnScroll(peekTarget, scroller, peekPointer, peekCard.value?.getBoundingClientRect())) {
-      unpeek()
-    }
-    else {
-      keepPeek()
-      if (peeked.value)
-        positionPreview(peeked.value.item)
-    }
-  }
+  scrollPreview(scroller)
 
   const top = scroller.getBoundingClientRect().top
   const listOffset = scroller !== list ? list.getBoundingClientRect().top - top : undefined
@@ -729,20 +621,6 @@ watch(sections, async () => {
   focusFilElement(fallbackRow ?? (searching.value ? filterInput.value : filterToggle.value))
 }, { flush: 'pre' })
 
-// A live update can move the trigger without scrolling. Keep the card clear of its new bounds.
-watch(sections, () => {
-  if ((peekTimer || peeked.value) && !peekTarget?.isConnected) {
-    unpeek()
-  }
-  else if (peeked.value) {
-    const item = flat.value.find(item => item.key === peeked.value?.item.key)
-    if (item?.preview)
-      positionPreview(item)
-    else
-      unpeek()
-  }
-}, { flush: 'post' })
-
 let unmounting = false
 
 function captureFilterSelection() {
@@ -821,9 +699,6 @@ onMounted(async () => {
   restoreScroll()
   observeFilScrollport()
   document.addEventListener('keydown', key)
-  document.addEventListener('focusin', dismissPeekOnFocus)
-  document.addEventListener('mousemove', movePeekPointer)
-  window.addEventListener('resize', unpeek)
   if (!props.active) {
     filSearchFocused.value = false
     filSearchSelection.value = null
@@ -905,9 +780,6 @@ onBeforeUnmount(() => {
   if (filterInput.value && document.activeElement === filterInput.value)
     captureFilterSelection()
   document.removeEventListener('keydown', key)
-  document.removeEventListener('focusin', dismissPeekOnFocus)
-  document.removeEventListener('mousemove', movePeekPointer)
-  window.removeEventListener('resize', unpeek)
 })
 </script>
 

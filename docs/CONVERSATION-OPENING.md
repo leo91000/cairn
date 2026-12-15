@@ -107,6 +107,27 @@ byte budget.
 
 ### Web
 
+#### Ownership and review
+
+| Module in `apps/web/src` | Responsibility | Check when changing it |
+| --- | --- | --- |
+| `live-frames.ts` | Assemble and validate fragments, pages and batches within one attempt. | A malformed or interrupted frame cannot publish a list prefix. |
+| `live-delivery.ts` | Track list progress and silence separately. | A ping keeps the stream alive. A direct handover waits for acceptance of the latest in-flight list on a healthy relay. |
+| `live-connection.ts` | Open a source, own its cancellation, retry with backoff and close permanently. | A replaced source cannot advance the cursor or arm a new timer. |
+| `live-sync.ts` | Track the visible snapshot and replay progress. | An empty confirmation clears the updating notice while retaining the saved origin. Only a complete replay can replace a saved window. |
+| `use-live-run.ts` | Apply batches to the conversation and timeline, load older pages and persist the window. | A late response cannot update a different conversation. |
+
+The Vue views own navigation and composition. Preview focus and placement live in
+`use-fil-preview.ts`, draft file selection and upload in `use-chat-attachments.ts`,
+and input forwarding from the detached editor actions in `use-configuration-scroll.ts`.
+
+Prefer a separate PR for each independently testable change to these responsibilities.
+For changes that cross boundaries, review the transitions together. Exercise interrupted
+delivery, switching conversations during a pending read, and direct handover. Run the
+web latency matrix at 100, 1,000 and 10,000 conversations for opening or rendering changes.
+
+#### Opening and recovery
+
 - On a direct conversation URL the account session and sign-in options start
   loading alongside the chat module. The shell consumes those requests once.
 - The Fil keeps every conversation available for filtering, keyboard navigation
