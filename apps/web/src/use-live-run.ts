@@ -32,6 +32,7 @@ import {
 import { readLargeEvents, readLargeTimeline } from './large-timeline'
 import { liveConnection } from './live-connection'
 import { nextLiveState } from './live-state'
+import { useLiveSync } from './live-sync'
 import { LiveTimeline, unfoldEvents } from './live-timeline'
 import { clearSubagentSteps } from './subagent-steps'
 
@@ -212,14 +213,13 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
   const timeline = shallowRef<TimelineEntry[]>([])
   const status = ref<LiveStatus>('connecting')
   const slow = ref(false)
-  // The saved copy shown until the stream completes it. Whether it is outdated is decided again
-  // whenever what the Fil knows changes, so a list read after the copy still flags it.
-  const savedCopy = shallowRef<CachedHistory>()
-  const stale = computed(() => !!savedCopy.value && options.current?.(savedCopy.value) === false)
-  const catchingUp = ref(true)
-  const synced = ref(false)
-  // The snapshot shown comes from the saved conversation, not yet from the server.
-  const restored = ref(false)
+  const sync = useLiveSync(options.current)
+  const {
+    catchingUp,
+    restored,
+    synced,
+    stale,
+  } = sync
   // A conversation owns the shell's list while connecting, then only while its stream
   // can deliver it. Terminal failures release that job.
   const carriesList = ref(false)
@@ -293,7 +293,6 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     let oldest = cached?.oldest ?? 0
     // Applied with the complete snapshot, so a resumed view keeps its own pagination meanwhile.
     let older = cached?.hasOlder ?? false
-    let complete = !!cached
     // Counts history replacements: a page requested before one no longer joins the rows.
     let replacements = 0
     let storedPosition = cached?.position
@@ -316,24 +315,18 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       timeline.value = accumulator.entries()
     }
 
-    function showSaved(saved: CachedHistory) {
-      hasOlder.value = older
-      restored.value = true
-      snapshot.value = saved.state
-      events.value = saved.events
-      timeline.value = saved.entries
-      catchingUp.value = false
-    }
-
     if (cached) {
-      savedCopy.value = cached
-      showSaved(cached)
+      hasOlder.value = older
+      sync.restore(cached)
+      snapshot.value = cached.state
+      events.value = cached.events
+      timeline.value = cached.entries
     }
 
     // A copy opened under another path is also saved where other openings look for it.
     const saved = () => [...new Set([value, (detail && options.savedAs?.(detail)) || value])]
     persist = () => {
-      if (options.save === false || !scope || !complete || !detail || !history || current !== generation || !state.authenticated || state.signingOut)
+      if (options.save === false || !scope || !sync.complete || !detail || !history || current !== generation || !state.authenticated || state.signingOut)
         return
       storedPosition = position.value
       const record = {
@@ -401,15 +394,13 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       candidate.expand(folded.eventId, calls)
       accumulator = candidate
       // A copy shown while the stream completes it opens as well; the stream shows the rest.
-      if (complete)
+      if (sync.complete)
         show()
       else
         events.value = unfoldEvents(events.value, folded.eventId, calls)
       scheduleSave()
     }
 
-    // The connection delivered server state: a complete snapshot is no longer the saved one.
-    let served = false
     let checking = false
     // The stream reads the same opening: a read ahead of it has nothing left to do.
     if (ahead?.path === value)
@@ -441,7 +432,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
           accumulator = new LiveTimeline()
           oldest = 0
           older = false
-          complete = false
+          sync.invalidate()
           position.value = undefined
           olderError.value = ''
           if (scope)
@@ -457,7 +448,6 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         }
 
         detail = nextLiveState(detail, batch.state, batch.chatChanges)
-        served ||= !!batch.state || !!batch.chatChanges
         carriesList.value = !!options.list && !!(detail?.chats || detail?.listPending)
 
         cursor = accepted
@@ -469,17 +459,11 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
           older = batch.hasOlder ?? false
         }
 
-        complete = !batch.more
-        if (complete) {
-          savedCopy.value = undefined
+        if (sync.accept(batch)) {
           hasOlder.value = older
-          synced.value = true
-          if (served)
-            restored.value = false
           snapshot.value = detail
           if (changed || accumulator?.events !== events.value)
             show()
-          catchingUp.value = false
           scheduleSave()
         }
 
@@ -507,7 +491,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
       checking = true
       void api(value.replace(/\/stream$/, '')).catch((e) => {
         if (!disposed && current === generation && e instanceof ApiError && [401, 403, 404, 409].includes(e.status)) {
-          complete = false
+          sync.invalidate()
           clearTimeout(saveTimer)
           error.value = e.message
           carriesList.value = false
@@ -534,14 +518,11 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     loadingOlder.value = false
     olderError.value = ''
     position.value = undefined
-    synced.value = false
-    savedCopy.value = undefined
-    restored.value = false
+    sync.reset()
     hasOlder.value = false
     snapshot.value = undefined
     events.value = []
     timeline.value = []
-    catchingUp.value = true
     setStatus('connecting')
     error.value = ''
     carriesList.value = !!value && enabled && !!options.list

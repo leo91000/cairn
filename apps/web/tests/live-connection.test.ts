@@ -422,3 +422,33 @@ it('accepts a complete list past 100,000 rows without reopening the stream', () 
   expect(source.closed).toBe(false)
   connection.close()
 })
+
+it('does not rearm the silence timer if the live status closes the stream', () => {
+  const connection = liveConnection('/runs/r/stream', vi.fn(), (status) => {
+    if (status === 'live')
+      connection.close()
+  })
+  Source.instances[0].batch('1')
+  expect(Source.instances[0].closed).toBe(true)
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('waits for the newest list when an older list finishes during a handover', async () => {
+  const gate = Promise.withResolvers<void>()
+  const accept = vi.fn().mockReturnValueOnce(gate.promise)
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const relay = Source.instances[0]
+  const end = '{"events":[],"reset":false,"more":false,"state":{"listCount":1}}'
+  relay.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"first"}]' }))
+  state.transportRoute = 'direct'
+  window.dispatchEvent(new Event('cairn-transport-change'))
+  relay.batch('1', end)
+  relay.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"second"}]' }))
+  gate.resolve()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(relay.closed).toBe(false)
+  relay.batch('2', end)
+  expect(accept.mock.calls.map(([batch]) => batch.state.chats)).toEqual([[{ id: 'first' }], [{ id: 'second' }]])
+  expect(Source.instances[1].url).toContain('after=2')
+  connection.close()
+})
