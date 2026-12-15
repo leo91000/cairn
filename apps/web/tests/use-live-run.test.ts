@@ -218,7 +218,7 @@ it('keeps the list of a compact stream and applies its changes', async () => {
   expect(live.snapshot.value?.chat?.id).toBe('a')
 })
 
-it('treats a saved copy completed over several batches as the server list', async () => {
+async function openSavedConversation() {
   const scope = await cacheScope('test-session')
   const stream = '/chats/a/stream'
   await writeHistory(scope, stream, {
@@ -232,10 +232,39 @@ it('treats a saved copy completed over several batches as the server list', asyn
   })
   const effect = effectScope()
   scopes.push(effect)
-  const live = effect.run(() => useLiveRun(() => stream, { list: true, current: () => false }))!
+  const path = ref(stream)
+  const live = effect.run(() => useLiveRun(() => path.value, { list: true, current: () => false }))!
   expect(live.restored.value).toBe(true)
   await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
   const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
+  return { path, live, accept }
+}
+
+it('keeps the saved origin on an empty confirmation and resets it on navigation', async () => {
+  const { path, live, accept } = await openSavedConversation()
+  expect(live.synced.value).toBe(false)
+  expect(live.catchingUp.value).toBe(false)
+  expect(live.connectionNotice.value).toBe('Updating…')
+  await accept({
+    events: [],
+    reset: false,
+    more: false,
+    history: 'v2:r:1',
+  }, 5)
+  expect(live.synced.value).toBe(true)
+  expect(live.restored.value).toBe(true)
+  expect(live.connectionNotice.value).toBe('')
+
+  path.value = '/chats/b/stream'
+  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalledTimes(2))
+  expect(live.synced.value).toBe(false)
+  expect(live.restored.value).toBe(false)
+  expect(live.catchingUp.value).toBe(true)
+  expect(live.snapshot.value).toBeUndefined()
+})
+
+it('treats a saved copy completed over several batches as the server list', async () => {
+  const { live, accept } = await openSavedConversation()
   // The catch-up's first batch carries the state; the completing one has nothing new.
   await accept({
     events: [],
