@@ -1251,6 +1251,10 @@ impl PreparationCapacity {
         model.with_initial_staging(self.bytes, self.storage.shares_pool)
     }
 
+    fn charge_mandatory(&self, model: DiskModel) -> DiskModel {
+        model.with_initial_staging(self.required_bytes, self.storage.shares_pool)
+    }
+
     fn proven_staging_shortfall(&self, raw_work_pool_free: u64) -> u64 {
         self.storage
             .proven_staging_shortfall(self.required_bytes, raw_work_pool_free)
@@ -1614,16 +1618,30 @@ impl Snapshot {
             {
                 return Ok(Some(Pressure::Inventory(text(node, "name").to_owned())));
             }
-            // Measure this run's own exclusive backing before expiring another
-            // workspace when its existing files could make the resume fit.
-            if needed > 0
+            // Even when this workspace alone cannot close the gap, its proof
+            // can change the oldest prefix needed for a blocked XFS start.
+            let blocked_xfs_start = ready.is_none()
+                && pressure.reflink_pool_verified
+                && pressure
+                    .exclusive_pool_usage
+                    .as_ref()
+                    .is_some_and(|basis| basis.xfs_start.is_some());
+            // The grant may fit on its own while the mandatory seed does not.
+            let resume_needed = match &staging {
+                Some(stage)
+                    if blocked_xfs_start
+                        && matches!(request.preparation, PreparationProof::Measured(_)) =>
+                {
+                    shortfall(stage.charge_mandatory(model))
+                }
+                _ => needed,
+            };
+            if resume_needed > 0
                 && matches!(model, DiskModel::Reflink { .. })
                 && (pressure.measuring_reclaimable || pressure.can_measure_reclaimable)
                 && !pressure.reclaimable.contains_key(request.run_id())
-                && sample
-                    .retained_bytes
-                    .get(request.run_id())
-                    .is_some_and(|bytes| *bytes >= needed)
+                && let Some(&retained) = sample.retained_bytes.get(request.run_id())
+                && (retained >= resume_needed || blocked_xfs_start && retained > 0)
             {
                 // Refreshing this proof must leave the victim prefix requested
                 // if a previous resume measurement could not cover admission.
@@ -1637,7 +1655,11 @@ impl Snapshot {
                 )? {
                     return Ok(Some(Pressure::Measuring(text(node, "name").to_owned())));
                 }
-                continue;
+                // Once the bounded wait ends, keep refreshing the hint without
+                // blocking independent pressure that even full reuse cannot fix.
+                if retained >= resume_needed {
+                    continue;
+                }
             }
             // An independent write can consume staging space, and a released
             // allowance can still occupy the work volume. Require a current sample.
@@ -1666,11 +1688,7 @@ impl Snapshot {
             let Some(free_bytes) = pressure.observed_free_bytes else {
                 continue;
             };
-            let with_mandatory_staging = |model: DiskModel| {
-                shortfall(
-                    model.with_initial_staging(staging.required_bytes, staging.storage.shares_pool),
-                )
-            };
+            let with_mandatory_staging = |model| shortfall(staging.charge_mandatory(model));
             // A ready fallback avoids deleting a workspace just to satisfy
             // conservative CoW reservations on its preferred node.
             let reservation_shortfall = if ready.is_none() && pressure.reflink_pool_verified {
@@ -3064,6 +3082,20 @@ mod tests {
 
     #[tokio::test]
     async fn reservation_reclaims_idle_space_for_a_queued_conversation_at_the_pool_limit() {
+        check_pool_limit_reclamation(0, false).await;
+    }
+
+    #[tokio::test]
+    async fn titan_reclaims_when_quota_usage_exceeds_verified_reflink_backing() {
+        check_pool_limit_reclamation(20, false).await;
+    }
+
+    #[tokio::test]
+    async fn titan_expired_resume_scan_does_not_block_independent_pressure() {
+        check_pool_limit_reclamation(20, true).await;
+    }
+
+    async fn check_pool_limit_reclamation(owned_gib: u64, expired_scan: bool) {
         use super::super::disk_capacity::{MIB, report};
         use crate::config::id;
 
@@ -3071,7 +3103,7 @@ mod tests {
         let service = Service::new(crate::common::config(directory.path()))
             .await
             .unwrap();
-        let (node, victim, incoming) = service.store.transaction(|db| {
+        let (node, victim, incoming) = service.store.transaction(move |db| {
             let at = now();
             let gib = 1024 * MIB;
             let (node, principal, victim, previous, live) = (id(), id(), id(), id(), id());
@@ -3094,17 +3126,23 @@ mod tests {
                 "limits": { "cpu": 2, "memoryMiB": 4096, "diskMiB": 116 * 1024 },
                 "slots": 4,
             });
-            // Free blocks suffice, but usage plus the two 32 GiB allowances
-            // exceeds the pool budget by 12 GiB before staging.
-            report(db, &mut record, &json!({
+            // Both grants are 32 GiB. At the 116 GiB limit, the deficit is
+            // 12 GiB before credit. Only about 4 of the 20 GiB charged to
+            // the active XFS project are independently backed.
+            let start = (owned_gib > 0).then(|| json!({
+                "fixedBytes": 56 * gib, "poolBytes": 164 * gib, "inodeBytes": 10 * gib,
+            }));
+            let mut sample = json!({
                 "capturedAt": at, "stamp": { "bootId": "test", "bootMs": 10 },
                 "usedBytes": 64 * gib, "freeBytes": 100 * gib, "observedFreeBytes": 100 * gib,
                 "independentStorageGeneration": "", "requests": [],
                 "reflinkPool": true, "reflinkPoolVerified": true,
-                "ownedBytes": { (&live): 0 },
+                "ownedBytes": { (&live): owned_gib * gib },
+                "preparedWorkAttempts": [live],
                 "exclusivePoolUsage": {
                     "unownedPoolBytes": 64 * gib, "outsidePoolBytes": 0,
                     "usablePoolBytes": 164 * gib, "matchedAttempts": [live],
+                    "xfsStart": start,
                 },
                 "retainedBytes": { (&victim): 20 * gib },
                 "reclaimable": { (&victim): { "bytes": 20 * gib, "attemptId": previous } },
@@ -3116,7 +3154,21 @@ mod tests {
                         "totalBytes": 164 * gib, "workloadInodes": 2_000_000, "allocationUnit": 4096,
                     },
                 },
-            }))?;
+            });
+            let waiting = id();
+            let retained = id();
+            if expired_scan {
+                // About 17 GiB of backing lets both grants fit in 111 GiB
+                // until the mandatory seed is measured.
+                record["limits"]["diskMiB"] = (111 * 1024).into();
+                sample["exclusivePoolUsage"]["xfsStart"]["fixedBytes"] = (43 * gib).into();
+                sample["canMeasureReclaimable"] = true.into();
+                sample["retainedBytes"][&waiting] = (2 * gib).into();
+                sample["retainedQuota"] = json!({(&waiting): {
+                    "attemptId": retained, "bytes": 2 * gib, "inodes": 10, "initialized": true,
+                }});
+            }
+            report(db, &mut record, &sample)?;
             db.put_node_fixture(&record)?;
             db.put_attempt_fixture(&json!({
                 "id": live, "runId": id(), "nodeId": node, "createdAt": at - 1,
@@ -3139,11 +3191,45 @@ mod tests {
             }))?;
 
             let incoming = db.add_run_fixture(&json!({
-                "chatId": id(), "status": "queued", "createdAt": at,
+                "chatId": waiting, "status": "queued", "createdAt": at,
                 "snapshot": { "agent": agent },
                 "nativeProvenanceUnknown": false,
                 "nativePrincipals": [principal], "nativeAuthorityNodes": [node],
             }))?;
+            if expired_scan {
+                use super::super::disk_capacity::MEASUREMENT_ADMISSION;
+                db.put_attempt_fixture(&json!({
+                    "id": retained, "runId": waiting, "nodeId": node, "createdAt": activity,
+                    "released": true, "diskMaterialized": true, "releasedAt": activity,
+                }))?;
+                let mut seed = super::super::workspace::empty_preparation_bound();
+                seed.staging_bytes = 3 * gib;
+                seed.required_staging_bytes = 3 * gib;
+                let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, Some(Pressure::Measuring(node.clone())));
+                let mut admission = db.run(&waiting)?.unwrap()[MEASUREMENT_ADMISSION].clone();
+                admission["waitUntil"] = 0.into();
+                db.update_run_boundary(&waiting, &json!({(MEASUREMENT_ADMISSION): admission}))?;
+
+                // A concurrent preparation raises the peak above 110 GiB.
+                // With full reuse, only 64 + 12.4 + 30 + 3 GiB is durable.
+                record["limits"]["diskMiB"] = (110 * 1024).into();
+                sample["stamp"]["bootMs"] = 11.into();
+                sample["otherPreparationBytes"] = (2 * gib).into();
+                sample["exclusivePoolUsage"]["xfsStart"]["fixedBytes"] = (44 * gib).into();
+                sample["exclusivePoolUsage"]["xfsStart"]["inodeBytes"] = gib.into();
+                report(db, &mut record, &sample)?;
+                db.put_node_fixture(&record)?;
+                let (ready, pressure) = check_in(db, &incoming, false, &HashSet::new(), PreparationProof::Measured(seed))?;
+                assert!(ready.is_err());
+                assert_eq!(pressure, None);
+
+                // Even with all 2 GiB reused and the live grant fully backed,
+                // 64 + 30 GiB exceeds 92 GiB. The 20 GiB victim covers the peak.
+                record["limits"]["diskMiB"] = (92 * 1024).into();
+                db.put_node_fixture(&record)?;
+            }
             let (ready, pressure) =
                 check_in(db, &incoming, false, &HashSet::new(), PreparationProof::PrepareLocally)?;
             let error = ready.unwrap_err();

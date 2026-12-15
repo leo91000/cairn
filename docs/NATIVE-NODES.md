@@ -203,6 +203,15 @@ therefore bounds quota credit by an independent project inventory.
   the calculation under its storage lock. A missing breakdown or a combined
   pre-deletion inventory keeps the pool-wide bound. Growth and independent
   copies also retain that bound. Existing workspace quotas never shrink.
+  When no authorized node can start a queued conversation, early expiration
+  uses the same verified XFS backing as admission. A logical quota charge
+  alone cannot prove that shared blocks are already backed. This requires
+  consistent pool readings, every live grant acknowledged and matched, and
+  a current positive footprint for any nonempty workspace being resumed. Only
+  mandatory staging counts toward this pressure. The manager checks that
+  eligible inactive environments cover the peak, retires the oldest one
+  and waits for a new observation before deciding again. Background capacity
+  targets keep the more restrictive expiration policy.
 - A reconciled ext4 inventory partitions the pool into other usage and active
   grants. Each grant counts once against usable capacity. The incoming bytes
   must also fit in the currently free blocks.
