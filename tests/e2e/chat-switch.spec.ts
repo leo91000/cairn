@@ -1331,10 +1331,13 @@ test('opening a failed conversation from another conversation keeps the Fil moun
     return opacity
   })).toBe(1)
   await page.screenshot({ path: test.info().outputPath('mission-navigation-ready.png'), animations: 'disabled' })
-  // Once read, the conversation moves out of « For you »: click it where it settles.
+  // The turn can finish while we are away, moving the row from Running to Unread.
   const conversation = page.locator(`[data-fil-key="chat:${chat.id}"]`)
   await expect(conversation).toHaveCount(1)
-  await conversation.click()
+  const open = conversation.getByRole('button', { name: /^Open/ })
+  await expect(open).toHaveAccessibleDescription(/\bFinished\b/)
+  await open.click()
+  await expect(page).toHaveURL(workspacePath(`/chats/${chat.slug}`))
   await expect(page.locator('.activity-message').getByText('Navigation shell proof', { exact: true }).first()).toBeVisible()
   await expect(fil).toHaveAttribute('data-navigation-probe', 'mounted')
   await expect(fil.getByRole('textbox', { name: 'Filter conversations' })).toHaveValue('Navigation')
