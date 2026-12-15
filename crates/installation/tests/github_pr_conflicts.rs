@@ -171,6 +171,10 @@ impl Fixture {
     }
 
     async fn clock_rule(&self, steps: Value) -> String {
+        self.clock_rule_with_budget(steps, 10).await
+    }
+
+    async fn clock_rule_with_budget(&self, steps: Value, triggerings: usize) -> String {
         let (status, rule) = self
             .call(
                 "POST",
@@ -180,7 +184,7 @@ impl Fixture {
                     "trigger": { "type": "clock", "at": now() + 3_600_000, "timezone": "UTC" },
                     "executionAgentId": MAIN_AGENT_ID,
                     "steps": steps,
-                    "limits": { "triggeringsPerHour": 10, "conversationsPerHour": 40 },
+                    "limits": { "triggeringsPerHour": triggerings, "conversationsPerHour": 40 },
                 } }),
             )
             .await;
@@ -533,58 +537,159 @@ async fn scheduled_scan_finds_own_conflicts_across_pages_without_webhooks() {
     );
 }
 
+#[test]
+fn scheduled_scan_stops_at_the_first_page_or_time_limit() {
+    // Give only this in-memory copy of the bundled scan a controlled clock.
+    let mut source = registry::builtin("github").unwrap().source;
+    source.modules.get_mut("pulls.luau").unwrap().insert_str(
+        0,
+        "local os = { time = function() return cairn.call('clock', {}) end }\n",
+    );
+    let runtime =
+        cairn_plugin_runtime::Runtime::load_package(source, std::time::Duration::from_secs(30))
+            .unwrap();
+    let event = json!({
+        "tool": "github_my_pull_request_conflicts",
+        "input": { "owners": ["octo"], "limit": 30 },
+    });
+
+    for (deadline_page, next) in [(14, "420"), (21, "600")] {
+        let mut pages = 0;
+        let scan = runtime
+            .dispatch("tool", &event, move |method, args| match method {
+                "clock" => Ok(json!(match pages {
+                    0 => 0,
+                    n if n < deadline_page => 14,
+                    _ => 15,
+                })),
+                "storage.list" => Ok(json!([])),
+                "http.request" => {
+                    assert_eq!(args["json"]["variables"]["first"], 30);
+                    pages += 1;
+                    assert!(pages <= 20);
+                    let end = pages * 30;
+                    let nodes: Vec<_> = (end - 29..=end)
+                        .map(|n| viewer_pull(n, "ada", H2, "CONFLICTING", "other/app"))
+                        .collect();
+                    Ok(json!({
+                        "status": 200,
+                        "json": { "data": { "viewer": {
+                            "login": "ada",
+                            "pullRequests": {
+                                "nodes": nodes,
+                                "pageInfo": { "hasNextPage": true, "endCursor": end.to_string() },
+                            },
+                        } } },
+                    }))
+                }
+                _ => panic!("unexpected call: {method}"),
+            })
+            .unwrap();
+        assert_eq!(scan["truncated"], true);
+        assert_eq!(scan["nextCursor"], next);
+    }
+}
+
 #[tokio::test]
 async fn scheduled_scan_continues_across_read_and_conflict_limits() {
+    const FILTERED: usize = 1000;
+    const TOTAL: usize = FILTERED + 101;
+    const LIMIT: usize = 30;
+
     let f = fixture().await;
     f.allow_account_scan().await;
+    let steps = with_instance(
+        json!([
+            { "type": "action", "id": "scan", "action": {
+                "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
+                "input": {
+                    "owners": { "type": "literal", "value": ["octo"] },
+                    "cursor": formula("'cursor' in values ? values.cursor : ''"),
+                    "limit": { "type": "literal", "value": LIMIT },
+                },
+            } },
+            { "type": "action", "id": "advance", "action": {
+                "type": "storeValue", "scope": "rule", "name": "cursor",
+                "value": formula("steps.scan.nextCursor"),
+            } },
+        ]),
+        &f.instance,
+    );
+    // Allow one invocation per page, plus one to check that the scan restarts.
     let clock_rule = f
-        .clock_rule(with_instance(
-            json!([
-                { "type": "action", "id": "scan", "action": {
-                    "type": "callTool", "instanceId": "", "tool": "github_my_pull_request_conflicts",
-                    "input": {
-                        "owners": { "type": "literal", "value": ["octo"] },
-                        "cursor": formula("'cursor' in values ? values.cursor : ''"),
-                        "limit": { "type": "literal", "value": 30 },
-                    },
-                } },
-                { "type": "action", "id": "advance", "action": {
-                    "type": "storeValue", "scope": "rule", "name": "cursor",
-                    "value": formula("steps.scan.nextCursor"),
-                } },
-            ]),
-            &f.instance,
-        ))
+        .clock_rule_with_budget(steps, TOTAL.div_ceil(LIMIT) + 1)
         .await;
-    let nodes: Vec<_> = (1..=1101)
+    let nodes: Vec<_> = (1..=TOTAL)
         .map(|number| {
-            let repo = if number <= 1000 {
+            let repo = if number <= FILTERED {
                 "other/app"
             } else {
                 "octo/app"
             };
-            viewer_pull(number, "ada", H2, "CONFLICTING", repo)
+            viewer_pull(number as u64, "ada", H2, "CONFLICTING", repo)
         })
         .collect();
     f.github
         .state(&json!({ "user": { "login": "ada" }, "myPulls": nodes }));
 
-    for (count, next, first) in [
-        (0, "600", None),
-        (30, "1030", Some(1001)),
-        (30, "1060", Some(1031)),
-        (30, "1090", Some(1061)),
-        (11, "", Some(1091)),
-        (0, "600", None),
-    ] {
+    // The real worker can exhaust its time budget before reaching 20 pages.
+    // Derive the exact continuation and candidates from the pages it read.
+    let mut offset = 0;
+    let mut restarted = false;
+    loop {
+        f.github.clear_calls();
+        let started = now() / 1000;
         f.run_clock(&clock_rule).await;
+        let elapsed = now() / 1000 - started;
+
         let triggerings = f.triggerings(&clock_rule).await;
         assert_eq!(triggerings[0]["status"], "completed", "{triggerings:?}");
         let scan = &completed_actions(&triggerings[..1])[0].1;
+
+        let calls = f.github.calls();
+        assert!((1..=20).contains(&calls.len()));
+        let mut expected = Vec::new();
+        for call in &calls {
+            let variables = &call["body"]["variables"];
+            assert_eq!(call["path"], "graphql");
+            let after = (offset > 0).then(|| offset.to_string());
+            assert_eq!(variables["after"], json!(after));
+
+            let first = LIMIT - expected.len();
+            assert!(first > 0 && offset < nodes.len());
+            assert_eq!(variables["first"], first);
+            let end = (offset + first).min(nodes.len());
+            expected.extend(offset.max(FILTERED) + 1..=end);
+            offset = end;
+        }
+
+        let numbers: Vec<_> = scan["pullRequests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|pr| &pr["number"])
+            .collect();
+        assert_eq!(numbers, expected);
+
+        let more = offset < nodes.len();
+        if more && expected.len() < LIMIT && calls.len() < 20 {
+            assert!(elapsed >= 15, "scan stopped early after {elapsed}s");
+        }
+        let next = if more {
+            offset.to_string()
+        } else {
+            String::new()
+        };
+        assert_eq!(scan["truncated"], more);
         assert_eq!(scan["nextCursor"], next);
-        assert_eq!(scan["truncated"], !next.is_empty());
-        assert_eq!(scan["pullRequests"].as_array().unwrap().len(), count);
-        assert_eq!(scan["pullRequests"][0]["number"].as_u64(), first);
+
+        if restarted {
+            break;
+        }
+        if !more {
+            restarted = true;
+            offset = 0;
+        }
     }
 }
 
