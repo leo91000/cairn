@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test'
 import type { AddressInfo } from 'node:net'
+import type { LiveBatch } from '../../packages/contracts/live'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -8,6 +9,20 @@ import { build, preview } from 'vite'
 
 // Exercise the shipped chunks without starting agents or needing account credentials.
 const previousBuildId = '0'.repeat(64)
+const chatListPath = '/api/installations/demo/api/chats'
+const chatStreamPath = `${chatListPath}/stream`
+const emptyChatList: LiveBatch = {
+  events: [],
+  state: {
+    execution: null,
+    chat: null,
+    chats: [],
+    artifacts: [],
+  },
+  reset: true,
+  more: false,
+}
+
 const test = base.extend<object, { webUrl: string, previousBuild: string }>({
   // eslint-disable-next-line no-empty-pattern
   previousBuild: [async ({}, use) => {
@@ -28,12 +43,37 @@ const test = base.extend<object, { webUrl: string, previousBuild: string }>({
   // Playwright requires destructuring even with no fixture dependencies.
   // eslint-disable-next-line no-empty-pattern
   webUrl: [async ({}, use) => {
-    const server = await preview({ configFile: 'apps/web/vite.config.ts', preview: { host: '127.0.0.1', port: 0 } })
+    const server = await preview({
+      configFile: 'apps/web/vite.config.ts',
+      preview: { host: '127.0.0.1', port: 0 },
+      plugins: [{
+        name: 'chat-list-fixture',
+        configurePreviewServer({ middlewares }) {
+          middlewares.use((request, response, next) => {
+            const pathname = request.url?.split('?')[0]
+            // A final list read can outlive Playwright's routes at teardown.
+            if (pathname === chatListPath) {
+              response.writeHead(200, { 'Content-Type': 'application/json' })
+              response.end('[]')
+              return
+            }
+
+            if (pathname !== chatStreamPath)
+              return next()
+
+            // Keep the stream open until navigation. An immediate EOF schedules
+            // a reconnect and a list read that can race the reload in WebKit.
+            response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+            response.write(`id: 0\nevent: batch\ndata: ${JSON.stringify(emptyChatList)}\n\n`)
+          })
+        },
+      }],
+    })
     try {
       await use(`http://127.0.0.1:${(server.httpServer.address() as AddressInfo).port}`)
     }
     finally {
-      await new Promise<void>((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve()))
+      await server.close()
     }
   }, { scope: 'worker' }],
 })
@@ -41,8 +81,8 @@ const test = base.extend<object, { webUrl: string, previousBuild: string }>({
 async function account(page: Page, authenticated = true) {
   await page.route('**/api/**', (route) => {
     const pathname = new URL(route.request().url()).pathname
-    if (pathname.endsWith('/stream'))
-      return route.fulfill({ contentType: 'text/event-stream', body: ': fixture\n\n' })
+    if (pathname === chatListPath || pathname === chatStreamPath)
+      return route.continue()
     const lists: Record<string, unknown> = {
       agents: { agents: [] },
       projects: { projects: [] },
