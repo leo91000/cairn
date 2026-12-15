@@ -107,6 +107,36 @@ byte budget.
 
 ### Web
 
+- On a direct conversation URL the account session and sign-in options start
+  loading alongside the chat module. The shell consumes those requests once.
+- The Fil keeps every conversation available for filtering, keyboard navigation
+  and unread counts. For sections longer than 48 rows it mounts the visible
+  rows with a 420 px margin. Measured row heights replace estimates as they
+  become available. Focus, selection, the keyboard cursor and the scroll
+  anchor can keep individual rows mounted beyond that margin.
+- The web requests `listPages=1` on list streams and on conversations with
+  `list=1`. The latter can deliver the conversation with `state.listPending`
+  before building the list. A delegated opening includes the active requester's
+  agent so members can direct the conversation while the list loads.
+  A large snapshot uses `list-page` events of up
+  to 256 rows and 4 MiB each. A single larger row travels as consecutive
+  `{index, data, last}` fragments in the same event type. The reader joins
+  their UTF-8 JSON text in zero-based order before counting that row.
+  Oversized deltas use a fresh paged snapshot. The same 4 MiB limit applies
+  to the complete `batch`, including detail and inline list or delta. A split
+  batch uses the same fragment format and only its last part has a cursor.
+  The next batch commits the pages with `state.listCount` and
+  its cursor. A disconnect discards unfinished pages so that they cannot
+  trigger deletion of saved conversations. Older clients keep the inline
+  list. Switching conversations still uses one subscription per tab.
+  A list that stops progressing gets one early reconnect after 12 seconds.
+  Subsequent attempts allow 45 seconds between pages. Pings and repeated
+  pending notices do not extend that deadline. Only acceptance of a complete
+  snapshot clears the retry backoff for a paged subscription.
+- The web prepares one deserialized history for the next opening. Its first
+  reader takes ownership. Replacing or evicting the serialized entry also
+  drops the prepared copy. The ordered timeline can render immediately and
+  builds its indexes when an update, expansion or older page needs them.
 - Switching shows the selected conversation only. A saved copy opens in the same task as
   the click when it was read in this page; hovering, focusing or pressing a Fil row reads
   it from storage first. A copy the Fil shows as outdated (another turn, work in progress

@@ -1,7 +1,6 @@
 <script setup lang="ts">
-import type { ChatView } from '../../../../packages/contracts/chats'
 import type { ReadAheadRow } from '../fil-read-ahead'
-import type { FilItem } from '../signal'
+import type { Fil, FilItem } from '../signal'
 import {
   computed,
   inject,
@@ -13,7 +12,6 @@ import {
   watch,
 } from 'vue'
 import { useRouter } from 'vue-router'
-import { state } from '../api'
 import { waitLeft } from '../chat-wait'
 import { restoreConversation } from '../dismissals'
 import { filReadAhead } from '../fil-read-ahead'
@@ -45,6 +43,7 @@ import {
   toggleFilSection,
   visibleFilMenuControl,
 } from '../fil-view'
+import { useFilWindow } from '../fil-window'
 import {
   Check,
   CheckCheck,
@@ -62,10 +61,9 @@ import {
   X,
 } from '../icons'
 import { focusIsClipped, focusIsUnclaimed } from '../navigation-focus'
-import { localReads, markRead } from '../reads'
+import { markRead } from '../reads'
 import { typingTarget } from '../shortcuts'
 import {
-  filOf,
   filReadShortcutItem,
   filSections,
   filThread,
@@ -84,8 +82,10 @@ import MenuButton from './MenuButton.vue'
 // `embedded` places the Fil in the workspace sidebar, below the navigation; on phones it is
 // the whole home screen with the installation above it.
 const props = withDefaults(defineProps<{
-  chats: ChatView[]
+  fil: Fil
+  now: number
   selected?: string | null
+  returnKey?: string
   embedded?: boolean
   active?: boolean
   pointerOutsideConversation: boolean
@@ -101,23 +101,18 @@ const listScroller = ref<HTMLElement>()
 const filRoot = ref<HTMLElement>()
 const filId = useId()
 const cursor = ref<string | null>(null)
-const now = ref(Date.now())
-const clock = setInterval(() => now.value = Date.now(), 30000)
-onBeforeUnmount(() => clearInterval(clock))
-const fil = computed(() => filOf(props.chats, localReads, now.value, state.usableAgents))
-const views = computed(() => filViews(fil.value))
+const views = computed(() => filViews(props.fil))
 const query = computed(() => filter.value.trim().toLowerCase())
 const opened = (item: FilItem) => item.chatId === props.selected
 const current = (item: FilItem) => opened(item) || cursor.value === item.key
 // One list in sections. A folded section keeps the open conversation in view, and a filter
 // shows its matches in every section.
-const sections = computed(() => filSections(fil.value).map((section) => {
+const sections = computed(() => filSections(props.fil).map((section) => {
   const items = query.value
     ? section.items.filter(item => [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value)))
     : section.items
   const collapsed = !query.value && collapsedFilSections.value.includes(section.key)
   const rows = filThread(collapsed ? items.filter(opened) : items)
-    .map(row => ({ ...row, rowId: `${filId}-${row.item.key}` }))
   return {
     ...section,
     items,
@@ -132,6 +127,12 @@ const flat = computed(() => sections.value.flatMap(section => section.rows.map(r
 const peeked = ref<{ item: FilItem, placement: NonNullable<ReturnType<typeof filPreviewPlacement>> } | null>(null)
 const peekCard = ref<HTMLElement>()
 let peekTarget: HTMLElement | undefined
+const anchorKey = computed(() => filScrollAnchor.value?.key)
+const { rendered, viewport, measure: vMeasure } = useFilWindow(sections, filId, () => {
+  const focus = filFocusedControl.value
+  return [cursor.value, props.returnKey, props.selected && `chat:${props.selected}`, focus && 'key' in focus ? focus.key : null, anchorKey.value]
+})
+
 let peekTimer: ReturnType<typeof setTimeout> | undefined
 let hidePeekTimer: ReturnType<typeof setTimeout> | undefined
 let peekPointer: { x: number, y: number } | undefined
@@ -382,13 +383,16 @@ function readAll(items = views.value.unread) {
   void markRead(items.filter(item => isUnread(item) && item.readAt).map(item => ({ key: item.key, at: item.readAt! })))
 }
 
-function move(delta: number) {
+async function move(delta: number) {
   const items = flat.value
   if (!items.length)
     return
   const index = items.findIndex(item => item.key === cursor.value)
   const next = items[Math.min(items.length - 1, Math.max(0, index < 0 ? 0 : index + delta))]
   cursor.value = next.key
+  await nextTick()
+  if (cursor.value !== next.key)
+    return
   const row = listScroller.value?.querySelector(`[data-fil-key="${CSS.escape(next.key)}"]`)
   row?.scrollIntoView({ block: 'nearest' })
   row?.querySelector<HTMLButtonElement>('button')?.focus({ preventScroll: true })
@@ -452,7 +456,7 @@ function key(event: KeyboardEvent) {
   const shortcut = filRowShortcut(event.key, root, target, router.currentRoute.value.path)
   if (shortcut === 'j' || shortcut === 'k') {
     event.preventDefault()
-    move(shortcut === 'j' ? 1 : -1)
+    void move(shortcut === 'j' ? 1 : -1)
   }
   else if (shortcut === 'Enter' && cursor.value) {
     const item = flat.value.find(item => item.key === cursor.value)
@@ -512,6 +516,14 @@ function restoreScroll() {
     scroller.scrollTop = scrollTop
 }
 
+// A row can stay mounted for keyboard focus after the reader scrolls away.
+// Reveal it on live updates only when it was visible before the change.
+function rowInView(row: HTMLElement, scroller: HTMLElement, height = scroller.clientHeight) {
+  const bounds = row.getBoundingClientRect()
+  const top = scroller.getBoundingClientRect().top + scroller.clientTop
+  return bounds.bottom > top && bounds.top < top + height
+}
+
 function revealCurrentFilFocus() {
   const list = listScroller.value
   const fil = filRoot.value
@@ -538,8 +550,14 @@ function observeFilScrollport() {
   scrollportObserver = new ResizeObserver(() => {
     const currentScroller = activeScroller()
     const currentHeight = currentScroller?.clientHeight ?? 0
-    if (currentScroller === scroller && currentHeight > 0 && currentHeight < height)
-      revealCurrentFilFocus()
+    if (currentScroller)
+      viewport(currentScroller, list)
+    if (currentScroller && currentScroller === scroller && currentHeight > 0 && currentHeight < height) {
+      const row = document.activeElement?.closest<HTMLElement>('[data-fil-key]')
+      if (!row || rowInView(row, currentScroller, height))
+        revealCurrentFilFocus()
+    }
+
     scroller = currentScroller
     height = currentHeight
   })
@@ -548,13 +566,14 @@ function observeFilScrollport() {
     scrollportObserver.observe(hostScroller)
 }
 
-function onScroll(event: Event) {
+async function onScroll(event: Event) {
   if (!props.active)
     return
   const scroller = activeScroller()
   const list = listScroller.value
   if (!scroller || !list || event.currentTarget !== scroller)
     return
+  viewport(scroller, list)
 
   if (menuReturnTarget)
     settleMenuReturnFocus(menuReturnTarget)
@@ -578,6 +597,10 @@ function onScroll(event: Event) {
     return
   }
 
+  // A scrollbar jump can put every previously mounted row outside the window.
+  await nextTick()
+  if (!props.active || list !== listScroller.value || scroller !== activeScroller())
+    return
   const rows = list.querySelectorAll<HTMLElement>('[data-fil-key]')
   for (const row of rows) {
     const anchor = captureFilScrollAnchor(row.dataset.filKey!, top, row.getBoundingClientRect())
@@ -597,11 +620,12 @@ watch(() => props.active, async (active) => {
   restoreScroll()
 })
 
-function focusFilElement(target: HTMLElement | null | undefined) {
+function focusFilElement(target: HTMLElement | null | undefined, reveal = true) {
   if (!target)
     return false
   target.focus({ preventScroll: true })
-  target.scrollIntoView({ block: 'nearest' })
+  if (reveal)
+    target.scrollIntoView({ block: 'nearest' })
   return true
 }
 
@@ -614,6 +638,8 @@ watch(sections, async () => {
     return
 
   const row = active.closest<HTMLElement>('[data-fil-key]')
+  const scroller = row && activeScroller()
+  const visibleBeforeUpdate = !row || !scroller || rowInView(row, scroller)
   const previousIndex = row ? [...list.querySelectorAll<HTMLElement>('[data-fil-key]')].indexOf(row) : -1
   const sectionEl = active.closest<HTMLElement>('[data-fil-section]')
   const sectionKey = sectionEl?.dataset.filSection
@@ -640,7 +666,7 @@ watch(sections, async () => {
   }
 
   if (current === active) {
-    if (menuReturnTarget !== active) {
+    if (menuReturnTarget !== active && visibleBeforeUpdate) {
       revealCurrentFilFocus()
       // The DOM update can move scrollTop through browser scroll anchoring.
       if (menuScroll && rowMenuScroll === menuScroll)
@@ -670,14 +696,14 @@ watch(sections, async () => {
         : `button[data-fil-control="${control}"]`
       const target = nextRow.querySelector<HTMLButtonElement>(selector)
         ?? nextRow.querySelector<HTMLButtonElement>('button[data-fil-control="open"]')
-      focusFilElement(target)
+      focusFilElement(target, visibleBeforeUpdate)
       return
     }
 
     const destination = sections.value.find(section => section.items.some(entry => entry.key === key))
     if (destination) {
       const toggle = list.querySelector<HTMLButtonElement>(`[data-fil-section="${destination.key}"] button[aria-expanded]:not(:disabled)`)
-      if (focusFilElement(toggle))
+      if (focusFilElement(toggle, visibleBeforeUpdate))
         return
     }
 
@@ -1004,12 +1030,12 @@ onBeforeUnmount(() => {
         {{ filter ? `Nothing matches “${filter}”.` : 'No conversations yet.' }}
       </p>
       <section
-        v-for="section in sections"
+        v-for="section in rendered"
         :key="section.key"
         :aria-label="section.label"
         :data-fil-section="section.key"
       >
-        <div class="flex items-center gap-2 pl-1.5 pr-2 pt-3 pb-1">
+        <div v-measure :data-fil-heading="section.key" class="flex items-center gap-2 pl-1.5 pr-2 pt-3 pb-1">
           <button
             type="button"
             data-fil-section-control="toggle"
@@ -1037,8 +1063,10 @@ onBeforeUnmount(() => {
             Mark read
           </button>
         </div>
-        <template v-for="{ item, nested, rowId } in section.rows" :key="item.key">
+        <template v-for="{ item, nested, rowId, gap } in section.windowRows" :key="item.key">
+          <div v-if="gap" aria-hidden="true" :style="{ height: `${gap}px` }" />
           <article
+            v-measure
             :data-fil-key="item.key"
             :data-responsive-nav-fallback="`fil-row:${item.key}:more`"
             :data-fil-kind="item.kind"
@@ -1159,6 +1187,7 @@ onBeforeUnmount(() => {
             </MenuButton>
           </article>
         </template>
+        <div v-if="section.tail" aria-hidden="true" :style="{ height: `${section.tail}px` }" />
       </section>
     </div>
     <Teleport to="body">

@@ -19,6 +19,7 @@ import {
   onBeforeUnmount,
   provide,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -40,6 +41,7 @@ import { activityPathKey, expandFoldedKey } from '../activity-details'
 import {
   canDirectChat,
   canUseAgent,
+  chatAccessList,
   defaultAgent,
   readOnlyNotice,
 } from '../agent-use'
@@ -168,7 +170,12 @@ import {
   resumeSelectionReasoning,
   resumeSelectionSpeed,
 } from '../speeds'
-import { delegatedChatsKey, openSubagentKey, subagentState } from '../subagents'
+import {
+  delegatedChatsKey,
+  indexDelegatedChats,
+  openSubagentKey,
+  subagentState,
+} from '../subagents'
 import { iconButton } from '../ui'
 import { useLiveRun } from '../use-live-run'
 import { workspaceActionsKey } from '../workspace-actions'
@@ -189,7 +196,7 @@ import { chatPath } from '../workspace-links'
 const router = useRouter()
 const route = useRoute()
 const workspaceActions = inject(workspaceActionsKey)
-const detail = ref<ChatDetail | null>(null)
+const detail = shallowRef<ChatDetail | null>(null)
 const inactive = computed(() => !!detail.value?.lifecycle && detail.value.lifecycle !== 'active')
 const chatId = computed(() => typeof route.params.id === 'string' ? route.params.id : undefined)
 const draftAgent = computed(() => !chatId.value && typeof route.query.agent === 'string' ? route.query.agent : '')
@@ -436,7 +443,8 @@ provide(openSubagentKey, openSubagent)
 // Calls, folded runs and subagent steps open from the conversation's own history.
 provide(activityPathKey, () => streamPath.value)
 provide(expandFoldedKey, live.expandFolded)
-const delegatedChats = computed(() => new Map(chats.value.map(chat => [chat.id, chat])))
+const waitingForList = computed(() => live.restored.value || !!live.snapshot.value?.listPending)
+const delegatedChats = computed(() => indexDelegatedChats(chats.value, waitingForList.value))
 provide(delegatedChatsKey, delegatedChats)
 const runActive = computed(() => detail.value?.execution?.status === 'running')
 const subagentTeam = computed(() => activity.value?.teams.find(team => team.some(agent => agent.id === openedSubagent.value)))
@@ -459,7 +467,8 @@ function switcherAnchor() {
 }
 
 // A member without access to the conversation's agent reads it but cannot direct it.
-const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, chats.value))
+const accessList = computed(() => chatAccessList(chats.value, detail.value?.requester?.chatId, live.snapshot.value))
+const readOnly = computed(() => !!detail.value && !canDirectChat(state.usableAgents, detail.value, accessList.value))
 const error = ref('')
 const dismissedError = ref(false)
 // A turn whose message went back to its author is over: sending it again is the way on.
@@ -698,7 +707,7 @@ watch(timeline, (cards) => {
     outgoing.value = null
 })
 const selectedAgent = computed(() => state.agents.find(agent => agent.id === (detail.value?.agentId || agentId.value)))
-const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, chats.value) : '')
+const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, accessList.value) : '')
 // A conversation still loading names no agent yet; a new one names the agent it will start with.
 const headerAgent = computed(() => route.params.id && !heading.value ? '' : heading.value?.agentName || selectedAgent.value?.name || 'Main agent')
 // The phone title button's description carries what its subtitle shows, then the harness and route.
@@ -736,7 +745,13 @@ function switchedCodingAgent(value: Provider) {
 }
 
 const switchingProvider = computed(() => !!detail.value?.execution && chosenProvider.value !== currentProvider.value)
-const planEnabled = chatPlanEnabled
+// A current conversation may arrive before the first page of the Fil.
+const planEnabled = computed(() => {
+  const snapshot = live.snapshot.value
+  return !live.restored.value && snapshot?.listPending
+    ? snapshot.planTurnsEnabled ?? chatPlanEnabled.value
+    : chatPlanEnabled.value
+})
 // An accepted queued Plan request can still be edited without dropping its boundary.
 const planAllowed = computed(() => planEnabled.value || pending.value.some(message => message.id === editing.value && message.plan))
 const planAvailable = computed(() => providers[chosenProvider.value].planTurns)
@@ -902,9 +917,16 @@ watch([draft, planning], () => {
   }
 }, { flush: 'sync' })
 watch(agentId, validateProject, { flush: 'sync' })
-// A list-only batch reuses the previous chat. Reapplying it would undo a title
-// already saved here while its new conversation snapshot is still in flight.
-watch(() => live.snapshot.value?.chat, (chat) => {
+// A full list can repeat the previous conversation after a rename has
+// already succeeded. Keep the saved title until the server advances it.
+watch(() => live.snapshot.value?.chat, (chat, previous) => {
+  const local = detail.value
+  if (chat && previous?.id === chat.id && local?.id === chat.id
+    && chat.revision === previous.revision && chat.title === previous.title && local.title !== chat.title) {
+    detail.value = { ...chat, title: local.title }
+    return
+  }
+
   detail.value = chat ?? null
 }, { immediate: true })
 watch(live.snapshot, (value) => {

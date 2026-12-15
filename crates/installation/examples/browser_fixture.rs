@@ -225,6 +225,21 @@ async fn main() -> Result<()> {
                     .filter_map(|chat| db.run(&chat.id).transpose())
                     .collect::<cairn_installation::error::Result<Vec<_>>>()?
                     .into(),
+                "seedConversations" => {
+                    let count = args[0].as_u64().unwrap_or_default().min(10000);
+                    let now = cairn_installation::config::now();
+                    for i in 0..count {
+                        let time = now - (i as i64 + 1) * 60000;
+                        db.save_conversation_boundary(&json!({
+                            "id": cairn_installation::config::id(),
+                            "agentId": cairn_installation::config::MAIN_AGENT_ID,
+                            "title": format!("Performance fixture {i:05}"),
+                            "createdAt": time,
+                            "updatedAt": time,
+                        }))?;
+                    }
+                    Value::Null
+                }
                 "chatRun" => {
                     let chat_id = string(0);
                     let chat = db

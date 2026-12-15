@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { workingStep } from '../src/signal'
 import {
   currentSubagents,
+  indexDelegatedChats,
   subagentState,
   subagentSummary,
   subagentTeams,
@@ -420,6 +421,10 @@ describe('delegated tasks', () => {
     expect(state(view('a', { status: 'succeeded', paused: true, pendingQuestions: 1 }))).toEqual(['stopped', 'Stopped'])
     expect(state(view('a', { status: 'running', paused: true, pendingQuestions: 2 }))).toEqual(['stopped', 'Stopped'])
     expect(state(view('a', { status: 'failed' }))).toEqual(['failed', 'Failed'])
+    const pending = indexDelegatedChats([], true)
+    expect(subagentState(agent!, false, pending)).toBe('loading')
+    expect(subagentSummary(agent!, false, pending)).toBe('Checking conversation status…')
+    expect(subagentState(agent!, false, indexDelegatedChats([view('a')], false))).toBe('running')
     expect(state()).toEqual(['stopped', 'Conversation deleted'])
   })
 

@@ -6,7 +6,13 @@ import {
   vi,
 } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { reloadWebApp, startWebUpdates, webUpdate } from '../src/web-update'
+import {
+  preloadQuietly,
+  reloadWebApp,
+  startWebUpdates,
+  webUpdate,
+  whenPageIdle,
+} from '../src/web-update'
 
 const buildId = 'a'.repeat(64)
 let browser: EventTarget & {
@@ -133,6 +139,48 @@ it('does not describe application errors as an update', async () => {
   await expect(router.push('/tasks')).rejects.toBe(failure)
   expect(webUpdate.loadFailed).toBe(false)
   expect(errorLog).toHaveBeenCalledWith(failure)
+})
+
+it('preloads once after a hidden tab becomes visible and reconnects, unless unmounted', () => {
+  const network = { onLine: true }
+  vi.stubGlobal('navigator', network)
+  const load = vi.fn()
+  document.hidden = true
+  const stop = whenPageIdle(load)
+  vi.advanceTimersByTime(4000)
+  expect(load).not.toHaveBeenCalled()
+  document.hidden = false
+  document.dispatchEvent(new Event('visibilitychange'))
+  network.onLine = false
+  browser.dispatchEvent(new Event('offline'))
+  vi.advanceTimersByTime(4000)
+  expect(load).not.toHaveBeenCalled()
+  network.onLine = true
+  browser.dispatchEvent(new Event('online'))
+  vi.advanceTimersByTime(1000)
+  expect(load).toHaveBeenCalledTimes(1)
+  const cancel = whenPageIdle(load)
+  cancel()
+  browser.dispatchEvent(new Event('online'))
+  vi.advanceTimersByTime(4000)
+  expect(load).toHaveBeenCalledTimes(1)
+  stop()
+})
+
+it('only ignores the failed speculative import, even when navigation needs that chunk later', async () => {
+  const failure = new TypeError('Failed to fetch dynamically imported module')
+  const router = routerFor(failure)
+  await router.push('/')
+  const failed = (payload: Error) => browser.dispatchEvent(Object.assign(new Event('vite:preloadError'), { payload }))
+  failed(failure)
+  preloadQuietly(Promise.reject(failure))
+  await vi.advanceTimersByTimeAsync(1)
+  expect(webUpdate.loadFailed).toBe(false)
+  failed(new Error('unrelated chunk'))
+  await vi.advanceTimersByTimeAsync(1)
+  expect(webUpdate.loadFailed).toBe(true)
+  await expect(router.push('/tasks')).rejects.toBe(failure)
+  expect(webUpdate.destination).toBe('/installations/demo/tasks')
 })
 
 it('keeps preload errors rejected and clears recovery after successful navigation', async () => {

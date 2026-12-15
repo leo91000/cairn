@@ -384,6 +384,13 @@ for (const movement of ['already at the end', 'scrolling back down', 'scrolling 
       await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text: 'Follow this reply. fixture:chat-hang' })
       await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('running')
 
+      // The execution can be running before the fixture records the user message,
+      // introduction and command. The growing reply must follow all three.
+      await expect.poll(() => workspace.service.store.events(chat.id)
+        .filter(event => event.type === 'item.completed')
+        .map(event => event.payload?.item))
+        .toContainEqual(expect.objectContaining({ type: 'command_execution' }))
+
       const stream = (text: string) => workspace.service.store.event(chat.id, 'item.updated', text, {
         item: { id: 'stream', type: 'agent_message', text },
       })

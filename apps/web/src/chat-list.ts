@@ -1,5 +1,10 @@
 import type { ChatView } from '../../../packages/contracts/chats'
-import { onScopeDispose, ref, watch } from 'vue'
+import {
+  onScopeDispose,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
 import { getChat } from '../../../packages/contracts/generated/getChat'
 import { ApiError, apiOnce, state } from './api'
 import { documentLifetime } from './document-lifetime'
@@ -13,7 +18,8 @@ import { cacheSession, useLiveRun } from './use-live-run'
 import { captureWorkspaceDraftScope, reconcileMissingConversationDrafts } from './workspace-drafts'
 
 // Active conversations known to the shell: the Fil, search and badges.
-export const chatList = ref<ChatView[]>([])
+// Stream updates replace the list. Avoid proxying every field of thousands of rows.
+export const chatList = shallowRef<ChatView[]>([])
 // A conversation's stream carries the list, which then needs no stream of its own: each
 // tab keeps one live stream within its account's stream capacity.
 export const chatListCarried = ref(false)
@@ -74,7 +80,7 @@ function forgetRemoved(previous: ChatView[], chats: ChatView[], spareRecent = fa
   // A list another tab saved may hold a conversation created after the server list read here:
   // only one older than the newest the server lists, by the server's clock, is gone then. With
   // nothing listed, every saved conversation is gone.
-  const newest = chats.length ? Math.max(...chats.map(chat => chat.createdAt)) : Number.POSITIVE_INFINITY
+  const newest = chats.length ? chats.reduce((latest, chat) => Math.max(latest, chat.createdAt), Number.NEGATIVE_INFINITY) : Number.POSITIVE_INFINITY
   const removed = previous.filter(chat => !listed.has(chat.id) && (!spareRecent || chat.createdAt < newest - RECENT))
   if (!removed.length)
     return
@@ -203,14 +209,16 @@ async function checkConversationDrafts(chats: ChatView[]) {
 export function publishChats(chats: ChatView[], options: { saved?: boolean, planTurnsEnabled?: boolean } = {}) {
   if (options.saved && known)
     return
-  // The first server list may follow a saved one, perhaps saved by another tab.
-  if (!options.saved && known)
+  // Compact conversation batches reuse the same list. Only a new snapshot
+  // can remove a conversation or change which drafts need confirmation.
+  const changed = !served || chatList.value !== chats
+  if (changed && !options.saved && known)
     forgetRemoved(chatList.value, chats, !served)
   served ||= !options.saved
   chatList.value = chats
   chatPlanEnabled.value = options.planTurnsEnabled === true
   known = true
-  if (!options.saved)
+  if (changed && !options.saved)
     void checkConversationDrafts(chats)
   // A snapshot that keeps the same list and Plan setting saves nothing again.
   const planTurnsEnabled = options.planTurnsEnabled === true

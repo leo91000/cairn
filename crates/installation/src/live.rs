@@ -38,6 +38,7 @@ struct Scope {
     /// A conversation's stream also carries the list, so a browser tab reading a
     /// conversation keeps a single stream within its account's stream capacity.
     with_list: bool,
+    defer_list: bool,
 }
 
 impl Scope {
@@ -46,6 +47,7 @@ impl Scope {
             id: id.to_owned(),
             account: account.to_owned(),
             with_list: false,
+            defer_list: false,
         }
     }
 
@@ -59,7 +61,7 @@ impl Scope {
     }
 
     fn carries_list(&self) -> bool {
-        self.list() || (self.single_chat() && self.with_list)
+        self.list() || (self.with_list && !self.defer_list)
     }
 }
 
@@ -210,6 +212,15 @@ struct State {
     execution: Value,
     chat: Value,
     artifacts: Vec<Value>,
+    /// With listPages=1 a conversation arrives before its subscription's list.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    list_pending: bool,
+    /// The active requester's agent while the subscriber is waiting for its list.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_agent_id: Option<String>,
+    /// Number of rows sent as list-page events immediately before this batch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    list_count: Option<usize>,
     /// The revision of saved history, which deletion leaves unchanged.
     history_revision: Value,
     #[serde(
@@ -556,7 +567,19 @@ fn read_page(
     if let Some(chat) = chat.as_object_mut() {
         chat.remove("execution");
     }
+    // Delegated conversations can also be directed through their requester.
+    // Resolve it in the same read as the detail, without waiting for the list.
+    let requester_agent_id = if scope.defer_list
+        && let Some(id) = chat["requester"]["chatId"].as_str()
+    {
+        db.conversation(id)?.map(|requester| requester.agent_id)
+    } else {
+        None
+    };
     let state = State {
+        list_pending: false,
+        requester_agent_id,
+        list_count: None,
         plan_turns_enabled: crate::chat_plan_settings::view(db)?.enabled,
         artifacts: artifacts(db, chat_id)?,
         execution,
@@ -658,10 +681,14 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         recent,
         resume: true,
     };
-    let first = page(&s, scope.clone(), request).await?;
+    let paged = input.query.get("listPages").is_some_and(|v| v == "1");
+    let mut opening = scope.clone();
+    opening.defer_list = paged && scope.with_list && scope.single_chat();
+    let first = page(&s, opening, request).await?;
     let subscription = Subscription {
         s,
         scope,
+        paged,
         window,
         changes,
         cursor: after,
@@ -673,10 +700,22 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         read_at: Instant::now(),
         list_refresh_at: None,
     };
-    let stream = futures_util::stream::try_unfold(subscription, |mut subscription| async move {
-        let event = subscription.next().await?;
-        Ok::<_, Error>(event.map(|event| (event, subscription)))
-    });
+    let stream = futures_util::stream::try_unfold(
+        (subscription, ListPages::default()),
+        move |(mut subscription, mut pages)| async move {
+            if let Some(event) = pages.next()? {
+                return Ok::<_, Error>(Some((event, (subscription, pages))));
+            }
+            let Some(mut batch) = subscription.next().await? else {
+                return Ok(None);
+            };
+            if paged {
+                pages.take_list(&mut batch)?;
+            }
+            pages.commit = Some(Commit::new(batch, subscription.cursor, paged)?);
+            Ok(pages.next()?.map(|event| (event, (subscription, pages))))
+        },
+    );
     Ok((
         [("x-accel-buffering", "no")],
         Sse::new(stream).keep_alive(
@@ -688,9 +727,172 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
         .into_response())
 }
 
+// Keep a single list snapshot across the stream's credit-controlled frames.
+// Only the final batch carries a cursor. An interrupted page sequence can be
+// discarded without applying removals or advancing the reader's history.
+const LIST_PAGE_ROWS: usize = 256;
+// Leave room in the direct reader's 8 MB frame for the rest of the batch.
+const LIST_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+fn requires_list_pages(count: usize, payload: &impl Serialize) -> Result<bool> {
+    Ok(count > LIST_PAGE_ROWS || crate::validation::encoded_size(payload)? > LIST_PAGE_BYTES)
+}
+
+fn list_page_end(rows: &[Value], start: usize) -> Result<usize> {
+    let mut bytes = 2; // JSON array brackets
+    let mut end = start;
+    for row in rows[start..].iter().take(LIST_PAGE_ROWS) {
+        bytes += crate::validation::encoded_size(row)? + usize::from(end > start);
+        if bytes > LIST_PAGE_BYTES {
+            break;
+        }
+        end += 1;
+    }
+    Ok(end)
+}
+
+type ListUpdate = (Option<Arc<Vec<Value>>>, Option<ChatChanges>);
+
+// Grouped waits can contain many large observations. Both list rows and
+// the enclosing batch (which also carries the active chat) need a bound.
+struct SplitJson {
+    json: String,
+    offset: usize,
+    index: usize,
+}
+
+impl SplitJson {
+    fn new(json: String) -> Self {
+        Self {
+            json,
+            offset: 0,
+            index: 0,
+        }
+    }
+
+    fn next_part(&mut self, kind: &str) -> Result<Event> {
+        // Compact JSON contains no raw control characters. Embedding it as
+        // a JSON string can at most double the bytes (quotes, backslashes).
+        const PART_BYTES: usize = (LIST_PAGE_BYTES - 128) / 2;
+        let end = self.json.floor_char_boundary(self.offset + PART_BYTES);
+        let event = Event::default()
+            .event(kind)
+            .json_data(serde_json::json!({
+                "index": self.index,
+                "data": &self.json[self.offset..end],
+                "last": end == self.json.len(),
+            }))
+            .map_err(Error::internal)?;
+        self.offset = end;
+        self.index += 1;
+        Ok(event)
+    }
+}
+
+enum Commit {
+    Inline(Event),
+    Split(SplitJson, i64),
+}
+
+impl Commit {
+    fn new(batch: impl Serialize, cursor: i64, paged: bool) -> Result<Self> {
+        if paged {
+            // Serialize once to include detail, changes and inline lists in
+            // the same budget. A large detail can exceed it even on its own.
+            let json = serde_json::to_string(&batch).map_err(Error::internal)?;
+            if json.len() > LIST_PAGE_BYTES {
+                return Ok(Self::Split(SplitJson::new(json), cursor));
+            }
+            return Ok(Self::Inline(
+                Event::default()
+                    .event("batch")
+                    .id(cursor.to_string())
+                    .data(json),
+            ));
+        }
+
+        let event = Event::default()
+            .event("batch")
+            .id(cursor.to_string())
+            .json_data(batch)
+            .map_err(Error::internal)?;
+        Ok(Self::Inline(event))
+    }
+}
+
+#[derive(Default)]
+struct ListPages {
+    split: Option<SplitJson>,
+    rows: Option<Arc<Vec<Value>>>,
+    offset: usize,
+    commit: Option<Commit>,
+}
+
+impl ListPages {
+    fn take_list(&mut self, batch: &mut Batch) -> Result<()> {
+        if let Some(state) = &mut batch.state
+            && let Some(chats) = &state.chats
+            && requires_list_pages(chats.len(), chats.as_ref())?
+        {
+            state.list_count = Some(chats.len());
+            self.rows = state.chats.take();
+            self.offset = 0;
+        }
+        Ok(())
+    }
+
+    fn next(&mut self) -> Result<Option<Event>> {
+        let Some(rows) = &self.rows else {
+            return match self.commit.take() {
+                None => Ok(None),
+                Some(Commit::Inline(event)) => Ok(Some(event)),
+                Some(Commit::Split(mut split, cursor)) => {
+                    let event = split.next_part("batch")?;
+                    if split.offset == split.json.len() {
+                        return Ok(Some(event.id(cursor.to_string())));
+                    }
+                    self.commit = Some(Commit::Split(split, cursor));
+                    Ok(Some(event))
+                }
+            };
+        };
+
+        let mut split = if let Some(split) = self.split.take() {
+            split
+        } else {
+            let end = list_page_end(rows, self.offset)?;
+            if end > self.offset {
+                let event = Event::default()
+                    .event("list-page")
+                    .json_data(&rows[self.offset..end])
+                    .map_err(Error::internal)?;
+                self.offset = end;
+                if end == rows.len() {
+                    self.rows = None;
+                }
+                return Ok(Some(event));
+            }
+
+            SplitJson::new(serde_json::to_string(&rows[self.offset]).map_err(Error::internal)?)
+        };
+
+        let event = split.next_part("list-page")?;
+        if split.offset < split.json.len() {
+            self.split = Some(split);
+        } else {
+            self.offset += 1;
+            if self.offset == rows.len() {
+                self.rows = None;
+            }
+        }
+        Ok(Some(event))
+    }
+}
+
 struct Subscription {
     s: Arc<Service>,
     scope: Scope,
+    paged: bool,
     window: bool,
     changes: tokio::sync::watch::Receiver<u64>,
     cursor: i64,
@@ -718,7 +920,7 @@ impl Subscription {
         page(&self.s, self.scope.clone(), request).await
     }
 
-    async fn next(&mut self) -> Result<Option<Event>> {
+    async fn next(&mut self) -> Result<Option<Batch>> {
         loop {
             if self.s.shutdown.is_cancelled() {
                 return Ok(None);
@@ -734,18 +936,19 @@ impl Subscription {
                 self.changes.borrow_and_update();
             }
             let opening = self.pending.is_some();
-            if let Some((batch, has_backlog)) = self.poll().await? {
-                let event = Event::default()
-                    .event("batch")
-                    .id(self.cursor.to_string())
-                    .json_data(batch)
-                    .map_err(Error::internal)?;
+            if let Some((mut batch, has_backlog)) = self.poll().await? {
+                if self.scope.with_list
+                    && self.list.is_none()
+                    && let Some(state) = &mut batch.state
+                {
+                    state.list_pending = true;
+                }
                 // Coalesce live updates without delaying the opening page or
                 // throttling pages already stored for replay.
                 if !opening && !has_backlog {
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                return Ok(Some(event));
+                return Ok(Some(batch));
             }
             tokio::select! {
                 () = self.s.shutdown.cancelled() => return Ok(None),
@@ -763,17 +966,26 @@ impl Subscription {
 
     /// A compact stream compares its state without the list: the connection's first
     /// list is sent whole, later ones only as the conversations that changed.
-    fn take_list(&mut self, state: &mut State) -> (Option<Arc<Vec<Value>>>, Option<ChatChanges>) {
+    fn take_list(&mut self, state: &mut State) -> Result<ListUpdate> {
         let Some(chats) = state.chats.take() else {
-            return (None, None);
+            return Ok((None, None));
         };
         let Some(previous) = self.list.replace(chats.clone()) else {
-            return (Some(chats), None);
+            return Ok((Some(chats), None));
         };
         if Arc::ptr_eq(&previous, &chats) {
-            return (None, None);
+            return Ok((None, None));
         }
-        (None, ChatChanges::between(&previous, &chats))
+        let changes = ChatChanges::between(&previous, &chats);
+        // A bulk update can exceed the same event limit as an opening list.
+        // Fall back to an atomic paged snapshot, preserving the new order.
+        if self.paged
+            && let Some(delta) = &changes
+            && requires_list_pages(delta.upserts.len(), delta)?
+        {
+            return Ok((Some(chats), None));
+        }
+        Ok((None, changes))
     }
 
     /// Reads the next page; returns a batch when it carries anything new.
@@ -841,7 +1053,7 @@ impl Subscription {
             self.cursor = 0;
         }
         self.history = Some(current.history.clone());
-        let (full_list, chat_changes) = self.take_list(&mut current.state);
+        let (full_list, chat_changes) = self.take_list(&mut current.state)?;
         let changed = self.previous.as_ref() != Some(&current.state);
         let state = (changed || full_list.is_some()).then(|| State {
             chats: full_list.or_else(|| current.state.chats.clone()),
@@ -994,6 +1206,7 @@ pub async fn opening(s: Arc<Service>, id: &str, input: &Input) -> Result<Value> 
         changes: s.store.subscribe(),
         s,
         scope,
+        paged: false,
         window: true,
         cursor: 0,
         pending: Some(first),

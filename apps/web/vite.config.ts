@@ -44,6 +44,18 @@ export default defineConfig({
     outDir: fileURLToPath(new URL('../../dist', import.meta.url)),
     emptyOutDir: true,
     chunkSizeWarningLimit: 400,
+    // Vite marks a stylesheet as seen before the request succeeds. Deliver
+    // styles with the shell so a failed idle import cannot leave other
+    // routes without shared control or graph styles.
+    cssCodeSplit: false,
+    // WebKit can retain a failed modulepreload across reloads. Let import()
+    // fetch its own entry so recovery retries the request. Keep its dependencies
+    // and the initial document's preloads parallel.
+    modulePreload: {
+      resolveDependencies: (entry, deps, { hostType }) => hostType === 'js'
+        ? deps.filter(dep => dep !== entry)
+        : deps,
+    },
     rolldownOptions: {
       input: { default: fileURLToPath(new URL('index.html', import.meta.url)), beacon: fileURLToPath(new URL('beacon.html', import.meta.url)) },
       output: {

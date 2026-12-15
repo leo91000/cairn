@@ -10,6 +10,12 @@ export interface LiveState {
   historyRevision?: string
   execution: ConversationExecution | null
   chat: ChatDetail | null
+  /** This stream owns the sidebar but delivers its first list after the conversation. */
+  listPending?: boolean
+  /** Active requesting conversation's agent while the list is pending. */
+  requesterAgentId?: string
+  /** The next batch commits exactly this many rows from preceding list-page events. */
+  listCount?: number
   chats?: ChatView[]
   artifacts: Deliverable[]
 }

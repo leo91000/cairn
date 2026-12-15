@@ -26,6 +26,7 @@ class Source extends EventTarget {
 beforeEach(() => {
   vi.useFakeTimers()
   state.redirecting = false
+  state.transportRoute = 'relay'
   Source.instances = []
   vi.stubGlobal('EventSource', Source)
   vi.stubGlobal('window', new EventTarget())
@@ -212,4 +213,212 @@ it('suspends live streams during navigation and resumes even when direct remains
   state.redirecting = true
   state.redirecting = false
   expect(Source.instances).toHaveLength(2)
+})
+
+it('publishes paged lists atomically and drops unfinished pages on reconnect', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn())
+  const page = (source: Source, id: string) => source.dispatchEvent(new MessageEvent('list-page', { data: JSON.stringify([{ id }]) }))
+  const batch = JSON.stringify({
+    events: [],
+    more: false,
+    reset: false,
+    state: { listCount: 2 },
+  })
+  page(Source.instances[0], 'abandoned')
+  connection.reconnect()
+  const source = Source.instances[1]
+  page(source, 'first')
+  page(source, 'last')
+  expect(accept).not.toHaveBeenCalled()
+  source.batch('7', batch)
+  expect(accept.mock.calls[0][0].state).toEqual({ chats: [{ id: 'first' }, { id: 'last' }] })
+  page(source, 'incomplete')
+  source.batch('8', batch)
+  expect(accept).toHaveBeenCalledTimes(1)
+  expect(source.closed).toBe(true)
+  vi.advanceTimersByTime(500)
+  expect(Source.instances[2].url).toContain('after=7')
+  connection.close()
+})
+
+it('does not retry a delivered list while an earlier batch is still loading content', async () => {
+  const gate = Promise.withResolvers<void>()
+  const accept = vi.fn().mockReturnValueOnce(gate.promise)
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const source = Source.instances[0]
+  source.batch('1', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+  source.batch('2', '{"events":[],"reset":false,"more":false,"state":{"chats":[]}}')
+  await vi.advanceTimersByTimeAsync(13000)
+  expect(source.closed).toBe(false)
+  expect(accept.mock.calls[0][2].aborted).toBe(false)
+  expect(accept).toHaveBeenCalledTimes(1)
+  gate.resolve()
+  await vi.advanceTimersByTimeAsync(0)
+  expect(accept.mock.calls[1][0].state.chats).toEqual([])
+  connection.close()
+})
+
+it('finishes the opening list before switching a healthy relay to direct', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const relay = Source.instances[0]
+  relay.batch('1', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+  relay.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"chat"}]' }))
+  state.transportRoute = 'direct'
+  window.dispatchEvent(new Event('cairn-transport-change'))
+  expect(relay.closed).toBe(false)
+  relay.batch('2', '{"events":[],"reset":false,"more":false,"state":{"listCount":1}}')
+  expect(accept.mock.calls[1][0].state.chats).toEqual([{ id: 'chat' }])
+  expect(relay.closed).toBe(true)
+  expect(Source.instances[1].url).toContain('after=2')
+  connection.close()
+})
+
+it('recovers a stalled list once without publishing a prefix or looping on a slow server', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  const first = Source.instances[0]
+  first.batch('5', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+  vi.advanceTimersByTime(9000)
+  first.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"partial"}]' }))
+  vi.advanceTimersByTime(9000)
+  expect(first.closed).toBe(false)
+  first.dispatchEvent(new MessageEvent('ping'))
+  vi.advanceTimersByTime(3500)
+  expect(first.closed).toBe(true)
+  expect(Source.instances[1].url).toContain('after=5')
+  expect(accept).toHaveBeenCalledTimes(1)
+  vi.advanceTimersByTime(15000)
+  expect(Source.instances[1].closed).toBe(false)
+  Source.instances[1].batch('6', '{"events":[],"reset":false,"more":false,"state":{"chats":[]}}')
+  expect(accept.mock.calls[1][0].state.chats).toEqual([])
+  vi.advanceTimersByTime(15000)
+  expect(Source.instances[1].closed).toBe(false)
+  connection.close()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('requires list progress on subsequent attempts even while pings and pending batches arrive', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/c/stream', accept, vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  vi.advanceTimersByTime(12500)
+  const second = Source.instances[1]
+  const pending = '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}'
+  second.batch('5', pending)
+  vi.advanceTimersByTime(35000)
+  second.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"abandoned"}]' }))
+  for (let i = 0; i < 4; i++) {
+    vi.advanceTimersByTime(10000)
+    second.dispatchEvent(new MessageEvent('ping'))
+  }
+
+  expect(second.closed).toBe(false)
+  vi.advanceTimersByTime(5000)
+  expect(second.closed).toBe(true)
+  vi.advanceTimersByTime(1000)
+  const third = Source.instances[2]
+  third.batch('6', pending)
+  vi.advanceTimersByTime(30000)
+  third.batch('7', pending)
+  vi.advanceTimersByTime(15000)
+  expect(third.closed).toBe(true)
+  expect(accept.mock.calls.every(([batch]) => !batch.state.chats)).toBe(true)
+  connection.close()
+})
+
+it('backs off after interrupted lists until one is accepted', () => {
+  const connection = liveConnection('/chats/c/stream', vi.fn(), vi.fn(), undefined, undefined, '&list=1&listPages=1')
+  for (const delay of [500, 1000, 2000]) {
+    const source = Source.instances.at(-1)!
+    source.batch('1', '{"events":[],"reset":false,"more":false,"state":{"listPending":true}}')
+    source.onerror?.()
+    vi.advanceTimersByTime(delay - 1)
+    expect(Source.instances.at(-1)).toBe(source)
+    vi.advanceTimersByTime(1)
+    expect(Source.instances.at(-1)).not.toBe(source)
+  }
+
+  const recovered = Source.instances.at(-1)!
+  recovered.batch('2', '{"events":[],"reset":false,"more":false,"state":{"chats":[]}}')
+  recovered.onerror?.()
+  vi.advanceTimersByTime(500)
+  expect(Source.instances.at(-1)).not.toBe(recovered)
+  connection.close()
+})
+
+it('assembles a split row between pages and rejects missing or interrupted pieces', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
+  const page = (data: unknown) => Source.instances.at(-1)!.dispatchEvent(new MessageEvent('list-page', { data: JSON.stringify(data) }))
+  const first = { index: 0, last: false, data: '{"id":"large","text":"🚀' }
+  const last = { index: 1, last: true, data: 'end"}' }
+  page(first)
+  connection.reconnect()
+  page(last)
+  expect(Source.instances.at(-1)!.closed).toBe(true)
+  connection.reconnect()
+  page(first)
+  Source.instances.at(-1)!.batch('1')
+  expect(Source.instances.at(-1)!.closed).toBe(true)
+  connection.reconnect()
+  page(first)
+  page([{ id: 'unexpected' }])
+  expect(Source.instances.at(-1)!.closed).toBe(true)
+  connection.reconnect()
+  page([{ id: 'before' }])
+  page(first)
+  page(last)
+  page([{ id: 'after' }])
+  expect(accept).not.toHaveBeenCalled()
+  Source.instances.at(-1)!.batch('2', '{"events":[],"reset":false,"more":false,"state":{"listCount":3}}')
+  expect(accept.mock.calls[0][0].state.chats).toEqual([{ id: 'before' }, { id: 'large', text: '🚀end' }, { id: 'after' }])
+  connection.close()
+})
+
+it('only accepts a split commit after its last part, including a delta or paged snapshot', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
+  const source = Source.instances[0]
+  const start = () => source.batch('', JSON.stringify({ index: 0, last: false, data: '{"events":[],"reset":false,"more":false,' }))
+  const finish = (id: string, data: string) => source.batch(id, JSON.stringify({ index: 1, last: true, data }))
+  source.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"one"}]' }))
+  start()
+  expect(accept).not.toHaveBeenCalled()
+  finish('7', '"state":{"listCount":1}}')
+  expect(accept.mock.calls[0][0].state.chats).toEqual([{ id: 'one' }])
+  start()
+  expect(accept).toHaveBeenCalledTimes(1)
+  finish('8', '"chatChanges":{"upserts":[{"id":"two"}],"removed":[]}}')
+  expect(accept.mock.calls[1][0].chatChanges.upserts).toEqual([{ id: 'two' }])
+  start()
+  source.onerror?.()
+  vi.advanceTimersByTime(500)
+  expect(Source.instances[1].url).toContain('after=8')
+  Source.instances[1].batch('9', JSON.stringify({ index: 1, last: true, data: '"state":{}}' }))
+  expect(Source.instances[1].closed).toBe(true)
+  expect(accept).toHaveBeenCalledTimes(2)
+  connection.close()
+})
+
+it('accepts a complete list past 100,000 rows without reopening the stream', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
+  const source = Source.instances[0]
+  const count = 100001
+  for (let offset = 0; offset < count; offset += 256) {
+    const rows = Array.from({ length: Math.min(count - offset, 256) }, (_, index) => ({ id: `chat-${offset + index}` }))
+    source.dispatchEvent(new MessageEvent('list-page', { data: JSON.stringify(rows) }))
+  }
+
+  source.batch('1', JSON.stringify({
+    events: [],
+    more: false,
+    reset: false,
+    state: { listCount: count },
+  }))
+  expect(accept).toHaveBeenCalledTimes(1)
+  expect(accept.mock.calls[0][0].state.chats.at(-1).id).toBe('chat-100000')
+  expect(source.closed).toBe(false)
+  connection.close()
 })

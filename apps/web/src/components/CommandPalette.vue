@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
 
+import type { FilItem } from '../signal'
 import {
   computed,
   nextTick,
@@ -38,15 +39,14 @@ import {
   menuTrigger,
   responsiveNavKey,
 } from '../navigation-focus'
-import { localReads } from '../reads'
 import { modifier } from '../shortcuts'
-import { filOf, filViews } from '../signal'
 import { setThemePreference, themePreference } from '../theme'
 import { chatPath } from '../workspace-links'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 
 // Universal search with direct actions: conversations, agents, projects and skills.
+const props = defineProps<{ unread: FilItem[] }>()
 const emit = defineEmits<{
   close: []
   shortcuts: []
@@ -71,7 +71,7 @@ type Command = {
   keywords?: string
 } & ({ to: string } | { create: string } | { createForAgent: string } | { run: () => void })
 
-const commands = computed<Command[]>(() => {
+const actions = computed<Command[]>(() => {
   const items: Command[] = [
     {
       id: 'new',
@@ -154,8 +154,36 @@ const commands = computed<Command[]>(() => {
     }
   }
 
-  const fil = filOf(chatList.value, localReads, undefined, state.usableAgents)
-  for (const item of filViews(fil).unread) {
+  return items
+})
+
+const recentChats = computed(() => chatList.value.toSorted((a, b) => b.updatedAt - a.updatedAt))
+
+function conversationCommands(limit = Number.POSITIVE_INFINITY) {
+  const items: Command[] = []
+  const needs = new Set(props.unread.map(item => item.key))
+  for (const chat of recentChats.value) {
+    if (needs.has(`chat:${chat.id}`))
+      continue
+    items.push({
+      id: `chat-${chat.id}`,
+      group: 'Conversations',
+      label: chat.title || 'New conversation',
+      hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
+      avatar: { name: chat.agentName, key: chat.agentId },
+      to: chatPath(chat),
+    })
+    if (items.length === limit)
+      break
+  }
+
+  return items
+}
+
+// Only build the full search index once the user enters a query.
+const commands = computed<Command[]>(() => {
+  const items = [...actions.value]
+  for (const item of props.unread) {
     items.push({
       id: `need-${item.key}`,
       group: 'To read',
@@ -166,19 +194,8 @@ const commands = computed<Command[]>(() => {
     })
   }
 
-  const needs = new Set(filViews(fil).unread.map(item => item.key))
-  for (const chat of [...chatList.value].sort((a, b) => b.updatedAt - a.updatedAt)) {
-    if (!needs.has(`chat:${chat.id}`)) {
-      items.push({
-        id: `chat-${chat.id}`,
-        group: 'Conversations',
-        label: chat.title || 'New conversation',
-        hint: [chat.agentName, chat.projectName].filter(Boolean).join(' · '),
-        avatar: { name: chat.agentName, key: chat.agentId },
-        to: chatPath(chat),
-      })
-    }
-  }
+  for (const chat of conversationCommands())
+    items.push(chat)
 
   // Members start conversations only with the agents they may use.
   for (const agent of state.agents.filter(agent => canStartChatAs(agent.id))) {
@@ -217,11 +234,11 @@ const commands = computed<Command[]>(() => {
   return items
 })
 
-function score(command: Command, text: string) {
+function score(command: Command, text: string, matchWord: boolean) {
   const label = command.label.toLowerCase()
   if (label.startsWith(text))
     return 100
-  if (label.split(/\s+/).some(word => word.replace(/\W/g, '').startsWith(text)))
+  if (matchWord && label.split(/\s+/).some(word => word.replace(/\W/g, '').startsWith(text)))
     return 80
   if (label.includes(text))
     return 60
@@ -232,15 +249,25 @@ function score(command: Command, text: string) {
 
 const results = computed(() => {
   const text = query.value.trim().toLowerCase()
-  if (!text) {
-    return [
-      ...commands.value.filter(item => item.group === 'Actions').slice(0, 4),
-      ...commands.value.filter(item => item.group === 'Needs you'),
-      ...commands.value.filter(item => item.group === 'Conversations').slice(0, 5),
-    ]
+  if (!text)
+    return [...actions.value.slice(0, 4), ...conversationCommands(5)]
+
+  // A sanitized word cannot contain a space or punctuation. Keep only the
+  // first screen of each score, preserving the original order of ties.
+  const matchWord = !/\W/.test(text)
+  const buckets: Command[][] = [[], [], [], [], []]
+  for (const command of commands.value) {
+    const value = score(command, text, matchWord)
+    if (!value)
+      continue
+    const bucket = buckets[(100 - value) / 20]!
+    if (bucket.length < 14)
+      bucket.push(command)
+    if (buckets[0]!.length === 14)
+      break
   }
 
-  const ranked = commands.value.map(item => ({ item, value: score(item, text) })).filter(entry => entry.value > 0).sort((a, b) => b.value - a.value).slice(0, 14).map(entry => entry.item)
+  const ranked = buckets.flat().slice(0, 14)
   // The conversation starts with the agent the composer would choose, if any is usable.
   const starting = defaultAgent(state.usableAgents, state.agents)
   if (!starting)
@@ -475,8 +502,9 @@ function cancel() {
 </template>
 
 <style scoped>
-.command-palette::backdrop { background: light-dark(#16151d4d, #000000a6); backdrop-filter: blur(3px); }
+/* A solid tint avoids blurring the entire workspace on each results resize. */
+.command-palette::backdrop { background: light-dark(#16151d61, #000000ad); }
 .command-palette[open] { animation: palette-in 0.24s var(--ease-spring); }
-@keyframes palette-in { from { opacity: 0; transform: translateY(-8px) scale(0.97); } }
+@keyframes palette-in { from { transform: translateY(-8px) scale(0.97); } }
 @media (prefers-reduced-motion: reduce) { .command-palette[open] { animation: none; } }
 </style>

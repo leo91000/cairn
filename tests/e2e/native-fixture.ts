@@ -63,6 +63,8 @@ export class NativeFixture {
   project = (input: unknown): Project => this.call('project', input)
   queueChat = (input: { agentId?: string, projectId?: string }, title: string, text: string): ChatDetail => this.call('queueChat', input, title, text)
 
+  seedConversations = (count: number) => this.call('seedConversations', count)
+
   /** An existing conversation owns the synthetic execution used to seed timeline and artifacts. */
   chatRun = (chatId: string, title: string): ConversationExecution => this.call('chatRun', chatId, title)
   skills = { save: (name: string, content: string) => this.call('skill', name, content) }

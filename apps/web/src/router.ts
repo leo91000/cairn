@@ -20,6 +20,7 @@ import {
   workspaceKeyboardReturnParam,
 } from './beacon-location'
 import { transferInstallationDrafts, transferParameter } from './draft-transfer'
+import { preloadQuietly, whenPageIdle } from './web-update'
 import { newComposerHash } from './workspace-actions'
 import {
   accountDraftReturnParam,
@@ -80,6 +81,25 @@ export function workspaceNavigationTarget(to: RouteLocationResolved, keyboard: b
   return to.fullPath
 }
 
+// Navigation shares the idle import and reports its failure if the user
+// actually opens that page.
+function workspacePage<T>(load: () => Promise<T>) {
+  let request: Promise<T> | undefined
+  return () => request ??= load()
+}
+
+const loadRules = workspacePage(() => import('./views/Rules.vue'))
+const loadSettings = workspacePage(() => import('./views/Settings.vue'))
+
+// Use the same imports as the router. A failed speculative import leaves
+// navigation and the normal chunk recovery path in control.
+export function preloadWorkspacePages() {
+  return whenPageIdle(() => {
+    if (state.authenticated && !state.signingOut && !state.redirecting)
+      preloadQuietly(loadRules(), loadSettings())
+  })
+}
+
 export function workspaceRouter(base = '/') {
   const router = createRouter({
     history: createWebHistory(base),
@@ -92,7 +112,7 @@ export function workspaceRouter(base = '/') {
       { path: '/mcps', component: () => import('./views/Mcps.vue') },
       { path: '/mcps/callback', component: () => import('./views/McpCallback.vue') },
       { path: '/mcps/:id', component: () => import('./views/McpPage.vue') },
-      { path: '/rules', component: () => import('./views/Rules.vue') },
+      { path: '/rules', component: loadRules },
       { path: '/rules/new', component: () => import('./views/RuleEditor.vue') },
       { path: '/rules/:id/edit', component: () => import('./views/RuleEditor.vue') },
       {
@@ -113,7 +133,7 @@ export function workspaceRouter(base = '/') {
         component: () => import('./views/Connections.vue'),
       },
       { path: '/nodes', component: () => import('./views/Nodes.vue') },
-      { path: '/settings/:section(account|installation|sensitive)?', component: () => import('./views/Settings.vue') },
+      { path: '/settings/:section(account|installation|sensitive)?', component: loadSettings },
       { path: '/settings/coding-agents/:provider(codex|claude|opencode|antigravity)', meta: { configurationActions: true }, component: () => import('./views/CodingAgentConfiguration.vue') },
       // Consent belongs to the account, not an installation: Beacon's page shows the signed-in
       // account and the installation it last used.

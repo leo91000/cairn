@@ -59,6 +59,7 @@ import {
   ShieldAlert,
   Zap,
 } from '../icons'
+import { rulePreview } from '../page-previews'
 import { ruleJsonDraftProblems } from '../rule-json-drafts'
 
 // The visual rule editor: the rule is drawn on a canvas, from the node of what starts it
@@ -558,6 +559,7 @@ async function save() {
       }
     }
 
+    rulePreview.clear()
     if (typeof saved.id !== 'string' || !saved.id || !saved.definition || typeof saved.allowed?.edit !== 'boolean')
       throw new Error('The save response was incomplete. Your draft is still here; retry saving.')
     if (!sameRuleDefinition(saved.definition, definition.value)) {

@@ -84,6 +84,7 @@ import {
   focusPhoneFilOrigin,
   focusResponsiveNav,
   focusWorkspaceReturn,
+  menuTrigger,
   plainLinkActivation,
   responsiveNavKey,
   restoreUnclaimedFocus,
@@ -91,7 +92,7 @@ import {
   workspaceShortcutDestination,
 } from './navigation-focus'
 import { localReads } from './reads'
-import { startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
+import { preloadWorkspacePages, startConversationFromCentralAccount, workspaceNavigationTarget } from './router'
 import { scheduledTimestamp } from './schedule-time'
 import {
   focusSettingsDestinationKey,
@@ -120,6 +121,23 @@ const router = useRouter()
 const route = useRoute()
 const paletteOpen = ref(false)
 const shortcutsOpen = ref(false)
+const dialogRow = ref<string>()
+
+// A dialog owns focus while open. Keep its Fil opener mounted across
+// scroll, resizing and live reordering until the dialog returns focus.
+watch([paletteOpen, shortcutsOpen, filSnoozing], async ([palette, shortcuts, snoozing]) => {
+  if (palette || shortcuts || snoozing) {
+    const active = document.activeElement
+    const opener = menuTrigger(active) ?? active
+    dialogRow.value = snoozing?.key ?? opener?.closest<HTMLElement>('[data-fil-key]')?.dataset.filKey ?? dialogRow.value
+    return
+  }
+
+  await nextTick()
+  if (!paletteOpen.value && !shortcutsOpen.value && !filSnoozing.value)
+    dialogRow.value = undefined
+})
+
 const conversationView = ref<InstanceType<typeof Chats>>()
 const mainLandmark = ref<HTMLElement>()
 const mainScroller = ref<HTMLElement>()
@@ -267,6 +285,18 @@ const phoneQuery = window.matchMedia('(width <= 640px)')
 const phone = ref(phoneQuery.matches)
 provide(phoneLayoutKey, phone)
 const phoneFil = ref<HTMLElement>()
+const returningPhoneRow = ref<string>()
+
+async function restorePhoneFocus(origin: FilConversationOrigin) {
+  // The selected conversation may already be outside the virtual window.
+  const fallback = document.activeElement
+  returningPhoneRow.value = origin.key
+  await nextTick()
+  if (route.path === '/' && phone.value && document.activeElement === fallback)
+    focusPhoneFilOrigin(phoneFil.value, origin)
+  returningPhoneRow.value = undefined
+}
+
 let phoneFilOrigin: { path: string, origin: FilConversationOrigin } | undefined
 let pendingPhoneFilReturn: { id: string, fallback: Element | null } | undefined
 let phoneFilPointerReturn = false
@@ -772,7 +802,11 @@ function findConversation(id: string | undefined) {
 
 const listedConversation = computed(() => findConversation(routeChatId.value))
 const selectedChatId = computed(() => listedConversation.value?.id ?? routeChatId.value)
-const fil = computed(() => filOf(chats.value, localReads, undefined, state.usableAgents))
+const filNow = ref(Date.now())
+const filClock = window.setInterval(() => filNow.value = Date.now(), 30000)
+onBeforeUnmount(() => clearInterval(filClock))
+const fil = computed(() => filOf(chats.value, localReads, filNow.value, state.usableAgents))
+const unread = computed(() => filViews(fil.value).unread)
 const selectedFilOrigin = computed(() => conversationFilOrigin(selectedChatId.value, filSections(fil.value)))
 
 // A return from Beacon starts a new document. The Fil can mount before its conversation list.
@@ -793,7 +827,7 @@ watch([chats, () => route.path, phone], () => {
   if (conversation) {
     pendingPhoneFilReturn = undefined
     const origin = conversationFilOrigin(conversation.id, filSections(fil.value))!
-    focusPhoneFilOrigin(phoneFil.value, origin)
+    void restorePhoneFocus(origin)
   }
 }, { flush: 'post' })
 
@@ -814,14 +848,14 @@ watch([() => route.path, routeChatId, selectedFilOrigin, listedConversation], as
   const conversation = findConversation(id)
   const origin = conversationFilOrigin(conversation?.id, filSections(fil.value), explicitOrigin ?? departingOrigin)
   if (origin)
-    focusPhoneFilOrigin(phoneFil.value, origin)
+    await restorePhoneFocus(origin)
 
   // A direct link can open before the list resolves its slug to the Fil row's ID.
   if (!explicitOrigin && !conversation && !wasListed)
     pendingPhoneFilReturn = { id, fallback: document.activeElement }
 }, { flush: 'post' })
 
-const toRead = computed(() => filViews(fil.value).unread.length)
+const toRead = computed(() => unread.value.length)
 const needsYou = computed(() => 0)
 // The Fil's badge: coral when something needs the user, the accent when work only waits to be read.
 const filBadge = computed(() => needsYou.value || toRead.value)
@@ -838,8 +872,11 @@ function visible() {
 }
 
 useWorkspaceRefresh()
+let cancelPreload: (() => void) | undefined
+onBeforeUnmount(() => cancelPreload?.())
 
 onMounted(() => {
+  cancelPreload = preloadWorkspacePages()
   phoneQuery.addEventListener('change', onPhone)
   document.addEventListener('keydown', key)
   document.addEventListener('pointerdown', trackConversationPointer, true)
@@ -959,8 +996,10 @@ function snoozeReturnFocus() {
   if (key) {
     const row = visibleFil.querySelector<HTMLElement>(`[data-fil-key="${CSS.escape(key)}"]`)
     const more = row?.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')
-    if (more?.getClientRects().length)
+    if (more?.getClientRects().length) {
+      more.scrollIntoView({ block: 'nearest' })
       return more
+    }
   }
 
   const toggle = visibleFil.querySelector<HTMLButtonElement>('[data-fil-section] button[aria-expanded]:not(:disabled)')
@@ -1060,8 +1099,10 @@ function submitSnooze() {
             v-if="!phone"
             class="min-h-0 flex-1 short:h-auto short:flex-none"
             embedded
-            :chats="chats"
+            :fil="fil"
+            :now="filNow"
             :selected="selectedChatId"
+            :return-key="dialogRow"
             :pointer-outside-conversation="pointerOutsideConversation"
           />
         </div>
@@ -1180,9 +1221,11 @@ function submitSnooze() {
           aria-label="Fil"
         >
           <FilColumn
-            :chats="chats"
+            :fil="fil"
+            :now="filNow"
             :selected="selectedChatId"
             :pointer-outside-conversation="pointerOutsideConversation"
+            :return-key="returningPhoneRow ?? dialogRow"
             :active="!reading"
           />
         </aside>
@@ -1321,6 +1364,7 @@ function submitSnooze() {
   </Transition>
   <CommandPalette
     v-if="paletteOpen"
+    :unread="unread"
     @close="closePalette"
     @shortcuts="openShortcuts"
     @navigate="navigateWorkspace"
@@ -1351,7 +1395,7 @@ function submitSnooze() {
 .sidebar-item-current { background: var(--color-surface); color: var(--color-ink); font-weight: 600; box-shadow: var(--shadow-arcade); }
 /* Each place rises in as it opens. */
 .page:not(.page-fil):not(.page-chat) > :deep(*) { animation: page-in 0.32s var(--ease-signal) both; }
-@keyframes page-in { from { opacity: 0; transform: translateY(6px); } }
+@keyframes page-in { from { transform: translateY(6px); } }
 @media (prefers-reduced-motion: reduce) {
   .dock-pill { transition: none; }
   .page > :deep(*) { animation: none; }

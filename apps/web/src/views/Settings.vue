@@ -6,6 +6,7 @@ import {
   computed,
   inject,
   nextTick,
+  onBeforeUnmount,
   onMounted,
   ref,
   watch,
@@ -47,6 +48,7 @@ import {
 } from '../icons'
 import { installationKey } from '../installation-context'
 import { focusAndReveal, focusIsUnclaimed } from '../navigation-focus'
+import { installationPreview, pageSession } from '../page-previews'
 import { pendingPhoneSectionFocus, phoneLayoutKey, phoneSettingsFocusParam } from '../settings-paths'
 import { iconButton } from '../ui'
 
@@ -113,24 +115,45 @@ const scopes = ref(['read'])
 const created = ref('')
 const error = ref('')
 
+let loadId = 0
+const accessReady = ref(false)
+onBeforeUnmount(() => loadId++)
+
 async function load() {
+  const id = ++loadId
   try {
     const [installation, tokens, changes] = await Promise.all([
       getInstallationSettings(api, {}),
       api<any[]>('/tokens'),
       listAudit(api, {}),
     ])
+    if (id !== loadId || !installationSettingsAvailable.value)
+      return
     settings.value = beaconEntry ? { ...installation, mcpUrl: `${beaconOrigin}/mcp` } : installation
+    installationPreview.save(settings.value)
+    accessReady.value = true
     grants.value = tokens
     audit.value = changes.entries
   }
   catch (e) {
-    error.value = (e as Error).message
+    if (id === loadId)
+      error.value = (e as Error).message
   }
 }
 
-watch(installationSettingsAvailable, (available) => {
-  if (available)
+watch([installationSettingsAvailable, pageSession], ([available]) => {
+  loadId++
+  accessReady.value = false
+  error.value = ''
+  grants.value = []
+  audit.value = []
+  settings.value = available ? installationPreview.read() : undefined
+}, { immediate: true, flush: 'sync' })
+
+// Clear stale access immediately, but let the keyed router view unmount
+// the previous section before starting a refresh on the new one.
+watch([installationSettingsAvailable, pageSession], ([available]) => {
+  if (available && state.authenticated && !state.signingOut)
     void load()
 }, { immediate: true })
 
@@ -333,7 +356,10 @@ async function copy(value: string) {
                 <Icon :name="Plus" :size="15" />New token
               </UiButton>
             </header>
-            <div v-if="grants.length" class="grants-list">
+            <p v-if="!accessReady && !error" role="status">
+              Loading clients…
+            </p>
+            <div v-else-if="grants.length" class="grants-list">
               <div v-for="grant in grants" :key="grant.id">
                 <Icon :name="KeyRound" :size="19" />
                 <div class="grow flex-1 min-w-0">
@@ -349,7 +375,7 @@ async function copy(value: string) {
                 </UiButton>
               </div>
             </div>
-            <p v-else class="muted text-muted">
+            <p v-else-if="accessReady" class="muted text-muted">
               No external clients have access yet.
             </p>
           </section>
@@ -385,7 +411,7 @@ async function copy(value: string) {
               <div v-for="item in audit.slice(0, 20)" :key="item.id">
                 <span>{{ item.action.replaceAll(".", " · ") }}</span><time>{{ date(item.createdAt) }}</time>
               </div>
-              <p v-if="!audit.length" class="muted text-muted">
+              <p v-if="accessReady && !audit.length" class="muted text-muted">
                 Workspace changes will be recorded here.
               </p>
             </div>

@@ -1,5 +1,6 @@
 import type { ChatView } from '../../../packages/contracts/chats'
 import type { AgentAccount } from '../../../packages/contracts/generated/typescript/AgentAccount'
+import type { LiveState } from '../../../packages/contracts/live'
 import { MAIN_AGENT_ID } from '../../../packages/contracts/constants'
 
 // Which agents an account may use (ADR-0075). The server enforces it; the apps only avoid
@@ -8,6 +9,17 @@ export type UsableAgents = readonly string[] | null
 
 export function canUseAgent(usable: UsableAgents, agentId: string | null | undefined) {
   return usable === null || (!!agentId && usable.includes(agentId))
+}
+
+type RequestingChat = Pick<ChatView, 'id' | 'agentId' | 'agentName'>
+
+/** During opening, only the current server detail knows whether the requester still exists. */
+export function chatAccessList(chats: readonly RequestingChat[], requesterId?: string, opening?: Pick<LiveState, 'listPending' | 'requesterAgentId'>): readonly RequestingChat[] {
+  if (!opening?.listPending)
+    return chats
+  if (!requesterId || !opening.requesterAgentId)
+    return []
+  return [{ id: requesterId, agentId: opening.requesterAgentId, agentName: '' }]
 }
 
 /**

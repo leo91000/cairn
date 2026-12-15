@@ -141,11 +141,17 @@ const pendingWakeup = computed<ChatWakeup | null>((previous) => {
   const next = props.wakeup?.wakeup ?? null
   return previous && next?.id === previous.id && JSON.stringify(next.observation) === JSON.stringify(previous.observation) ? previous : next
 })
+// Pending sends and file updates leave the interpreted timeline intact.
+const historyEntries = computed(() => activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline))
 const entries = computed(() => {
-  const entries = activityEntries(props.events, props.chat, activityGroups.value, pendingWakeup.value, props.timeline)
+  if (!props.sending?.length && !props.deliverables?.length)
+    return historyEntries.value
+  if (!props.sending?.length)
+    return deliveryEntries(historyEntries.value, props.deliverables ?? [])
 
+  const entries = historyEntries.value.slice()
   const acknowledged = new Set(entries.flatMap(entry => entry.kind === 'message' && entry.messageId ? [entry.messageId] : []))
-  for (const { message, label } of props.sending ?? []) {
+  for (const { message, label } of props.sending) {
     if (!acknowledged.has(message.id)) {
       entries.push({
         kind: 'message',

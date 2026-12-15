@@ -1,6 +1,111 @@
 use super::*;
 
 #[test]
+fn list_frames_bound_encoded_bytes_even_for_fewer_than_256_changes() {
+    let rows: Vec<_> = (0..200)
+        .map(|id| serde_json::json!({"id": id.to_string(), "wait": "x".repeat(42 * 1024)}))
+        .collect();
+    let changes = ChatChanges::between(&[], &rows).unwrap();
+    assert!(requires_list_pages(changes.upserts.len(), &changes).unwrap());
+    assert!(requires_list_pages(rows.len(), &rows).unwrap());
+    assert!(!requires_list_pages(1, &&rows[..1]).unwrap());
+
+    let mut offset = 0;
+    while offset < rows.len() {
+        let end = list_page_end(&rows, offset).unwrap();
+        assert!(end > offset);
+        assert!(serde_json::to_vec(&rows[offset..end]).unwrap().len() <= LIST_PAGE_BYTES);
+        offset = end;
+    }
+}
+
+#[tokio::test]
+async fn one_oversized_row_is_split_without_losing_unicode_or_neighboring_rows() {
+    let rows = vec![
+        serde_json::json!({"id": "first"}),
+        serde_json::json!({"id": "large", "wait": "界🚀\"\\".repeat(800_000)}),
+        serde_json::json!({"id": "last"}),
+    ];
+    let mut pages = ListPages {
+        rows: Some(Arc::new(rows.clone())),
+        commit: Some(Commit::Inline(Event::default().event("batch").data("done"))),
+        ..Default::default()
+    };
+    let mut decoded = Vec::new();
+    let mut fragments = Vec::new();
+    while let Some(event) = pages.next().unwrap() {
+        let response =
+            Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) })).into_response();
+        let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
+            .await
+            .unwrap();
+        let frame = std::str::from_utf8(&body).unwrap();
+        if frame.starts_with("event: batch") {
+            assert!(decoded == rows);
+            assert!(pages.next().unwrap().is_none());
+            return;
+        }
+        let data = frame
+            .strip_prefix("event: list-page\ndata: ")
+            .unwrap()
+            .trim_end();
+        assert!(data.len() <= LIST_PAGE_BYTES);
+        let page: Value = serde_json::from_str(data).unwrap();
+        if let Some(items) = page.as_array() {
+            assert!(fragments.is_empty());
+            decoded.extend_from_slice(items);
+        } else {
+            assert_eq!(page["index"], fragments.len());
+            fragments.push(page["data"].as_str().unwrap().to_owned());
+            if page["last"] == true {
+                assert!(fragments.len() > 2);
+                decoded.push(serde_json::from_str(&fragments.concat()).unwrap());
+                fragments.clear();
+            }
+        }
+    }
+    panic!("missing list commit");
+}
+
+#[tokio::test]
+async fn the_combined_detail_and_list_or_delta_share_one_frame_budget() {
+    let chat = serde_json::json!({"id": "large", "wait": "a".repeat(4_080_000)});
+    for batch in [
+        serde_json::json!({"state": {"chat": chat, "chats": [chat]}}),
+        serde_json::json!({"state": {"chat": chat}, "chatChanges": {"upserts": [chat]}}),
+    ] {
+        let mut pages = ListPages {
+            commit: Some(Commit::new(&batch, 42, true).unwrap()),
+            ..Default::default()
+        };
+        let mut parts = Vec::new();
+        let mut committed = false;
+        while let Some(event) = pages.next().unwrap() {
+            assert!(!committed);
+            let response = Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) }))
+                .into_response();
+            let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
+                .await
+                .unwrap();
+            let frame = std::str::from_utf8(&body).unwrap();
+            assert!(frame.starts_with("event: batch"));
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            assert!(data.len() <= LIST_PAGE_BYTES);
+            let part: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(part["index"], parts.len());
+            committed = part["last"].as_bool().unwrap();
+            assert_eq!(frame.lines().any(|line| line == "id: 42"), committed);
+            parts.push(part["data"].as_str().unwrap().to_owned());
+        }
+        assert!(committed && parts.len() > 1);
+        assert!(serde_json::from_str::<Value>(&parts.concat()).unwrap() == batch);
+    }
+}
+
+#[test]
 fn a_reference_invalidates_the_streamed_reply_baseline() {
     let card = |revision: i64, text: &str| -> TimelineEntry {
         serde_json::from_value(serde_json::json!({

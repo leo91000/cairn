@@ -277,15 +277,22 @@ export function filSections(fil: Fil): FilSection[] {
  * in place and names it instead.
  */
 export function filThread(items: FilItem[]): { item: FilItem, nested: boolean }[] {
+  if (!items.some(item => item.requester?.chatId))
+    return items.map(item => ({ item, nested: false }))
+
   const byChat = new Map(items.map(item => [item.chatId, item]))
   const childrenOf = new Map<FilItem, FilItem[]>()
   const roots: FilItem[] = []
   for (const item of items) {
     const parent = item.requester?.chatId ? byChat.get(item.requester.chatId) : undefined
-    if (parent && parent !== item)
-      childrenOf.set(parent, [...childrenOf.get(parent) ?? [], item])
-    else
+    if (!parent || parent === item) {
       roots.push(item)
+      continue
+    }
+
+    const children = childrenOf.get(parent) ?? []
+    children.push(item)
+    childrenOf.set(parent, children)
   }
 
   const rows: { item: FilItem, nested: boolean }[] = []
@@ -299,9 +306,11 @@ export function filThread(items: FilItem[]): { item: FilItem, nested: boolean }[
       place(child, true)
   }
 
-  roots.forEach(item => place(item, false))
+  for (const root of roots)
+    place(root, false)
   // A requester cycle has no root: keep those rows rather than losing them.
-  items.forEach(item => place(item, false))
+  for (const item of items)
+    place(item, false)
   return rows
 }
 

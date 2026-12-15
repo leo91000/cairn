@@ -5,9 +5,10 @@ import { teamEntries } from './activity'
 import { identityColor, liveElapsed } from './signal'
 import { loadedSteps } from './subagent-steps'
 
-export type SubagentState = ActivitySubagent['state']
+export type SubagentState = ActivitySubagent['state'] | 'loading'
 
 export const subagentLabels: Record<SubagentState, string> = {
+  loading: 'Loading',
   running: 'Running',
   done: 'Done',
   failed: 'Failed',
@@ -15,6 +16,7 @@ export const subagentLabels: Record<SubagentState, string> = {
 }
 
 export const subagentPills: Record<SubagentState, string> = {
+  loading: 'bg-variant text-muted',
   running: 'bg-soft text-accent',
   done: 'bg-variant text-success',
   failed: 'bg-coral-soft text-coral',
@@ -22,6 +24,7 @@ export const subagentPills: Record<SubagentState, string> = {
 }
 
 export const subagentDots: Record<SubagentState, string> = {
+  loading: 'bg-subtle',
   running: 'subagent-pulse bg-accent',
   done: 'bg-success',
   failed: 'bg-coral',
@@ -31,8 +34,14 @@ export const subagentDots: Record<SubagentState, string> = {
 /** Opens a subagent's full activity beside the conversation, when the page offers it. */
 export const openSubagentKey: InjectionKey<(id: string, opener?: HTMLElement) => void> = Symbol('open-subagent')
 
-/** The conversations the page knows, by id: delegated tasks follow theirs. */
-export const delegatedChatsKey: InjectionKey<ComputedRef<Map<string, ChatView>>> = Symbol('delegated-chats')
+/** A missing row is only evidence of deletion once the full list arrives. */
+type DelegatedChats = ReadonlyMap<string, ChatView> & { pending?: boolean }
+
+export const delegatedChatsKey: InjectionKey<ComputedRef<DelegatedChats>> = Symbol('delegated-chats')
+
+export function indexDelegatedChats(chats: ChatView[], pending: boolean): DelegatedChats {
+  return Object.assign(new Map(chats.map(chat => [chat.id, chat])), { pending })
+}
 
 /** A delegated task, as its conversation shows it now. A missing conversation was deleted. */
 function delegatedState(chat: ChatView | undefined): SubagentState {
@@ -63,10 +72,13 @@ function delegatedSummary(chat: ChatView | undefined) {
 }
 
 // A subagent still marked as working once the run has ended will not report anymore.
-export function subagentState(agent: ActivityArtifact, active: boolean, chats?: Map<string, ChatView>): SubagentState {
+export function subagentState(agent: ActivityArtifact, active: boolean, chats?: DelegatedChats): SubagentState {
   const delegation = agent.subagent?.delegation
-  if (delegation)
-    return delegatedState(chats?.get(delegation.chatId))
+  if (delegation) {
+    const chat = chats?.get(delegation.chatId)
+    return !chat && chats?.pending ? 'loading' : delegatedState(chat)
+  }
+
   const state = agent.subagent?.state ?? 'running'
   return state === 'running' && !active ? 'stopped' : state
 }
@@ -85,10 +97,13 @@ function firstLine(value: string) {
 }
 
 /** What the subagent does now, or what it reported. */
-export function subagentSummary(agent: ActivityArtifact, active: boolean, chats?: Map<string, ChatView>) {
+export function subagentSummary(agent: ActivityArtifact, active: boolean, chats?: DelegatedChats) {
   const subagent = agent.subagent!
-  if (subagent.delegation)
-    return delegatedSummary(chats?.get(subagent.delegation.chatId))
+  if (subagent.delegation) {
+    const chat = chats?.get(subagent.delegation.chatId)
+    return !chat && chats?.pending ? 'Checking conversation status…' : delegatedSummary(chat)
+  }
+
   const state = subagentState(agent, active)
   if (state === 'running') {
     // The conversation delivers each subagent's latest step; steps read since may be newer.
