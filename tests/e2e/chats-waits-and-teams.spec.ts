@@ -527,8 +527,10 @@ test('a delegated team row opens its child conversation directly', async ({ page
   const team = page.getByTestId('subagent-team')
   await expect(team).toContainText('1 delegated task')
   const header = team.locator(':scope > button')
-  if (await header.getAttribute('aria-expanded') === 'false')
-    await header.click()
+  // The team starts open while loading and folds when the idle child arrives.
+  await expect(header).toContainText('1 stopped')
+  await expect(header).toHaveAttribute('aria-expanded', 'false')
+  await header.click()
   await team.getByRole('link', { name: /^Review on another coding agent,/ }).click()
   await expect(page).toHaveURL(workspacePath(`/chats/${child.id}`))
   await expectChatReady(page)
