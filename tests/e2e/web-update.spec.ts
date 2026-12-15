@@ -9,7 +9,8 @@ import { build, preview } from 'vite'
 
 // Exercise the shipped chunks without starting agents or needing account credentials.
 const previousBuildId = '0'.repeat(64)
-const chatStreamPath = '/api/installations/demo/api/chats/stream'
+const chatListPath = '/api/installations/demo/api/chats'
+const chatStreamPath = `${chatListPath}/stream`
 const emptyChatList: LiveBatch = {
   events: [],
   state: {
@@ -48,9 +49,20 @@ const test = base.extend<object, { webUrl: string, previousBuild: string }>({
       plugins: [{
         name: 'chat-list-fixture',
         configurePreviewServer({ middlewares }) {
-          // Keep the stream open until navigation. An immediate EOF schedules
-          // a reconnect and a list read that can race the reload in WebKit.
-          middlewares.use(chatStreamPath, (_request, response) => {
+          middlewares.use((request, response, next) => {
+            const pathname = request.url?.split('?')[0]
+            // A final list read can outlive Playwright's routes at teardown.
+            if (pathname === chatListPath) {
+              response.writeHead(200, { 'Content-Type': 'application/json' })
+              response.end('[]')
+              return
+            }
+
+            if (pathname !== chatStreamPath)
+              return next()
+
+            // Keep the stream open until navigation. An immediate EOF schedules
+            // a reconnect and a list read that can race the reload in WebKit.
             response.writeHead(200, { 'Content-Type': 'text/event-stream' })
             response.write(`id: 0\nevent: batch\ndata: ${JSON.stringify(emptyChatList)}\n\n`)
           })
@@ -69,10 +81,9 @@ const test = base.extend<object, { webUrl: string, previousBuild: string }>({
 async function account(page: Page, authenticated = true) {
   await page.route('**/api/**', (route) => {
     const pathname = new URL(route.request().url()).pathname
-    if (pathname === chatStreamPath)
+    if (pathname === chatListPath || pathname === chatStreamPath)
       return route.continue()
     const lists: Record<string, unknown> = {
-      chats: [],
       agents: { agents: [] },
       projects: { projects: [] },
       accounts: { accounts: [] },
