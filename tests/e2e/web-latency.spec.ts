@@ -190,12 +190,16 @@ test('Installation previews the version while refreshing clients and audit from 
   const settings = await workspace.api('/api/settings')
   const gate = Promise.withResolvers<void>()
   let refresh = false
+  const requests: string[] = []
   await page.route(/\/(api\/settings|tokens|api\/audit)$/, async (route) => {
     const next = refresh
-    if (next)
-      await gate.promise
-    const label = next ? 'Current' : 'Previous'
     const path = new URL(route.request().url()).pathname
+    if (next) {
+      requests.push(path.split('/').at(-1)!)
+      await gate.promise
+    }
+
+    const label = next ? 'Current' : 'Previous'
     if (path.endsWith('/settings'))
       return route.fulfill({ json: { ...settings, version: `${label} version` } })
     if (path.endsWith('/tokens'))
@@ -226,6 +230,7 @@ test('Installation previews the version while refreshing clients and audit from 
   for (const field of ['version', 'client', 'audit'])
     await expect(page.getByText(`Current ${field}`, { exact: true })).toBeVisible()
   await expect(page.getByText('Previous version')).toHaveCount(0)
+  expect(requests.toSorted()).toEqual(['audit', 'settings', 'tokens'])
 })
 
 test('committing a delayed list keeps a title saved after the conversation opened', async ({ workspace, page }) => {

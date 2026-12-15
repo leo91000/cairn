@@ -712,12 +712,7 @@ pub async fn http(s: Arc<Service>, id: &str, input: Input) -> Result<Response> {
             if paged {
                 pages.take_list(&mut batch)?;
             }
-            let event = Event::default()
-                .event("batch")
-                .id(subscription.cursor.to_string())
-                .json_data(batch)
-                .map_err(Error::internal)?;
-            pages.commit = Some(event);
+            pages.commit = Some(Commit::new(batch, subscription.cursor, paged)?);
             Ok(pages.next()?.map(|event| (event, (subscription, pages))))
         },
     );
@@ -758,22 +753,30 @@ fn list_page_end(rows: &[Value], start: usize) -> Result<usize> {
 
 type ListUpdate = (Option<Arc<Vec<Value>>>, Option<ChatChanges>);
 
-// A single grouped wait can contain many large observations. Only that row
-// needs a second serialization buffer, retained until its last fragment.
-struct SplitRow {
+// Grouped waits can contain many large observations. Both list rows and
+// the enclosing batch (which also carries the active chat) need a bound.
+struct SplitJson {
     json: String,
     offset: usize,
     index: usize,
 }
 
-impl SplitRow {
-    fn next_part(&mut self) -> Result<Event> {
+impl SplitJson {
+    fn new(json: String) -> Self {
+        Self {
+            json,
+            offset: 0,
+            index: 0,
+        }
+    }
+
+    fn next_part(&mut self, kind: &str) -> Result<Event> {
         // Compact JSON contains no raw control characters. Embedding it as
         // a JSON string can at most double the bytes (quotes, backslashes).
         const PART_BYTES: usize = (LIST_PAGE_BYTES - 128) / 2;
         let end = self.json.floor_char_boundary(self.offset + PART_BYTES);
         let event = Event::default()
-            .event("list-page")
+            .event(kind)
             .json_data(serde_json::json!({
                 "index": self.index,
                 "data": &self.json[self.offset..end],
@@ -786,12 +789,43 @@ impl SplitRow {
     }
 }
 
+enum Commit {
+    Inline(Event),
+    Split(SplitJson, i64),
+}
+
+impl Commit {
+    fn new(batch: impl Serialize, cursor: i64, paged: bool) -> Result<Self> {
+        if paged {
+            // Serialize once to include detail, changes and inline lists in
+            // the same budget. A large detail can exceed it even on its own.
+            let json = serde_json::to_string(&batch).map_err(Error::internal)?;
+            if json.len() > LIST_PAGE_BYTES {
+                return Ok(Self::Split(SplitJson::new(json), cursor));
+            }
+            return Ok(Self::Inline(
+                Event::default()
+                    .event("batch")
+                    .id(cursor.to_string())
+                    .data(json),
+            ));
+        }
+
+        let event = Event::default()
+            .event("batch")
+            .id(cursor.to_string())
+            .json_data(batch)
+            .map_err(Error::internal)?;
+        Ok(Self::Inline(event))
+    }
+}
+
 #[derive(Default)]
 struct ListPages {
-    split: Option<SplitRow>,
+    split: Option<SplitJson>,
     rows: Option<Arc<Vec<Value>>>,
     offset: usize,
-    commit: Option<Event>,
+    commit: Option<Commit>,
 }
 
 impl ListPages {
@@ -809,7 +843,18 @@ impl ListPages {
 
     fn next(&mut self) -> Result<Option<Event>> {
         let Some(rows) = &self.rows else {
-            return Ok(self.commit.take());
+            return match self.commit.take() {
+                None => Ok(None),
+                Some(Commit::Inline(event)) => Ok(Some(event)),
+                Some(Commit::Split(mut split, cursor)) => {
+                    let event = split.next_part("batch")?;
+                    if split.offset == split.json.len() {
+                        return Ok(Some(event.id(cursor.to_string())));
+                    }
+                    self.commit = Some(Commit::Split(split, cursor));
+                    Ok(Some(event))
+                }
+            };
         };
 
         let mut split = if let Some(split) = self.split.take() {
@@ -828,14 +873,10 @@ impl ListPages {
                 return Ok(Some(event));
             }
 
-            SplitRow {
-                json: serde_json::to_string(&rows[self.offset]).map_err(Error::internal)?,
-                offset: 0,
-                index: 0,
-            }
+            SplitJson::new(serde_json::to_string(&rows[self.offset]).map_err(Error::internal)?)
         };
 
-        let event = split.next_part()?;
+        let event = split.next_part("list-page")?;
         if split.offset < split.json.len() {
             self.split = Some(split);
         } else {

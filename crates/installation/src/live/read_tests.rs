@@ -28,7 +28,7 @@ async fn one_oversized_row_is_split_without_losing_unicode_or_neighboring_rows()
     ];
     let mut pages = ListPages {
         rows: Some(Arc::new(rows.clone())),
-        commit: Some(Event::default().event("batch").data("done")),
+        commit: Some(Commit::Inline(Event::default().event("batch").data("done"))),
         ..Default::default()
     };
     let mut decoded = Vec::new();
@@ -65,6 +65,44 @@ async fn one_oversized_row_is_split_without_losing_unicode_or_neighboring_rows()
         }
     }
     panic!("missing list commit");
+}
+
+#[tokio::test]
+async fn the_combined_detail_and_list_or_delta_share_one_frame_budget() {
+    let chat = serde_json::json!({"id": "large", "wait": "a".repeat(4_080_000)});
+    for batch in [
+        serde_json::json!({"state": {"chat": chat, "chats": [chat]}}),
+        serde_json::json!({"state": {"chat": chat}, "chatChanges": {"upserts": [chat]}}),
+    ] {
+        let mut pages = ListPages {
+            commit: Some(Commit::new(&batch, 42, true).unwrap()),
+            ..Default::default()
+        };
+        let mut parts = Vec::new();
+        let mut committed = false;
+        while let Some(event) = pages.next().unwrap() {
+            assert!(!committed);
+            let response = Sse::new(futures_util::stream::once(async { Ok::<_, Error>(event) }))
+                .into_response();
+            let body = axum::body::to_bytes(response.into_body(), LIST_PAGE_BYTES + 64)
+                .await
+                .unwrap();
+            let frame = std::str::from_utf8(&body).unwrap();
+            assert!(frame.starts_with("event: batch"));
+            let data = frame
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap();
+            assert!(data.len() <= LIST_PAGE_BYTES);
+            let part: Value = serde_json::from_str(data).unwrap();
+            assert_eq!(part["index"], parts.len());
+            committed = part["last"].as_bool().unwrap();
+            assert_eq!(frame.lines().any(|line| line == "id: 42"), committed);
+            parts.push(part["data"].as_str().unwrap().to_owned());
+        }
+        assert!(committed && parts.len() > 1);
+        assert!(serde_json::from_str::<Value>(&parts.concat()).unwrap() == batch);
+    }
 }
 
 #[test]

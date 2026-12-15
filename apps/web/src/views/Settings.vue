@@ -148,9 +148,14 @@ watch([installationSettingsAvailable, pageSession], ([available]) => {
   grants.value = []
   audit.value = []
   settings.value = available ? installationPreview.read() : undefined
+}, { immediate: true, flush: 'sync' })
+
+// Clear stale access immediately, but let the keyed router view unmount
+// the previous section before starting a refresh on the new one.
+watch([installationSettingsAvailable, pageSession], ([available]) => {
   if (available && state.authenticated && !state.signingOut)
     void load()
-}, { immediate: true, flush: 'sync' })
+}, { immediate: true })
 
 // Return to the section list this screen was opened from; a deep link has no such entry.
 function backToSettings() {

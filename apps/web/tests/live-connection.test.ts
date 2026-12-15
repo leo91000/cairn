@@ -376,6 +376,31 @@ it('assembles a split row between pages and rejects missing or interrupted piece
   connection.close()
 })
 
+it('only accepts a split commit after its last part, including a delta or paged snapshot', () => {
+  const accept = vi.fn()
+  const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')
+  const source = Source.instances[0]
+  const start = () => source.batch('', JSON.stringify({ index: 0, last: false, data: '{"events":[],"reset":false,"more":false,' }))
+  const finish = (id: string, data: string) => source.batch(id, JSON.stringify({ index: 1, last: true, data }))
+  source.dispatchEvent(new MessageEvent('list-page', { data: '[{"id":"one"}]' }))
+  start()
+  expect(accept).not.toHaveBeenCalled()
+  finish('7', '"state":{"listCount":1}}')
+  expect(accept.mock.calls[0][0].state.chats).toEqual([{ id: 'one' }])
+  start()
+  expect(accept).toHaveBeenCalledTimes(1)
+  finish('8', '"chatChanges":{"upserts":[{"id":"two"}],"removed":[]}}')
+  expect(accept.mock.calls[1][0].chatChanges.upserts).toEqual([{ id: 'two' }])
+  start()
+  source.onerror?.()
+  vi.advanceTimersByTime(500)
+  expect(Source.instances[1].url).toContain('after=8')
+  Source.instances[1].batch('9', JSON.stringify({ index: 1, last: true, data: '"state":{}}' }))
+  expect(Source.instances[1].closed).toBe(true)
+  expect(accept).toHaveBeenCalledTimes(2)
+  connection.close()
+})
+
 it('accepts a complete list past 100,000 rows without reopening the stream', () => {
   const accept = vi.fn()
   const connection = liveConnection('/chats/stream', accept, vi.fn(), undefined, undefined, '&listPages=1')

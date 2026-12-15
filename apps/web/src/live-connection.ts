@@ -40,6 +40,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
     clearTimeout(timer)
     clearTimeout(watchdog)
     clearTimeout(listDeadline)
+    listDeadline = undefined
   }
 
   function retry() {
@@ -111,31 +112,49 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
 
     if (pagedList)
       awaitingList()
-    // A row larger than one page arrives as indexed pieces of its JSON.
-    // Keep them local to this source, just like complete uncommitted rows.
+    // A row or batch larger than one frame arrives as indexed pieces of
+    // JSON. Discard incomplete sequences with the connection that owns them.
     const fragments: string[] = []
+    let fragmentKind: 'list-page' | 'batch' | undefined
+
+    function decode(event: MessageEvent, kind: 'list-page' | 'batch') {
+      const value = JSON.parse(event.data)
+      if (!value || !Object.hasOwn(value, 'index')) {
+        if (fragmentKind)
+          throw new Error('Incomplete stream fragment')
+        return value
+      }
+
+      if ((fragmentKind && fragmentKind !== kind) || value.index !== fragments.length
+        || typeof value.data !== 'string' || !value.data || typeof value.last !== 'boolean') {
+        throw new Error('Invalid stream fragment')
+      }
+
+      fragmentKind = kind
+      fragments.push(value.data)
+      if (!value.last)
+        return undefined
+
+      const result = JSON.parse(fragments.join(''))
+      fragments.length = 0
+      fragmentKind = undefined
+      if (kind === 'batch')
+        return result
+      if (typeof result?.id !== 'string')
+        throw new Error('Invalid conversation list row')
+      return [result]
+    }
+
     let rows: ChatView[] = []
     current.addEventListener('list-page', (event) => {
       if (source !== current || stopped)
         return
       try {
-        const page = JSON.parse((event as MessageEvent).data)
-        if (Array.isArray(page)) {
-          if (fragments.length || !page.length || page.length > 256)
+        const page = decode(event as MessageEvent, 'list-page')
+        if (page !== undefined) {
+          if (!Array.isArray(page) || !page.length || page.length > 256)
             throw new Error('Invalid conversation list page')
           rows.push(...page)
-        }
-        else {
-          if (page?.index !== fragments.length || typeof page.data !== 'string' || !page.data || typeof page.last !== 'boolean')
-            throw new Error('Invalid conversation list fragment')
-          fragments.push(page.data)
-          if (page.last) {
-            const row = JSON.parse(fragments.join(''))
-            if (typeof row?.id !== 'string')
-              throw new Error('Invalid conversation list row')
-            rows.push(row)
-            fragments.length = 0
-          }
         }
 
         receivingList = true
@@ -207,11 +226,17 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       // content download. Capture this batch's pages before queuing it.
       let batch: LiveBatch
       try {
-        if (fragments.length)
-          throw new Error('Incomplete conversation list row')
+        const decoded = decode(event, 'batch')
+        if (decoded === undefined) {
+          if (listDeadline !== undefined)
+            awaitingList()
+          alive()
+          return
+        }
+
         if (!/^\d+$/.test(event.lastEventId))
           throw new Error('Invalid stream cursor')
-        batch = JSON.parse(event.data) as LiveBatch
+        batch = decoded as LiveBatch
         if (rows.length || batch.state?.listCount !== undefined) {
           if (!batch.state || !rows.length || batch.state.listCount !== rows.length || batch.state.chats)
             throw new Error('Incomplete conversation list')
@@ -231,6 +256,7 @@ export function liveConnection(path: string, accept: (batch: LiveBatch, cursor: 
       alive()
       if (batch.state?.chats) {
         clearTimeout(listDeadline)
+        listDeadline = undefined
       }
       else if (batch.state?.listPending && !receivingList) {
         receivingList = true

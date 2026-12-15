@@ -122,7 +122,9 @@ byte budget.
   to 256 rows and 4 MiB each. A single larger row travels as consecutive
   `{index, data, last}` fragments in the same event type. The reader joins
   their UTF-8 JSON text in zero-based order before counting that row.
-  Oversized deltas use a fresh paged snapshot.
+  Oversized deltas use a fresh paged snapshot. The same 4 MiB limit applies
+  to the complete `batch`, including detail and inline list or delta. A split
+  batch uses the same fragment format and only its last part has a cursor.
   The next batch commits the pages with `state.listCount` and
   its cursor. A disconnect discards unfinished pages so that they cannot
   trigger deletion of saved conversations. Older clients keep the inline
