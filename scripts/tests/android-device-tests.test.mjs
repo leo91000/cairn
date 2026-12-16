@@ -1,5 +1,11 @@
-import { describe, expect, it } from 'vitest'
 import {
+  describe,
+  expect,
+  it,
+  vi,
+} from 'vitest'
+import {
+  downloadArtifact,
   junitXml,
   parseArguments,
   parseInstrumentation,
@@ -192,8 +198,63 @@ describe('waiting for the build artifact', () => {
     await expect(waitForArtifact(run, {
       gh: github({}),
       now: () => time,
-      sleep: async () => { time += 5000 },
-      timeoutMs: 10000,
+      sleep: async (ms) => { time += ms },
+      timeoutMs: 7500,
     })).rejects.toThrow('Timed out')
+    expect(time).toBe(7500)
+  })
+
+  const visible = JSON.stringify({ artifacts: [{ name: run.artifact, expired: false }] })
+  const missing = { code: 1, stderr: 'no valid artifacts found to download\n' }
+
+  it('retries the same download when the listing lags behind the filtered API', async () => {
+    const gh = vi.fn().mockResolvedValueOnce(visible).mockRejectedValueOnce(missing).mockResolvedValueOnce('')
+    const sleep = vi.fn()
+    await downloadArtifact(run, 'apks', { gh, sleep })
+
+    const args = ['run', 'download', '7', '--repo', run.repository, '--name', run.artifact, '--dir', 'apks']
+    expect(gh.mock.calls).toEqual([
+      [['api', 'repos/leo91000/cairn/actions/runs/7/artifacts?name=cairn-android-debug'], 300000],
+      [args, 300000],
+      [args, 300000],
+    ])
+    expect(sleep.mock.calls).toEqual([[5000]])
+  })
+
+  it('surfaces the download error after three retries', async () => {
+    const gh = vi.fn().mockResolvedValueOnce(visible).mockRejectedValue(missing)
+    const sleep = vi.fn()
+    await expect(downloadArtifact(run, 'apks', { gh, sleep })).rejects.toBe(missing)
+    expect(gh).toHaveBeenCalledTimes(5)
+    expect(sleep).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    { code: 1, stderr: 'HTTP 403' },
+    { code: 2, stderr: missing.stderr },
+    { code: 'ENOENT' },
+  ])('propagates other download errors immediately ($code)', async (error) => {
+    const gh = vi.fn().mockResolvedValueOnce(visible).mockRejectedValue(error)
+    const sleep = vi.fn()
+    await expect(downloadArtifact(run, 'apks', { gh, sleep })).rejects.toBe(error)
+    expect(gh).toHaveBeenCalledTimes(2)
+    expect(sleep).not.toHaveBeenCalled()
+  })
+
+  it('charges discovery and downloads to the same deadline', async () => {
+    let time = 0
+    const gh = vi.fn().mockImplementationOnce(() => {
+      time += 6000
+      return visible
+    }).mockRejectedValue(missing)
+    const sleep = vi.fn()
+    await expect(downloadArtifact(run, 'apks', {
+      gh,
+      sleep,
+      now: () => time,
+      timeoutMs: 10000,
+    })).rejects.toBe(missing)
+    expect(gh.mock.calls.map(([, timeout]) => timeout)).toEqual([10000, 4000])
+    expect(sleep).not.toHaveBeenCalled()
   })
 })
