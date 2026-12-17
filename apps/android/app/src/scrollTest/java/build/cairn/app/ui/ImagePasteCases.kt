@@ -208,7 +208,11 @@ abstract class ImagePasteCases {
             if (unconfirmed) {
                 val field = compose.onNode(hasSetTextAction())
                 field.performTextInput("Brouillon")
-                compose.onNodeWithText("Livraison non confirmée (1)").performClick()
+
+                // The composer can be ready before the stream delivers the cancelled message.
+                val notice = compose.onNodeWithText("Livraison non confirmée (1)")
+                compose.waitUntil(10000) { notice.isDisplayed() }
+                notice.performClick()
                 compose.onNodeWithText("Renvoyer").performScrollTo().performClick()
                 // Read semantics to advance Robolectric's UI loop while the
                 // request completes, just as the normal-send case does below.
