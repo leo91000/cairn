@@ -1,6 +1,36 @@
 //! Compile in an isolated, unprivileged process. Only the typed snapshot is
 //! used at dispatch, including retries, restoration and approval checks.
-use super::{Error, HookRuleDefinition, Result, Service};
+use super::{Error, HookRuleDefinition, HookRuleProblem, Result, Service};
+use serde_json::Value;
+
+// CEL distinguishes an integer from a whole-valued double. Inspect the stored
+// JSON before JavaScript can erase that distinction or round a large integer.
+fn lossy_number(value: &Value) -> bool {
+    match value {
+        Value::Array(items) => items.iter().any(lossy_number),
+        Value::Object(fields) => fields.values().any(lossy_number),
+        Value::Number(number) => number.as_f64().is_some_and(|n| {
+            (number.is_f64() && n.fract() == 0.0) || n.abs() > 9_007_199_254_740_991.0
+        }),
+        _ => false,
+    }
+}
+
+pub(super) fn conversion_problem(
+    previous: Option<&HookRuleDefinition>,
+    next: &HookRuleDefinition,
+) -> Result<Option<HookRuleProblem>> {
+    let Some(legacy) = previous.filter(|old| old.code.is_none() && next.code.is_some()) else {
+        return Ok(None);
+    };
+    if !lossy_number(&serde_json::to_value(&legacy.steps)?) {
+        return Ok(None);
+    }
+    Ok(Some(HookRuleProblem {
+        path: "/code".into(),
+        message: "JavaScript conversion could change a stored number or its CEL type. Edit this rule through the structured API with a client that preserves numeric types.".into(),
+    }))
+}
 
 pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefinition> {
     if source.trim().is_empty() || source.len() > 320_000 {

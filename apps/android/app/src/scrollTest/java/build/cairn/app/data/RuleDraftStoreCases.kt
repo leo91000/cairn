@@ -7,6 +7,8 @@ import androidx.compose.runtime.saveable.SaverScope
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.UUID
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -56,6 +58,25 @@ abstract class RuleDraftStoreCases {
         assertEquals(text, restored.creation.value)
         assertEquals("", restored.problem.value)
         assertFalse(root.listFiles()!!.isEmpty())
+    }
+
+    @Test
+    fun uncertainCreationRestoresAnEscapedProgramAfterProcessDeath() {
+        val array = List(70_000) { "\"a\"" }.joinToString(",")
+        val source = "//[$array]\nreturn rule({name:'Clock'})"
+        val creation = buildJsonObject {
+            put("code", source)
+            put("name", "Clock")
+        }
+            .toString()
+        val state = RuleDraftState(source, "original", creation)
+        val saver = RuleDraftStore(root).saver("account", "editor")
+        val token = with(saver) { saverScope.save(state) }!!
+        val restored = RuleDraftStore(root).saver("account", "editor").restore(token)!!
+        assertEquals("", restored.problem.value)
+        assertEquals(source, restored.draft.value)
+        assertEquals(creation, restored.creation.value)
+        assertEquals("original", restored.original.value)
     }
 
     @Test

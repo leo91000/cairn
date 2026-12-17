@@ -500,7 +500,20 @@ To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
 `create_hook_rule` or `replace_hook_rule`. Saving verifies the compiled result.
 Validation also accepts an existing `definition` instead of `code`.
 `list_hook_rule_versions` returns source and compiled steps in pages, newest first.
-Pass `nextCursor` as `cursor` until the response omits `nextCursor`.
+Pass `nextCursor` as `cursor` until the response omits `nextCursor`. A single
+large version can exceed the 1 MiB tool result limit because MCP returns both
+text and structured JSON. Project the page inside `execute` to retain the cursor
+and request only what you need. This function body returns names and versions.
+
+```text
+const { versions, nextCursor } = await cairn.call("list_hook_rule_versions", input)
+return { nextCursor, versions: versions.map(({ version, definition }) => ({
+  version, name: definition.name,
+})) }
+```
+
+To inspect a large version, pass its page cursor and return only that version’s
+`definition.code` or `definition.steps` from `execute`.
 
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,

@@ -40,7 +40,10 @@ class RuleDraftStore(
             ) = size > 8
         }
     private var generation = 0L
-    private val maxBytes = 1024 * 1024
+    // Two 320 KB sources plus a 512 KiB creation snapshot can coexist when
+    // the response is lost. JSON escapes the creation string a second time.
+    private val maxCharacters = 2 * 320_000 + 524_288
+    private val maxBytes = 4 * 1024 * 1024
     private val maxSnapshots = 32
     private val maxAgeMillis = 7L * 24 * 60 * 60 * 1000
     private val snapshotName = Regex("[0-9a-f]{64}(\\.bak|\\.new)?")
@@ -112,7 +115,7 @@ class RuleDraftStore(
             check(
                 value.draft.value.length +
                     value.original.value.length +
-                    value.creation.value.length <= maxBytes
+                    value.creation.value.length <= maxCharacters
             ) {
                 "Draft snapshot is too large."
             }

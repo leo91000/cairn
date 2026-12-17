@@ -29,7 +29,7 @@ class RuleDraftStoreDeviceTest : RuleDraftStoreCases() {
 
     @Test
     fun keystoreCodecRestoresAnEncryptedDraftThroughANewStore() = encryptedCase { context, root ->
-        val text = "private text ".repeat(10_000)
+        val text = "private text \"code\" ".repeat(16_000)
         val state = RuleDraftState(text, text, text)
         val saver = RuleDraftStore.encrypted(context, root).saver("account-a/install", "editor")
         val token = with(saver) { scope.save(state) }!!

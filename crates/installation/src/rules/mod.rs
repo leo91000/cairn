@@ -363,16 +363,19 @@ fn save_version(
     if !checked.problems.is_empty() {
         return Err(refuse(&checked.problems));
     }
-    let previous_trigger = (row.version > 0)
+    let previous = (row.version > 0)
         .then(|| db.hook_rule_version(&row.id, row.version))
         .transpose()?
         .flatten()
-        .map(|version| version.definition.trigger);
-    let trigger_changed = previous_trigger.as_ref() != Some(&definition.trigger);
+        .map(|version| version.definition);
+    if let Some(problem) = code::conversion_problem(previous.as_ref(), definition)? {
+        return Err(refuse(&[problem]));
+    }
+    let previous_trigger = previous.as_ref().map(|old| &old.trigger);
+    let trigger_changed = previous_trigger != Some(&definition.trigger);
     let at = now();
     if row.disabled_at.is_none()
-        && let Some(problem) =
-            new_clock_date_problem(&definition.trigger, previous_trigger.as_ref(), at)
+        && let Some(problem) = new_clock_date_problem(&definition.trigger, previous_trigger, at)
     {
         return Err(refuse(&[problem]));
     }
@@ -1305,19 +1308,21 @@ pub(crate) async fn validate(
                     origin: &origin,
                 },
             )?;
+            let previous = stored
+                .as_ref()
+                .map(|rule| db.hook_rule_version(&rule.id, rule.version))
+                .transpose()?
+                .flatten()
+                .map(|version| version.definition);
+            if let Some(problem) = code::conversion_problem(previous.as_ref(), &definition)? {
+                checked.problems.push(problem);
+            }
             if stored
                 .as_ref()
                 .is_none_or(|rule| rule.disabled_at.is_none())
             {
-                let previous = stored
-                    .as_ref()
-                    .map(|rule| db.hook_rule_version(&rule.id, rule.version))
-                    .transpose()?
-                    .flatten()
-                    .map(|version| version.definition.trigger);
-                if let Some(problem) =
-                    new_clock_date_problem(&definition.trigger, previous.as_ref(), now())
-                {
+                let trigger = previous.as_ref().map(|old| &old.trigger);
+                if let Some(problem) = new_clock_date_problem(&definition.trigger, trigger, now()) {
                     checked.problems.push(problem);
                 }
             }

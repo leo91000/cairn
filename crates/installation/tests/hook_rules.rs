@@ -196,11 +196,53 @@ return rule({{
 }
 
 #[tokio::test]
+async fn legacy_float_literals_cannot_silently_change_cel_type() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let mut legacy = definition(&f, MAIN_AGENT_ID);
+    let literal = r#"{"type":"literal","value":[1.0]}"#;
+    legacy["steps"][0]["then"][1]["action"]["value"] = serde_json::from_str(literal).unwrap();
+    let (status, rule) = create(&f, OWNER, legacy.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = &rule["id"];
+    let path = format!("/api/hook-rules/{}", text(&rule, "id"));
+    legacy["name"] = "New title".into();
+    let source = format!("return rule({legacy})");
+    let validate = "/api/hook-rules/validate";
+    let (status, result) = f
+        .post(OWNER, validate, json!({ "code": source, "ruleId": id }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text(&result["problems"][0], "message").contains("CEL type"));
+    assert!(result.get("definition").is_none());
+
+    // Bypassing the editor or validating without a target must not bypass
+    // the conversion guard in the write transaction.
+    let (_, compiled) = f.post(OWNER, validate, json!({ "code": source })).await;
+    assert_eq!(
+        compiled["definition"]["steps"][0]["then"][1]["action"]["value"]["value"][0],
+        1
+    );
+    let mut input = json!({
+        "ruleId": id,
+        "revision": rule["revision"],
+        "definition": compiled["definition"],
+    });
+    let (status, error) = f.put(OWNER, &path, input.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.to_string().contains("CEL type"));
+    input["definition"] = legacy;
+    let (status, saved) = f.put(OWNER, &path, input).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(saved["definition"]["steps"][0]["then"][1]["action"]["value"]["value"][0].is_f64());
+}
+
+#[tokio::test]
 async fn large_version_histories_page_across_http_and_both_mcp_surfaces() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
     let mut definition = definition(&f, MAIN_AGENT_ID);
-    let code = format!("//{}\nreturn rule({definition})", "x".repeat(220_000));
+    let code = format!("//{}\nreturn rule({definition})", "\\".repeat(70_000));
     let (status, checked) = f
         .post(OWNER, "/api/hook-rules/validate", json!({ "code": code }))
         .await;
@@ -251,7 +293,17 @@ async fn large_version_histories_page_across_http_and_both_mcp_surfaces() {
                 endpoint,
                 bearer,
                 "list_hook_rule_versions",
-                json!({ "ruleId": id, "cursor": cursor }),
+                json!({ "ruleId": id }),
+            )
+            .await;
+        let page = mcp_result(&response);
+        assert_eq!(page, &first);
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "list_hook_rule_versions",
+                json!({ "ruleId": id, "cursor": page["nextCursor"] }),
             )
             .await;
         assert_eq!(mcp_result(&response), &last);

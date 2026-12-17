@@ -235,8 +235,10 @@ impl Db<'_> {
         id: &str,
         newest: u32,
     ) -> Result<(Vec<VersionRow>, Option<String>)> {
-        // Leave room for metadata and the MCP envelope, including its escaped text.
-        const PAGE_BYTES: i64 = 800_000;
+        // MCP encodes the JSON once as structured data and again as escaped text.
+        // Reserve up to 3x the definition bytes plus metadata within 1 MiB.
+        // Always return one complete version so execute can project a large one.
+        const PAGE_BYTES: i64 = 300_000;
         const PAGE_VERSIONS: usize = 50;
         let mut statement = self.0.prepare_cached(
             "SELECT rule_id,version,definition,saved_by,source,conversation_id,native_grant,saved_at,

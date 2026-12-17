@@ -562,7 +562,8 @@ The isolated worker can build conditions and actions but cannot invoke a tool.
 The service rechecks the exact definition and permissions before writing.
 Legacy versions open as JavaScript returning the stored definition. Both apps
 compact large definitions and block conversion of unsafe integers to prevent
-rounding. For those rules and definitions that exceed the storage limits even
+rounding. The installation refuses to convert a legacy double such as 1.0 to an
+integer because that changes its CEL type. For those rules and definitions that exceed the storage limits even
 after compaction, both editors direct the user to the structured API.
 The schedule shortcut and plugin template installer still create ordinary rules.
 
@@ -1489,7 +1490,7 @@ share the 1,000-item and 16 MiB event-data limits across unresolved admissions a
 active triggerings. The server grants one action at a time per rule and shares
 executor slots between rules after each action. There is no platform difference.
 
-Rule editor recovery on Android retains at most 32 encrypted snapshots for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. Web recovery uses the current editor session draft.
+Rule editor recovery on Android retains at most 32 encrypted snapshots of up to 4 MiB each for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. Web recovery uses the current editor session draft.
 
 ## Background job waits
 
