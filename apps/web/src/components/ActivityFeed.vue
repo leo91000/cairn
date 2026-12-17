@@ -14,6 +14,7 @@ import {
   computed,
   nextTick,
   onBeforeUnmount,
+  onBeforeUpdate,
   onMounted,
   ref,
   shallowRef,
@@ -299,6 +300,14 @@ watch(latestRequest, async (id) => {
 
 const atStart = ref(true)
 const scrolling = ref(false)
+const timeContext = ref(messageTimeContext())
+
+function refreshTimeContext() {
+  timeContext.value = messageTimeContext()
+}
+
+onBeforeUpdate(refreshTimeContext)
+
 const pausePending = ref(false)
 const atEnd = ref(true)
 // The way back stays mounted while paused, so a scroll (including an older page
@@ -995,6 +1004,9 @@ function scrolled() {
     selectionChanged()
   updateFollowing(el)
   measureEnd()
+  // Another gesture while already paused can update only the overlay.
+  if (!scrolling.value)
+    refreshTimeContext()
   scrolling.value = true
   clearTimeout(inputExpiry)
   clearTimeout(scrollEnd)
@@ -1165,7 +1177,7 @@ defineExpose({
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
-              <ActivityRows v-slot="{ messageTimes }" :time-context="messageTimeContext()">
+              <ActivityRows v-slot="{ messageTimes }" :time-context="timeContext">
                 <template v-for="entry in entries" :key="entryKey(entry)">
                   <div v-if="entry.kind === 'deliverables'" class="my-3">
                     <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
