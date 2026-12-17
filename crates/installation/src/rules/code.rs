@@ -46,6 +46,13 @@ pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefin
     if !output.is_object() || output.get("code").is_some() {
         return Err(Error::bad("Return a rule with 'return rule({ ... })'."));
     }
+    // JSON.rawJSON can emit a double such as 1.0 or a large integer that
+    // web and MCP clients cannot send back unchanged for verification.
+    if lossy_number(&output) {
+        return Err(Error::bad(
+            "The compiled rule contains a number JavaScript cannot preserve. Use a string for large IDs or the structured API to preserve numeric types.",
+        ));
+    }
     let mut definition: HookRuleDefinition = serde_json::from_value(output)
         .map_err(|error| Error::bad(format!("Invalid rule: {error}")))?;
     definition.code = Some(source);

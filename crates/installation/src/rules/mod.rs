@@ -716,6 +716,16 @@ fn fresh_identity(db: &Db<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Run asynchronous checks outside the transaction, but apply their result
+// only to a fresh write. An earlier save may have committed even if the
+// client lost its response and the worker is now unavailable.
+async fn prepare_write(s: &Service, definition: &HookRuleDefinition) -> Result<Instances> {
+    code::verify(s, definition).await?;
+    let instances = instances(s, definition).await?;
+    refresh_native(s, definition).await?;
+    Ok(instances)
+}
+
 pub(crate) async fn create(
     s: &Service,
     input: CreateHookRuleInput,
@@ -724,9 +734,7 @@ pub(crate) async fn create(
     actor.require_scope("manage")?;
     actor.recheck().await?;
     let rule = creation_id(input.creation_id)?;
-    code::verify(s, &input.definition).await?;
-    let instances = instances(s, &input.definition).await?;
-    refresh_native(s, &input.definition).await?;
+    let prepared = prepare_write(s, &input.definition).await;
     let _authors = s.memberships.authors.lock().await;
     actor.recheck().await?;
     let author = Author::resolve(s, &actor).await?;
@@ -743,6 +751,7 @@ pub(crate) async fn create(
                 }
                 return view(db, &rule, &viewer);
             }
+            let instances = prepared?;
             author.unblocked(db, &writer)?;
             fresh_identity(db, &rule)?;
             let mut row = new_row(rule.clone(), &writer, !input.enabled);
@@ -764,9 +773,7 @@ pub(crate) async fn replace(
 ) -> Result<HookRule> {
     actor.require_scope("manage")?;
     actor.recheck().await?;
-    code::verify(s, &input.definition).await?;
-    let instances = instances(s, &input.definition).await?;
-    refresh_native(s, &input.definition).await?;
+    let prepared = prepare_write(s, &input.definition).await;
     let _authors = s.memberships.authors.lock().await;
     actor.recheck().await?;
     let author = Author::resolve(s, &actor).await?;
@@ -792,6 +799,7 @@ pub(crate) async fn replace(
                     "This rule changed. Reload it before saving.",
                 ));
             }
+            let instances = prepared?;
             author.unblocked(db, &writer)?;
             save_version(db, &mut row, &input.definition, &writer, &instances)?;
             db.audit(

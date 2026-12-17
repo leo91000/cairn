@@ -505,7 +505,10 @@ If an older definition contains an integer outside JavaScript’s safe range,
 use the structured API with a client that preserves large integers. Both editors
 block conversion to prevent rounding. When a stored literal is a whole-valued
 double such as `1.0`, JavaScript would change its CEL type to `int`. The
-installation blocks conversion in that case too. Android checks the stored
+installation blocks conversion in that case too. New JavaScript rules must
+also produce numbers that survive a JavaScript JSON round trip. Validation
+rejects unsafe integers and whole-valued doubles emitted with `JSON.rawJSON`.
+Use strings for large identifiers. Android checks the stored
 number before generating source. Browsers read both `1.0` and `1` as `1`, so
 the web editor and saved versions flag generated code. To copy these rules,
 use the structured API with a client that preserves numeric types. Both

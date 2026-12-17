@@ -135,6 +135,20 @@ return rule({{
     );
     assert!(invalid_result.get("definition").is_none());
 
+    let raw_number = |number: &str| {
+        source.replace(
+            r#"cel("payload.author")"#,
+            &format!("JSON.rawJSON('{number}')"),
+        )
+    };
+    for number in ["1.0", "9007199254740993"] {
+        let (status, error) = f
+            .post(OWNER, path, json!({ "code": raw_number(number) }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("numeric types"), "{error}");
+    }
+
     let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
     for (endpoint, bearer) in [
         ("/mcp", reader.as_str()),
@@ -159,6 +173,17 @@ return rule({{
             )
             .await;
         assert_eq!(*mcp_result(&response), invalid_result, "{response}");
+
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "validate_hook_rule",
+                json!({ "code": raw_number("1.0") }),
+            )
+            .await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains("numeric types"), "{response}");
     }
 
     let mut altered = snapshot.clone();
@@ -186,13 +211,28 @@ return rule({{
         assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
     }
 
-    let (status, saved) = create(&f, OWNER, snapshot.clone()).await;
+    let request = json!({ "creationId": uuid::Uuid::new_v4(), "definition": snapshot });
+    let (status, saved) = f.post(OWNER, "/api/hook-rules", request.clone()).await;
     assert_eq!(status, StatusCode::OK, "{saved}");
     let id = text(&saved, "id");
     let (_, versions) = f
         .get(OWNER, &format!("/api/hook-rules/{id}/versions"))
         .await;
     assert_eq!(versions["versions"][0]["definition"], *snapshot);
+
+    // A lost response must be recoverable even after a worker failure.
+    f.s.code_mode.use_worker("/missing-rule-worker".into());
+    let (status, replayed) = f.post(OWNER, "/api/hook-rules", request).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["id"], saved["id"]);
+    assert_eq!(replayed["revision"], saved["revision"]);
+    let mut update = json!({ "ruleId": id, "revision": "stale", "definition": snapshot });
+    let url = format!("/api/hook-rules/{id}");
+    let (status, _) = f.put(OWNER, &url, update.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    update["revision"] = saved["revision"].clone();
+    assert!(!f.put(OWNER, &url, update).await.0.is_success());
+    assert!(!create(&f, OWNER, snapshot.clone()).await.0.is_success());
 }
 
 #[tokio::test]
