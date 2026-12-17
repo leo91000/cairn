@@ -701,6 +701,16 @@ async fn a_parked_wait_recovering_after_restart_yields_the_only_slot() {
 
 #[tokio::test]
 async fn parked_ancestors_with_held_followups_yield_the_only_slot() {
+    verify_parked_parent(false, true).await;
+}
+
+#[tokio::test]
+async fn a_completed_provider_yields_its_slot_during_cleanup_with_or_without_followups() {
+    verify_parked_parent(true, false).await;
+    verify_parked_parent(true, true).await;
+}
+
+async fn verify_parked_parent(recovering: bool, follow_up: bool) {
     let f = Fixture::new(true).await;
     let root = f.conversation(MAIN_AGENT_ID).await;
     let first = f
@@ -708,9 +718,11 @@ async fn parked_ancestors_with_held_followups_yield_the_only_slot() {
         .await
         .unwrap();
     let child = f.running(text(&first, "chatId")).await;
-    f.s.chat_send(&child.chat, json!({"id": id(), "text": "Later"}))
-        .await
-        .unwrap();
+    if follow_up {
+        f.s.chat_send(&child.chat, json!({"id": id(), "text": "Later"}))
+            .await
+            .unwrap();
+    }
     let nested = f.delegate(&child, json!({"task":"Audit"})).await.unwrap();
     wait_for::schedule(
         &f.s,
@@ -724,6 +736,18 @@ async fn parked_ancestors_with_held_followups_yield_the_only_slot() {
     .unwrap();
     f.finish(&child).await;
     let leaf = f.running(text(&nested, "chatId")).await;
+    if recovering {
+        f.s.store
+            .change_run(
+                &child.run,
+                cairn_installation::runs::RunChanges {
+                    recovery_pending: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
     assert_eq!(
         f.s.store.run(&child.chat).await.unwrap()["status"],
         "succeeded"

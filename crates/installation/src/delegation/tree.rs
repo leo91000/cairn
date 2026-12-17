@@ -58,36 +58,58 @@ pub(crate) fn descendants(db: &Db<'_>, id: &str) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+// An old remote provider still consumes a slot until fenced. Recovery that
+// only needs to retire a completed environment does not.
+fn unfinished_provider(db: &Db<'_>, id: &str) -> Result<bool> {
+    Ok(crate::worker::checkpoint::RunCheckpoint::load_in(db, id)?
+        .is_some_and(|checkpoint| checkpoint.launched() && !checkpoint.completed()))
+}
+
+fn queue_needs_slot(db: &Db<'_>, id: &str) -> Result<bool> {
+    let Some(chat) = db.conversation(id)?.filter(|chat| chat.wakeup.is_some()) else {
+        return Ok(true);
+    };
+    let Some(mut run) = db.run(id)? else {
+        return Ok(true);
+    };
+    // Estimate which input can run once cleanup finishes. Only the local copy
+    // changes. The scheduler still requires recovery to actually finish.
+    run["recoveryPending"] = false.into();
+    Ok(
+        !chats::continuation::retirement_blocks_wait(db, &chat, &run)?
+            && !chats::continuation::holds_queue(db, &chat, Some(&run))?,
+    )
+}
+
 // Keep historical tasks out of the hot path. Waiting without queued input
 // still delays task_finished, but consumes no execution capacity.
 fn demand(db: &Db<'_>, root: &str, caller: &str) -> Result<usize> {
     let query = format!(
         "{TREE}
-        SELECT t.id, coalesce(e.status IN ('running','queued')
-            OR (e.recovery_pending=1 AND e.status<>'waiting'),0) AS executing
+        SELECT t.id, coalesce(e.status IN ('running','queued'),0) AS executing,
+            coalesce(e.recovery_pending=1 AND e.status<>'waiting',0) AS recovering,
+            c.paused=0 AND EXISTS(
+                SELECT 1 FROM chat_messages m WHERE m.chat_id=t.id
+                AND m.status IN ('queued','sending')) AS pending_input
         FROM tree t JOIN conversations c ON c.id=t.id
         LEFT JOIN conversation_executions e ON e.chat_id=t.id
         WHERE t.id NOT IN (?1,?2) AND c.lifecycle='active'
-        AND (executing OR (c.paused=0 AND EXISTS(
-            SELECT 1 FROM chat_messages m WHERE m.chat_id=t.id
-            AND m.status IN ('queued','sending'))))"
+        AND (executing OR recovering OR pending_input)"
     );
     let mut statement = db.0.prepare_cached(&query)?;
     let mut rows = statement.query([root, caller])?;
     let mut busy = 0;
     while let Some(row) = rows.next()? {
-        if !row.get::<_, bool>(1)? {
-            let id: String = row.get(0)?;
-            if let Some(chat) = db.conversation(&id)?
-                && chat.wakeup.is_some()
-                && let Some(run) = db.run(&id)?
-                && (chats::continuation::retirement_blocks_wait(db, &chat, &run)?
-                    || chats::continuation::holds_queue(db, &chat, Some(&run))?)
-            {
-                continue;
-            }
+        let id: String = row.get(0)?;
+        let executing: bool = row.get(1)?;
+        let recovering: bool = row.get(2)?;
+        let pending: bool = row.get(3)?;
+        if executing
+            || (recovering && unfinished_provider(db, &id)?)
+            || (pending && queue_needs_slot(db, &id)?)
+        {
+            busy += 1;
         }
-        busy += 1;
     }
     Ok(busy)
 }
@@ -199,11 +221,7 @@ pub(crate) fn can_launch(db: &Db<'_>, id: &str, active: &HashSet<String>) -> Res
     let mut occupied = 0;
     while let Some(row) = rows.next()? {
         let child: String = row.get(0)?;
-        if active.contains(&child)
-            || (row.get::<_, bool>(1)?
-                && crate::worker::checkpoint::RunCheckpoint::load_in(db, &child)?
-                    .is_some_and(|checkpoint| checkpoint.launched() && !checkpoint.completed()))
-        {
+        if active.contains(&child) || (row.get::<_, bool>(1)? && unfinished_provider(db, &child)?) {
             occupied += 1;
             if occupied >= maximum {
                 return Ok(false);
