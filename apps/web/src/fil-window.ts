@@ -10,6 +10,7 @@ import {
 interface Row {
   item: FilItem
   nested: boolean
+  depth?: number
 }
 
 interface Section {
@@ -41,9 +42,9 @@ export function filLayout<T extends Section>(sections: T[], heights: Map<string,
     top += heights.get(section.key) ?? 34
     const offsets = [top]
     const indexes = new Map<string, number>()
-    for (const [index, { item, nested }] of section.rows.entries()) {
+    for (const [index, { item, nested, depth }] of section.rows.entries()) {
       indexes.set(item.key, index)
-      const extra = Number(!!item.requester && !nested) + Number(!!item.originRule) + Number(item.wakeAt !== undefined)
+      const extra = Number(!!item.requester && (!nested || (depth ?? 0) > 1)) + Number(!!item.originRule) + Number(item.wakeAt !== undefined)
       top += heights.get(item.key) ?? 57 + 17 * extra
       offsets.push(top)
     }

@@ -998,7 +998,12 @@ fn deliver(db: &Db<'_>, acting: &Acting<'_>, reached: Reached, message: &str) ->
 
 /// Stops the current turn of the conversation of a key, like Stop in Cairn. Its end
 /// hook belongs to the rule's chain.
-fn cancel(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
+fn cancel(
+    db: &Db<'_>,
+    acting: &Acting<'_>,
+    input: &Json,
+    stopped: &mut Vec<String>,
+) -> Result<Json> {
     require_depth(acting.depth)?;
     let key = text_input(input, "key", "conversation key")?;
     let Reached { chat, .. } = reach(db, acting.row, acting.version, &key)?;
@@ -1007,24 +1012,30 @@ fn cancel(db: &Db<'_>, acting: &Acting<'_>, input: &Json) -> Result<Json> {
         && crate::worker::checkpoint::RunCheckpoint::load_in(db, &chat.id)?
             .is_some_and(|saved| saved.held_environment.is_some());
     let active = state.is_some_and(|state| state.status.is_active()) || held;
+    let record_stop = |id: &str| -> Result<()> {
+        extend_chain_depth(db, id, acting.depth)?;
+        // The observer may still be replaying an earlier turn. Persist the cause in
+        // the ordered stream before Stop can emit a synchronous terminal status.
+        db.event(
+            id,
+            &cairn_contracts::EventKind::Status,
+            "Stop requested by a rule",
+            Some(&json!({ "hookRuleDepth": acting.depth, "ruleId": acting.row.id })),
+        )?;
+        Ok(())
+    };
+    *stopped =
+        crate::worker::control::stop_descendants_in(db, &chat.id, acting.executing, record_stop)?;
     if !active {
         // The worker may have stopped before an environment retirement or
         // engine switch resumes it. Cancel those retained continuations too;
         // the conversation stays open to later steering.
-        crate::chats::coding_agent::cancel_in(db, &chat.id)?;
-        crate::environment_expiration::cancel_continuation_in(db, &chat.id)?;
+        crate::worker::control::cancel_automatic_continuation(db, &chat.id)?;
         crate::chats::continuation::cancel_for_run(db, &chat.id)?;
         return Ok(json!({ "conversationId": chat.id, "cancelled": false }));
     }
-    extend_chain_depth(db, &chat.id, acting.depth)?;
-    // The observer may still be replaying an earlier turn. Persist the cause in
-    // the ordered stream before Stop can emit a synchronous terminal status.
-    db.event(
-        &chat.id,
-        &cairn_contracts::EventKind::Status,
-        "Stop requested by a rule",
-        Some(&json!({ "hookRuleDepth": acting.depth, "ruleId": acting.row.id })),
-    )?;
+    record_stop(&chat.id)?;
+    stopped.push(chat.id.clone());
     crate::worker::control::stop_chat_in(db, &chat.id, acting.executing)?;
     Ok(json!({ "conversationId": chat.id, "cancelled": true }))
 }
@@ -1126,6 +1137,7 @@ fn store(db: &Db<'_>, acting: &Acting<'_>, name: &str, input: &Json) -> Result<J
 
 /// Runs one conversation action in the caller's transaction.
 pub(super) fn effect(
+    stopped: &mut Vec<String>,
     db: &Db<'_>,
     acting: &Acting<'_>,
     action: &RuleAction,
@@ -1138,7 +1150,7 @@ pub(super) fn effect(
             ..
         } => start(db, acting, agent_id, project_id.as_ref(), input),
         RuleAction::SteerConversation { .. } => steer(db, acting, input),
-        RuleAction::CancelConversation { .. } => cancel(db, acting, input),
+        RuleAction::CancelConversation { .. } => cancel(db, acting, input, stopped),
         RuleAction::AnswerQuestion { .. } => answer(db, acting, input),
         RuleAction::StoreValue { name, .. } => store(db, acting, name, input),
         _ => Err(Error::internal("Not a conversation action.")),

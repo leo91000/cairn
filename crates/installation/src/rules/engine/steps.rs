@@ -1043,9 +1043,10 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                 executing: &executing,
             };
             db.0.execute_batch("SAVEPOINT rule_action")?;
+            let mut stopped = Vec::new();
             let outcome = match duplicate {
                 Some(result) => Ok(result),
-                None => conversations::effect(db, &context, &effect, &input),
+                None => conversations::effect(&mut stopped, db, &context, &effect, &input),
             };
             match outcome {
                 Ok(result) => {
@@ -1065,7 +1066,7 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
                         .steps
                         .insert(node.id().to_owned(), result.clone());
                     db.save_hook_triggering(&acting, "running", None, None)?;
-                    Ok((Step::Continue, Some(result)))
+                    Ok((Step::Continue, Some((result, stopped))))
                 }
                 Err(error) => {
                     db.0.execute_batch("ROLLBACK TO rule_action; RELEASE rule_action")?;
@@ -1083,15 +1084,17 @@ pub(super) async fn act(s: &Arc<Service>, acting: Act) -> Result<Step> {
             }
         })
         .await?;
-    if let (RuleAction::CancelConversation { .. }, Some(result)) = (&action, &result)
-        && let Some(chat) = result["conversationId"].as_str()
-    {
-        s.accepted_jobs.revoke_chat(chat);
-        if result["cancelled"] == true
-            && let Some(active) = &active
-            && let Some(cancel) = active.get(chat)
+    if let (RuleAction::CancelConversation { .. }, Some((result, stopped))) = (&action, &result) {
+        if result["cancelled"] == false
+            && let Some(chat) = result["conversationId"].as_str()
         {
-            cancel.cancel();
+            s.accepted_jobs.revoke_chat(chat);
+        }
+        for chat in stopped {
+            s.accepted_jobs.revoke_chat(chat);
+            if let Some(cancel) = active.as_ref().and_then(|workers| workers.get(chat)) {
+                cancel.cancel();
+            }
         }
     }
     drop(active);

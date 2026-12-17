@@ -70,17 +70,21 @@ impl Worker {
         authorize.recheck().await?;
         let executing: std::collections::HashSet<_> = active.keys().cloned().collect();
         let id = id.to_owned();
-        let chat = s
+        let (chat, stopped) = s
             .store
             .transaction(move |db| {
                 authorize.authorize(db)?;
-                stop_chat_in(db, &id, &executing)
+                let chat = stop_chat_in(db, &id, &executing)?;
+                let mut stopped = stop_descendants_in(db, &id, &executing, |_| Ok(()))?;
+                stopped.push(id);
+                Ok((chat, stopped))
             })
             .await?;
-        let chat_id = text(&chat, "id");
-        s.accepted_jobs.revoke_chat(chat_id);
-        if let Some(cancel) = active.get(chat_id) {
-            cancel.cancel();
+        for chat_id in stopped {
+            s.accepted_jobs.revoke_chat(&chat_id);
+            if let Some(cancel) = active.get(&chat_id) {
+                cancel.cancel();
+            }
         }
         self.notify();
         Ok(chat)
@@ -224,6 +228,50 @@ impl Worker {
     }
 }
 
+pub(crate) fn pending_continuation(db: &Db<'_>, id: &str) -> Result<bool> {
+    Ok(crate::chats::coding_agent::pending_for_run(db, id)?
+        || crate::environment_expiration::continuation_pending(db, id)?)
+}
+
+pub(crate) fn cancel_automatic_continuation(db: &Db<'_>, id: &str) -> Result<()> {
+    crate::chats::coding_agent::cancel_in(db, id)?;
+    crate::environment_expiration::cancel_continuation_in(db, id)
+}
+
+/// Pausing follow-ups alone does not stop queued or running turns.
+pub(crate) fn stop_descendants_in(
+    db: &Db<'_>,
+    id: &str,
+    executing: &std::collections::HashSet<String>,
+    mut before_stop: impl FnMut(&str) -> Result<()>,
+) -> Result<Vec<String>> {
+    let mut stopped = Vec::new();
+    for child in crate::delegation::tree::descendants(db, id)? {
+        let Some(task) = db.conversation(&child)? else {
+            continue;
+        };
+        if task.lifecycle != cairn_contracts::ConversationLifecycle::Active {
+            continue;
+        }
+        let run = db.run_state(&child)?;
+        if executing.contains(&child)
+            || task.wakeup.is_some()
+            || run
+                .as_ref()
+                .is_some_and(|r| r.status.is_active() || r.recovery_pending)
+            || db.has_pending_messages(&child)?
+            || pending_continuation(db, &child)?
+        {
+            if run.is_some() {
+                before_stop(&child)?;
+            }
+            stop_chat_in(db, &child, executing)?;
+            stopped.push(child);
+        }
+    }
+    Ok(stopped)
+}
+
 /// Pauses queued follow-ups and requests the chat's current turn to stop, in the
 /// caller's transaction. `executing` holds the runs this process is executing.
 pub(crate) fn stop_chat_in(
@@ -231,11 +279,11 @@ pub(crate) fn stop_chat_in(
     id: &str,
     executing: &std::collections::HashSet<String>,
 ) -> Result<Value> {
+    crate::chats::hold_queued_answers(db, id)?;
     let chat = crate::chats::pause_in(db, id, true)?;
     let chat_id = text(&chat, "id");
     if let Some(run) = db.run_state(chat_id)? {
-        crate::chats::coding_agent::cancel_in(db, chat_id)?;
-        crate::environment_expiration::cancel_continuation_in(db, chat_id)?;
+        cancel_automatic_continuation(db, chat_id)?;
         crate::chats::continuation::cancel_for_run(db, chat_id)?;
         if can_cancel(db, &run, executing.contains(chat_id))? {
             request_cancel(db, chat_id, executing.contains(chat_id))?;

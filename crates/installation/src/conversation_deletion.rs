@@ -421,6 +421,8 @@ fn forget(db: &Db<'_>, cid: &str, run: &str) -> Result<()> {
         format!("environment-control-failure:{run}"),
         format!("chat-error:{cid}"),
         crate::delegation::snapshot::key(cid),
+        crate::delegation::tree::key(cid),
+        crate::chats::held_answers_key(cid),
     ]
     .into_iter()
     .chain(crate::chat_titles::keys(cid))

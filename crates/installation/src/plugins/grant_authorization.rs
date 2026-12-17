@@ -30,7 +30,7 @@ pub(crate) struct Snapshot {
     pub agent: String,
     revision: String,
     job: Option<Arc<crate::authorization::Accepted>>,
-    requester: Option<(String, String)>,
+    requester: Vec<(String, String)>,
     bearer: Option<(String, bool)>,
     run_id: Option<(String, Value)>,
     wait_owner: Option<Arc<crate::waits::Owner>>,
@@ -64,7 +64,7 @@ impl Snapshot {
     ) -> Result<Self> {
         Box::pin(job.recheck(s)).await?;
         let mut snapshot = Self::capture(s, job.agent_id(), None, package).await?;
-        snapshot.requester = job.requester_profile();
+        snapshot.requester = job.requester_profiles();
         snapshot.job = Some(job);
         snapshot.recheck(s).await?;
         Ok(snapshot)
@@ -94,7 +94,7 @@ impl Snapshot {
                     }
                     requesting_agent(db, &run)?
                 } else {
-                    None
+                    Vec::new()
                 };
                 Ok(Self {
                     agent,
@@ -159,29 +159,35 @@ impl Snapshot {
             .with_guard(move |db| expected.authorize(db))
     }
 
+    async fn coverage(&self, s: &Service) -> Result<Vec<super::grants::Coverage>> {
+        let mut proofs = Vec::new();
+        let mut child = &self.agent;
+        for (requester, _) in &self.requester {
+            proofs.push(
+                super::grants::check_coverage_authorized(
+                    s,
+                    requester,
+                    child,
+                    Some(self.authority()),
+                )
+                .await?,
+            );
+            child = requester;
+        }
+        Ok(proofs)
+    }
+
     pub(crate) async fn recheck(&self, s: &Service) -> Result<()> {
         if let Some(job) = &self.job {
             Box::pin(job.recheck(s)).await?;
         }
         let expected = self.clone();
         s.store.read(move |db| expected.authorize(db)).await?;
-        let coverage = if let Some((requester, _)) = &self.requester {
-            Some(
-                Box::pin(super::grants::check_coverage_authorized(
-                    s,
-                    requester,
-                    &self.agent,
-                    Some(self.authority()),
-                ))
-                .await?,
-            )
-        } else {
-            None
-        };
+        let coverage = self.coverage(s).await?;
         let expected = self.clone();
         s.store
             .read(move |db| {
-                if let Some(coverage) = &coverage {
+                for coverage in &coverage {
                     coverage.authorize(db)?;
                 }
                 expected.authorize(db)
@@ -196,10 +202,10 @@ impl Snapshot {
         if required(db.agent(&self.agent)?, "Agent not found")?.revision != self.revision {
             return Err(denied().with_stale_agent_revision());
         }
-        if let Some((id, revision)) = &self.requester
-            && required(db.agent(id)?, "Requesting agent not found")?.revision != *revision
-        {
-            return Err(denied().with_stale_agent_revision());
+        for (id, revision) in &self.requester {
+            if required(db.agent(id)?, "Requesting agent not found")?.revision != *revision {
+                return Err(denied().with_stale_agent_revision());
+            }
         }
         if let Some((bearer, installation)) = &self.bearer {
             let run = if *installation {
@@ -210,10 +216,13 @@ impl Snapshot {
             if run["snapshot"]["agent"]["id"] != self.agent {
                 return Err(denied());
             }
-            authorize_requester(
-                self.requester.as_ref(),
-                requesting_agent(db, &run)?.as_ref(),
-            )?;
+            let current = requesting_agent(db, &run)?;
+            if self.requester.len() != current.len() {
+                return Err(denied());
+            }
+            for (expected, live) in self.requester.iter().zip(&current) {
+                authorize_requester(Some(expected), Some(live))?;
+            }
         }
         if let Some((run_id, execution)) = &self.run_id {
             let run = required(db.run(run_id)?, "Run not found")?;
@@ -242,10 +251,13 @@ impl Snapshot {
             if run["snapshot"]["agent"]["id"] != self.agent {
                 return Err(denied());
             }
-            authorize_requester(
-                self.requester.as_ref(),
-                requesting_agent(db, &run)?.as_ref(),
-            )?;
+            let current = requesting_agent(db, &run)?;
+            if self.requester.len() != current.len() {
+                return Err(denied());
+            }
+            for (expected, live) in self.requester.iter().zip(&current) {
+                authorize_requester(Some(expected), Some(live))?;
+            }
         }
         if !self.package.builtin {
             let current = db.plugin_package(&self.package.manifest.id)?;
@@ -278,21 +290,8 @@ fn authorize_requester(
     }
 }
 
-fn requesting_agent(db: &Db<'_>, run: &Value) -> Result<Option<(String, String)>> {
-    let Some(chat) = db.conversation(text(run, "chatId"))? else {
-        return Ok(None);
-    };
-    let Some(lineage) = chat.requested_by else {
-        return Ok(None);
-    };
-    let Some(parent) = db
-        .conversation(&lineage.chat_id)?
-        .filter(|chat| chat.lifecycle == cairn_contracts::ConversationLifecycle::Active)
-    else {
-        return Ok(None);
-    };
-    let profile = required(db.agent(&parent.agent_id)?, "Requesting agent not found")?;
-    Ok(Some((profile.id.to_string(), profile.revision)))
+fn requesting_agent(db: &Db<'_>, run: &Value) -> Result<Vec<(String, String)>> {
+    crate::delegation::requester_profiles(db, run)
 }
 
 #[derive(Clone)]
@@ -441,7 +440,7 @@ impl Invocation {
                     return Err(denied());
                 }
                 let mut agents = vec![this.snapshot.agent.clone()];
-                if let Some((requester, _)) = &this.snapshot.requester {
+                for (requester, _) in &this.snapshot.requester {
                     agents.push(requester.clone());
                 }
                 agents
@@ -462,19 +461,7 @@ impl Invocation {
         {
             return Err(package_changed());
         }
-        let coverage = if let Some((requester, _)) = &self.snapshot.requester {
-            Some(
-                super::grants::check_coverage_authorized(
-                    s,
-                    requester,
-                    &self.snapshot.agent,
-                    Some(self.snapshot.authority()),
-                )
-                .await?,
-            )
-        } else {
-            None
-        };
+        let coverage = self.snapshot.coverage(s).await?;
         let fields = fields(&package.manifest, self.kind, &self.name)?;
         for (agent, grant) in grants {
             ResourceAuthorization {
@@ -496,7 +483,7 @@ impl Invocation {
         let snapshot = self.snapshot.clone();
         s.store
             .read(move |db| {
-                if let Some(coverage) = &coverage {
+                for coverage in &coverage {
                     coverage.authorize(db)?;
                 }
                 snapshot.authorize(db)

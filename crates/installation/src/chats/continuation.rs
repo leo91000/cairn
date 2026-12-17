@@ -687,7 +687,7 @@ pub(super) fn person_replaces_wait(db: &Db<'_>, chat: &Conversation, run: &Value
 /// Queued follow-ups start after the continuation of a wakeup that can still resume, unless
 /// a person queued one. A wakeup resumed explicitly after its turn blocked it continues once
 /// that turn ended.
-pub(super) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>) -> Result<bool> {
+pub(crate) fn holds_queue(db: &Db<'_>, chat: &Conversation, run: Option<&Value>) -> Result<bool> {
     let Some(run) = run else {
         return Ok(false);
     };

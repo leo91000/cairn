@@ -239,6 +239,17 @@ impl Worker {
         if super::retry::expire(s, &run_id).await? {
             return Ok(());
         }
+        // Avoid reserving a node or leasing an account for a blocked successor.
+        // Registration checks again under the lock after preparation.
+        {
+            let active = self.active.lock().await;
+            if !self
+                .has_capacity(s, &run_id, active.keys().cloned().collect())
+                .await?
+            {
+                return Ok(());
+            }
+        }
         // Serialize only the preparation window, until placement has reserved
         // the node slot. Running VMs use node slots without a global ceiling.
         let preparation = if execution::uses_vm(&run, &s.config) {
@@ -319,6 +330,7 @@ impl Worker {
                     .await
                     .live_handoffs
                     .remove(&run_id);
+                worker.resuming.lock().await.remove(&run_id);
                 active.remove(&run_id);
             }
             worker.held.lock().await.remove(&run_id);
@@ -328,6 +340,33 @@ impl Worker {
         });
         timing.finish();
         Ok(())
+    }
+
+    // Called with active locked, serializing both fresh launches and retained resumes.
+    async fn reserved_providers(&self, active: HashSet<String>) -> HashSet<String> {
+        let mut providers = self.provider_active(&active).await;
+        providers.extend(self.resuming.lock().await.iter().cloned());
+        providers
+    }
+
+    async fn has_capacity(&self, s: &Service, id: &str, active: HashSet<String>) -> Result<bool> {
+        let providers = self.reserved_providers(active).await;
+        let chat = id.to_owned();
+        s.store
+            .read(move |db| crate::delegation::tree::can_launch(db, &chat, &providers))
+            .await
+    }
+
+    pub(super) async fn reserve_resume(&self, s: &Service, id: &str) -> Result<bool> {
+        let active = self.active.lock().await;
+        if !self
+            .has_capacity(s, id, active.keys().cloned().collect())
+            .await?
+        {
+            return Ok(false);
+        }
+        self.resuming.lock().await.insert(id.to_owned());
+        Ok(true)
     }
 
     /// Rechecks persisted eligibility under the cancellation/cleanup lock before admission.
@@ -343,6 +382,9 @@ impl Worker {
             return Ok(false);
         }
         let id = run_id.to_owned();
+        let providers = self
+            .reserved_providers(active.keys().cloned().collect())
+            .await;
         let expected_agent = prepared["snapshot"]["agent"].clone();
         let expected_message = crate::waits::execution_id(prepared).clone();
         let eligible = s
@@ -356,7 +398,8 @@ impl Worker {
                     .ok_or_else(|| Error::not_found("Run not found"))?;
                 // Account preparation can outlive cancellation, merge and resume.
                 // Its account and captured execution belong to this exact selection.
-                Ok(current["snapshot"]["agent"] == expected_agent
+                Ok(crate::delegation::tree::can_launch(db, &id, &providers)?
+                    && current["snapshot"]["agent"] == expected_agent
                     && *crate::waits::execution_id(&current) == expected_message)
             })
             .await?;

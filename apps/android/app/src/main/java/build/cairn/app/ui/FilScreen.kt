@@ -362,7 +362,12 @@ internal fun buildFeed(
  * are listed. One that started without its requester in the list stays in place and names it
  * instead. The second value tells whether the row is nested.
  */
-internal fun threadFeed(items: List<FeedItem>): List<Pair<FeedItem, Boolean>> {
+internal data class ThreadRow(val item: FeedItem, val nested: Boolean, val depth: Int)
+
+internal fun threadFeed(
+    items: List<FeedItem>,
+    depths: Map<String, Int> = emptyMap(),
+): List<ThreadRow> {
     val byChat = items.filter { it.chatId != null }.associateBy { it.chatId }
     val childrenOf = mutableMapOf<String, MutableList<FeedItem>>()
     val roots = mutableListOf<FeedItem>()
@@ -373,16 +378,22 @@ internal fun threadFeed(items: List<FeedItem>): List<Pair<FeedItem, Boolean>> {
         else roots += item
     }
 
-    val rows = mutableListOf<Pair<FeedItem, Boolean>>()
+    val rows = mutableListOf<ThreadRow>()
     val placed = mutableSetOf<String>()
-    fun place(item: FeedItem, nested: Boolean) {
-        if (!placed.add(item.key)) return
-        rows += item to nested
-        childrenOf[item.key]?.forEach { place(it, true) }
+    // Include rows without roots (a corrupt cycle) once, after the rooted trees.
+    for (root in roots + items) {
+        if (root.key in placed) continue
+        val stack = ArrayDeque<Pair<FeedItem, Int>>()
+        stack.addLast(root to 0)
+        while (stack.isNotEmpty()) {
+            val (item, depth) = stack.removeLast()
+            if (!placed.add(item.key)) continue
+            rows += ThreadRow(item, depth > 0, depths[item.key] ?: depth)
+            for (child in childrenOf[item.key].orEmpty().asReversed()) {
+                stack.addLast(child to depth + 1)
+            }
+        }
     }
-    roots.forEach { place(it, false) }
-    // A requester cycle has no root: keep those rows rather than losing them.
-    items.forEach { place(it, false) }
     return rows
 }
 
@@ -444,6 +455,7 @@ fun FilScreen(
     val deletion = rememberConversationDeletion(vm)
     val chats = live.state?.chats?.filter { it.id !in deletion.hidden }
     val feed = buildFeed(chats.orEmpty(), vm.localReads, now, state.usableAgents)
+    val depths = remember(feed) { threadFeed(feed.all).associate { it.item.key to it.depth } }
     val sections = feed.sections
     val context = LocalContext.current
     val sectionPreferences =
@@ -547,7 +559,8 @@ fun FilScreen(
                 )
             }
             if (!isCollapsed) {
-                items(threadFeed(section.items), key = { it.first.key }) { (item, nested) ->
+                items(threadFeed(section.items, depths), key = { it.item.key }) {
+                    (item, nested, depth) ->
                     FeedRow(
                         item,
                         { open(item) },
@@ -557,6 +570,7 @@ fun FilScreen(
                                 ?.let { id -> { deletion.delete(id) } },
                         now = now,
                         nested = nested,
+                        depth = depth,
                         onPeek = item.preview?.ifBlank { null }?.let { { peeked = item } },
                         onPress = item.chatId?.let { id -> { vm.readAheadOnPress(id) } },
                     ) {
@@ -896,6 +910,7 @@ internal fun FeedRow(
     onDelete: (() -> Unit)? = null,
     now: Long,
     nested: Boolean = false,
+    depth: Int = if (nested) 1 else 0,
     /** Previews a finished result without opening it. */
     onPeek: (() -> Unit)? = null,
     /** A finger landed on the row: it may open soon. */
@@ -906,7 +921,11 @@ internal fun FeedRow(
     val haptics = LocalHapticFeedback.current
     // Where the text below the title starts: after the unread dot, the avatar and its gap.
     val inset = if (nested) 42.dp else 50.dp
-    val requesterLabel = item.requester?.let { "Délégué par ${it.title}" }
+    val requesterLabel =
+        item.requester?.let {
+            val level = if (depth > 1) "Niveau $depth · " else ""
+            "${level}Délégué par ${it.title}"
+        }
     SwipeToDeleteRow(enabled = onDelete != null, onDelete = { onDelete?.invoke() }) { swipe ->
         Surface(
             color = Color.Transparent,
@@ -917,7 +936,7 @@ internal fun FeedRow(
                         val descriptions =
                             listOfNotNull(
                                 item.statusLabel.takeIf { item.finished },
-                                requesterLabel.takeIf { nested },
+                                requesterLabel.takeIf { nested && depth == 1 },
                             )
                         if (descriptions.isNotEmpty())
                             stateDescription = descriptions.joinToString(". ")
@@ -1062,7 +1081,7 @@ internal fun FeedRow(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    if (!nested)
+                    if (!nested || depth != 1)
                         requesterLabel?.let {
                             Text(
                                 "↳ $it",

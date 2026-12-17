@@ -17,15 +17,13 @@ impl Jobs {
     }
 
     pub(crate) fn revoke_run(&self, id: &str) {
-        self.revoke(|job| {
-            job.run_id == id || job.requester.as_ref().is_some_and(|p| p.run_id == id)
-        });
+        self.revoke(|job| job.run_id == id || job.requesters.iter().any(|p| p.run_id == id));
     }
 
     pub(crate) fn revoke_chat(&self, id: &str) {
         self.revoke(|job| {
             job.chat.as_ref().is_some_and(|c| c.id == id)
-                || job.requester.as_ref().is_some_and(|p| p.chat.id == id)
+                || job.requesters.iter().any(|p| p.chat.id == id)
         });
     }
 
@@ -122,7 +120,7 @@ pub(crate) struct Accepted {
     agent: Value,
     profile: Profile,
     chat: Option<Conversation>,
-    requester: Option<Requester>,
+    requesters: Vec<Requester>,
     native: Vec<(&'static str, Value)>,
     stop: CancellationToken,
 }
@@ -136,13 +134,16 @@ impl Accepted {
         &self.profile.id
     }
 
-    pub(crate) fn requester_profile(&self) -> Option<(String, String)> {
-        self.requester.as_ref().map(|requester| {
-            (
-                requester.profile.id.clone(),
-                requester.profile.revision.clone(),
-            )
-        })
+    pub(crate) fn requester_profiles(&self) -> Vec<(String, String)> {
+        self.requesters
+            .iter()
+            .map(|requester| {
+                (
+                    requester.profile.id.clone(),
+                    requester.profile.revision.clone(),
+                )
+            })
+            .collect()
     }
 
     pub(crate) async fn capture(s: &Service, bearer: &str) -> Result<Arc<Self>> {
@@ -154,26 +155,16 @@ impl Accepted {
                 let run = crate::installation_mcp::authorize_in(db, &bearer)?;
                 let run_id = text(&run, "chatId").to_owned();
                 let chat = db.conversation(&run_id)?;
-                let requester = chat
-                    .as_ref()
-                    .and_then(|c| c.requested_by.as_ref())
-                    .map(|lineage| {
-                        let parent = required(
-                            db.conversation(&lineage.chat_id)?,
-                            "Requesting conversation removed",
-                        )?;
-                        if parent.lifecycle != ConversationLifecycle::Active {
-                            return Err(revoked());
-                        }
-                        let profile = Profile::capture(db, &parent.agent_id)?;
-                        let parent_id = parent.id.clone();
+                let requesters = crate::delegation::tree::ancestors(db, &run_id)?
+                    .into_iter()
+                    .map(|parent| {
                         Ok(Requester {
+                            profile: Profile::capture(db, &parent.agent_id)?,
+                            run_id: parent.id.clone(),
                             chat: parent,
-                            profile,
-                            run_id: parent_id,
                         })
                     })
-                    .transpose()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let agent = run["snapshot"]["agent"].clone();
                 let profile = Profile::capture(db, text(&agent, "id"))?;
                 let native = [
@@ -192,7 +183,7 @@ impl Accepted {
                     agent,
                     profile,
                     chat,
-                    requester,
+                    requesters,
                     native,
                     stop: CancellationToken::new(),
                 }))
@@ -249,7 +240,8 @@ impl Accepted {
                 return Err(revoked());
             }
         }
-        if let Some(parent) = &self.requester {
+        crate::delegation::authorize_run(db, &run)?;
+        for parent in &self.requesters {
             let parent_chat = required(
                 db.conversation(&parent.chat.id)?,
                 "Requesting conversation removed",
@@ -257,6 +249,7 @@ impl Accepted {
             let parent_run = required(db.run(&parent.run_id)?, "Requesting run removed")?;
             if parent_chat.lifecycle != ConversationLifecycle::Active
                 || parent_chat.created_at != parent.chat.created_at
+                || parent_chat.requested_by != parent.chat.requested_by
                 || parent_chat.agent_id != parent.profile.id
                 || !parent_run["cancelRequestedAt"].is_null()
                 || parent_run["status"] == RunStatus::Cancelled
@@ -264,20 +257,6 @@ impl Accepted {
                 return Err(revoked());
             }
             parent.profile.authorize(db)?;
-            let requester = required(
-                db.agent_snapshot(&parent.profile.id)?,
-                "Requesting agent removed",
-            )?;
-            if crate::service::policy(&requester)["delegation"] != true
-                || !crate::service::covers(&requester, &current)
-                || !crate::plugins::grants::contribution_ceiling_in(
-                    db,
-                    &parent.profile.id,
-                    &self.profile.id,
-                )?
-            {
-                return Err(revoked());
-            }
         }
         Ok(())
     }
@@ -285,16 +264,18 @@ impl Accepted {
     pub(crate) async fn recheck(self: &Arc<Self>, s: &Service) -> Result<()> {
         let proof = self.clone();
         s.store.read(move |db| proof.authorize(db)).await?;
-        if let Some(parent) = &self.requester {
+        let mut child = &self.profile.id;
+        for parent in &self.requesters {
             let proof = self.clone();
             let authority = Authority::default().with_guard(move |db| proof.authorize(db));
             let coverage = crate::plugins::grants::check_coverage_authorized(
                 s,
                 &parent.profile.id,
-                &self.profile.id,
+                child,
                 Some(authority),
             )
             .await?;
+            child = &parent.profile.id;
             let proof = self.clone();
             s.store
                 .read(move |db| {

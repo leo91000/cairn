@@ -88,13 +88,27 @@ class CompactFilTest {
             listOf(
                 Chat(id = "parent", status = "running"),
                 Chat(id = "live-child", status = "running", requester = requester, updatedAt = 20),
+                Chat(
+                    id = "proof",
+                    status = "running",
+                    requester = ChatRequester(chatId = "live-child", title = "Child"),
+                ),
                 Chat(id = "recent-child", status = "succeeded", requester = requester),
             )
         val (live, recent) = buildFeed(chats).sections
         assertEquals(
-            listOf("parent" to false, "live-child" to true),
+            listOf("parent" to false, "live-child" to true, "proof" to true),
             threadFeed(live.items).map { (item, nested) -> item.chatId to nested },
         )
+        assertEquals(listOf(0, 1, 2), threadFeed(live.items).map { it.depth })
+        val split =
+            buildFeed(
+                chats.map { if (it.id == "live-child") it.copy(status = "succeeded") else it }
+            )
+        val depths = threadFeed(split.all).associate { it.item.key to it.depth }
+        val proof = threadFeed(split.running, depths).single { it.item.chatId == "proof" }
+        assertFalse(proof.nested)
+        assertEquals(2, proof.depth)
         val (item, nested) = threadFeed(recent.items).single()
         assertEquals("recent-child", item.chatId)
         assertFalse(nested)

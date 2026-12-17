@@ -162,8 +162,11 @@ Disabling the option, ending or cancelling the execution, or changing its chat
 turn invalidates the access. See [the installation-access decision](adr/0064-opt-in-installation-tools-for-agents.md).
 
 An agent with **Task delegation** also finds `task_models`, `delegate_task`, `task_status` and
-`task_cancel` on `cairn_workspace` in conversations it did not receive as a
-delegated task. `delegate_task` takes the task text and optionally a title, an
+`task_cancel` on `cairn_workspace` at any depth. Only the original conversation may set
+`maxConcurrentTasks` (1–32, default 5) on its first delegation. Each agent
+manages only its direct children. Give each a distinct subtask, then use
+`wait_for` with `task_finished` to free the execution slot for queued children.
+Cancelling a child also stops its working descendants. `delegate_task` takes the task text and optionally a title, an
 agent the caller covers, a project, a coding agent (`codex`, `claude`,
 `opencode`), a model, a reasoning effort and a retry `requestId`. It returns the
 delegated conversation; `task_status` with its `chatId` returns its state, outcome,

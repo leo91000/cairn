@@ -833,6 +833,12 @@ fn eligible_run(
 ) -> Result<Eligible> {
     // Delegated conversations never qualify.
     let chat_id = text(run, "chatId");
+    if db
+        .kv(&crate::delegation::tree::key(chat_id))?
+        .is_some_and(|entry| entry["formerTask"] == true)
+    {
+        return Err(refused("Delegated tasks cannot write rules."));
+    }
     let chat = db
         .conversation(chat_id)?
         .filter(|chat| chat.requested_by.is_none())

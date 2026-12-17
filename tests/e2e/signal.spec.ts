@@ -712,6 +712,7 @@ test('delegated conversations keep their requester in attention cards and live r
     },
     { id: randomUUID(), title: 'Working child', status: 'running' },
   ]
+  const grandchild = randomUUID()
   const chats = tasks.map(task => ({
     ...parent,
     agentName: 'Reviewer',
@@ -737,7 +738,12 @@ test('delegated conversations keep their requester in attention cards and live r
           id: parent.id,
           title: 'Review the send queue',
           requester: undefined,
-        }, ...chats],
+        }, ...chats, {
+          ...chats.find(chat => chat.title === 'Working child')!,
+          id: grandchild,
+          title: 'Nested verification',
+          requester: { chatId: chats.find(chat => chat.title === 'Working child')!.id, title: 'Working child' },
+        }],
         artifacts: [],
       },
       reset: true,
@@ -746,6 +752,9 @@ test('delegated conversations keep their requester in attention cards and live r
   }))
   await signIn(page)
   const fil = filList(page)
+  const level = fil.locator(`[data-fil-key="chat:${grandchild}"]`).getByTestId('fil-requester')
+  await expect(level).toBeVisible()
+  await expect(level).toHaveText('Level 2 · Delegated by Working child')
   const expectedSection = (task: typeof tasks[number]) =>
     task.status === 'running' ? 'Running' : task.title === 'Unread child report' ? 'Unread' : 'Needs you'
   for (const task of tasks) {

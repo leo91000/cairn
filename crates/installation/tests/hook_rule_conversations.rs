@@ -834,6 +834,23 @@ async fn cancelling_by_key_stops_a_held_environment_after_the_turn_finished() {
         )
         .await
         .unwrap();
+    let child =
+        f.s.chat_create(json!({ "agentId": MAIN_AGENT_ID }))
+            .await
+            .unwrap();
+    let child = text(&child, "id").to_owned();
+    person_sends(&f, &child, "Review").await;
+    fixture::running_conversation(&f.s, &child).await;
+    let mut record = f.s.conversation_boundary(&child).await.unwrap();
+    record["requestedBy"] = json!({ "chatId": chat });
+    f.s.store.save_conversation_boundary(record).await.unwrap();
+    let child_cancel = tokio_util::sync::CancellationToken::new();
+    f.s.worker
+        .active
+        .lock()
+        .await
+        .insert(child.clone(), child_cancel.clone());
+
     let cancellation = tokio_util::sync::CancellationToken::new();
     f.s.worker
         .active
@@ -856,6 +873,9 @@ async fn cancelling_by_key_stops_a_held_environment_after_the_turn_finished() {
     let state = f.s.store.run(&run).await.unwrap();
     assert!(state["cancelRequestedAt"].is_number(), "{state}");
     assert!(cancellation.is_cancelled());
+    assert!(child_cancel.is_cancelled());
+    assert!(f.s.store.run(&child).await.unwrap()["cancelRequestedAt"].is_number());
+    f.s.worker.active.lock().await.remove(&child);
     f.s.worker.active.lock().await.remove(&run);
 }
 

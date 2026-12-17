@@ -276,9 +276,9 @@ export function filSections(fil: Fil): FilSection[] {
  * started it when both are listed. One that started without its requester in the list stays
  * in place and names it instead.
  */
-export function filThread(items: FilItem[]): { item: FilItem, nested: boolean }[] {
+export function filThread(items: FilItem[], depths?: ReadonlyMap<string, number>) {
   if (!items.some(item => item.requester?.chatId))
-    return items.map(item => ({ item, nested: false }))
+    return items.map(item => ({ item, nested: false, depth: 0 }))
 
   const byChat = new Map(items.map(item => [item.chatId, item]))
   const childrenOf = new Map<FilItem, FilItem[]>()
@@ -295,22 +295,25 @@ export function filThread(items: FilItem[]): { item: FilItem, nested: boolean }[
     childrenOf.set(parent, children)
   }
 
-  const rows: { item: FilItem, nested: boolean }[] = []
+  const rows: { item: FilItem, nested: boolean, depth: number }[] = []
   const placed = new Set<FilItem>()
-  const place = (item: FilItem, nested: boolean) => {
-    if (placed.has(item))
-      return
-    placed.add(item)
-    rows.push({ item, nested })
-    for (const child of childrenOf.get(item) ?? [])
-      place(child, true)
+  // A cycle has no root. Visit any remaining rows once, in their original order.
+  for (const root of [...roots, ...items]) {
+    if (placed.has(root))
+      continue
+    const stack = [{ item: root, depth: 0 }]
+    while (stack.length) {
+      const { item, depth } = stack.pop()!
+      if (placed.has(item))
+        continue
+      placed.add(item)
+      rows.push({ item, nested: depth > 0, depth: depths?.get(item.key) ?? depth })
+      const children = childrenOf.get(item) ?? []
+      for (let index = children.length - 1; index >= 0; index--)
+        stack.push({ item: children[index]!, depth: depth + 1 })
+    }
   }
 
-  for (const root of roots)
-    place(root, false)
-  // A requester cycle has no root: keep those rows rather than losing them.
-  for (const item of items)
-    place(item, false)
   return rows
 }
 

@@ -398,6 +398,10 @@ describe('delegated conversations', () => {
       chat('proof', { updatedAt: 1, requester: { chatId: 'review', title: 'Review R51' } }),
     ])
     const rows = filThread(filViews(fil).all)
+    const depths = new Map(rows.map(({ item, depth }) => [item.key, depth]))
+    const proof = rows.find(row => row.item.chatId === 'proof')!.item
+    expect(filThread([proof], depths)).toEqual([{ item: proof, nested: false, depth: 2 }])
+    expect(rows.map(row => row.depth)).toEqual([0, 0, 1, 2, 0])
     expect(rows.map(({ item, nested }) => [item.title, nested])).toEqual([
       ['Other work', false],
       ['Ship PR 382', false],
@@ -417,7 +421,7 @@ describe('delegated conversations', () => {
         requester: { chatId: 'ship', title: 'Ship PR 382' },
       }),
     ])
-    expect(filThread(filViews(fil).ongoing)).toEqual([{ item: expect.objectContaining({ title: 'Review R51' }), nested: false }])
+    expect(filThread(filViews(fil).ongoing)).toEqual([{ item: expect.objectContaining({ title: 'Review R51' }), nested: false, depth: 0 }])
   })
 })
 

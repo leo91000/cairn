@@ -97,6 +97,7 @@ const filRoot = ref<HTMLElement>()
 const filId = useId()
 const cursor = ref<string | null>(null)
 const views = computed(() => filViews(props.fil))
+const depths = computed(() => new Map(filThread(views.value.all).map(({ item, depth }) => [item.key, depth])))
 const query = computed(() => filter.value.trim().toLowerCase())
 const opened = (item: FilItem) => item.chatId === props.selected
 const current = (item: FilItem) => opened(item) || cursor.value === item.key
@@ -107,7 +108,7 @@ const sections = computed(() => filSections(props.fil).map((section) => {
     ? section.items.filter(item => [item.title, item.subtitle, item.agent, item.project ?? ''].some(value => value.toLowerCase().includes(query.value)))
     : section.items
   const collapsed = !query.value && collapsedFilSections.value.includes(section.key)
-  const rows = filThread(collapsed ? items.filter(opened) : items)
+  const rows = filThread(collapsed ? items.filter(opened) : items, depths.value)
   return {
     ...section,
     items,
@@ -935,7 +936,7 @@ onBeforeUnmount(() => {
             Mark read
           </button>
         </div>
-        <template v-for="{ item, nested, rowId, gap } in section.windowRows" :key="item.key">
+        <template v-for="{ item, nested, depth, rowId, gap } in section.windowRows" :key="item.key">
           <div v-if="gap" aria-hidden="true" :style="{ height: `${gap}px` }" />
           <article
             v-measure
@@ -993,9 +994,9 @@ onBeforeUnmount(() => {
                 <span
                   v-if="item.requester"
                   :id="`${rowId}-requester`"
-                  :class="nested ? 'sr-only' : 'mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]'"
+                  :class="nested && depth === 1 ? 'sr-only' : 'mt-0.5 flex items-center gap-1 truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]'"
                   data-testid="fil-requester"
-                ><Icon :name="CornerDownRight" :size="10" />Delegated by {{ item.requester.title }}</span>
+                ><Icon :name="CornerDownRight" :size="10" /><template v-if="depth && depth > 1">Level {{ depth }} · </template>Delegated by {{ item.requester.title }}</span>
                 <span v-if="item.originRule" :id="`${rowId}-origin`" class="mt-0.5 block truncate text-[10px] text-[light-dark(#5c5968,var(--dark-muted))]">{{ item.originRule.schedule ? 'Schedule' : 'Rule' }} · {{ item.originRule.ruleName }}</span>
                 <span v-if="item.wakeAt !== undefined" :id="`${rowId}-wait`" class="mt-0.5 block text-[10px] text-accent">{{ waitLeft({ wakeAt: item.wakeAt, condition: item.condition, resolved: item.resolved }, now) }}</span>
               </span>

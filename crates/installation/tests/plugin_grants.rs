@@ -522,7 +522,7 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
         .await
         .unwrap();
     let child =
-        f.s.agent_fixture(json!({"name":"Child"}), None)
+        f.s.agent_fixture(json!({"name":"Child", "access":{"delegation":true}}), None)
             .await
             .unwrap();
     let child_id = text(&child, "id");
@@ -563,6 +563,17 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
     .await
     .unwrap();
     let child_token = running_conversation(&f.s, text(&task, "chatId")).await;
+    let leaf = cairn_installation::delegation::delegate(
+        &f.s,
+        &child_token,
+        &json!({"task":"Review the thread"}),
+    )
+    .await
+    .unwrap();
+    let target = json!({"chatId": leaf["chatId"]});
+    cairn_installation::delegation::status(&f.s, &child_token, &target)
+        .await
+        .unwrap();
     agents::call_tool(
         &f.s,
         &child_token,
@@ -587,6 +598,20 @@ async fn delegated_descendant_grants_are_resolved_and_rechecked_after_requester_
         )
         .await
         .is_err()
+    );
+    assert!(
+        cairn_installation::delegation::status(&f.s, &child_token, &target)
+            .await
+            .is_err()
+    );
+    assert!(
+        cairn_installation::delegation::cancel(&f.s, &child_token, &target)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        f.s.chat_detail(text(&leaf, "chatId")).await.unwrap()["paused"],
+        false
     );
     assert_eq!(effects, f.posts.load(Ordering::SeqCst));
 }

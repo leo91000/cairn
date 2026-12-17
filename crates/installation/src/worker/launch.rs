@@ -1651,6 +1651,7 @@ impl Execution<'_> {
             .held_environment
             .ok_or_else(|| Error::conflict("Missing retained environment identity."))?;
         s.worker.held.lock().await.insert(self.id.clone());
+        s.worker.resuming.lock().await.remove(&self.id);
         let checkpoint = self.checkpoint;
         let cancel = self.cancel.clone();
         let admission_revision = self.admission_revision.clone();
@@ -1759,6 +1760,9 @@ impl Execution<'_> {
                         value.attempt != held.attempt || value.generation != held.generation
                     }) {
                         return Err(Error::conflict("Continuation environment changed."));
+                    }
+                    if !s.worker.reserve_resume(s, &self.id).await? {
+                        continue;
                     }
                     self.checkpoint.adopt_continuation().await?;
                     let model = text(&self.run["snapshot"]["agent"], "model").to_owned();

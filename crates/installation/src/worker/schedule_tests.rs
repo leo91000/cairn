@@ -123,6 +123,104 @@ async fn fixture_with_urls(
 }
 
 #[tokio::test]
+async fn retained_and_fresh_turns_share_a_tree_slot_even_across_a_parked_parent() {
+    let (_root, service, root, _, _) = fixture().await;
+    let child = text(&service.chat_create(json!({})).await.unwrap(), "id").to_owned();
+    let leaf = text(&service.chat_create(json!({})).await.unwrap(), "id").to_owned();
+    let ids = [root.clone(), child.clone(), leaf.clone()];
+    service
+        .store
+        .transaction(move |db| {
+            db.set(
+                &crate::delegation::tree::key(&ids[0]),
+                &json!({"limit":1}),
+                None,
+            )?;
+            for pair in ids.windows(2) {
+                db.save_lineage(
+                    &pair[1],
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: pair[0].clone(),
+                        request_id: None,
+                    }),
+                )?;
+            }
+            let busy = HashSet::from([ids[0].clone(), ids[1].clone()]);
+            assert!(!crate::delegation::tree::can_launch(db, &ids[2], &busy)?);
+            assert!(crate::delegation::tree::can_launch(db, &ids[0], &busy)?);
+
+            // The manager restarted while a remote parent was running. No
+            // worker is registered locally until its attempt is recovered.
+            db.add_run_fixture(&json!({
+                "chatId": ids[1],
+                "status": RunStatus::Queued,
+                "snapshot": { "agent": { "id": crate::config::MAIN_AGENT_ID, "provider": "codex" } },
+            }))?;
+            db.change_run(&ids[1], crate::runs::RunChanges {
+                recovery_pending: Some(true),
+                ..Default::default()
+            })?;
+            db.save_checkpoint_boundary(&ids[1], &json!({"launched": true}))?;
+            assert!(!crate::delegation::tree::can_launch(db, &ids[2], &HashSet::new())?);
+            db.save_checkpoint_boundary(&ids[1], &json!({"launched": true, "completed": true}))?;
+            assert!(crate::delegation::tree::can_launch(db, &ids[2], &HashSet::new())?);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let worker = &service.worker;
+    for id in [&child, &leaf] {
+        worker
+            .active
+            .lock()
+            .await
+            .insert(id.clone(), CancellationToken::new());
+        worker.held.lock().await.insert(id.clone());
+    }
+    let (a, b) = tokio::join!(
+        worker.reserve_resume(&service, &child),
+        worker.reserve_resume(&service, &leaf)
+    );
+    assert_ne!(a.unwrap(), b.unwrap());
+}
+
+#[tokio::test]
+async fn broken_lineage_fails_authorization_without_aborting_capacity_checks() {
+    let (_root, service, child, _, _) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            db.set(
+                &crate::delegation::tree::key(&child),
+                &json!({"task":"fingerprint"}),
+                None,
+            )?;
+            let run = db.run(&child)?.unwrap();
+            for edge in [None, Some(crate::config::id()), Some(child.clone())] {
+                let parent = edge.map(|chat_id| cairn_contracts::ConversationRequester {
+                    chat_id,
+                    request_id: None,
+                });
+                db.save_lineage(&child, parent.as_ref())?;
+                assert!(crate::delegation::tree::can_launch(
+                    db,
+                    &child,
+                    &HashSet::new()
+                )?);
+                assert_eq!(
+                    crate::delegation::authorize_run(db, &run)
+                        .unwrap_err()
+                        .status,
+                    403
+                );
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn restart_refunds_the_last_paid_attempt_for_a_busy_native_workspace() {
     for case in [
         BusyWorkspaceRecovery::RestartWait,

@@ -1518,7 +1518,7 @@ const errorCount = computed(() => Object.keys(fieldErrors.value).length)
                     </AccessChip>
                   </p>
                   <p class="mt-1 text-xs leading-relaxed text-muted">
-                    Hand tasks from a conversation to new conversations that report back to it, on any coding agent and model. Each runs as this agent, or as another agent whose access this one covers, in its own workspace. Delegated conversations cannot delegate further, and at most 5 work at a time.
+                    Hand tasks from a conversation to new conversations that report back to it, on any coding agent and model. Each runs as this agent, or as another agent whose access this one covers, in its own workspace. Agents with this permission can delegate further. The whole tree shares a limit of 5 concurrent delegated tasks by default. Stopping a task stops its active descendants.
                   </p>
                 </div>
                 <UiSwitch v-model="draft.access.delegation" power label="Task delegation" />

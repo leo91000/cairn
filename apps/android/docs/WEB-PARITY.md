@@ -742,7 +742,7 @@ Titles take one line; the detail line holds the coding agent's mark and the
 context. Rows have no separators. A delegated conversation, or a mission waiting
 on its requester, sits right below the work that started it when both are in
 the view, on a thread line and without « ↳ Délégué par … » / “Delegated by …”;
-otherwise it stays in place and names its requester. Web opens the row menu
+otherwise it stays in place and names its requester. Both clients traverse the tree iteratively and show the level and direct requester from the second nested level onward. Web opens the row menu
 over the time on hover, and spins the live mark unless reduced motion is set;
 Android keeps its row action button and a static live mark. Presentation only:
 no contract, MCP, `cairn_installation` or stored schema changes.
