@@ -5551,34 +5551,29 @@ async fn deletion_committed_before_registration_prevents_stale_admission() {
         Poll::Ready(())
     })
     .await;
-    let deleting = service.clone();
+    // The local delete path now fences registration through settlement. Commit
+    // just the durable deletion here to exercise a stale queued admission even
+    // before an owner has received the cancellation or settled the run.
     let deleting_id = chat_id.clone();
-    let deletion = tokio::spawn(async move { deleting.chat_delete(&deleting_id, true).await });
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            let chat = service
-                .store
-                .conversation_boundary(&chat_id)
-                .await
-                .unwrap()
-                .unwrap();
-            let run = service.store.run(&run_id).await.unwrap();
-            if chat["lifecycle"] == "deleted" && !run["cancelRequestedAt"].is_null() {
-                assert_eq!(run["status"], RunStatus::Queued);
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
+    service
+        .store
+        .transaction(move |db| {
+            let (deleted, _) = crate::conversation_lifecycle::delete(db, &deleting_id, true)?;
+            assert_eq!(deleted["lifecycle"], "deleted");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let run = service.store.run(&run_id).await.unwrap();
+    assert!(!run["cancelRequestedAt"].is_null());
+    assert_eq!(run["status"], RunStatus::Queued);
     drop(active);
 
     assert!(
         !registration.await.unwrap(),
         "A deleted conversation must not gain an execution"
     );
-    deletion.await.unwrap().unwrap();
+    service.worker.cancel(&service, &run_id).await.unwrap();
     assert!(service.worker.active.lock().await.is_empty());
     service.cleanup_conversations().await.unwrap();
     assert!(
