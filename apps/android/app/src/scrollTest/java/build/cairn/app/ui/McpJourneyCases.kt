@@ -577,7 +577,7 @@ abstract class McpJourneyCases {
                 fixtureUi = ui
                 val fixture = Fixture(mcps).apply(prepare)
                 server.dispatcher = dispatcher(fixture)
-                server.start()
+                val origin = server.startLoopback().toString()
                 val vm =
                     CairnViewModel(
                         ApplicationProvider.getApplicationContext<Application>(),
@@ -616,7 +616,7 @@ abstract class McpJourneyCases {
                     LaunchedEffect(Unit) {
                         if (connected.getAndSet(true)) return@LaunchedEffect
                         vm.state.first { it.ready }
-                        vm.connect(server.url("/").toString())
+                        vm.connect(origin)
                     }
                     // Like a navigation entry: kept across configuration changes.
                     CompositionLocalProvider(
@@ -4430,8 +4430,7 @@ abstract class McpJourneyCases {
                         return MockResponse().setBody(response)
                     }
                 }
-            server.start()
-            val origin = server.url("/").toString()
+            val origin = server.startLoopback().toString()
             val vault =
                 object : SessionVault {
                     override fun read(origin: String) = "cairn_session=fixture"
