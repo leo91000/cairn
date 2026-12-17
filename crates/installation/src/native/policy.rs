@@ -514,11 +514,7 @@ pub(crate) fn authorize_origin_on_node(
 /// a currently parentless destination. The writer transaction serializes these
 /// checks with the grant and directing effect, including opposing requests.
 pub(crate) fn require_acyclic_parent(db: &Db<'_>, destination: &str, grant: &Value) -> Result<()> {
-    if destination.is_empty() {
-        // A conversation without a run receives a fresh run identity later.
-        return Ok(());
-    }
-    let mut path = AuthorityPath::new(Some(destination));
+    let mut path = AuthorityPath::new(Some(destination).filter(|id| !id.is_empty()));
     let mut parent = parent_edge(grant);
     while let Some(edge) = parent {
         path.follow(&edge)?;
@@ -639,7 +635,17 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
     });
     grant["nativePluginGrants"] = incoming["nativePluginGrants"].clone();
     merge_plugin_grants(&mut grant, chat);
-    require_acyclic_parent(db, text(&run, "chatId"), &grant)?;
+    // A management action on an existing task consumes an installation scope
+    // for this check, while the task keeps its original revocation path.
+    let directing_grant = if incoming["nativeParentAccess"] == "installation"
+        && incoming["nativeParentChatId"] == grant["nativeParentChatId"]
+    {
+        &incoming
+    } else {
+        &grant
+    };
+    // The conversation already has its identity before its first execution.
+    require_acyclic_parent(db, text(chat, "id"), directing_grant)?;
     if native(&effective) {
         let mut combined = json!({ "snapshot": { "agent": effective } });
         apply(&mut combined, &grant);

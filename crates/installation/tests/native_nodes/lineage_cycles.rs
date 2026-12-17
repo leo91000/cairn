@@ -90,14 +90,18 @@ async fn managed(f: &Fixture, parent: &Actor) -> Actor {
     managed_as(f, parent, text(&f.agent, "id")).await
 }
 
-async fn managed_as(f: &Fixture, parent: &Actor, agent: &str) -> Actor {
-    let created = delegated_call(
+async fn create_as(f: &Fixture, parent: &Actor, agent: &str) -> Value {
+    delegated_call(
         f,
         &parent.configuration,
         "create_chat",
         json!({ "agentId": agent }),
     )
-    .await;
+    .await
+}
+
+async fn managed_as(f: &Fixture, parent: &Actor, agent: &str) -> Actor {
+    let created = create_as(f, parent, agent).await;
     assert_ne!(created["result"]["isError"], true, "{created}");
     let chat_id = created["result"]["structuredContent"]["result"]["id"]
         .as_str()
@@ -661,6 +665,9 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             run: last,
             configuration,
         };
+        let created = create_as(&f, &caller, text(&f.agent, "id")).await;
+        assert_ne!(created["result"]["isError"], true, "{backend}: {created}");
+
         let response = send(&f, &caller, &accepted, &id()).await;
         assert_ne!(response["result"]["isError"], true, "{backend}: {response}");
         let saved = f
@@ -697,6 +704,9 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             .await
             .unwrap();
         let before_messages = messages(&f, &refused).await;
+        let created = create_as(&f, &over_limit, text(&f.agent, "id")).await;
+        assert_eq!(created["result"]["isError"], true, "{backend}: {created}");
+
         let response = send(&f, &over_limit, &refused, &id()).await;
         assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
         assert_eq!(
@@ -708,6 +718,41 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             before
         );
         assert_eq!(messages(&f, &refused).await, before_messages);
+
+        let (status, empty) = f
+            .call(
+                &f.trusted,
+                "POST",
+                "/api/chats",
+                json!({ "agentId": f.agent["id"] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let response = delegated_call(
+            &f,
+            &over_limit.configuration,
+            "send_chat_message",
+            json!({
+                "chatId": empty["id"],
+                "message": { "id": id(), "text": "First turn" },
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
+        let chat_id = text(&empty, "id").to_owned();
+        assert!(
+            f.service
+                .store
+                .read(move |db| Ok(db.conversation_messages(&chat_id)?.is_empty()))
+                .await
+                .unwrap()
+        );
+
+        // Task delegation remains available at the installation boundary.
+        // Directing even that same child through management still costs a scope.
+        let task = delegated(&f, &over_limit).await;
+        let response = send(&f, &over_limit, &task, &id()).await;
+        assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
     }
 }
 

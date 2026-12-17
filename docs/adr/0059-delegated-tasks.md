@@ -76,8 +76,10 @@ with their conversations.
 Native lineage records `nativeParentAccess: "delegation"` for these parent edges;
 management-created and historical edges still require installation access.
 The destination and those installation edges count toward the 16-scope limit.
-Delegated edges neither consume nor reset that limit. All edges participate in
-cycle detection. Admission and renewal check the saved and current parent
+Delegated edges neither consume nor reset that limit. A management action by
+the same parent still costs an installation scope for the action and preserves
+the stored task edge. All edges participate in cycle detection.
+Admission and renewal check the saved and current parent
 permissions, caller authority and node ceiling.
 
 Saved plugin bot approvals that predate `access.delegation` read its absence as
