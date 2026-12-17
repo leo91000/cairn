@@ -255,6 +255,41 @@ return rule({{
 }
 
 #[tokio::test]
+async fn checked_literals_fit_the_save_and_mcp_envelopes() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = |depth: usize| {
+        format!(
+            r#"let v = 1
+for (let i = 0; i < {depth}; i++) v = [v]
+return rule({{
+  name: "Nested values",
+  trigger: clock("0 9 * * *"),
+  executionAgentId: "{MAIN_AGENT_ID}",
+  steps: [storeValue("save", "n", v)],
+}})"#
+        )
+    };
+    let path = "/api/hook-rules/validate";
+    // The definition, steps, node, action and literal enclose the value.
+    for depth in [92, 122] {
+        let (status, error) = f.post(OWNER, path, json!({ "code": source(depth) })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("96 levels"), "{error}");
+    }
+    let input = json!({ "code": source(91) });
+    let (status, checked) = f.post(OWNER, path, input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    let response = f
+        .mcp("/mcp-installation", &f.bearer, "validate_hook_rule", input)
+        .await;
+    assert_eq!(mcp_result(&response)["definition"], checked["definition"]);
+    let (status, saved) = create(&f, OWNER, checked["definition"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["definition"], checked["definition"]);
+}
+
+#[tokio::test]
 async fn legacy_float_literals_cannot_silently_change_cel_type() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());

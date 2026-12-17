@@ -3,6 +3,22 @@
 use super::{Error, HookRuleDefinition, HookRuleProblem, Result, Service};
 use serde_json::Value;
 
+// The JSON parser allows fewer than 128 containers. Reserve space for
+// wrapping the checked definition in HTTP and MCP requests and responses.
+const MAX_COMPILED_DEPTH: usize = 96;
+
+fn fits_depth(value: &Value, remaining: usize) -> bool {
+    match value {
+        Value::Array(items) => {
+            remaining > 0 && items.iter().all(|item| fits_depth(item, remaining - 1))
+        }
+        Value::Object(fields) => {
+            remaining > 0 && fields.values().all(|item| fits_depth(item, remaining - 1))
+        }
+        _ => true,
+    }
+}
+
 // CEL distinguishes an integer from a whole-valued double. Inspect the stored
 // JSON before JavaScript can erase that distinction or round a large integer.
 fn lossy_number(value: &Value) -> bool {
@@ -47,6 +63,11 @@ pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefin
         .map_err(|_| Error::bad("Return a JSON rule with 'return rule({ ... })'."))?;
     if !output.is_object() || output.get("code").is_some() {
         return Err(Error::bad("Return a rule with 'return rule({ ... })'."));
+    }
+    if !fits_depth(&output, MAX_COMPILED_DEPTH) {
+        return Err(Error::bad(format!(
+            "A compiled rule can nest JSON objects and arrays at most {MAX_COMPILED_DEPTH} levels deep.",
+        )));
     }
     // JSON.rawJSON can emit a double such as 1.0 or a large integer that
     // web and MCP clients cannot send back unchanged for verification.

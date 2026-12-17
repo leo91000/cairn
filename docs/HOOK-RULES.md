@@ -493,7 +493,9 @@ Checking code launches no actions. Review the compiled definition, including
 the execution agent, before saving. Save rejects a different result, so avoid
 randomness and reading the current time in JavaScript. Source is limited to
 320,000 bytes. Source and compiled definition together must fit in 512 KiB.
-The existing compiled size limits still apply. Everyone who can read the rule
+The existing compiled size limits still apply. Compiled JavaScript rules can
+nest JSON objects and arrays up to 96 levels deep, including the outer rule,
+to leave room for HTTP and MCP messages. Everyone who can read the rule
 can read its source, including comments. Keep credentials out of it.
 
 The immutable version contains both source and validated steps. Events and
