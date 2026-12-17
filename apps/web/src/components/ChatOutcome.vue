@@ -11,7 +11,8 @@ import {
 import Icon from './Icon.vue'
 import Markdown from './Markdown.vue'
 
-const props = defineProps<{ outcome: TaskOutcome, agent: string }>()
+// Reformat the reported time without remounting an expanded evidence panel.
+const props = defineProps<{ outcome: TaskOutcome, agent: string, timeContext: string }>()
 const expanded = ref(false)
 const evidenceId = useId()
 const attention = computed(() => props.outcome.status !== 'completed')

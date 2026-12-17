@@ -125,3 +125,27 @@ worker. The full Fil must load before starting the next trial. Its completion
 is separate from time to the first message. The local worker supplies short
 completed turns. This workload excludes provider inference, remote network
 latency, large histories and interactive sign-in.
+
+### Transcript scroll
+
+For a high refresh rate run, place headed Chromium on the intended display
+and keep it visible. On Wayland the command below selects native Wayland
+and the window class `cairn-web-benchmark`.
+
+```sh
+CAIRN_MEASURE_WEB=1 CAIRN_SCROLL_FPS=120 pnpm exec playwright test --project=measure-web --workers=1 --headed --trace off -g 'transcript scroll'
+```
+
+Each width starts with a partial history. The test samples 90 idle frames,
+scrolls up by up to 180 CSS pixels per frame until all 480 replies and 480
+action groups render, then scrolls back down. In `scroll.json` the top-level
+timings cover the ascent. `idle` and `down` report the other phases. Heap
+sizes follow forced collection before the test and at the top. Stationary
+waits for older pages count toward elapsed time and are reported separately
+from active FPS. Frames inserting older replies count toward active FPS.
+
+`CAIRN_SCROLL_FPS` sets a minimum average for each phase. Omit it on a
+refresh-limited machine to collect measurements without that threshold.
+These are animation callback intervals. Inspect p95, worst frame and frames
+over 50 ms for stalls that averages can hide. The narrow viewport measures
+desktop Chromium at phone width.

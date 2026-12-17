@@ -13,7 +13,6 @@ import { twMerge } from 'tailwind-merge'
 import {
   computed,
   nextTick,
-  onBeforeMount,
   onBeforeUnmount,
   onBeforeUpdate,
   onMounted,
@@ -35,7 +34,7 @@ import {
   Minimize2,
   NotebookPen,
 } from '../icons'
-import { MessageTimes } from '../message-times'
+import { messageTimeContext } from '../message-times'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
 import { backgroundWait, waitingStep, workingStep } from '../signal'
@@ -43,6 +42,7 @@ import { mentionSegments } from '../skill-mentions'
 import { currentSubagents, subagentTeams, waitingForSubagents } from '../subagents'
 import { iconButton } from '../ui'
 import ActivityContent from './ActivityContent.vue'
+import ActivityRows from './ActivityRows.vue'
 import AgentActions from './AgentActions.vue'
 import ArtifactRail from './ArtifactRail.vue'
 import ArtifactViewer from './ArtifactViewer.vue'
@@ -129,9 +129,6 @@ function resolveArtifact(id: string) {
 }
 
 const skillNames = computed(() => new Set(props.skills ?? []))
-const messageTimes = new MessageTimes()
-onBeforeMount(() => messageTimes.beginRender())
-onBeforeUpdate(() => messageTimes.beginRender())
 const activityGroups = shallowRef(new ActivityGroups())
 watch([() => props.cacheKey, () => props.chat, () => props.events[0]?.chatId], () => {
   activityGroups.value = new ActivityGroups()
@@ -303,6 +300,14 @@ watch(latestRequest, async (id) => {
 
 const atStart = ref(true)
 const scrolling = ref(false)
+const timeContext = ref(messageTimeContext())
+
+function refreshTimeContext() {
+  timeContext.value = messageTimeContext()
+}
+
+onBeforeUpdate(refreshTimeContext)
+
 const pausePending = ref(false)
 const atEnd = ref(true)
 // The way back stays mounted while paused, so a scroll (including an older page
@@ -999,6 +1004,9 @@ function scrolled() {
     selectionChanged()
   updateFollowing(el)
   measureEnd()
+  // Another gesture while already paused can update only the overlay.
+  if (!scrolling.value)
+    refreshTimeContext()
   scrolling.value = true
   clearTimeout(inputExpiry)
   clearTimeout(scrollEnd)
@@ -1143,7 +1151,7 @@ defineExpose({
           <div
             ref="scroller"
             :class="{ '[overflow-anchor:none]': follow }"
-            class="activity-scroll relative flex flex-col flex-1 min-h-0 overflow-auto overscroll-contain [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
+            class="activity-scroll relative flex flex-col flex-1 min-h-0 overflow-auto overscroll-contain will-change-scroll [scrollbar-width:thin] [scrollbar-color:var(--color-control)_transparent] focus-visible:outline-2 focus-visible:outline-offset-[-3px] focus-visible:outline-accent"
             tabindex="0"
             role="region"
             aria-label="Activity output"
@@ -1169,126 +1177,127 @@ defineExpose({
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
-              <template v-for="entry in entries" :key="entryKey(entry)">
-                <div v-if="entry.kind === 'deliverables'" class="my-3">
-                  <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
-                </div>
-                <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
-                <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
-                <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5" :data-message-id="entry.messageId">
-                  <span class="sr-only">You</span>
-                  <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
-                  <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
-                    <p class="whitespace-pre-wrap text-lg leading-normal">
-                      <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
-                        <span
-                          v-if="segment.skill"
-                          class="rounded bg-accent/12 px-0.5 font-medium text-accent"
-                          :title="`Skill ${segment.skill}`"
-                          v-text="segment.text"
-                        /><span v-else v-text="segment.text" />
-                      </template>
-                    </p>
-                    <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
+              <ActivityRows v-slot="{ messageTimes }" :time-context="timeContext">
+                <template v-for="entry in entries" :key="entryKey(entry)">
+                  <div v-if="entry.kind === 'deliverables'" class="my-3">
+                    <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />
+                  </div>
+                  <!-- Conversations and runs follow the Android reader: a tonal bubble for you, plain text for the agent. -->
+                  <!-- As on Android, attachments sit above the bubble, right-aligned and outside it. -->
+                  <article v-else-if="entry.kind === 'message' && entry.role === 'user'" class="activity-message chat-message ml-auto! my-3 flex w-fit max-w-[90%] flex-col items-end gap-1.5" :data-message-id="entry.messageId">
+                    <span class="sr-only">You</span>
+                    <MessageAttachments v-if="entry.attachments?.length" :attachments="entry.attachments" />
+                    <div v-if="entry.text" class="user-bubble w-fit max-w-full rounded-2xl rounded-br-sm bg-variant px-4 py-3">
+                      <p class="whitespace-pre-wrap text-lg leading-normal">
+                        <template v-for="(segment, index) in mentionSegments(entry.text, skillNames)" :key="index">
+                          <span
+                            v-if="segment.skill"
+                            class="rounded bg-accent/12 px-0.5 font-medium text-accent"
+                            :title="`Skill ${segment.skill}`"
+                            v-text="segment.text"
+                          /><span v-else v-text="segment.text" />
+                        </template>
+                      </p>
+                      <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
+                        <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
+                        <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
+                        <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
+                        <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                      </p>
+                    </div>
+                    <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
                       <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                       <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
                       <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                     </p>
-                  </div>
-                  <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
-                    <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
-                    <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
-                    <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
-                    <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                  </p>
-                  <MessageActions
-                    v-if="chat && !entry.delivery"
-                    :text="entry.text"
-                    :source="forkSources?.get(entry.id)"
-                    @fork="emit('fork', $event)"
-                  />
-                </article>
-                <article
-                  v-else-if="entry.kind === 'message'"
-                  class="activity-message chat-message my-3 py-2 rounded-lg transition-colors duration-500"
-                  :class="visibleOutcome && entry.id === outcomeEntryId ? 'mb-1!' : ''"
-                  :tabindex="chat && entry.itemId ? -1 : undefined"
-                  :data-item-id="chat ? entry.itemId : undefined"
-                  :data-reply-event-id="entry.replyEventIds?.[0]"
-                  :data-reply-events="entry.replyEventIds?.join(' ')"
-                >
-                  <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
-                  <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
-                    <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
-                    <!-- On phones, the count's 44 px touch target stays clear of the time. -->
-                    <span class="flex shrink-0 items-center gap-1 phone:gap-6">
-                      <button
-                        v-if="chat && entry.itemId && replyCount(entry)"
-                        type="button"
-                        class="side-question-count relative -my-1 inline-flex h-5 items-center gap-1 rounded-full bg-accent/10 px-2 text-[11px] leading-none font-medium text-accent after:absolute after:-inset-2 after:content-[''] hover:bg-accent/16 phone:after:-inset-y-3"
-                        :aria-label="`Show ${replyCount(entry)} side ${replyCount(entry) === 1 ? 'question' : 'questions'} about this reply`"
-                        @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
-                      >
-                        <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
-                      </button>
+                    <MessageActions
+                      v-if="chat && !entry.delivery"
+                      :text="entry.text"
+                      :source="forkSources?.get(entry.id)"
+                      @fork="emit('fork', $event)"
+                    />
+                  </article>
+                  <article
+                    v-else-if="entry.kind === 'message'"
+                    class="activity-message chat-message my-3 py-2 rounded-lg transition-colors duration-500"
+                    :class="visibleOutcome && entry.id === outcomeEntryId ? 'mb-1!' : ''"
+                    :tabindex="chat && entry.itemId ? -1 : undefined"
+                    :data-item-id="chat ? entry.itemId : undefined"
+                    :data-reply-event-id="entry.replyEventIds?.[0]"
+                    :data-reply-events="entry.replyEventIds?.join(' ')"
+                  >
+                    <!-- Its question count comes and goes with the reply's questions: it never changes the line's height, so the conversation does not move. -->
+                    <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
+                      <span class="truncate">{{ agent }}<template v-if="entry.via"> · via {{ entry.via }}</template></span>
+                      <!-- On phones, the count's 44 px touch target stays clear of the time. -->
+                      <span class="flex shrink-0 items-center gap-1 phone:gap-6">
+                        <button
+                          v-if="chat && entry.itemId && replyCount(entry)"
+                          type="button"
+                          class="side-question-count relative -my-1 inline-flex h-5 items-center gap-1 rounded-full bg-accent/10 px-2 text-[11px] leading-none font-medium text-accent after:absolute after:-inset-2 after:content-[''] hover:bg-accent/16 phone:after:-inset-y-3"
+                          :aria-label="`Show ${replyCount(entry)} side ${replyCount(entry) === 1 ? 'question' : 'questions'} about this reply`"
+                          @click="emit('sideQuestions', { itemId: entry.itemId, replyEventId: entry.replyEventIds?.[0] ?? null, replyEventIds: entry.replyEventIds ?? [] })"
+                        >
+                          <Icon :name="MessageSquareQuote" :size="12" />{{ replyCount(entry) }}
+                        </button>
+                        <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
+                      </span>
+                    </p>
+                    <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
+                    <MessageActions
+                      v-if="chat && !entry.delivery"
+                      :text="entry.text"
+                      :source="forkSources?.get(entry.id)"
+                      @fork="emit('fork', $event)"
+                    />
+                  </article>
+                  <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
+                    <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
+                      <span class="inline-flex items-center gap-1.5 font-semibold text-accent"><Icon :name="NotebookPen" :size="14" />Proposed plan</span>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                    </span>
-                  </p>
-                  <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
-                  <MessageActions
-                    v-if="chat && !entry.delivery"
-                    :text="entry.text"
-                    :source="forkSources?.get(entry.id)"
-                    @fork="emit('fork', $event)"
+                    </p>
+                    <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
+                    <div v-if="entry.id === implementable" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
+                      <span class="text-2xs text-muted">Nothing was changed. Implementing starts a turn with the agent’s usual permissions.</span>
+                      <UiButton
+                        class="text-sm"
+                        :disabled="!canImplement"
+                        title="Queue an implementation request in this conversation"
+                        @click="entry.sourceId && emit('implement', entry.sourceId)"
+                      >
+                        <Icon :name="Hammer" :size="14" />Implement
+                      </UiButton>
+                    </div>
+                  </article>
+                  <ChatNotice v-else-if="entry.kind === 'notice'" :notice="entry.artifact" />
+                  <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
+                  <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
+                  <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
+                  <ContextCompaction v-else-if="entry.kind === 'compaction'" :entry="entry" />
+                  <ChatWaitCard
+                    v-else-if="entry.kind === 'wait'"
+                    :wait="entry.wait"
+                    :live="wakeup"
+                    :read-only="readOnly"
+                    @pause="emit('pauseWait')"
+                    @resume="emit('resumeWait', $event)"
                   />
-                </article>
-                <article v-else-if="entry.kind === 'proposal'" class="activity-proposal my-3 rounded-2xl border border-line px-4 py-3" data-testid="proposed-plan">
-                  <p class="mb-1.5! flex items-center justify-between gap-3 text-2xs text-muted">
-                    <span class="inline-flex items-center gap-1.5 font-semibold text-accent"><Icon :name="NotebookPen" :size="14" />Proposed plan</span>
-                    <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
-                  </p>
-                  <ActivityContent :content="entry.text" :resolve-artifact="resolveArtifact" />
-                  <div v-if="entry.id === implementable" class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-3">
-                    <span class="text-2xs text-muted">Nothing was changed. Implementing starts a turn with the agent’s usual permissions.</span>
-                    <UiButton
-                      class="text-sm"
-                      :disabled="!canImplement"
-                      title="Queue an implementation request in this conversation"
-                      @click="entry.sourceId && emit('implement', entry.sourceId)"
-                    >
-                      <Icon :name="Hammer" :size="14" />Implement
-                    </UiButton>
-                  </div>
-                </article>
-                <ChatNotice v-else-if="entry.kind === 'notice'" :notice="entry.artifact" />
-                <SubagentTeam v-else-if="entry.kind === 'team'" :agents="entry.agents" :active="active" />
-                <PlanCard v-else-if="entry.kind === 'plan'" :plan="entry.plan" :live="entry.id === livePlan && !!plan" />
-                <PlanUpdate v-else-if="entry.kind === 'plan-update'" :change="entry.change" :progress="entry.progress" />
-                <ContextCompaction v-else-if="entry.kind === 'compaction'" :entry="entry" />
-                <ChatWaitCard
-                  v-else-if="entry.kind === 'wait'"
-                  :wait="entry.wait"
-                  :live="wakeup"
-                  :read-only="readOnly"
-                  @pause="emit('pauseWait')"
-                  @resume="emit('resumeWait', $event)"
-                />
-                <AgentActions
-                  v-else
-                  :artifacts="entry.artifacts"
-                  :active="active"
-                  :suspended="active && suspended"
-                />
-                <ChatOutcome
-                  v-if="visibleOutcome && entry.id === outcomeEntryId"
-                  :key="`${visibleOutcome.messageId}:${visibleOutcome.reportedAt}`"
-                  :outcome="visibleOutcome"
-                  :agent="agent"
-                >
-                  <slot name="outcome" />
-                </ChatOutcome>
-              </template>
+                  <AgentActions
+                    v-else
+                    :artifacts="entry.artifacts"
+                    :active="active"
+                    :suspended="active && suspended"
+                  />
+                  <ChatOutcome
+                    v-if="visibleOutcome && entry.id === outcomeEntryId"
+                    :key="`${visibleOutcome.messageId}:${visibleOutcome.reportedAt}`"
+                    :outcome="visibleOutcome"
+                    :agent="agent"
+                    :time-context="timeContext"
+                  />
+                </template>
+              </ActivityRows>
 
               <ChatQuotaRecovery
                 v-if="chat && chatId"
@@ -1307,9 +1316,8 @@ defineExpose({
                 :key="`${visibleOutcome.messageId}:${visibleOutcome.reportedAt}`"
                 :outcome="visibleOutcome"
                 :agent="agent"
-              >
-                <slot name="outcome" />
-              </ChatOutcome>
+                :time-context="timeContext"
+              />
 
               <p v-if="active && suspended" role="status" class="mt-4 mb-0.5 text-xs text-muted">
                 {{ exclusiveSuspensionLabel }}. Work resumes automatically when the reservation and other pauses are cleared.
