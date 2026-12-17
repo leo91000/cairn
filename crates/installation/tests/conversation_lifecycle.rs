@@ -248,7 +248,6 @@ async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
     app.add_finished_run(&run, RunStatus::Succeeded, json!({}), "Finished work")
         .await;
     let path = chat_path(&chat);
-    let active = app.service.worker.active.lock().await;
     let deleting = app.clone();
     let deleting_path = path.clone();
     let response = tokio::spawn(async move {
@@ -273,10 +272,11 @@ async fn cleanup_racing_cancellation_still_returns_successful_deletion() {
     })
     .await
     .unwrap();
+    // Deletion now holds the worker lock through commit and cancellation. Race
+    // cleanup at the first visible deletion without blocking the commit itself.
     let cleaning = app.clone();
     let cleanup =
         tokio::spawn(async move { cleaning.service.cleanup_conversations().await.unwrap() });
-    drop(active);
     let (status, deleted) = response.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{deleted}");
     cleanup.await.unwrap();

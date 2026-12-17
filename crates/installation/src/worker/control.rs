@@ -14,6 +14,11 @@ use cairn_contracts::{
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+pub(crate) enum ChatStop {
+    Pause,
+    Delete { confirmed: bool },
+}
+
 impl Worker {
     pub async fn cancel(&self, s: &Service, id: &str) -> Result<()> {
         self.cancel_live(s, id, crate::authorization::Authorization::default())
@@ -47,7 +52,7 @@ impl Worker {
 
     /// Pauses queued follow-ups and stops the chat's current turn together.
     pub(crate) async fn stop_chat_authorized<F>(
-        &self,
+        self: &Arc<Self>,
         s: &Service,
         id: &str,
         authorize: F,
@@ -60,40 +65,81 @@ impl Worker {
     }
 
     pub(crate) async fn stop_chat_live(
-        &self,
+        self: &Arc<Self>,
         s: &Service,
         id: &str,
         authorize: crate::authorization::Authorization,
+    ) -> Result<Value> {
+        self.commit_chat_stop(s, id, authorize, ChatStop::Pause)
+            .await
+    }
+
+    pub(crate) async fn commit_chat_stop(
+        self: &Arc<Self>,
+        s: &Service,
+        id: &str,
+        authorize: crate::authorization::Authorization,
+        action: ChatStop,
     ) -> Result<Value> {
         // Live delegation checks may contact a plugin. Never hold the global
         // worker lock during that lookup. Refresh again if we had to wait.
         let active = loop {
             authorize.recheck().await?;
-            if let Ok(active) = self.active.try_lock() {
+            if let Ok(active) = self.active.clone().try_lock_owned() {
                 break active;
             }
             drop(self.active.lock().await);
         };
-        let executing: std::collections::HashSet<_> = active.keys().cloned().collect();
+        let worker = self.clone();
+        let jobs = s.accepted_jobs.clone();
+        let store = s.store.clone();
+        let publication = crate::plugins::operations::publication_cancellation();
         let id = id.to_owned();
-        let (chat, stopped) = s
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                let chat = stop_chat_in(db, &id, &executing)?;
-                let mut stopped = stop_descendants_in(db, &id, &executing, |_| Ok(()))?;
-                stopped.push(id);
-                Ok((chat, stopped))
-            })
-            .await?;
-        for chat_id in stopped {
-            s.accepted_jobs.revoke_chat(&chat_id);
-            if let Some(cancel) = active.get(&chat_id) {
-                cancel.cancel();
+        let deleting = matches!(action, ChatStop::Delete { .. });
+
+        // The database writer can commit after the caller disconnects. Keep the
+        // same workers fenced until their committed stops have been delivered.
+        tokio::spawn(async move {
+            let executing: std::collections::HashSet<_> = active.keys().cloned().collect();
+            let (chat, stopped) = store
+                .transaction(move |db| {
+                    if publication.is_some_and(|token| token.is_cancelled()) {
+                        return Err(Error::conflict("Preparation was cancelled."));
+                    }
+                    authorize.authorize(db)?;
+                    let (chat, mut stopped) = match action {
+                        ChatStop::Pause => {
+                            let chat = stop_chat_in(db, &id, &executing)?;
+                            let stopped = stop_descendants_in(db, &id, &executing, |_| Ok(()))?;
+                            (chat, stopped)
+                        }
+                        ChatStop::Delete { confirmed } => {
+                            let (chat, stopped) =
+                                crate::conversation_lifecycle::delete(db, &id, confirmed)?;
+                            for run in stopped.iter().chain(std::iter::once(&id)) {
+                                stop_turn_in(db, run, executing.contains(run))?;
+                            }
+                            (chat, stopped)
+                        }
+                    };
+                    stopped.push(id);
+                    Ok((chat, stopped))
+                })
+                .await?;
+            for chat_id in stopped {
+                jobs.revoke_chat(&chat_id);
+                if let Some(cancel) = active.get(&chat_id) {
+                    cancel.cancel();
+                }
             }
-        }
-        self.notify();
-        Ok(chat)
+            if deleting {
+                worker.notify_conversation_cleanup();
+            }
+            worker.notify();
+            Ok(chat)
+        })
+        .await
+        .map_err(|_| Error::internal("Could not stop the conversation."))?
     }
 
     /// Resumes a ready scheduled wait whose previous turn blocks it: stops that turn
@@ -288,14 +334,20 @@ pub(crate) fn stop_chat_in(
     crate::chats::hold_queued_answers(db, id)?;
     let chat = crate::chats::pause_in(db, id, true)?;
     let chat_id = text(&chat, "id");
-    if let Some(run) = db.run_state(chat_id)? {
-        cancel_automatic_continuation(db, chat_id)?;
-        crate::chats::continuation::cancel_for_run(db, chat_id)?;
-        if can_cancel(db, &run, executing.contains(chat_id))? {
-            request_cancel(db, chat_id, executing.contains(chat_id))?;
-        }
-    }
+    stop_turn_in(db, chat_id, executing.contains(chat_id))?;
     required(db.conversation_boundary(id)?, "Chat not found")
+}
+
+fn stop_turn_in(db: &Db<'_>, chat_id: &str, executing: bool) -> Result<()> {
+    let Some(run) = db.run_state(chat_id)? else {
+        return Ok(());
+    };
+    cancel_automatic_continuation(db, chat_id)?;
+    crate::chats::continuation::cancel_for_run(db, chat_id)?;
+    if can_cancel(db, &run, executing)? {
+        request_cancel(db, chat_id, executing)?;
+    }
+    Ok(())
 }
 
 /// Stops the turn that blocks a ready scheduled wait, keeping the wait, its result, the
@@ -1013,23 +1065,39 @@ mod tests {
             .await
             .insert("chat".into(), token.clone());
 
-        let (entered, in_transaction) = tokio::sync::oneshot::channel();
-        let (release, allow_commit) = std::sync::mpsc::channel();
-        let request = tokio::spawn({
-            let s = s.clone();
+        disconnect_during_commit(|authorize| {
+            let service = s.clone();
             async move {
-                let authorize = crate::authorization::Authorization::once(move |_| {
-                    entered.send(()).unwrap();
-                    allow_commit
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .unwrap();
-                    Ok(())
-                });
-                s.worker
-                    .resume_chat_wait_live(&s, "chat", "wake", authorize)
+                service
+                    .worker
+                    .resume_chat_wait_live(&service, "chat", "wake", authorize)
                     .await
             }
+        })
+        .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), token.cancelled())
+            .await
+            .expect("A committed stop must signal the worker without its caller");
+        let stopped = s.store.run("chat").await.unwrap();
+        assert!(stopped["cancelRequestedAt"].is_number());
+    }
+
+    async fn disconnect_during_commit<F>(
+        request: impl FnOnce(crate::authorization::Authorization) -> F,
+    ) where
+        F: std::future::Future<Output = Result<Value>> + Send + 'static,
+    {
+        let (entered, in_transaction) = tokio::sync::oneshot::channel();
+        let (release, allow_commit) = std::sync::mpsc::channel();
+        let authorize = crate::authorization::Authorization::once(move |_| {
+            entered.send(()).unwrap();
+            allow_commit
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Ok(())
         });
+        let request = tokio::spawn(request(authorize));
         tokio::time::timeout(std::time::Duration::from_secs(5), in_transaction)
             .await
             .unwrap()
@@ -1037,12 +1105,77 @@ mod tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         release.send(()).unwrap();
+    }
 
-        tokio::time::timeout(std::time::Duration::from_secs(5), token.cancelled())
-            .await
-            .expect("A committed stop must signal the worker without its caller");
-        let stopped = s.store.run("chat").await.unwrap();
-        assert!(stopped["cancelRequestedAt"].is_number());
+    #[tokio::test]
+    async fn disconnected_stop_and_delete_still_signal_the_active_grandchild() {
+        use crate::config::{MAIN_AGENT_ID, id};
+
+        for deleting in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let s = Service::new(crate::common::config(root.path()))
+                .await
+                .unwrap();
+            let (parent, leaf) = s
+                .store
+                .transaction(|db| {
+                    let chats = [id(), id(), id()];
+                    for chat in &chats {
+                        db.save_conversation_boundary(
+                            &json!({"id": chat, "agentId": MAIN_AGENT_ID}),
+                        )?;
+                    }
+                    for pair in chats.windows(2) {
+                        db.save_lineage(
+                            &pair[1],
+                            Some(&cairn_contracts::ConversationRequester {
+                                chat_id: pair[0].clone(),
+                                request_id: None,
+                            }),
+                        )?;
+                    }
+                    let [parent, _, leaf] = chats;
+                    db.add_run_fixture(&json!({
+                        "chatId": leaf, "status": "running",
+                        "chatExecution": { "messageId": "turn", "text": "Finish", "attachments": [] },
+                        "snapshot": { "agent": db.agent_snapshot(MAIN_AGENT_ID)?.unwrap() },
+                    }))?;
+                    Ok((parent, leaf))
+                })
+                .await
+                .unwrap();
+            let token = tokio_util::sync::CancellationToken::new();
+            s.worker
+                .active
+                .lock()
+                .await
+                .insert(leaf.clone(), token.clone());
+
+            disconnect_during_commit(|authorize| {
+                let service = s.clone();
+                async move {
+                    if deleting {
+                        return service.chat_delete_live(&parent, true, authorize).await;
+                    }
+                    service
+                        .worker
+                        .stop_chat_live(&service, &parent, authorize)
+                        .await
+                }
+            })
+            .await;
+
+            let stopped = s
+                .store
+                .transaction(move |db| db.run(&leaf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(stopped["cancelRequestedAt"].is_number());
+            tokio::time::timeout(std::time::Duration::from_secs(5), token.cancelled())
+                .await
+                .expect("A disconnected request must still signal the grandchild");
+        }
     }
 
     #[tokio::test]

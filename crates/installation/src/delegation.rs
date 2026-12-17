@@ -407,6 +407,22 @@ fn selected_project(input: &DelegateTaskInput, requesting: &Conversation) -> Opt
     }
 }
 
+async fn authorize_target(
+    s: &Service,
+    authority: crate::capabilities::plugin_packages::Authority,
+    requester: &str,
+    target: &str,
+) -> Result<crate::capabilities::plugin_packages::Authority> {
+    let coverage = crate::plugins::grants::check_coverage_authorized(
+        s,
+        requester,
+        target,
+        Some(authority.clone()),
+    )
+    .await?;
+    Ok(authority.with_guard(move |db| coverage.authorize(db)))
+}
+
 pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value> {
     let command:cairn_contracts::DelegateTaskInput=serde_json::from_value(input.clone()).map_err(|_|Error::bad("Provide a self-contained task and valid optional agent, project, workspace and engine choices."))?;
     command.validate().map_err(Error::bad)?;
@@ -492,14 +508,7 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
     }
     let requester_id = text(&caller["snapshot"]["agent"], "id").to_owned();
     let target_id = text(&engine, "id").to_owned();
-    let coverage = crate::plugins::grants::check_coverage_authorized(
-        s,
-        &requester_id,
-        &target_id,
-        Some(authority.clone()),
-    )
-    .await?;
-    let (capture, _capture_guard) = if let Some(source) = source {
+    let (capture, _capture_guard, authority) = if let Some(source) = source {
         if !crate::execution::uses_vm(&json!({ "snapshot": { "agent": engine } }), &s.config) {
             return Err(Error::bad(
                 "The selected agent needs a managed Linux workspace to receive a project snapshot.",
@@ -510,14 +519,9 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
             .lock(format!("{}:{}", text(&caller, "chatId"), source.project))
             .await;
         let guard = lock.lock_owned().await;
-        authority.recheck(s).await?;
+        let authority = authorize_target(s, authority, &requester_id, &target_id).await?;
         let lineage = authority.clone();
-        let (token, source_check, target, proof) = (
-            bearer.to_owned(),
-            source.clone(),
-            engine.clone(),
-            coverage.clone(),
-        );
+        let (token, source_check, target) = (bearer.to_owned(), source.clone(), engine.clone());
         let request = input.clone();
         let existing = s
             .store
@@ -527,7 +531,6 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
                     return Ok(Some(existing));
                 }
                 lineage.authorize(db)?;
-                proof.authorize(db)?;
                 tree::check(db, &requesting, &request)?;
                 source_check.recheck(db, &run, &target)?;
                 Ok(None)
@@ -539,17 +542,18 @@ pub async fn delegate(s: &Service, bearer: &str, input: &Value) -> Result<Value>
         let (captured, guard) = source
             .capture(s, bearer, &caller, selection.unwrap_or_default(), guard)
             .await?;
-        (Some((source, captured)), Some(guard))
+        (Some((source, captured)), Some(guard), authority)
     } else {
-        (None, None)
+        (None, None, authority)
     };
-    authority.recheck(s).await?;
+    // A resource can move remotely during capture without changing a local revision.
+    // Resolve the new edge again while retaining the pre-capture revision checks.
+    let authority = authorize_target(s, authority, &requester_id, &target_id).await?;
     let (bearer, input) = (bearer.to_owned(), input.clone());
     let result = s
         .store
         .transaction(move |db| {
             authority.authorize(db)?;
-            coverage.authorize(db)?;
             create(db, &bearer, &input, &engine, capture)
         })
         .await?;

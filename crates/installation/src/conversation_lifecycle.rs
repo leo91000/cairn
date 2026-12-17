@@ -124,7 +124,7 @@ fn revoke_chat_access(db: &Db<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
+pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
     if chat.lifecycle != Lifecycle::Active {
         return Ok((serde_json::to_value(chat)?, Vec::new()));
@@ -347,27 +347,15 @@ impl Service {
         confirmed: bool,
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
-        authorize.recheck().await?;
         crate::validation::uuid(id)?;
-        let id = id.to_owned();
-        let (result, mut cancel) = self
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                delete(db, &id, confirmed)
-            })
-            .await?;
-        self.accepted_jobs.revoke_chat(text(&result, "id"));
-        cancel.push(text(&result, "id").to_owned());
-        for run in cancel {
-            match self.worker.cancel(self, &run).await {
-                // Cleanup may have already removed a finished run after deletion committed.
-                Err(error) if error.status != 404 && !error.is_conflict() => return Err(error),
-                _ => {}
-            }
-        }
-        self.worker.notify_conversation_cleanup();
-        Ok(result)
+        self.worker
+            .commit_chat_stop(
+                self,
+                id,
+                authorize,
+                crate::worker::control::ChatStop::Delete { confirmed },
+            )
+            .await
     }
 }
 
