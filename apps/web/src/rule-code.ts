@@ -1,7 +1,7 @@
 import type { HookRuleCatalog } from '../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleDefinition } from '../../../packages/contracts/generated/typescript/HookRuleDefinition'
 
-export const unsafeIntegerMessage = 'This rule contains an integer outside JavaScript’s safe range. To avoid rounding it, edit the original definition through the API.'
+const unsafeIntegerMessage = 'This rule contains an integer outside JavaScript’s safe range. To avoid rounding it, edit the original definition through the API.'
 
 function unsafeInteger(value: unknown) {
   return typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)
@@ -13,35 +13,43 @@ function wrap(json: string) {
   return `return rule(${json.replace(/([{,]\s*)"__proto__":/g, '$1["__proto__"]:')})`
 }
 
-export function ruleCode(definition: HookRuleDefinition) {
+export function ruleCode(definition: HookRuleDefinition): { source: string, problem?: string } {
   if (definition.code != null)
-    return definition.code
+    return { source: definition.code }
 
   // JSON.parse may already have rounded an integer sent by the installation.
   let unsafe = false
   const pretty = JSON.stringify(definition, (_, value) => {
-    unsafe ||= unsafeInteger(value)
-    return value
+    if (!unsafeInteger(value))
+      return value
+    unsafe = true
+    return '[unsafe integer]'
   }, 2)
   if (unsafe)
-    return null
+    return { source: pretty, problem: unsafeIntegerMessage }
 
-  const source = wrap(pretty)
   const encoder = new TextEncoder()
-  if (encoder.encode(source).length > 320_000
-    || encoder.encode(JSON.stringify({ ...definition, code: source })).length > 524_288) {
-    return wrap(JSON.stringify(definition))
+
+  function fits(source: string) {
+    return encoder.encode(source).length <= 320_000
+      && encoder.encode(JSON.stringify({ ...definition, code: source })).length <= 524_288
   }
 
-  return source
+  const source = wrap(pretty)
+  if (fits(source))
+    return { source }
+
+  const json = JSON.stringify(definition)
+  const compact = wrap(json)
+  if (fits(compact))
+    return { source: compact }
+
+  return { source: json, problem: 'This rule is too large to convert to JavaScript. Edit the existing definition through the structured API.' }
 }
 
 export function displayRuleCode(definition: HookRuleDefinition) {
-  const code = ruleCode(definition)
-  if (code != null)
-    return code
-  const json = JSON.stringify(definition, (_, value) => unsafeInteger(value) ? '[unsafe integer]' : value, 2)
-  return `${unsafeIntegerMessage}\n\n${json}`
+  const { source, problem } = ruleCode(definition)
+  return problem ? `${problem}\n\n${source}` : source
 }
 
 export function starterCode(catalog: HookRuleCatalog, agent: unknown, instance: unknown) {

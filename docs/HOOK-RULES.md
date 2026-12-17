@@ -503,7 +503,9 @@ templates remain usable. When a version has no source, the editor wraps its
 existing definition in `return rule(...)`, using compact JSON for large lists.
 If an older definition contains an integer outside JavaScript’s safe range,
 use the structured API with a client that preserves large integers. Both editors
-block conversion to prevent rounding. Saving creates a new version.
+block conversion to prevent rounding. They also direct you to the structured API
+if even compact source would exceed the 320,000-byte source limit or the
+524,288-byte combined version limit. Saving creates a new version.
 
 ### Agents with installation access
 

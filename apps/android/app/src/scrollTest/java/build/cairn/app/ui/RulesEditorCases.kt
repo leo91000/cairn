@@ -15,7 +15,7 @@ abstract class RulesEditorCases {
     fun savedSourceKeepsCommentsWhitespaceAndUnicode() {
         val code = "// équipe\nreturn rule({ name: '⏰' })\n"
         val definition = buildJsonObject { put("code", code) }
-        assertEquals(code, ruleSource(definition))
+        assertEquals(code, ruleSource(definition).text)
         compose.setContent {
             CairnTheme { Column { RuleSourceView(displayRuleSource(definition)) } }
         }
@@ -31,7 +31,7 @@ abstract class RulesEditorCases {
             }
         val definition =
             wireJson.parseToJsonElement("""{"name":"Liste","steps":[$steps]}""").jsonObject
-        val source = requireNotNull(ruleSource(definition))
+        val source = ruleSource(definition).text
         assertTrue(source.contains("""["__proto__"]:"""))
         assertTrue(source.toByteArray().size < 320_000)
         assertTrue(
@@ -43,14 +43,27 @@ abstract class RulesEditorCases {
     }
 
     @Test
+    fun legacyVersionTooLargeForCompactCodePointsToApi() {
+        val prompt = "a".repeat(45_000)
+        val steps =
+            (1..6).joinToString(",") { id ->
+                """{"id":"s$id","type":"action","action":{"type":"startAgent","agentId":"a","prompt":{"type":"literal","value":"$prompt"}}}"""
+            }
+        val definition =
+            wireJson.parseToJsonElement("""{"name":"Liste","steps":[$steps]}""").jsonObject
+        assertTrue(requireNotNull(ruleSource(definition).problem).contains("API"))
+        assertTrue(displayRuleSource(definition).contains(definition.toString()))
+    }
+
+    @Test
     fun largeIntegerLiteralsCannotBeRoundedByConversion() {
         for (number in listOf("9007199254740993", "-9007199254740993")) {
             val definition =
                 wireJson.parseToJsonElement("""{"steps":[{"value":[$number]}]}""").jsonObject
-            assertNull(ruleSource(definition))
+            assertNotNull(ruleSource(definition).problem)
             assertTrue(displayRuleSource(definition).contains(number))
             val text = wireJson.parseToJsonElement("""{"steps":[{"value":"$number"}]}""").jsonObject
-            assertNotNull(ruleSource(text))
+            assertNull(ruleSource(text).problem)
         }
     }
 
@@ -60,7 +73,7 @@ abstract class RulesEditorCases {
             wireJson
                 .parseToJsonElement("""{"name":"old","steps":[{"__proto__":[true,null,4]}]}""")
                 .jsonObject
-        val source = requireNotNull(ruleSource(definition))
+        val source = ruleSource(definition).text
         assertTrue(source.startsWith("return rule("))
         assertTrue(source.contains("""["__proto__"]:"""))
         assertTrue(source.contains("null"))

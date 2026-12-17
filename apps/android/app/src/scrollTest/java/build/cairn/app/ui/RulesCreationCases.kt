@@ -336,6 +336,10 @@ abstract class RulesCreationCases {
                                 wireJson.parseToJsonElement(request.body.readUtf8()).text("code")
                             if (code == "invalid")
                                 return json("""{"error":"Invalid JavaScript"}""", 400)
+                            if (code == "bad limits")
+                                return json(
+                                    """{"problems":[{"path":"/limits/triggeringsPerHour","message":"Check hourly limit"}],"warnings":[]}"""
+                                )
                             val snapshot = buildJsonObject {
                                 put("code", code)
                                 put(
@@ -447,6 +451,16 @@ abstract class RulesCreationCases {
                         .isNotEmpty()
                 }
                 save.assertIsNotEnabled()
+                if (restore) {
+                    editor.performTextReplacement("bad limits")
+                    waitFor {
+                        compose
+                            .onAllNodesWithText("Check hourly limit", substring = true)
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
+                    }
+                    save.assertIsNotEnabled()
+                }
                 val original = "return rule({ name: 'Original' })"
                 editor.performTextReplacement(original)
                 submit()

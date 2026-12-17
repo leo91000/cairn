@@ -1311,7 +1311,7 @@ pub(crate) async fn validate(
                 }
             }
             Ok(ValidateHookRuleOutput {
-                definition: from_code.then_some(definition),
+                definition: (from_code && checked.problems.is_empty()).then_some(definition),
                 problems: checked.problems,
                 warnings: checked.warnings,
             })

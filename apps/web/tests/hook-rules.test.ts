@@ -51,16 +51,16 @@ it('compares client drafts without depending on property order and retains null 
 it('keeps saved JavaScript exactly and compares source on retries', () => {
   const snapshot = definition()
   const code = '// équipe\nreturn rule({})\n'
-  expect(ruleCode({ ...snapshot, code })).toBe(code)
+  expect(ruleCode({ ...snapshot, code }).source).toBe(code)
   expect(sameRuleDefinition({ ...snapshot, code }, { ...snapshot, code: code.trim() })).toBe(false)
 })
 
 it('preserves typed literals and computed keys when editing a legacy version', () => {
   const snapshot = { ...definition(), steps: [action] }
-  const code = ruleCode(snapshot)
+  const { source: code } = ruleCode(snapshot)
   expect(code).toContain('"missing": null')
   expect(code).toContain('"équipe {{name}}"')
-  expect(ruleCode(JSON.parse('{"__proto__": true}'))).toContain('["__proto__"]: true')
+  expect(ruleCode(JSON.parse('{"__proto__": true}')).source).toContain('["__proto__"]: true')
 })
 
 it('compacts legacy code when its escaped source and steps would exceed the version limit', () => {
@@ -85,17 +85,31 @@ it('compacts legacy code when its escaped source and steps would exceed the vers
   const pretty = `return rule(${JSON.stringify(snapshot, null, 2)})`
   expect(bytes(pretty)).toBeLessThan(320_000)
   expect(bytes(JSON.stringify({ ...snapshot, code: pretty }))).toBeGreaterThan(524_288)
-  const code = ruleCode(snapshot)
+  const { source: code } = ruleCode(snapshot)
   expect(code).toBe(`return rule(${JSON.stringify(snapshot)})`)
   expect(bytes(JSON.stringify({ ...snapshot, code }))).toBeLessThan(524_288)
 })
 
+it('directs the user to the structured API when even compact code exceeds the version limit', () => {
+  const snapshot: HookRuleDefinition = {
+    ...definition(),
+    trigger: { type: 'clock', cron: '0 9 * * *', timezone: 'UTC' },
+    steps: Array.from({ length: 6 }, (_, index) => ({
+      type: 'action',
+      id: `start${index}`,
+      action: { type: 'startAgent', agentId: 'a', prompt: { type: 'literal', value: 'a'.repeat(45000) } },
+    })),
+  }
+  expect(ruleCode(snapshot).problem).toContain('structured API')
+  expect(displayRuleCode(snapshot)).toContain(JSON.stringify(snapshot))
+})
+
 it('rejects unsafe legacy integers even when JSON parsing already rounded them', () => {
   const snapshot = JSON.parse('{"steps":[{"value":9007199254740993}]}')
-  expect(ruleCode(snapshot)).toBeNull()
+  expect(ruleCode(snapshot).problem).toContain('safe range')
   expect(displayRuleCode(snapshot)).not.toContain('9007199254740992')
-  expect(ruleCode(JSON.parse('{"steps":[{"value":"9007199254740993"}]}'))).toContain('"9007199254740993"')
-  expect(ruleCode({ ...snapshot, code: 'return original()' })).toBe('return original()')
+  expect(ruleCode(JSON.parse('{"steps":[{"value":"9007199254740993"}]}')).source).toContain('"9007199254740993"')
+  expect(ruleCode({ ...snapshot, code: 'return original()' }).source).toBe('return original()')
 })
 
 it('accepts a one-time Clock date at the end of year 9999', () => {

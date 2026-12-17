@@ -561,7 +561,8 @@ The isolated worker can build conditions and actions but cannot invoke a tool.
 The service rechecks the exact definition and permissions before writing.
 Legacy versions open as JavaScript returning the stored definition. Both apps
 compact large definitions and block conversion of unsafe integers to prevent
-rounding. The structured API remains available for these rules.
+rounding. For those rules and definitions that exceed the storage limits even
+after compaction, both editors direct the user to the structured API.
 The schedule shortcut and plugin template installer still create ordinary rules.
 
 A state-only revision change is refreshed while preserving the draft. A newer

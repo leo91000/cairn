@@ -122,6 +122,19 @@ return rule({{
         "lastAuthor"
     );
 
+    // A generated client cannot decode out-of-range values as HookRuleLimits.
+    let invalid = source.replace(
+        "name:",
+        "limits: { triggeringsPerHour: 0, conversationsPerHour: 10 }, name:",
+    );
+    let (status, invalid_result) = f.post(OWNER, path, json!({ "code": invalid })).await;
+    assert_eq!(status, StatusCode::OK, "{invalid_result}");
+    assert_eq!(
+        invalid_result["problems"][0]["path"],
+        "/limits/triggeringsPerHour"
+    );
+    assert!(invalid_result.get("definition").is_none());
+
     let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
     for (endpoint, bearer) in [
         ("/mcp", reader.as_str()),
@@ -136,6 +149,16 @@ return rule({{
             )
             .await;
         assert_eq!(mcp_result(&response)["definition"], *snapshot, "{response}");
+
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "validate_hook_rule",
+                json!({ "code": invalid }),
+            )
+            .await;
+        assert_eq!(*mcp_result(&response), invalid_result, "{response}");
     }
 
     let mut altered = snapshot.clone();

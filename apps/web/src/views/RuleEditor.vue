@@ -32,7 +32,6 @@ import {
   ruleCode,
   signatures,
   starterCode,
-  unsafeIntegerMessage,
 } from '../rule-code'
 
 const route = useRoute()
@@ -87,11 +86,11 @@ async function load() {
       return
     }
 
-    const source = loadedRule
+    const { source, problem } = loadedRule
       ? ruleCode(loadedRule.definition)
-      : starterCode(loadedCatalog, route.query.agent, route.query.instance)
-    if (source == null) {
-      error.value = unsafeIntegerMessage
+      : { source: starterCode(loadedCatalog, route.query.agent, route.query.instance), problem: undefined }
+    if (problem) {
+      error.value = problem
       return
     }
 
@@ -122,11 +121,13 @@ function check(delay = 0) {
       const result = await validateHookRule(api, { ruleId: id.value, code: source })
       if (request !== generation)
         return
+      warnings.value = result.warnings
+      problems.value = result.problems
+      if (result.problems.length)
+        return
       if (result.definition?.code !== source)
         throw new Error('The installation did not return this code. Check its version.')
       definition.value = result.definition
-      warnings.value = result.warnings
-      problems.value = result.problems
     }
     catch (cause) {
       if (request === generation)
@@ -216,9 +217,9 @@ async function save() {
 function useLatest() {
   if (!conflict.value)
     return
-  const source = ruleCode(conflict.value.definition)
-  if (source == null) {
-    error.value = unsafeIntegerMessage
+  const { source, problem } = ruleCode(conflict.value.definition)
+  if (problem) {
+    error.value = problem
     return
   }
 

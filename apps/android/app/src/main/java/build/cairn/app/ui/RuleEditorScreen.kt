@@ -44,24 +44,38 @@ private val prototypeKey = Regex("""([{,]\s*)"__proto__":""")
 private fun wrapRule(json: String): String =
     "return rule(" + prototypeKey.replace(json) { it.groupValues[1] + "[\"__proto__\"]:" } + ")"
 
-internal fun ruleSource(definition: JsonObject): String? {
+internal data class RuleSource(val text: String, val problem: String? = null)
+
+internal fun ruleSource(definition: JsonObject): RuleSource {
     val source = definition.text("code")
-    if (source.isNotEmpty()) return source
-    if (definition.hasUnsafeInteger()) return null
-    val pretty = wrapRule(formatted.encodeToString(JsonObject.serializer(), definition))
-    if (
-        pretty.toByteArray().size > 320_000 ||
-            JsonObject(definition + ("code" to JsonPrimitive(pretty)))
+    if (source.isNotEmpty()) return RuleSource(source)
+    if (definition.hasUnsafeInteger())
+        return RuleSource(definition.toString(), unsafeIntegerMessage)
+
+    fun fits(code: String): Boolean =
+        code.toByteArray().size <= 320_000 &&
+            JsonObject(definition + ("code" to JsonPrimitive(code)))
                 .toString()
                 .toByteArray()
-                .size > 524_288
+                .size <= 524_288
+
+    val pretty = wrapRule(formatted.encodeToString(JsonObject.serializer(), definition))
+    if (fits(pretty)) return RuleSource(pretty)
+
+    val json = definition.toString()
+    val compact = wrapRule(json)
+    if (fits(compact)) return RuleSource(compact)
+
+    return RuleSource(
+        json,
+        "Cette règle est trop volumineuse pour être convertie en JavaScript. Modifiez la définition d’origine avec l’API.",
     )
-        return wrapRule(definition.toString())
-    return pretty
 }
 
-internal fun displayRuleSource(definition: JsonObject): String =
-    ruleSource(definition) ?: "$unsafeIntegerMessage\n\n$definition"
+internal fun displayRuleSource(definition: JsonObject): String {
+    val (text, problem) = ruleSource(definition)
+    return if (problem == null) text else "$problem\n\n$text"
+}
 
 @Composable
 internal fun RuleSourceView(source: String) {
@@ -180,14 +194,14 @@ fun RuleEditorScreen(
             canEdit = rule == null || rule.allowed("edit")
             if (original.isEmpty()) {
                 val source =
-                    if (rule == null) starterCode(loaded, agentFilter, instanceFilter)
+                    if (rule == null) RuleSource(starterCode(loaded, agentFilter, instanceFilter))
                     else ruleSource(rule.obj("definition")!!)
-                if (source == null) {
-                    error = unsafeIntegerMessage
+                if (source.problem != null) {
+                    error = source.problem
                     return@LaunchedEffect
                 }
-                draft = source
-                original = source
+                draft = source.text
+                original = draft
                 revision = rule?.text("revision").orEmpty()
                 loadedVersion = rule?.text("version")?.toIntOrNull() ?: 0
             }
@@ -221,13 +235,15 @@ fun RuleEditorScreen(
                     ),
                 )
             if (source != draft) return@LaunchedEffect
-            val snapshot = result.obj("definition")
-            check(snapshot.text("code") == source) { "Le serveur n’a pas validé ce code." }
             problems =
                 result.list("problems").map { wireJson.decodeFromJsonElement<HookRuleProblem>(it) }
             warnings = result.list("warnings").map { it.text("message") }
-            definition = snapshot
-            checked = true
+            if (problems.isEmpty()) {
+                val snapshot = result.obj("definition")
+                check(snapshot.text("code") == source) { "Le serveur n’a pas validé ce code." }
+                definition = snapshot
+                checked = true
+            }
             checking = false
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -390,11 +406,11 @@ fun RuleEditorScreen(
                 TextButton(
                     onClick = {
                         val source = ruleSource(latest.obj("definition")!!)
-                        if (source == null) {
-                            error = unsafeIntegerMessage
+                        if (source.problem != null) {
+                            error = source.problem
                             return@TextButton
                         }
-                        draft = source
+                        draft = source.text
                         original = draft
                         revision = latest.text("revision")
                         loadedVersion = latest.text("version").toIntOrNull() ?: 0

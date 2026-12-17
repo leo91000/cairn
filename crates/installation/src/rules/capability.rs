@@ -17,7 +17,7 @@ crate::capabilities::operations! {
     "get_hook_rule_catalog", "read", GetHookRuleCatalogInput => HookRuleCatalog,
         "What a rule may use: hooks with payload schemas, plugin tools with input schemas, action kinds, conditions, operators, Cairn CEL functions, variables, designatable agents and limits.";
     "validate_hook_rule", "read", ValidateHookRuleInput => ValidateHookRuleOutput,
-        "Validate without writing. Pass code (a JavaScript function body returning a rule) or definition. With code, pass the returned definition unchanged to create_hook_rule or replace_hook_rule. Example: return rule({name: 'Check', executionAgentId: 'AGENT_UUID', trigger: clock('0 9 * * *', 'UTC'), steps: [wait('pause', 1)]}). Use cel('payload.field') and template('Hello {{name}}') for event values. No installation calls.";
+        "Validate without writing. Pass code (a JavaScript function body returning a rule) or definition. With code and no problems, pass the returned definition unchanged to create_hook_rule or replace_hook_rule. Example: return rule({name: 'Check', executionAgentId: 'AGENT_UUID', trigger: clock('0 9 * * *', 'UTC'), steps: [wait('pause', 1)]}). Use cel('payload.field') and template('Hello {{name}}') for event values. No installation calls.";
     "preview_schedule", "read", SchedulePreviewInput => SchedulePreviewOutput,
         "Preview the next scheduled occurrences of a 5-field cron expression in an IANA timezone.";
     "create_hook_rule", "manage", CreateHookRuleInput => HookRule,
