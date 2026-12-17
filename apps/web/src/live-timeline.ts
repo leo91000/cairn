@@ -74,7 +74,22 @@ export class LiveTimeline {
 
   /** Joins an older history page; neither its events nor its cards replace newer copies. */
   merge(events: ChatEvent[], cards: TimelineEntry[]) {
-    this.events = [...new Map([...events, ...this.events].map(event => [event.id, event])).values()].sort((a, b) => a.id - b.id)
+    // Ordinary pages strictly precede the loaded window. Only overlapping,
+    // duplicated or unordered input needs indexing and conflict resolution.
+    const oldest = this.events[0]?.id ?? Infinity
+    const ordered = (items: ChatEvent[]) => items.every((event, index) => !index || items[index - 1]!.id < event.id)
+    if ((!events.length || events.at(-1)!.id < oldest) && ordered(events) && ordered(this.events)) {
+      this.events = events.concat(this.events)
+    }
+    else {
+      const byId = new Map<number, ChatEvent>()
+      for (const event of events)
+        byId.set(event.id, event)
+      for (const event of this.events)
+        byId.set(event.id, event)
+      this.events = [...byId.values()].sort((a, b) => a.id - b.id)
+    }
+
     for (const card of cards)
       this.upsert(card)
   }

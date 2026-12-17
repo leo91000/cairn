@@ -1,5 +1,4 @@
 import type { BrowserContext, Page } from '@playwright/test'
-import type { ChatEvent } from '../../packages/contracts/contracts'
 import type { Workspace } from './fixtures'
 import { createHash, randomUUID } from 'node:crypto'
 import { writeFile } from 'node:fs/promises'
@@ -48,19 +47,22 @@ test('large timeline answers load completely through bounded content chunks', as
 })
 
 test('chat groups visible calls despite diagnostics, updates and global event ID gaps', async ({ page, workspace }) => {
-  const other = await timelineChat(workspace, 'Other conversation')
   const { chat, execution } = await timelineChat(workspace, 'Visible tool groups')
-  for (let i = 0; i < 65; i++) {
+  // Seed the mocked stream in one native call. Omit a marker between each
+  // start and update, just as a different conversation consumes a global ID.
+  const calls = Array.from({ length: 65 }, (_, i) => {
     const item = { id: `group-tool-${i}`, type: 'command_execution', command: `echo grouping-${i}` }
-    workspace.service.store.event(chat.id, 'item.started', '', { item: { ...item, status: 'in_progress' } })
-    workspace.service.store.event(chat.id, 'diagnostic', 'heartbeat')
-    workspace.service.store.event(other.chat.id, 'diagnostic', 'Other conversation')
-    workspace.service.store.event(chat.id, 'item.updated', '', { item })
-    workspace.service.store.event(chat.id, 'item.completed', '', { item: { ...item, exit_code: 0 } })
-  }
-
-  // Keep this test about grouping rather than paging; paging has a separate modal/anchor test.
-  const events = workspace.service.store.events(chat.id, 0, 500) as ChatEvent[]
+    return [
+      { type: 'item.started', text: '', payload: { item: { ...item, status: 'in_progress' } } },
+      { type: 'diagnostic', text: 'heartbeat' },
+      { type: 'diagnostic', text: 'other conversation' },
+      { type: 'item.updated', text: '', payload: { item } },
+      { type: 'item.completed', text: '', payload: { item: { ...item, exit_code: 0 } } },
+    ]
+  })
+  workspace.service.store.seedEvents(chat.id, calls.flat())
+  const events = workspace.service.store.events(chat.id, 0, 500).filter(event => event.text !== 'other conversation')
+  expect(events.filter((event, index) => index > 0 && event.id > events[index - 1]!.id + 1).length).toBeGreaterThanOrEqual(65)
   await useRelayForHttpMocks(page)
   await page.route(`**/chats/${chat.id}/stream*`, route => route.fulfill({
     contentType: 'text/event-stream',
@@ -164,14 +166,16 @@ for (const viewport of ['phone', 'desktop'] as const) {
     await page.setViewportSize(viewport === 'phone' ? { width: 390, height: 844 } : { width: 1440, height: 1100 })
     const { chat } = await timelineChat(workspace, 'Folded history')
 
-    for (let i = 0; i < 100; i++) {
+    const messages = Array.from({ length: 100 }, (_, i) => {
       const text = `Buffered message ${i}: earlier conversation context.`
-      workspace.service.store.event(chat.id, 'item.completed', text, { item: { id: `buffer-${i}`, type: 'agent_message', text } })
-    }
+      return { type: 'item.completed', text, payload: { item: { id: `buffer-${i}`, type: 'agent_message', text } } }
+    })
 
     // Reads fold into bounded groups; a window of short rows still prefetches older pages.
-    for (let i = 0; i < 600; i++) {
-      workspace.service.store.event(chat.id, 'item.completed', 'Checked a file', {
+    const reads = Array.from({ length: 600 }, (_, i) => ({
+      type: 'item.completed',
+      text: 'Checked a file',
+      payload: {
         item: {
           id: `fold-${i}`,
           type: 'command_execution',
@@ -179,10 +183,13 @@ for (const viewport of ['phone', 'desktop'] as const) {
           exit_code: 0,
           aggregated_output: historyNoise(`fold-${i}`),
         },
-      })
-    }
-
-    workspace.service.store.event(chat.id, 'item.completed', 'Latest short answer', { item: { id: 'latest-short', type: 'agent_message', text: 'Latest short answer' } })
+      },
+    }))
+    workspace.service.store.seedEvents(chat.id, [
+      ...messages,
+      ...reads,
+      { type: 'item.completed', text: 'Latest short answer', payload: { item: { id: 'latest-short', type: 'agent_message', text: 'Latest short answer' } } },
+    ])
     const requests: string[] = []
     page.on('request', (request) => {
       if (request.url().includes('/history?'))
@@ -210,8 +217,10 @@ test('an older page preserves expanded newer tools and their open detail sheet',
   await useRelayForHttpMocks(page)
   const { chat } = await timelineChat(workspace, 'Earlier timeline page')
   workspace.service.store.event(chat.id, 'turn.started', '')
-  for (let i = 0; i < 420; i++) {
-    workspace.service.store.event(chat.id, 'item.completed', '', {
+  workspace.service.store.seedEvents(chat.id, Array.from({ length: 420 }, (_, i) => ({
+    type: 'item.completed',
+    text: '',
+    payload: {
       item: {
         id: `inspect-${i}`,
         type: 'command_execution',
@@ -219,8 +228,8 @@ test('an older page preserves expanded newer tools and their open detail sheet',
         exit_code: 0,
         aggregated_output: historyNoise(`inspect-${i}`),
       },
-    })
-  }
+    },
+  })))
 
   let release!: () => void
   const gate = new Promise<void>((resolve) => {
@@ -306,6 +315,13 @@ test('automatic history pauses on errors and resumes only after retry', async ({
   await expect(retry).not.toBeVisible()
   await expect.poll(() => requests).toBeGreaterThanOrEqual(3)
   await expectFollowing(page)
+
+  // All summaries here fit on one line. Distant rows must reserve the
+  // same space as the visible ones while following through a resize.
+  const summaries = page.getByTestId('agent-actions')
+  await expect(summaries).toHaveCount(Math.ceil(events.length / 30))
+  const heights = await summaries.evaluateAll(rows => rows.map(row => row.getBoundingClientRect().height))
+  expect(new Set(heights).size).toBe(1)
 })
 
 test('signing out closes live subscriptions before the session is revoked', async ({ page, workspace }) => {

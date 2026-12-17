@@ -8,7 +8,7 @@ import {
   it,
   vi,
 } from 'vitest'
-import { effectScope, ref } from 'vue'
+import { effectScope, ref, watchSyncEffect } from 'vue'
 import { api, ApiError, state } from '../src/api'
 import {
   cacheScope,
@@ -116,6 +116,29 @@ it('loads a referenced card before exposing a completed stream batch', async () 
   expect(live.timeline.value).toMatchObject([{ id: card.id, content: { text: 'full answer' } }])
 })
 
+it('checkpoints scrolls without invalidating the chat render and reconnects at the latest position', async () => {
+  const scope = effectScope()
+  scopes.push(scope)
+  const stream = '/chats/a/stream'
+  const path = ref(stream)
+  const live = scope.run(() => useLiveRun(() => path.value))!
+  await vi.waitFor(() => expect(liveConnection).toHaveBeenCalled())
+  const followsLatest = vi.mocked(liveConnection).mock.calls.at(-1)![4]!
+  const render = vi.fn()
+  scope.run(() => watchSyncEffect(() => render(live.position)))
+  for (let top = 100; top >= 0; top--)
+    live.savePosition({ top, follow: false }, stream)
+
+  expect(render).toHaveBeenCalledTimes(1)
+  expect(live.position).toEqual({ top: 0, follow: false })
+  expect(followsLatest()).toBe(false)
+  live.savePosition({ top: 400, follow: true }, stream)
+  expect(followsLatest()).toBe(true)
+  path.value = '/chats/b/stream'
+  live.savePosition({ top: 320, follow: false }, stream)
+  expect(live.position).toBeUndefined()
+})
+
 it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history when an outdated copy is saved on %s before receiving a batch', async (reason) => {
   const scope = await cacheScope('test-session')
   const stream = '/chats/a/stream'
@@ -147,6 +170,7 @@ it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history whe
   expect(first.events.value).toMatchObject([{ id: 20 }])
   expect(first.connectionNotice.value).toBe('Updating…')
 
+  first.savePosition({ top: 53, follow: false }, stream)
   if (reason === 'navigation') {
     path.value = '/chats/b/stream'
   }
@@ -164,6 +188,7 @@ it.each(['navigation', 'hidden', 'dispose'] as const)('retains older history whe
   const nextScope = effectScope()
   scopes.push(nextScope)
   const reopened = nextScope.run(() => useLiveRun(() => stream))!
+  expect(reopened.position).toEqual({ top: 53, follow: false })
   // An ordinary resume does not resend the window boundary; the saved flag owns it.
   const accept = vi.mocked(liveConnection).mock.calls.at(-1)![1]
   await accept({

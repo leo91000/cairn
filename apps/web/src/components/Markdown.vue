@@ -5,7 +5,6 @@ import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
 import {
   computed,
-  defineAsyncComponent,
   onBeforeUnmount,
   ref,
 } from 'vue'
@@ -18,10 +17,9 @@ import { HighlightCache } from '../highlight-cache'
 import { Check, Copy } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia } from '../markdown-media'
+import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 
 const props = defineProps<{ content: string, compactLinks?: boolean, resolveArtifact?: ArtifactResolver }>()
-const ArtifactViewer = defineAsyncComponent(() => import('./ArtifactViewer.vue'))
-const DiagramViewer = defineAsyncComponent(() => import('./DiagramViewer.vue'))
 const opening = ref<{ items: Deliverable[], id: string }>()
 const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
@@ -29,8 +27,8 @@ const loading = ref(false)
 const error = ref('')
 // Live snapshots may replace the file list without changing a failed media source.
 const failedPreviews = new Set<string>()
-const highlights = new HighlightCache()
-const diagrams = new DiagramCache()
+let highlights: HighlightCache | undefined
+let diagrams: DiagramCache | undefined
 // Sources whose figure shows its code; re-renders while streaming keep the reader's choice.
 const sourceViews = new Set<string>()
 let request: AbortController | undefined
@@ -173,28 +171,40 @@ const html = computed(() => clientPerformance.measure('MARKDOWN', () => {
   const inert = document.createElement('template').content.ownerDocument
   const container = inert.createElement('div')
   container.innerHTML = DOMPurify.sanitize(parsed)
-  highlights.beginRender()
+  const blocks = container.querySelectorAll('pre code')
+  if (blocks.length) {
+    highlights ??= new HighlightCache()
+    highlights.beginRender()
+  }
+  else {
+    highlights = undefined
+  }
+
   if (hasDiagrams) {
     // Layouts measured before the web fonts loaded are redone once they arrive.
     void diagramFonts.value
+    diagrams ??= new DiagramCache()
     diagrams.beginRender()
+  }
+  else {
+    diagrams = undefined
   }
 
   const diagramFigures = new Set<Element>()
 
-  for (const code of container.querySelectorAll('pre code')) {
+  for (const code of blocks) {
     const language = [...code.classList].find(name => name.startsWith('language-'))?.slice(9)
     const source = (code.textContent || '').replace(/\n$/, '')
     const closed = code.parentElement!.hasAttribute(closedFenceAttribute)
     code.parentElement!.removeAttribute(closedFenceAttribute)
-    const figure = isDiagramLanguage(language) && closed && diagramFigure(source, diagrams, sourceViews.has(source))
+    const figure = isDiagramLanguage(language) && closed && diagramFigure(source, diagrams!, sourceViews.has(source))
     if (figure) {
       diagramFigures.add(figure)
       code.parentElement!.replaceWith(figure)
       continue
     }
 
-    code.innerHTML = highlights.render(code.textContent || '', language)
+    code.innerHTML = highlights!.render(code.textContent || '', language)
   }
 
   for (const table of container.querySelectorAll('table')) {

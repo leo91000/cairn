@@ -648,3 +648,106 @@ for (const size of [100, 1000, 10000]) {
     await report(info, size, new Map([['cold', times]]))
   })
 }
+
+for (const width of [1440, 390]) {
+  test(`transcript scroll at ${width}px`, async ({ page, workspace }, info) => {
+    test.skip(process.env.CAIRN_MEASURE_WEB !== '1', 'Run with CAIRN_MEASURE_WEB=1 and one worker.')
+    test.setTimeout(90000)
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 })
+    const chat = await workspace.api('/api/chats', 'POST', {})
+    workspace.service.chatRun(chat.id, 'Scroll measurement')
+    const messages = 480
+    const events = Array.from({ length: messages }, (_, i) => {
+      const text = `Sample **${i}**. Inspect the changes in \`src/module-${i}.ts\` and verify the results.`
+      return [
+        {
+          type: 'item.completed',
+          text: '',
+          payload: {
+            item: {
+              id: `tool-${i}`,
+              type: 'command_execution',
+              command: 'pnpm test',
+              exit_code: 0,
+            },
+          },
+        },
+        { type: 'item.completed', text, payload: { item: { id: `reply-${i}`, type: 'agent_message', text } } },
+      ]
+    })
+    workspace.service.store.seedEvents(chat.id, events.flat())
+    await page.goto(workspacePath(`/chats/${chat.id}`))
+    await signIn(page)
+    const feed = page.locator('.activity-scroll')
+    const replies = feed.locator('.activity-message')
+    await expect(replies.last()).toContainText(`Sample ${messages - 1}.`)
+    await expect(replies.last()).toBeInViewport()
+    const initial = await replies.count()
+    expect(initial).toBeLessThan(messages)
+
+    const session = await page.context().newCDPSession(page)
+    const heap = async () => {
+      await session.send('HeapProfiler.collectGarbage')
+      return (await session.send('Runtime.getHeapUsage')).usedSize
+    }
+
+    const before = await heap()
+    const metrics = await feed.evaluate(async (element, total) => {
+      const frame = () => new Promise<number>(resolve => requestAnimationFrame(resolve))
+      const replies = element.getElementsByClassName('activity-message')
+      const frames: number[] = []
+      const start = await frame()
+      let previous = start
+      let distance = 0
+      let waitingMs = 0
+      while (previous - start < 60000) {
+        const top = element.scrollTop
+        if (top < 1 && replies.length >= total)
+          break
+        const count = replies.length
+        const delta = Math.min(180, top)
+        element.scrollTop = top - delta
+        distance += delta
+        const now = await frame()
+        // Idle callbacks at the page boundary must not inflate scroll FPS.
+        // Include the frame that actually adds the older replies.
+        if (delta || replies.length !== count)
+          frames.push(now - previous)
+        else
+          waitingMs += now - previous
+        previous = now
+      }
+
+      frames.sort((a, b) => a - b)
+      return {
+        distance,
+        elapsedMs: previous - start,
+        waitingMs,
+        fps: frames.length * 1000 / (previous - start - waitingMs),
+        p95Ms: frames[Math.ceil(frames.length * 0.95) - 1],
+        p99Ms: frames[Math.ceil(frames.length * 0.99) - 1],
+        worstMs: frames.at(-1),
+        over50Ms: frames.filter(ms => ms > 50).length,
+        elements: element.getElementsByTagName('*').length,
+      }
+    }, messages)
+    const after = await heap()
+    await session.detach()
+    expect(metrics.distance).toBeGreaterThan(0)
+    await expect(replies).toHaveCount(messages)
+    await expect(feed.getByTestId('agent-actions')).toHaveCount(messages)
+    await expect(replies.first()).toContainText('Sample 0.')
+    await expect(replies.first()).toBeInViewport()
+    await page.getByRole('button', { name: 'Latest messages' }).click()
+    await expect(replies.last()).toBeInViewport()
+    const report = JSON.stringify({
+      width,
+      initial,
+      messages,
+      heapBytes: { before, after },
+      ...metrics,
+    })
+    await writeFile(info.outputPath('scroll.json'), report)
+    process.stdout.write(`${report}\n`)
+  })
+}
