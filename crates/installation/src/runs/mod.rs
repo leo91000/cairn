@@ -95,6 +95,11 @@ CREATE TABLE conversation_snapshots(
 
 const STATE_COLUMNS: &str = "e.chat_id,e.project_id,e.status,e.created_at,e.started_at,e.finished_at,e.summary,e.error,e.session_id,e.workspace,e.recovery_pending,e.resume_available,e.resume_count,e.cancel_requested_at,e.account_id,e.account_name,e.account_wait_reason,e.account_required,e.provider,e.capacity_wait_until,e.retry_attempt,e.retry_limit,e.retry_next_at,e.retry_started_at,e.retry_deadline_at,e.retry_cause,e.requested_by";
 
+pub(crate) struct NativeParent {
+    pub chat_id: String,
+    pub delegated: bool,
+}
+
 pub(crate) struct RunRecord {
     pub state: ExecutionState,
     pub snapshot: Option<String>,
@@ -355,19 +360,24 @@ impl Db<'_> {
         Ok(by_chat)
     }
 
-    /// Structural authority checks need only this edge, not the frozen prompt,
-    /// execution output or snapshot of each ancestor in a bounded lineage.
-    pub(crate) fn native_parent_run(&self, chat_id: &str) -> Result<Option<String>> {
+    /// Structural checks need only the edge and its permission, without
+    /// loading the frozen prompt, output or snapshot of each ancestor.
+    pub(crate) fn native_parent_run(&self, chat_id: &str) -> Result<Option<NativeParent>> {
         Ok(self
             .0
             .prepare_cached(
-                "SELECT CASE WHEN json_type(boundary,'$.nativeParentChatId')='text'
-                THEN json_extract(boundary,'$.nativeParentChatId') END
-                FROM conversation_executions WHERE chat_id=?",
+                "SELECT json_extract(boundary,'$.nativeParentChatId'),
+                        json_extract(boundary,'$.nativeParentAccess') IS 'delegation'
+                 FROM conversation_executions
+                 WHERE chat_id=? AND json_type(boundary,'$.nativeParentChatId')='text'",
             )?
-            .query_row([chat_id], |row| row.get::<_, Option<String>>(0))
-            .optional()?
-            .flatten())
+            .query_row([chat_id], |row| {
+                Ok(NativeParent {
+                    chat_id: row.get(0)?,
+                    delegated: row.get(1)?,
+                })
+            })
+            .optional()?)
     }
 
     pub(crate) fn queued_run_records(&self) -> Result<Vec<RunRecord>> {

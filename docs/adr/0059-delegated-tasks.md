@@ -74,9 +74,11 @@ without a fingerprint, the missing requester ends the authority chain.
 A missing link on a fingerprinted task is an error. The records are purged
 with their conversations.
 Native lineage records `nativeParentAccess: "delegation"` for these parent edges;
-management-created and historical edges still require installation access. Both
-the saved and current parent permissions, caller authority and node ceiling are
-checked at admission and renewal.
+management-created and historical edges still require installation access.
+The destination and those installation edges count toward the 16-scope limit.
+Delegated edges neither consume nor reset that limit. All edges participate in
+cycle detection. Admission and renewal check the saved and current parent
+permissions, caller authority and node ceiling.
 
 Saved plugin bot approvals that predate `access.delegation` read its absence as
 `false`. They remain authorized with delegation off; enabling the power still

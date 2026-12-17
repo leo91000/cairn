@@ -624,18 +624,28 @@ async fn concurrent_opposing_directions_commit_only_one_acyclic_effect() {
 
 #[tokio::test]
 async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backends() {
-    for backend in ["native", "firecracker"] {
+    for (backend, task_edges) in [
+        ("native", 0),
+        ("firecracker", 0),
+        ("native", 19),
+        ("firecracker", 19),
+    ] {
         let f = fixture(backend).await;
         let accepted = root(&f).await;
         let refused = root(&f).await;
         let mut previous = Value::Null;
         let mut last = Value::Null;
-        // The destination plus fifteen stored ancestors is sixteen scopes.
-        for _ in 0..15 {
+        // Interleave tasks between installation edges. One historical edge
+        // has no explicit access marker and must still count as installation.
+        for index in 0..15 + task_edges {
             let mut run = f.run();
             run["status"] = "running".into();
             run["nativeParentChatId"] = previous;
-            run["nativeParentAccess"] = "installation".into();
+            if (7..7 + task_edges).contains(&index) {
+                run["nativeParentAccess"] = "delegation".into();
+            } else if task_edges == 0 || index != 2 {
+                run["nativeParentAccess"] = "installation".into();
+            }
             add_conversation_run_fixture(&f.service.store, &mut run).await;
             previous = run["chatId"].clone();
             last = run;

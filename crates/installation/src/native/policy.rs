@@ -1,12 +1,14 @@
 //! Explicit host grants and bounded delegation from authenticated human requests.
 use crate::{
     error::{Error, Result},
+    runs::NativeParent,
     service::{Service, policy},
     store::Db,
     validation::text,
 };
 use serde_json::{Value, json};
 
+const MAX_INSTALLATION_SCOPES: usize = 16;
 const AUTHORITY_TTL_MS: i64 = 60_000;
 const AUTHORITY_REFRESH_MS: i64 = 15_000;
 
@@ -359,6 +361,46 @@ enum Admission {
     Authority,
 }
 
+struct AuthorityPath {
+    seen: std::collections::HashSet<String>,
+    installation_scopes: usize,
+}
+
+impl AuthorityPath {
+    fn new(destination: Option<&str>) -> Self {
+        // Include the prospective edge's destination before reading stored parents.
+        Self {
+            seen: destination.into_iter().map(str::to_owned).collect(),
+            installation_scopes: 1,
+        }
+    }
+
+    fn follow(&mut self, parent: &NativeParent) -> Result<()> {
+        if !self.seen.insert(parent.chat_id.clone()) {
+            return Err(Error::forbidden(
+                "This directing action would create a cyclic native authority lineage.",
+            ));
+        }
+        // A task hop neither spends nor resets the installation authority budget.
+        if !parent.delegated {
+            self.installation_scopes += 1;
+            if self.installation_scopes > MAX_INSTALLATION_SCOPES {
+                return Err(Error::forbidden(
+                    "Native authority lineage is too deep to extend safely.",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parent_edge(scope: &Value) -> Option<NativeParent> {
+    Some(NativeParent {
+        chat_id: scope["nativeParentChatId"].as_str()?.to_owned(),
+        delegated: scope["nativeParentAccess"] == "delegation",
+    })
+}
+
 fn allows_agent(
     db: &Db<'_>,
     run: &Value,
@@ -379,12 +421,7 @@ fn allows_agent(
         return Ok(false);
     }
     let mut scope = run.clone();
-    let mut seen = std::collections::HashSet::new();
-    if let Some(id) = run["chatId"].as_str() {
-        // A prospective destination may not yet have this grant in storage.
-        // Do not validate a back edge by loading its old parentless version.
-        seen.insert(id.to_owned());
-    }
+    let mut path = AuthorityPath::new(run["chatId"].as_str());
     loop {
         if scope["nativeProvenanceUnknown"] == true
             || !explicit(&scope["nativeAuthorityNodes"], text(node, "id"))
@@ -401,13 +438,13 @@ fn allows_agent(
                 return Ok(false);
             }
         }
-        let Some(parent) = scope["nativeParentChatId"].as_str() else {
+        let Some(edge) = parent_edge(&scope) else {
             return Ok(true);
         };
-        if !seen.insert(parent.to_owned()) {
+        if path.follow(&edge).is_err() {
             return Ok(false);
         }
-        let Some(parent) = db.run(parent)? else {
+        let Some(parent) = db.run(&edge.chat_id)? else {
             return Ok(false);
         };
         let current = db
@@ -415,7 +452,7 @@ fn allows_agent(
             .unwrap_or_default();
         // Historical and management-created edges retain the installation requirement.
         // Only delegate_task records the narrower capability on its own parent edge.
-        let permission = if scope["nativeParentAccess"] == "delegation" {
+        let permission = if edge.delegated {
             "delegation"
         } else {
             "installation"
@@ -481,17 +518,13 @@ pub(crate) fn require_acyclic_parent(db: &Db<'_>, destination: &str, grant: &Val
         // A conversation without a run receives a fresh run identity later.
         return Ok(());
     }
-    let mut seen = std::collections::HashSet::from([destination.to_owned()]);
-    let mut parent = grant["nativeParentChatId"].as_str().map(str::to_owned);
-    while let Some(id) = parent {
-        if !seen.insert(id.clone()) {
-            return Err(Error::forbidden(
-                "This directing action would create a cyclic native authority lineage.",
-            ));
-        }
+    let mut path = AuthorityPath::new(Some(destination));
+    let mut parent = parent_edge(grant);
+    while let Some(edge) = parent {
+        path.follow(&edge)?;
         // A missing parent cannot introduce a cycle. Native authority still
         // rejects it through the separate live admission checks.
-        parent = db.native_parent_run(&id)?;
+        parent = db.native_parent_run(&edge.chat_id)?;
     }
     Ok(())
 }
