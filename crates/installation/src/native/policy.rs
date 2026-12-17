@@ -211,22 +211,27 @@ pub(crate) fn provenance(db: &Db<'_>, source: &Origin) -> Result<Value> {
             let Some(run) = db.run(id)? else {
                 return Ok(unknown());
             };
-            if run["nativeProvenanceUnknown"] == true
+            // Unknown principals deny native execution. The caller is still
+            // known, so a VM cannot restart its installation depth at zero.
+            let mut grant = if run["nativeProvenanceUnknown"] == true
                 || principals(&run).as_array().is_none_or(Vec::is_empty)
             {
-                return Ok(unknown());
+                unknown()
+            } else {
+                json!({
+                    "nativePrincipals": run["nativePrincipals"],
+                    "nativeAuthorityNodes": run["nativeAuthorityNodes"],
+                    "nativeProvenanceUnknown": false,
+                })
+            };
+            grant["nativeParentChatId"] = id.clone().into();
+            grant["nativeParentAccess"] = if matches!(source, Origin::DelegatedTask(_)) {
+                "delegation"
+            } else {
+                "installation"
             }
-            Ok(json!({
-                "nativePrincipals": run["nativePrincipals"],
-                "nativeAuthorityNodes": run["nativeAuthorityNodes"],
-                "nativeParentChatId": id,
-                "nativeParentAccess": if matches!(source, Origin::DelegatedTask(_)) {
-                    "delegation"
-                } else {
-                    "installation"
-                },
-                "nativeProvenanceUnknown": false,
-            }))
+            .into();
+            Ok(grant)
         }
         Origin::Stored(value) => {
             if value["nativeProvenanceUnknown"] != false {
@@ -635,17 +640,17 @@ pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<V
     });
     grant["nativePluginGrants"] = incoming["nativePluginGrants"].clone();
     merge_plugin_grants(&mut grant, chat);
-    // A management action on an existing task consumes an installation scope
-    // for this check, while the task keeps its original revocation path.
-    let directing_grant = if incoming["nativeParentAccess"] == "installation"
-        && incoming["nativeParentChatId"] == grant["nativeParentChatId"]
+    // The conversation has its identity before its first execution. On a
+    // mixed-origin VM the incoming action and the retained authority may
+    // have different parents or require different permissions.
+    let destination = text(chat, "id");
+    if incoming["nativeParentChatId"].is_string()
+        && (incoming["nativeParentChatId"] != grant["nativeParentChatId"]
+            || incoming["nativeParentAccess"] != grant["nativeParentAccess"])
     {
-        &incoming
-    } else {
-        &grant
-    };
-    // The conversation already has its identity before its first execution.
-    require_acyclic_parent(db, text(chat, "id"), directing_grant)?;
+        require_acyclic_parent(db, destination, &incoming)?;
+    }
+    require_acyclic_parent(db, destination, &grant)?;
     if native(&effective) {
         let mut combined = json!({ "snapshot": { "agent": effective } });
         apply(&mut combined, &grant);

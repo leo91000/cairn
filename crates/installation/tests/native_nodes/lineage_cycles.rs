@@ -693,7 +693,11 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             .await
             .unwrap();
         let over_limit = Actor {
-            chat: Value::Null,
+            chat: f
+                .service
+                .conversation_boundary(text(&extra, "chatId"))
+                .await
+                .unwrap(),
             run: extra,
             configuration,
         };
@@ -753,7 +757,42 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
         let task = delegated(&f, &over_limit).await;
         let response = send(&f, &over_limit, &task, &id()).await;
         assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
+
+        if backend == "firecracker" {
+            check_mixed_vm_depth(&f, &refused, &over_limit).await;
+        }
     }
+}
+
+async fn check_mixed_vm_depth(f: &Fixture, shallow: &Actor, deep: &Actor) {
+    // The target keeps its shallow parent. The caller must pass its own check.
+    let task = delegated(f, shallow).await;
+    let before = messages(f, &task).await;
+    let response = send(f, deep, &task, &id()).await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(messages(f, &task).await, before);
+    let saved = f
+        .service
+        .store
+        .run(text(&task.run, "chatId"))
+        .await
+        .unwrap();
+    assert_eq!(saved["nativeParentChatId"], shallow.run["chatId"]);
+    assert_eq!(saved["nativeProvenanceUnknown"], false);
+
+    // In-budget mixed direction is allowed, but losing native authority
+    // must not erase the existing chain for subsequent VM management.
+    let response = send(f, shallow, deep, &id()).await;
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let saved = f
+        .service
+        .store
+        .run(text(&deep.run, "chatId"))
+        .await
+        .unwrap();
+    assert_eq!(saved["nativeProvenanceUnknown"], true);
+    let created = create_as(f, deep, text(&f.agent, "id")).await;
+    assert_eq!(created["result"]["isError"], true, "{created}");
 }
 
 #[tokio::test]
