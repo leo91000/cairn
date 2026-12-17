@@ -99,7 +99,7 @@ internal val handlerMethods =
         "answerQuestion",
         "cancelConversation",
     )
-private val methodPrefix = Regex("""\bcairn\.([A-Za-z]*)$""")
+private val methodPrefix = Regex("""\bcairn\.([A-Za-z]*)\z""")
 
 internal fun completionPrefix(body: String, cursor: Int): String? {
     val next = body.getOrNull(cursor)

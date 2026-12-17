@@ -29,6 +29,16 @@ abstract class RulesCreationCases {
     @get:Rule val compose = createComposeRule()
 
     @Test
+    fun completionStopsAtLineBreaks() {
+        val code = "await cairn.sto"
+        assertEquals("sto", completionPrefix(code, code.length))
+        for (ending in listOf("\n", "\r\n")) {
+            val nextLine = code + ending
+            assertNull(completionPrefix(nextLine, nextLine.length))
+        }
+    }
+
+    @Test
     fun agendaFiltersClockDatesWithoutHidingEventsOrOfferingBlockedSwitches() {
         val monday = java.time.LocalDate.of(2026, 12, 14)
         fun clock(name: String, date: java.time.LocalDate): JsonObject {
