@@ -92,7 +92,7 @@ test('highlighting follows native editing, scroll and composition', async ({ pag
   await signIn(page)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
-  const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(220)}`
+  const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(500)}`
   await editor.fill(draft)
   await expect(editor).toHaveCSS('outline-style', 'solid')
   await expect(editor).toHaveCSS('outline-offset', '-2px')
@@ -138,18 +138,44 @@ test('highlighting keeps native text for dense, null-containing and oversized dr
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
 
-  // Fractional differences between adjacent spans can put the last token
-  // several characters past the caret when scrolled all the way right.
-  const dense = `const allowed = [${'1,'.repeat(2500)}]; // END`
-  await editor.fill(dense)
-  await editor.evaluate((field: HTMLTextAreaElement) => {
-    field.setSelectionRange(field.value.length - 3, field.value.length)
+  // Check the actual click target near the right edge at fractional zoom.
+  await editor.evaluate((field) => {
+    field.parentElement!.style.zoom = '0.9'
+  })
+  const highlighted = `const values = [${'1000000000,'.repeat(21)}]; // END`
+  await editor.fill(highlighted)
+  await editor.scrollIntoViewIfNeeded()
+  await editor.evaluate((field) => {
     field.scrollLeft = field.scrollWidth
   })
-  expect(await editor.evaluate((field: HTMLTextAreaElement) =>
-    field.value.slice(field.selectionStart, field.selectionEnd))).toBe('END')
-  await expect(mirror).toHaveCount(0)
-  expect(await editor.evaluate(el => getComputedStyle(el).color)).not.toBe('rgba(0, 0, 0, 0)')
+  await expect.poll(() => mirror.evaluate((pre) => {
+    const field = pre.nextElementSibling!
+    const shift = new DOMMatrixReadOnly(getComputedStyle(pre).transform).m41
+    return Math.abs(shift + field.scrollLeft)
+  })).toBeLessThan(1)
+  const end = await mirror.locator('.hljs-comment').evaluate((comment) => {
+    const range = document.createRange()
+    range.selectNodeContents(comment)
+    range.setStart(comment.firstChild!, 3)
+    const rect = range.getBoundingClientRect()
+    return { x: rect.x, y: rect.y + rect.height / 2 }
+  })
+  await page.mouse.click(end.x + 1, end.y)
+  expect(await editor.evaluate((field: HTMLTextAreaElement) => field.selectionStart)).toBe(highlighted.length - 3)
+
+  // Both the 255-character case and the much longer generated line drifted.
+  for (const count of [115, 2500]) {
+    const dense = `const values = [${'1,'.repeat(count)}]; // END`
+    await editor.fill(dense)
+    await editor.evaluate((field: HTMLTextAreaElement) => {
+      field.setSelectionRange(field.value.length - 3, field.value.length)
+      field.scrollLeft = field.scrollWidth
+    })
+    expect(await editor.evaluate((field: HTMLTextAreaElement) =>
+      field.value.slice(field.selectionStart, field.selectionEnd))).toBe('END')
+    await expect(mirror).toHaveCount(0)
+    expect(await editor.evaluate(el => getComputedStyle(el).color)).not.toBe('rgba(0, 0, 0, 0)')
+  }
 
   const literal = 'const value = \'x\0y\''
   await editor.fill(literal)

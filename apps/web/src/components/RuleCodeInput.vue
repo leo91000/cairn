@@ -15,12 +15,17 @@ const html = computed(() => {
   if (composing.value || source.length > highlightLimit || source.includes('\0'))
     return ''
 
-  // Browsers round glyph widths per token span. On long lines the accumulated
-  // error can put a different character under the native caret.
-  if (source.split('\n').some(line => line.length > 256))
-    return ''
+  // Fractional glyph rounding accumulates at token boundaries, even on
+  // short lines at some zoom levels. Highlight.js escapes source '<', so
+  // each literal '<' in its output starts an opening or closing tag.
+  const markup = highlight(source, 'javascript')
+  const maxBoundaries = 48
+  for (const line of markup.split('\n')) {
+    if (line.split('<').length - 1 > maxBoundaries)
+      return ''
+  }
 
-  return highlight(source, 'javascript')
+  return markup
 })
 
 function syncScroll() {
