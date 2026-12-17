@@ -1,7 +1,7 @@
 # Cairn
 
 Cairn runs Codex and Claude Code agents on machines you own, and you drive them
-from the web or the Android app. Each installation keeps its conversations,
+from the web, Android or the [native GPUI desktop preview](apps/desktop/README.md). Each installation keeps its conversations,
 projects, secrets and agent workspaces on its own disk, and agents execute in
 private Firecracker microVMs. Schedules keep running when your laptop is off.
 

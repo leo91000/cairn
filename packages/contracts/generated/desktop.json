@@ -1,0 +1,1058 @@
+[
+  {
+    "input": "ListModelsInput",
+    "method": "GET",
+    "name": "listModels",
+    "optionalQuery": [
+      "availabilityOnly"
+    ],
+    "output": "ModelCatalog",
+    "path": "/{provider}/models",
+    "query": [
+      "availabilityOnly"
+    ]
+  },
+  {
+    "input": "ListModelsInput",
+    "method": "GET",
+    "name": "listModelAvailability",
+    "output": "ModelCatalog",
+    "path": "/{provider}/model-availability"
+  },
+  {
+    "input": "AccountProviderInput",
+    "method": "GET",
+    "name": "listCodingAgentAccountProviders",
+    "output": "AccountProvidersOutput",
+    "path": "/accounts/providers/{provider}"
+  },
+  {
+    "input": "ListAccountsInput",
+    "method": "GET",
+    "name": "getCodingAgentAccountSignIn",
+    "output": "AccountSignInProgressOutput",
+    "path": "/accounts/sign-in"
+  },
+  {
+    "input": "ListAccountsInput",
+    "method": "GET",
+    "name": "listCodingAgentAccounts",
+    "output": "CodingAgentAccounts",
+    "path": "/accounts"
+  },
+  {
+    "input": "ListAccountsInput",
+    "method": "POST",
+    "name": "refreshCodingAgentAccounts",
+    "output": "RefreshAccountsOutput",
+    "path": "/accounts/refresh"
+  },
+  {
+    "input": "ConnectAccountInput",
+    "method": "POST",
+    "name": "connectCodingAgentAccount",
+    "output": "ConnectAccountOutput",
+    "path": "/accounts"
+  },
+  {
+    "input": "AccountInput",
+    "method": "POST",
+    "name": "reconnectCodingAgentAccount",
+    "output": "ConnectAccountOutput",
+    "path": "/accounts/{accountId}/sign-in"
+  },
+  {
+    "input": "ReplaceAccountKeyInput",
+    "method": "POST",
+    "name": "replaceCodingAgentAccountKey",
+    "output": "ConnectAccountOutput",
+    "path": "/accounts/{accountId}/api-key"
+  },
+  {
+    "input": "ReplaceAccountInput",
+    "method": "PUT",
+    "name": "replaceCodingAgentAccount",
+    "output": "CodingAgentAccount",
+    "path": "/accounts/{accountId}"
+  },
+  {
+    "input": "OrderAccountsInput",
+    "method": "POST",
+    "name": "orderCodingAgentAccounts",
+    "output": "OrderAccountsOutput",
+    "path": "/accounts/order"
+  },
+  {
+    "input": "AccountInput",
+    "method": "DELETE",
+    "name": "deleteCodingAgentAccount",
+    "output": "AccountMutationOutput",
+    "path": "/accounts/{accountId}"
+  },
+  {
+    "input": "AccountCodeInput",
+    "method": "POST",
+    "name": "submitCodingAgentAccountCode",
+    "output": "AccountMutationOutput",
+    "path": "/accounts/sign-in/code"
+  },
+  {
+    "input": "ListAccountsInput",
+    "method": "DELETE",
+    "name": "cancelCodingAgentAccountSignIn",
+    "output": "AccountMutationOutput",
+    "path": "/accounts/sign-in"
+  },
+  {
+    "input": "AgentInput",
+    "method": "GET",
+    "name": "getAgentPluginGrants",
+    "output": "AgentPluginGrants",
+    "path": "/agents/{agentId}/plugin-grants"
+  },
+  {
+    "input": "ReplaceAgentPluginGrantsInput",
+    "method": "PUT",
+    "name": "replaceAgentPluginGrants",
+    "output": "AgentPluginGrants",
+    "path": "/agents/{agentId}/plugin-grants"
+  },
+  {
+    "input": "SetAgentAvatarInput",
+    "method": "POST",
+    "name": "setAgentAvatar",
+    "output": "Agent",
+    "path": "/agents/{agentId}/avatar/upload"
+  },
+  {
+    "input": "ListAgentsInput",
+    "method": "GET",
+    "name": "listAgents",
+    "output": "ListAgentsOutput",
+    "path": "/agents"
+  },
+  {
+    "input": "AgentInput",
+    "method": "GET",
+    "name": "getAgent",
+    "output": "Agent",
+    "path": "/agents/{agentId}"
+  },
+  {
+    "input": "CreateAgentInput",
+    "method": "POST",
+    "name": "createAgent",
+    "output": "Agent",
+    "path": "/agents"
+  },
+  {
+    "input": "ReplaceAgentInput",
+    "method": "PUT",
+    "name": "replaceAgent",
+    "output": "Agent",
+    "path": "/agents/{agentId}"
+  },
+  {
+    "input": "AgentInput",
+    "method": "DELETE",
+    "name": "deleteAgent",
+    "output": "DeleteAgentOutput",
+    "path": "/agents/{agentId}"
+  },
+  {
+    "input": "ReplaceAgentInput",
+    "method": "POST",
+    "name": "previewAgent",
+    "output": "AgentPreview",
+    "path": "/agents/{agentId}/preview"
+  },
+  {
+    "input": "MergeAgentsInput",
+    "method": "POST",
+    "name": "mergeAgents",
+    "output": "MergeAgentsOutput",
+    "path": "/agents/{sourceId}/merge"
+  },
+  {
+    "input": "ListAgentsInput",
+    "method": "GET",
+    "name": "getAgentAvatarConfiguration",
+    "output": "AvatarConfiguration",
+    "path": "/agent-avatars"
+  },
+  {
+    "input": "AgentInput",
+    "method": "POST",
+    "name": "generateAgentAvatar",
+    "output": "Agent",
+    "path": "/agents/{agentId}/avatar/generate"
+  },
+  {
+    "input": "AgentInput",
+    "method": "GET",
+    "name": "listAgentAccounts",
+    "output": "ListAgentAccountsOutput",
+    "path": "/agents/{agentId}/accounts"
+  },
+  {
+    "input": "AgentAccountInput",
+    "method": "PUT",
+    "name": "grantAgentAccount",
+    "output": "ListAgentAccountsOutput",
+    "path": "/agents/{agentId}/accounts/{accountId}"
+  },
+  {
+    "input": "AgentAccountInput",
+    "method": "DELETE",
+    "name": "revokeAgentAccount",
+    "output": "ListAgentAccountsOutput",
+    "path": "/agents/{agentId}/accounts/{accountId}"
+  },
+  {
+    "input": "ListAgentsInput",
+    "method": "GET",
+    "name": "listUsableAgents",
+    "output": "UsableAgentsOutput",
+    "path": "/usable-agents"
+  },
+  {
+    "input": "DeleteChatArtifactsInput",
+    "method": "POST",
+    "name": "deleteChatArtifacts",
+    "output": "DeleteChatArtifactsOutput",
+    "path": "/chats/{chatId}/delete-artifacts"
+  },
+  {
+    "input": "ChatInput",
+    "method": "GET",
+    "name": "getChatShare",
+    "output": "ChatShare",
+    "path": "/chats/{chatId}/share"
+  },
+  {
+    "input": "SetChatShareInput",
+    "method": "PUT",
+    "name": "setChatShare",
+    "output": "ChatShare",
+    "path": "/chats/{chatId}/share"
+  },
+  {
+    "input": "ChatInput",
+    "method": "DELETE",
+    "name": "revokeChatShare",
+    "output": "ChatShare",
+    "path": "/chats/{chatId}/share"
+  },
+  {
+    "bodyField": "answer",
+    "input": "AnswerChatQuestionInput",
+    "method": "POST",
+    "name": "answerChatQuestion",
+    "output": "ChatQuestion",
+    "path": "/chats/{chatId}/questions/{questionId}/answer"
+  },
+  {
+    "input": "ChatQuestionInput",
+    "method": "POST",
+    "name": "cancelChatQuestion",
+    "output": "ChatQuestion",
+    "path": "/chats/{chatId}/questions/{questionId}/cancel"
+  },
+  {
+    "bodyField": "question",
+    "input": "AskChatSideQuestionInput",
+    "method": "POST",
+    "name": "askChatSideQuestion",
+    "output": "ChatSideQuestion",
+    "path": "/chats/{chatId}/side-questions"
+  },
+  {
+    "input": "ChatSideQuestionInput",
+    "method": "POST",
+    "name": "cancelChatSideQuestion",
+    "output": "ChatSideQuestion",
+    "path": "/chats/{chatId}/side-questions/{sideQuestionId}/cancel"
+  },
+  {
+    "input": "GetConversationRetentionInput",
+    "method": "GET",
+    "name": "getConversationRetention",
+    "output": "ConversationRetention",
+    "path": "/settings/conversations"
+  },
+  {
+    "input": "SetConversationRetentionInput",
+    "method": "PUT",
+    "name": "setConversationRetention",
+    "output": "ConversationRetention",
+    "path": "/settings/conversations"
+  },
+  {
+    "input": "CreateChatInput",
+    "method": "POST",
+    "name": "createChat",
+    "output": "Chat",
+    "path": "/chats"
+  },
+  {
+    "input": "ChatInput",
+    "method": "GET",
+    "name": "getChat",
+    "output": "Chat",
+    "path": "/chats/{chatId}"
+  },
+  {
+    "bodyField": "message",
+    "input": "SendChatMessageInput",
+    "method": "POST",
+    "name": "sendChatMessage",
+    "output": "ChatMessage",
+    "path": "/chats/{chatId}/messages"
+  },
+  {
+    "bodyField": "message",
+    "input": "EditChatMessageInput",
+    "method": "PUT",
+    "name": "editChatMessage",
+    "output": "ChatMessage",
+    "path": "/chats/{chatId}/messages/{messageId}"
+  },
+  {
+    "input": "ResolveChatDeliveryInput",
+    "method": "POST",
+    "name": "resolveChatDelivery",
+    "output": "ChatDeliveryResolution",
+    "path": "/chats/{chatId}/messages/{messageId}/resolve"
+  },
+  {
+    "input": "ChatMessageReference",
+    "method": "DELETE",
+    "name": "deleteChatMessage",
+    "output": "DeleteChatMessageOutput",
+    "path": "/chats/{chatId}/messages/{messageId}"
+  },
+  {
+    "input": "ForkChatInput",
+    "method": "POST",
+    "name": "forkChat",
+    "output": "Chat",
+    "path": "/chats/{chatId}/fork"
+  },
+  {
+    "input": "RenameChatInput",
+    "method": "PUT",
+    "name": "renameChat",
+    "output": "Chat",
+    "path": "/chats/{chatId}"
+  },
+  {
+    "input": "SetChatPausedInput",
+    "method": "POST",
+    "name": "setChatPaused",
+    "output": "Chat",
+    "path": "/chats/{chatId}/pause"
+  },
+  {
+    "input": "ChatInput",
+    "method": "POST",
+    "name": "stopChat",
+    "output": "Chat",
+    "path": "/chats/{chatId}/stop"
+  },
+  {
+    "input": "ChatInput",
+    "method": "POST",
+    "name": "compactChat",
+    "output": "Chat",
+    "path": "/chats/{chatId}/compact"
+  },
+  {
+    "input": "ResumeChatInput",
+    "method": "POST",
+    "name": "resumeChat",
+    "output": "ConversationExecution",
+    "path": "/chats/{chatId}/resume"
+  },
+  {
+    "input": "ReadChatHistoryInput",
+    "method": "GET",
+    "name": "readChatHistory",
+    "output": "HistoryPage",
+    "path": "/chats/{chatId}/history",
+    "query": [
+      "before",
+      "history"
+    ]
+  },
+  {
+    "input": "ReadChatActivityInput",
+    "method": "POST",
+    "name": "readChatActivity",
+    "output": "ChatActivityPage",
+    "path": "/chats/{chatId}/activity"
+  },
+  {
+    "input": "ResumeChatWaitInput",
+    "method": "POST",
+    "name": "resumeChatWait",
+    "output": "Chat",
+    "path": "/chats/{chatId}/wait/resume"
+  },
+  {
+    "input": "ConfirmChatInput",
+    "method": "DELETE",
+    "name": "deleteChat",
+    "output": "Chat",
+    "path": "/chats/{chatId}"
+  },
+  {
+    "input": "ListMcpsInput",
+    "method": "GET",
+    "name": "listMcps",
+    "output": "ListMcpsOutput",
+    "path": "/mcps"
+  },
+  {
+    "input": "McpInput",
+    "method": "POST",
+    "name": "createMcp",
+    "output": "McpView",
+    "path": "/mcps"
+  },
+  {
+    "input": "UpdateMcpInput",
+    "method": "PUT",
+    "name": "updateMcp",
+    "output": "McpView",
+    "path": "/mcps/{id}"
+  },
+  {
+    "input": "McpIdInput",
+    "method": "DELETE",
+    "name": "deleteMcp",
+    "output": "McpMutationOutput",
+    "path": "/mcps/{id}"
+  },
+  {
+    "input": "ProbeMcpInput",
+    "method": "POST",
+    "name": "probeMcp",
+    "output": "ProbeMcpOutput",
+    "path": "/mcps/probe"
+  },
+  {
+    "input": "TestMcpAtRevisionInput",
+    "method": "POST",
+    "name": "testMcpAtRevision",
+    "output": "McpView",
+    "path": "/mcps/{id}/test-at-revision"
+  },
+  {
+    "input": "McpIdInput",
+    "method": "POST",
+    "name": "disconnectMcp",
+    "output": "McpMutationOutput",
+    "path": "/mcps/{id}/disconnect"
+  },
+  {
+    "input": "BeginMcpInput",
+    "method": "POST",
+    "name": "beginMcpConnection",
+    "output": "BeginMcpOutput",
+    "path": "/mcps/{id}/connect"
+  },
+  {
+    "input": "McpIdInput",
+    "method": "POST",
+    "name": "mcpConnectionStatus",
+    "output": "McpConnectionStatus",
+    "path": "/mcps/{id}/callback"
+  },
+  {
+    "input": "McpIdInput",
+    "method": "POST",
+    "name": "cancelMcpConnection",
+    "output": "McpMutationOutput",
+    "path": "/mcps/{id}/cancel"
+  },
+  {
+    "input": "GetPlacementInput",
+    "method": "GET",
+    "name": "getConversationPlacement",
+    "output": "ConversationPlacement",
+    "path": "/nodes/placement/{chatId}"
+  },
+  {
+    "input": "ConfigurePlacementInput",
+    "method": "PUT",
+    "name": "configureConversationPlacement",
+    "output": "ConversationPlacement",
+    "path": "/nodes/placement/{chatId}"
+  },
+  {
+    "input": "MoveToNodeInput",
+    "method": "POST",
+    "name": "moveConversationToNode",
+    "output": "MoveToNodeOutput",
+    "path": "/nodes/placement/{chatId}/move"
+  },
+  {
+    "input": "ReleaseExclusiveInput",
+    "method": "POST",
+    "name": "releaseNodeReservation",
+    "output": "ExclusiveReservation",
+    "path": "/nodes/reservations/exclusive/{reservationId}/release"
+  },
+  {
+    "input": "CreateNodeEnrollmentInput",
+    "method": "POST",
+    "name": "createNodeEnrollment",
+    "output": "NodeEnrollment",
+    "path": "/nodes/enrollments"
+  },
+  {
+    "input": "UpdateNodeStorageInput",
+    "method": "PUT",
+    "name": "updateNodeStorage",
+    "output": "ExecutionNode",
+    "path": "/nodes/{nodeId}/storage"
+  },
+  {
+    "input": "RevokeNodeInput",
+    "method": "POST",
+    "name": "revokeNode",
+    "output": "NodeRevocation",
+    "path": "/nodes/{nodeId}/revoke"
+  },
+  {
+    "input": "ListPluginPackagesInput",
+    "method": "GET",
+    "name": "listPluginPackages",
+    "output": "PluginCatalog",
+    "path": "/plugins"
+  },
+  {
+    "input": "InstallPluginPackageInput",
+    "method": "POST",
+    "name": "installPluginPackage",
+    "output": "PackageVersion",
+    "path": "/plugins/packages"
+  },
+  {
+    "deferred": true,
+    "input": "ApprovePluginPackageInput",
+    "method": "POST",
+    "name": "approvePluginPackage",
+    "output": "PackageVersion",
+    "path": "/plugins/packages/{pluginId}/approve"
+  },
+  {
+    "deferred": true,
+    "input": "ActivatePluginPackageInput",
+    "method": "POST",
+    "name": "activatePluginPackage",
+    "output": "PackageVersion",
+    "path": "/plugins/packages/{pluginId}/activate"
+  },
+  {
+    "input": "PluginOperationInput",
+    "method": "GET",
+    "name": "getPluginResourceOperation",
+    "output": "PluginOperation",
+    "path": "/plugins/resources/operations/{operationId}"
+  },
+  {
+    "deferred": true,
+    "input": "ListPluginResourcesInput",
+    "method": "GET",
+    "name": "listPluginResources",
+    "optionalQuery": [
+      "agentId"
+    ],
+    "output": "ListPluginResourcesOutput",
+    "path": "/plugins/{pluginId}/connections/{instanceId}/resources",
+    "query": [
+      "resourceType",
+      "page",
+      "query",
+      "agentId"
+    ]
+  },
+  {
+    "deferred": true,
+    "input": "ResolvePluginResourceInput",
+    "method": "GET",
+    "name": "resolvePluginResource",
+    "optionalQuery": [
+      "agentId"
+    ],
+    "output": "ResolvePluginResourceOutput",
+    "path": "/plugins/{pluginId}/connections/{instanceId}/resources/ancestors",
+    "query": [
+      "resourceType",
+      "id",
+      "agentId"
+    ]
+  },
+  {
+    "input": "ListPluginProgramsInput",
+    "method": "GET",
+    "name": "listPluginPrograms",
+    "output": "ListPluginProgramsOutput",
+    "path": "/plugins/{pluginId}/programs"
+  },
+  {
+    "input": "PluginOperationInput",
+    "method": "GET",
+    "name": "getPluginOperation",
+    "output": "PluginOperation",
+    "path": "/plugins/packages/operations/{operationId}"
+  },
+  {
+    "deferred": true,
+    "input": "PluginProgramInput",
+    "method": "POST",
+    "name": "preparePluginProgram",
+    "output": "ProgramState",
+    "path": "/plugins/programs/prepare"
+  },
+  {
+    "input": "PluginPackageInput",
+    "method": "DELETE",
+    "name": "deletePluginPackage",
+    "output": "DeletePluginPackageOutput",
+    "path": "/plugins/packages/{pluginId}"
+  },
+  {
+    "input": "PluginOperationInput",
+    "method": "DELETE",
+    "name": "cancelPluginOperation",
+    "output": "PluginOperation",
+    "path": "/plugins/packages/operations/{operationId}"
+  },
+  {
+    "deferred": true,
+    "input": "ManagePluginInput",
+    "method": "POST",
+    "name": "managePlugin",
+    "output": "ManagePluginOutput",
+    "path": "/plugins/manage"
+  },
+  {
+    "input": "ListProjectsInput",
+    "method": "GET",
+    "name": "listProjects",
+    "output": "ListProjectsOutput",
+    "path": "/projects"
+  },
+  {
+    "input": "ProjectInput",
+    "method": "GET",
+    "name": "getProject",
+    "output": "Project",
+    "path": "/projects/{projectId}"
+  },
+  {
+    "input": "CreateProjectInput",
+    "method": "POST",
+    "name": "createProject",
+    "output": "Project",
+    "path": "/projects"
+  },
+  {
+    "input": "ReplaceProjectInput",
+    "method": "PUT",
+    "name": "replaceProject",
+    "output": "Project",
+    "path": "/projects/{projectId}"
+  },
+  {
+    "input": "ProjectInput",
+    "method": "DELETE",
+    "name": "deleteProject",
+    "output": "DeleteProjectOutput",
+    "path": "/projects/{projectId}"
+  },
+  {
+    "input": "ListHookRulesInput",
+    "method": "GET",
+    "name": "listHookRules",
+    "optionalQuery": [
+      "agentId",
+      "instanceId"
+    ],
+    "output": "ListHookRulesOutput",
+    "path": "/hook-rules",
+    "query": [
+      "agentId",
+      "instanceId"
+    ]
+  },
+  {
+    "input": "GetHookRuleCatalogInput",
+    "method": "GET",
+    "name": "getHookRuleCatalog",
+    "optionalQuery": [
+      "agentId"
+    ],
+    "output": "HookRuleCatalog",
+    "path": "/hook-rules/catalog",
+    "query": [
+      "agentId"
+    ]
+  },
+  {
+    "input": "ValidateHookRuleInput",
+    "method": "POST",
+    "name": "validateHookRule",
+    "output": "ValidateHookRuleOutput",
+    "path": "/hook-rules/validate"
+  },
+  {
+    "input": "SchedulePreviewInput",
+    "method": "POST",
+    "name": "previewSchedule",
+    "output": "SchedulePreviewOutput",
+    "path": "/hook-rules/schedule/preview"
+  },
+  {
+    "input": "ListHookRuleTemplatesInput",
+    "method": "GET",
+    "name": "listHookRuleTemplates",
+    "optionalQuery": [
+      "instanceId"
+    ],
+    "output": "ListHookRuleTemplatesOutput",
+    "path": "/hook-rules/templates",
+    "query": [
+      "instanceId"
+    ]
+  },
+  {
+    "input": "InstallHookRuleTemplateInput",
+    "method": "POST",
+    "name": "installHookRuleTemplate",
+    "output": "InstallHookRuleTemplateOutput",
+    "path": "/hook-rules/templates/install"
+  },
+  {
+    "input": "HookRuleInput",
+    "method": "GET",
+    "name": "getHookRule",
+    "output": "HookRule",
+    "path": "/hook-rules/{ruleId}"
+  },
+  {
+    "input": "ListHookRuleVersionsInput",
+    "method": "GET",
+    "name": "listHookRuleVersions",
+    "optionalQuery": [
+      "cursor"
+    ],
+    "output": "ListHookRuleVersionsOutput",
+    "path": "/hook-rules/{ruleId}/versions",
+    "query": [
+      "cursor"
+    ]
+  },
+  {
+    "input": "ListHookRuleTriggeringsInput",
+    "method": "GET",
+    "name": "listHookRuleTriggerings",
+    "optionalQuery": [
+      "cursor"
+    ],
+    "output": "ListHookRuleTriggeringsOutput",
+    "path": "/hook-rules/{ruleId}/triggerings",
+    "query": [
+      "cursor"
+    ]
+  },
+  {
+    "input": "HookRuleTriggeringInput",
+    "method": "GET",
+    "name": "getHookRuleTriggering",
+    "output": "HookRuleTriggering",
+    "path": "/hook-rule-triggerings/{triggeringId}"
+  },
+  {
+    "input": "CreateHookRuleInput",
+    "method": "POST",
+    "name": "createHookRule",
+    "output": "HookRule",
+    "path": "/hook-rules"
+  },
+  {
+    "input": "ReplaceHookRuleInput",
+    "method": "PUT",
+    "name": "replaceHookRule",
+    "output": "HookRule",
+    "path": "/hook-rules/{ruleId}"
+  },
+  {
+    "input": "SetHookRuleEnabledInput",
+    "method": "POST",
+    "name": "setHookRuleEnabled",
+    "output": "HookRule",
+    "path": "/hook-rules/{ruleId}/enabled"
+  },
+  {
+    "input": "SetHookRuleEmergencyPauseInput",
+    "method": "POST",
+    "name": "setHookRuleEmergencyPause",
+    "output": "HookRule",
+    "path": "/hook-rules/{ruleId}/emergency-pause"
+  },
+  {
+    "input": "HookRuleInput",
+    "method": "POST",
+    "name": "liftHookRuleBudget",
+    "output": "HookRule",
+    "path": "/hook-rules/{ruleId}/budget"
+  },
+  {
+    "input": "HookRuleInput",
+    "method": "POST",
+    "name": "runHookRule",
+    "output": "HookRuleTriggering",
+    "path": "/hook-rules/{ruleId}/run"
+  },
+  {
+    "input": "DuplicateHookRuleInput",
+    "method": "POST",
+    "name": "duplicateHookRule",
+    "output": "HookRule",
+    "path": "/hook-rules/{ruleId}/duplicate"
+  },
+  {
+    "input": "HookRuleInput",
+    "method": "DELETE",
+    "name": "deleteHookRule",
+    "output": "DeleteHookRuleOutput",
+    "path": "/hook-rules/{ruleId}"
+  },
+  {
+    "input": "GetNodeRuntimeSettingsInput",
+    "method": "GET",
+    "name": "getNodeRuntimeSettings",
+    "output": "NodeRuntimeSettings",
+    "path": "/nodes/settings"
+  },
+  {
+    "input": "NodeRuntimeSettings",
+    "method": "PUT",
+    "name": "saveNodeRuntimeSettings",
+    "output": "NodeRuntimeSettings",
+    "path": "/nodes/settings"
+  },
+  {
+    "input": "GetChatPlanSettingsInput",
+    "method": "GET",
+    "name": "getChatPlanSettings",
+    "output": "ChatPlanSettings",
+    "path": "/settings/chat-plan"
+  },
+  {
+    "input": "ChatPlanSettings",
+    "method": "PUT",
+    "name": "saveChatPlanSettings",
+    "output": "ChatPlanSettings",
+    "path": "/settings/chat-plan"
+  },
+  {
+    "input": "GetTaskStorageLimitsInput",
+    "method": "GET",
+    "name": "getTaskStorageLimits",
+    "output": "TaskStorageLimits",
+    "path": "/settings/task-storage"
+  },
+  {
+    "input": "TaskStorageLimits",
+    "method": "PUT",
+    "name": "saveTaskStorageLimits",
+    "output": "TaskStorageLimits",
+    "path": "/settings/task-storage"
+  },
+  {
+    "input": "CodingAgentConfigurationInput",
+    "method": "POST",
+    "name": "getCodingAgentConfiguration",
+    "output": "CodingAgentConfiguration",
+    "path": "/settings/coding-agents/read"
+  },
+  {
+    "input": "EditCodingAgentConfigurationInput",
+    "method": "POST",
+    "name": "previewCodingAgentConfiguration",
+    "output": "CodingAgentConfiguration",
+    "path": "/settings/coding-agents/preview"
+  },
+  {
+    "input": "EditCodingAgentConfigurationInput",
+    "method": "PUT",
+    "name": "saveCodingAgentConfiguration",
+    "output": "CodingAgentConfiguration",
+    "path": "/settings/coding-agents"
+  },
+  {
+    "input": "MarkReadInput",
+    "method": "POST",
+    "name": "markRead",
+    "output": "MarkReadOutput",
+    "path": "/reads"
+  },
+  {
+    "input": "SetConversationSnoozeInput",
+    "method": "POST",
+    "name": "snoozeChat",
+    "output": "SetConversationSnoozeOutput",
+    "path": "/snoozes"
+  },
+  {
+    "input": "GetInstallationSettingsInput",
+    "method": "GET",
+    "name": "getInstallationSettings",
+    "output": "InstallationSettings",
+    "path": "/settings"
+  },
+  {
+    "input": "GetInstallationOverviewInput",
+    "method": "GET",
+    "name": "getInstallationOverview",
+    "output": "InstallationOverview",
+    "path": "/overview"
+  },
+  {
+    "input": "ListAuditInput",
+    "method": "GET",
+    "name": "listAudit",
+    "output": "ListAuditOutput",
+    "path": "/audit"
+  },
+  {
+    "array": true,
+    "input": "ListSkillsInput",
+    "method": "GET",
+    "name": "listSkills",
+    "optionalQuery": [
+      "scope"
+    ],
+    "output": "Skill",
+    "path": "/skills",
+    "query": [
+      "scope"
+    ]
+  },
+  {
+    "input": "SkillInput",
+    "method": "GET",
+    "name": "readSkillBundle",
+    "output": "SkillBundle",
+    "path": "/skills/{scope}/{name}/bundle"
+  },
+  {
+    "input": "ReadSkillFileInput",
+    "method": "GET",
+    "name": "readSkillFile",
+    "output": "SkillFileContent",
+    "path": "/skills/{scope}/{name}/file",
+    "query": [
+      "path"
+    ]
+  },
+  {
+    "input": "EditSkillFilesInput",
+    "method": "POST",
+    "name": "editSkillFiles",
+    "output": "SkillBundle",
+    "path": "/skills/{scope}/{name}/bundle"
+  },
+  {
+    "input": "SaveSkillInput",
+    "method": "PUT",
+    "name": "saveSkill",
+    "output": "SkillMetadata",
+    "path": "/skills/{scope}/{name}"
+  },
+  {
+    "deferred": true,
+    "input": "ImportSkillInput",
+    "method": "POST",
+    "name": "importSkill",
+    "output": "SkillImport",
+    "path": "/skills/import"
+  },
+  {
+    "input": "SkillInput",
+    "method": "DELETE",
+    "name": "deleteSkill",
+    "output": "DeleteSkillOutput",
+    "path": "/skills/{scope}/{name}"
+  },
+  {
+    "input": "ExportSkillArchiveInput",
+    "method": "GET",
+    "name": "exportSkillArchive",
+    "optionalQuery": [
+      "revision"
+    ],
+    "output": "SkillArchiveChunk",
+    "path": "/skills/{scope}/{name}/archive",
+    "query": [
+      "offset",
+      "revision"
+    ]
+  },
+  {
+    "deferred": true,
+    "input": "SkillInput",
+    "method": "GET",
+    "name": "getSkillSourceStatus",
+    "output": "SkillSourceStatus",
+    "path": "/skills/{scope}/{name}/source"
+  },
+  {
+    "deferred": true,
+    "input": "UpdateSkillSourceInput",
+    "method": "POST",
+    "name": "updateSkillSource",
+    "output": "SkillBundle",
+    "path": "/skills/{scope}/{name}/source/update"
+  },
+  {
+    "input": "SkillInput",
+    "method": "DELETE",
+    "name": "forgetSkillSource",
+    "output": "ForgetSkillSourceOutput",
+    "path": "/skills/{scope}/{name}/source"
+  },
+  {
+    "input": "StageSkillUploadInput",
+    "method": "POST",
+    "name": "stageSkillUpload",
+    "output": "SkillUpload",
+    "path": "/skills/stage"
+  },
+  {
+    "deferred": true,
+    "input": "ImportProjectInput",
+    "method": "POST",
+    "name": "importProject",
+    "output": "Project",
+    "path": "/projects/import"
+  },
+  {
+    "deferred": true,
+    "input": "ListSourceProjectsInput",
+    "method": "GET",
+    "name": "listSourceProjects",
+    "output": "PluginProjectPage",
+    "path": "/plugins/{pluginId}/projects",
+    "query": [
+      "source",
+      "instance",
+      "page",
+      "query"
+    ]
+  }
+]

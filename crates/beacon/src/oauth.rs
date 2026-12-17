@@ -161,6 +161,8 @@ struct OAuthState {
     #[serde(default)]
     native: bool,
     #[serde(default)]
+    desktop: bool,
+    #[serde(default)]
     return_id: Option<String>,
 }
 
@@ -188,11 +190,12 @@ pub(super) async fn start(
 ) -> Result<Response, ApiError> {
     let provider = service.oauth.provider(&name)?;
     let Json(input) = input.unwrap_or_default();
-    let native = input.native;
+    let desktop = input.desktop;
+    let native = input.native || desktop;
     let return_id = input.return_id.filter(|id| {
         !native && uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.to_string() == *id)
     });
-    if native && name == "google" {
+    if native && !desktop && name == "google" {
         return google_start(&service, peer, &headers).await;
     }
     // A logged-in flow is explicit linking and must be protected like any mutation.
@@ -234,7 +237,7 @@ pub(super) async fn start(
     query("INSERT INTO sign_in_challenges (id, kind, browser_digest, account_id, session_digest, state) VALUES ($1, $2, $3, $4, $5, $6)")
         .bind(&state).bind(format!("oauth:{name}")).bind(digest(&browser)).bind(&account_id)
         .bind(digest(session_token(&headers)))
-        .bind(serde_json::to_string(&OAuthState { verifier, native, return_id }).map_err(|_| unavailable())?)
+        .bind(serde_json::to_string(&OAuthState { verifier, native, desktop, return_id }).map_err(|_| unavailable())?)
         .execute(&mut *transaction).await?;
 
     if native {
@@ -469,7 +472,7 @@ async fn complete_callback(
     let identity = identity?;
 
     if state.native {
-        return native_confirmation(service, name, &input.state, identity).await;
+        return native_confirmation(service, name, &input.state, identity, state.desktop).await;
     }
     let session_response =
         complete_identity(service, name, headers, identity, link_account, None).await?;
@@ -493,19 +496,31 @@ struct VerifiedIdentity {
     profile: Value,
 }
 
-// The browser which proved the GitHub identity must explicitly authorize the
-// Android handover. Possession of a launcher URL and polling secret is not consent.
+// The browser which proved the provider identity must explicitly authorize the
+// native handover. Possession of a launcher URL and polling secret is not consent.
 async fn native_confirmation(
     service: &Service,
     name: &str,
     challenge: &str,
     mut identity: VerifiedIdentity,
+    desktop: bool,
 ) -> Result<Response, ApiError> {
     identity.email = normalized_email(&identity.email).map_err(|_| rejected())?;
     let displayed_email = crate::html::escape_html(&identity.email);
 
-    // GitHub's public profile is unnecessary for its verified-email policy.
-    identity.profile = Value::Null;
+    // Only the hosted domain is needed for Google's authoritative email check.
+    let (provider, action) = match name {
+        "google" => {
+            identity.profile = json!({ "hd": identity.profile["hd"] });
+            ("Google", "/api/account/oauth/google/native/confirm")
+        }
+        "github" => {
+            identity.profile = Value::Null;
+            ("GitHub", "/api/account/oauth/github/native/confirm")
+        }
+        _ => return Err(rejected()),
+    };
+    let platform = if desktop { "ordinateur" } else { "Android" };
     let proof = random_token();
     let browser = random_token();
     let updated = query("UPDATE native_oauth_handovers SET pending_identity = $3, confirmation_digest = $4, confirmation_browser_digest = $5 WHERE id = $1 AND provider = $2 AND expires_at > clock_timestamp()")
@@ -515,24 +530,30 @@ async fn native_confirmation(
     if updated.rows_affected() != 1 {
         return Err(rejected());
     }
-    let body = format!(
-        "<div class='bridge' aria-hidden='true'>\
+    let github_icon = if name == "github" {
+        format!(
+            "<div class='bridge' aria-hidden='true'>\
          <span class='tile gh'><svg viewBox='0 0 24 24' width='20' height='20' fill='currentColor'><path d='M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.27-.01-1.17-.02-2.12-3.2.7-3.88-1.36-3.88-1.36-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a10.97 10.97 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.25 5.67.41.36.78 1.06.78 2.14 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5z'/></svg></span>\
          <span class='arrow'>&rarr;</span>\
          <span class='tile cairn'>{CAIRN_SYMBOL_SVG}</span>\
-         </div>\
-         <h1>Autoriser l’application Cairn pour Android</h1>\
-         <p class='lead'>Compte GitHub vérifié</p>\
+         </div>"
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "{github_icon}<h1>Autoriser l’application Cairn pour {platform}</h1>\
+         <p class='lead'>Compte {provider} vérifié</p>\
          <p class='chip'><strong>{displayed_email}</strong></p>\
-         <p class='note'>Cette autorisation connectera ou liera ce compte à l’application Cairn pour Android qui a demandé la connexion.</p>\
+         <p class='note'>Cette autorisation connectera ou liera ce compte à l’application Cairn pour {platform} qui a demandé la connexion.</p>\
          <p class='alert' role=alert>Ne confirmez pas un lien reçu d’une autre personne. Continuez uniquement si vous venez de demander cette connexion dans Cairn sur votre appareil.</p>\
-         <form method=post action='/api/account/oauth/github/native/confirm'>\
+         <form method=post action='{action}'>\
          <input type=hidden name=challenge value='{challenge}'>\
          <input type=hidden name=proof value='{proof}'>\
          <button class='btn primary' type=submit>Autoriser sur cet appareil</button></form>\
          <p class='foot'>Pour annuler, fermez cet onglet sans autoriser.</p>"
     );
-    let html = signal_oauth_html("fr", "Autoriser Cairn pour Android", &body);
+    let html = signal_oauth_html("fr", &format!("Autoriser Cairn pour {platform}"), &body);
     Ok((
         [
             (
@@ -750,6 +771,8 @@ async fn complete_identity(
 pub(super) struct OAuthStart {
     #[serde(default)]
     native: bool,
+    #[serde(default)]
+    desktop: bool,
     return_id: Option<String>,
 }
 

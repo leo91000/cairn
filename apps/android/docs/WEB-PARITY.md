@@ -1,4 +1,28 @@
-# Android 0.6.0 / web parity
+# Web, Android and GPUI desktop parity
+
+## Bureau GPUI (2026-12-17)
+
+Le Fil reste visible à gauche des conversations et des règles. Le premier
+envoi crée la conversation avec le projet et l’agent choisis. Le survol
+d’un message révèle les commandes de copie et de fork. Les réglages ont
+leur propre navigation, avec retour au Fil. Les thèmes reprennent la palette
+web et les polices embarquées dans Android.
+
+Le client Rust de [Cairn Desktop](../../desktop/README.md) utilise les contrats
+d’installation des clients web et Android. Les écrans GPUI couvrent la connexion,
+le choix de l’installation, le Fil, les échanges avec un agent, les questions,
+les fichiers, les règles et les réglages. Les formulaires génériques exposent
+aussi des opérations avancées. Les actions de compte restent réservées aux
+personnes. Les droits sont contrôlés par Beacon et par l’installation.
+
+Le test sous Linux avec Beacon et une installation isolés couvre la connexion
+par code, le Fil, la sélection d’un agent et d’un projet, la création d’une
+conversation, l’envoi et la lecture d’une réponse, le fork, les thèmes et la
+création d’une règle planifiée désactivée. Le test de consentement
+OAuth utilise des fournisseurs simulés. Le contrôle automatique du catalogue
+vérifie la construction des requêtes. Les parcours restants et les différences
+avec les deux autres clients sont détaillés dans le guide du bureau. Les entrées
+antérieures à cette date comparent le web et Android uniquement.
 
 ## Fork de conversation
 

@@ -127,6 +127,7 @@ ${sideQuestionCases}
 `)
 
 const clients = readdirSync(generated).filter(file => file.endsWith('-clients.json')).sort().flatMap(consumeIntermediate)
+writeFileSync(path.join(generated, 'desktop.json'), `${JSON.stringify(clients, null, 2)}\n`)
 const names = new Set()
 for (const client of clients) {
   if (names.has(client.name))

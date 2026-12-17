@@ -474,6 +474,25 @@ struct OAuthMock {
 }
 
 #[tokio::test]
+async fn desktop_sign_in_completes_after_browser_consent_for_both_providers() {
+    for name in ["google", "github"] {
+        let provider = OAuthMock::new().await;
+        let app = Fixture::with_oauth(provider.providers()).await;
+        let start = provider.browser_consent(&app, name, true).await;
+        let reply = app
+            .post(
+                &format!("/api/account/oauth/{name}/native/finish"),
+                json!({"challenge": start["challenge"], "secret": start["secret"]}),
+            )
+            .await;
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(reply.headers().contains_key("set-cookie"));
+        assert_eq!(reply.json::<Value>().await.unwrap()["authenticated"], true);
+        app.close().await;
+    }
+}
+
+#[tokio::test]
 async fn native_github_finish_recovers_a_lost_response_with_a_fresh_session() {
     let provider = OAuthMock::new().await;
     let app = Fixture::with_oauth(provider.providers()).await;
@@ -1166,8 +1185,15 @@ impl OAuthMock {
     }
 
     async fn native_ready(&self, app: &Fixture) -> Value {
+        self.browser_consent(app, "github", false).await
+    }
+
+    async fn browser_consent(&self, app: &Fixture, name: &str, desktop: bool) -> Value {
         let response = app
-            .post("/api/account/oauth/github/start", json!({"native": true}))
+            .post(
+                &format!("/api/account/oauth/{name}/start"),
+                json!({"native": !desktop, "desktop": desktop}),
+            )
             .await;
         assert_eq!(response.status(), StatusCode::OK);
         let start: Value = response.json().await.unwrap();
@@ -1189,7 +1215,7 @@ impl OAuthMock {
             url::Url::parse(launch.headers()["location"].to_str().unwrap()).unwrap();
         self.expect_authorization(
             &authorization,
-            format!("{}/api/account/oauth/github/callback", app.url),
+            format!("{}/api/account/oauth/{name}/callback", app.url),
         );
         let state = authorization
             .query_pairs()
@@ -1199,7 +1225,7 @@ impl OAuthMock {
             .to_string();
         let callback = browser
             .get(format!(
-                "{}/api/account/oauth/github/callback?state={state}&code=verified",
+                "{}/api/account/oauth/{name}/callback?state={state}&code=verified",
                 app.url
             ))
             .header("cookie", cookie)
@@ -1223,6 +1249,10 @@ impl OAuthMock {
             .unwrap()
             .to_owned();
         let html = callback.text().await.unwrap();
+        if desktop {
+            assert!(html.contains("Cairn pour ordinateur"));
+            assert!(html.contains(&format!("/api/account/oauth/{name}/native/confirm")));
+        }
         let proof = html
             .split("name=proof value='")
             .nth(1)
@@ -1232,7 +1262,7 @@ impl OAuthMock {
             .unwrap();
         browser
             .post(format!(
-                "{}/api/account/oauth/github/native/confirm",
+                "{}/api/account/oauth/{name}/native/confirm",
                 app.url
             ))
             .header("origin", &app.url)
