@@ -7,7 +7,6 @@ use crate::{
 };
 use serde_json::{Value, json};
 
-const MAX_AUTHORITY_DEPTH: usize = 16;
 const AUTHORITY_TTL_MS: i64 = 60_000;
 const AUTHORITY_REFRESH_MS: i64 = 15_000;
 
@@ -386,7 +385,7 @@ fn allows_agent(
         // Do not validate a back edge by loading its old parentless version.
         seen.insert(id.to_owned());
     }
-    for _ in 0..MAX_AUTHORITY_DEPTH {
+    loop {
         if scope["nativeProvenanceUnknown"] == true
             || !explicit(&scope["nativeAuthorityNodes"], text(node, "id"))
             || principals(&scope).as_array().is_none_or(Vec::is_empty)
@@ -431,7 +430,6 @@ fn allows_agent(
         }
         scope = parent;
     }
-    Ok(false)
 }
 
 pub(crate) fn authorize_origin(db: &Db<'_>, agent: &Value, source: &Origin) -> Result<Value> {
@@ -485,10 +483,7 @@ pub(crate) fn require_acyclic_parent(db: &Db<'_>, destination: &str, grant: &Val
     }
     let mut seen = std::collections::HashSet::from([destination.to_owned()]);
     let mut parent = grant["nativeParentChatId"].as_str().map(str::to_owned);
-    for _ in 0..MAX_AUTHORITY_DEPTH {
-        let Some(id) = parent else {
-            return Ok(());
-        };
+    while let Some(id) = parent {
         if !seen.insert(id.clone()) {
             return Err(Error::forbidden(
                 "This directing action would create a cyclic native authority lineage.",
@@ -498,9 +493,7 @@ pub(crate) fn require_acyclic_parent(db: &Db<'_>, destination: &str, grant: &Val
         // rejects it through the separate live admission checks.
         parent = db.native_parent_run(&id)?;
     }
-    Err(Error::forbidden(
-        "Native authority lineage is too deep to extend safely.",
-    ))
+    Ok(())
 }
 
 pub(crate) fn chat_grant(db: &Db<'_>, chat: &Value, source: &Origin) -> Result<Value> {

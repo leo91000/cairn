@@ -30,8 +30,10 @@ conversation's agent the `cairn_workspace` tools `delegate_task`, `task_status` 
 conversation, possibly on another coding agent and model, that records its
 requester and reports back; the requester waits with the `task_finished`
 condition of `wait_for`. The task runs as the requesting agent or as another agent
-whose access the requester covers, in its own workspace. Delegated conversations
-cannot delegate further and a requester has at most five working tasks. Turning
+whose access the requester covers, in its own workspace. An agent with this power can delegate again at any depth.
+The root can set a shared limit of 1–32 concurrent delegated turns on its first
+call (default 5). Waiting for children frees a slot. Stopping a conversation
+also stops working descendants. Turning
 the power off is a reduction. See [delegated tasks](adr/0059-delegated-tasks.md).
 
 The `delete_agent` management tool removes an unused agent, including its saved

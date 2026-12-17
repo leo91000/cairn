@@ -920,6 +920,12 @@ pub(crate) fn expire_node_in(
     Ok(expired)
 }
 
+pub(crate) fn continuation_pending(db: &Db<'_>, run: &str) -> Result<bool> {
+    Ok(db
+        .get(PENDING, run)?
+        .is_some_and(|pending| pending["continueTurn"] == true))
+}
+
 /// Explicit Stop wins over the automatic continuation recorded by a self move.
 pub(crate) fn cancel_continuation_in(db: &Db<'_>, run: &str) -> Result<()> {
     if let Some(mut pending) = db.get(PENDING, run)? {

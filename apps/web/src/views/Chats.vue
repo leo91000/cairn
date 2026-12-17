@@ -2521,7 +2521,8 @@ function key(event: KeyboardEvent) {
                       type="button"
                       class="round-action border border-line text-coral"
                       :aria-label="scheduled ? 'Cancel scheduled wait' : 'Stop response'"
-                      :title="scheduled ? 'Cancel wakeup and pause queue' : 'Stop response'"
+                      aria-description="This also stops all active delegated tasks."
+                      :title="scheduled ? 'Cancel scheduled wait, pause the queue and stop all active delegated tasks' : 'Stop response and all active delegated tasks'"
                       :disabled="busy"
                       @click="action('stop')"
                     >

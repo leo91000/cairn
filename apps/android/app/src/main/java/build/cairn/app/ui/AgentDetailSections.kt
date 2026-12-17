@@ -709,7 +709,7 @@ internal fun PowersSection(
         }
         SwitchRow(
             "Déléguer des tâches",
-            "Confier des tâches d’une conversation à de nouvelles conversations qui lui rendent compte, sur tout agent de code et modèle. Chacune s’exécute en tant que cet agent, ou qu’un agent dont il couvre les accès, dans son propre espace de travail. Une conversation déléguée ne délègue pas à son tour, et 5 au plus travaillent en même temps.",
+            "Confier des tâches d’une conversation à de nouvelles conversations qui lui rendent compte, sur tout agent de code et modèle. Chacune s’exécute en tant que cet agent, ou qu’un agent dont il couvre les accès, dans son propre espace de travail. Les agents autorisés peuvent déléguer à leur tour. Par défaut, tout l’arbre partage une limite de 5 tâches déléguées simultanées. Arrêter une tâche arrête aussi ses sous-tâches actives.",
             access.delegation == true,
             power = true,
         ) { on ->

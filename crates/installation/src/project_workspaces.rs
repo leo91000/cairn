@@ -50,13 +50,20 @@ pub fn authorize_in(db: &crate::store::Db<'_>, bearer: &str) -> Result<Value> {
 }
 
 pub async fn authorize(s: &Service, bearer: &str) -> Result<Value> {
+    Ok(authorize_with_proof(s, bearer).await?.0)
+}
+
+pub(crate) async fn authorize_with_proof(
+    s: &Service,
+    bearer: &str,
+) -> Result<(Value, crate::capabilities::plugin_packages::Authority)> {
     let token = bearer.to_owned();
     let bearer = bearer.to_owned();
     let run = s.store.read(move |db| authorize_in(db, &bearer)).await?;
     let authority = crate::capabilities::plugin_packages::Authority::for_execution(&run)
         .with_guard(move |db| authorize_in(db, &token).map(|_| ()));
-    crate::delegation::authorize_async_with(s, &run, authority).await?;
-    Ok(run)
+    let proof = crate::delegation::authorize_async_with(s, &run, authority).await?;
+    Ok((run, proof))
 }
 
 /// Whether the registered project still matches the one this run was granted.

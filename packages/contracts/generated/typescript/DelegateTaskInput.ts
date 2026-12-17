@@ -6,6 +6,10 @@ import type { DelegationWorkspace } from './DelegationWorkspace'
 
 export interface DelegateTaskInput {
   task: string
+  /**
+   * Only the root conversation can choose this shared limit, on its first delegation.
+   */
+  maxConcurrentTasks?: number
   title?: string
   agentId?: AgentId
   /**

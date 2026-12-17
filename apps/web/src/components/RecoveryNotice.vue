@@ -24,7 +24,7 @@ const countdown = computed(() => {
           {{ recovery.startup ? 'Reconnecting to your agent' : 'Your agent will try again' }}
         </p>
         <p class="mt-1 text-xs leading-relaxed text-muted">
-          A temporary interruption. Your conversation and files are preserved.
+          Your conversation and files are preserved. Cancelling the retry also stops all active delegated tasks.
         </p>
       </div>
       <div role="timer" aria-live="off" class="shrink-0 text-right text-accent">

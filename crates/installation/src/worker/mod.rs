@@ -41,8 +41,10 @@ pub(crate) struct ResumeSelectionContext {
 
 #[derive(Default)]
 pub struct Worker {
-    pub active: Mutex<HashMap<String, CancellationToken>>,
+    pub active: Arc<Mutex<HashMap<String, CancellationToken>>>,
     held: Mutex<std::collections::HashSet<String>>,
+    // A held owner can reserve a new provider slot before it hands off the checkpoint.
+    resuming: Mutex<std::collections::HashSet<String>>,
     native_turns: Mutex<HashMap<String, tokio::sync::watch::Sender<()>>>,
     deferred_cleanup_observers: Mutex<schedule::DeferredCleanupObservers>,
     pub(crate) job_redactions: Mutex<HashMap<String, crate::accounts::output_redactions::History>>,

@@ -124,7 +124,7 @@ fn revoke_chat_access(db: &Db<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
-fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
+pub(crate) fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)> {
     let mut chat = required(db.conversation(id)?, "Chat not found")?;
     if chat.lifecycle != Lifecycle::Active {
         return Ok((serde_json::to_value(chat)?, Vec::new()));
@@ -135,16 +135,51 @@ fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)
     let mut delegated_turns = Vec::new();
     let mut delegated_busy = false;
     let mut delegated_chats = Vec::new();
-    for mut child in db.delegated_conversations(id)? {
+    for child_id in crate::delegation::tree::descendants(db, id)? {
+        let Some(mut child) = db
+            .conversation(&child_id)?
+            .filter(|c| c.lifecycle == Lifecycle::Active)
+        else {
+            continue;
+        };
         let run = db.run(&child.id)?;
-        let has_turn = run_is_active(run.as_ref()) || child.wakeup.is_some();
-        if has_turn || crate::chats::continuation::has_pending_input(db, &child)? {
+        let has_turn = run_is_active(run.as_ref())
+            || child.wakeup.is_some()
+            || run
+                .as_ref()
+                .is_some_and(|run| run["recoveryPending"] == true)
+            || crate::worker::checkpoint::RunCheckpoint::load_in(db, &child.id)?
+                .is_some_and(|saved| saved.held_environment.is_some());
+        if has_turn
+            || crate::worker::control::pending_continuation(db, &child.id)?
+            || crate::chats::continuation::has_pending_input(db, &child)?
+        {
             delegated_busy = true;
+            crate::chats::hold_queued_answers(db, &child.id)?;
             child.paused = true;
             child.cancelled_by_deletion = true;
             if has_turn && run.is_some() {
                 delegated_turns.push(child.id.clone());
             }
+            crate::worker::control::cancel_automatic_continuation(db, &child.id)?;
+            child.wakeup = None;
+            crate::chats::continuation::clear_takeover(db, &child.id)?;
+        }
+        // A fresh turn may use the child's own agent after requester deletion.
+        // Keep native provenance and permanent ineligibility to write rules.
+        let direct = child
+            .requested_by
+            .as_ref()
+            .is_some_and(|parent| parent.chat_id == id);
+        if direct {
+            child.requested_by = None;
+            db.set(
+                &crate::delegation::tree::key(&child.id),
+                &json!({"formerTask": true}),
+                None,
+            )?;
+        }
+        if direct || child.cancelled_by_deletion {
             delegated_chats.push(child);
         }
     }
@@ -159,9 +194,7 @@ fn delete(db: &Db<'_>, id: &str, confirmed: bool) -> Result<(Value, Vec<String>)
         ));
     }
     cancel_pending_input(db, messages, questions)?;
-    for mut child in delegated_chats {
-        child.wakeup = None;
-        crate::chats::continuation::clear_takeover(db, &child.id)?;
+    for child in delegated_chats {
         db.save_conversation(&child)?;
     }
     // Revoke child executions atomically with deletion, before dropping the
@@ -314,27 +347,15 @@ impl Service {
         confirmed: bool,
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
-        authorize.recheck().await?;
         crate::validation::uuid(id)?;
-        let id = id.to_owned();
-        let (result, mut cancel) = self
-            .store
-            .transaction(move |db| {
-                authorize.authorize(db)?;
-                delete(db, &id, confirmed)
-            })
-            .await?;
-        self.accepted_jobs.revoke_chat(text(&result, "id"));
-        cancel.push(text(&result, "id").to_owned());
-        for run in cancel {
-            match self.worker.cancel(self, &run).await {
-                // Cleanup may have already removed a finished run after deletion committed.
-                Err(error) if error.status != 404 && !error.is_conflict() => return Err(error),
-                _ => {}
-            }
-        }
-        self.worker.notify_conversation_cleanup();
-        Ok(result)
+        self.worker
+            .commit_chat_stop(
+                self,
+                id,
+                authorize,
+                crate::worker::control::ChatStop::Delete { confirmed },
+            )
+            .await
     }
 }
 

@@ -577,3 +577,32 @@ fn rejects_staged_replacement_of_a_directory_with_a_reserved_head_entry() {
         30
     );
 }
+
+#[tokio::test]
+async fn publishing_a_capture_rechecks_the_prospective_targets_remote_ancestry() {
+    use crate::{
+        capabilities::plugin_packages::Authority, config::MAIN_AGENT_ID,
+        plugin_grant_fixture::Fixture, validation::text,
+    };
+    use std::sync::atomic::Ordering;
+
+    let (f, bearer) = Fixture::delegated_manager().await;
+    let child =
+        f.s.store
+            .read(move |db| crate::project_workspaces::authorize_in(db, &bearer))
+            .await
+            .unwrap();
+    let target = text(&child["snapshot"]["agent"], "id");
+    let before = super::authorize_target(&f.s, Authority::default(), MAIN_AGENT_ID, target)
+        .await
+        .unwrap();
+
+    f.moved_parent.store(true, Ordering::SeqCst);
+    // The local guard still passes. Only resolving the proposed edge observes the move.
+    before.recheck(&f.s).await.unwrap();
+    assert!(
+        super::authorize_target(&f.s, before, MAIN_AGENT_ID, target)
+            .await
+            .is_err()
+    );
+}

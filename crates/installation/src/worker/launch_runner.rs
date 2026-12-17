@@ -2061,6 +2061,7 @@ impl Execution<'_> {
         slot: Option<&NativeTurn>,
     ) -> Result<()> {
         let s = self.s;
+        let mut needs_slot = false;
         while self.account.is_none()
             && !self.stopping()
             && !self.checkpoint.expired()
@@ -2079,24 +2080,32 @@ impl Execution<'_> {
                     super::super::held::DEADLINE_MESSAGE,
                 ));
             }
-            let speed = text(&self.run["snapshot"]["agent"], "speed");
-            match s
-                .accounts
-                .acquire_for(s, &self.id, self.provider, model, speed)
-                .await
-            {
-                Ok(account) => {
-                    *self.account = account;
-                    return Ok(());
-                }
-                Err(error) if error.is_conflict() => {
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_secs(1)) => {}
-                        () = self.cancel.cancelled() => {}
-                        () = s.shutdown.cancelled() => {}
+            if !needs_slot || s.worker.reserve_resume(s, &self.id).await? {
+                let speed = text(&self.run["snapshot"]["agent"], "speed");
+                match s
+                    .accounts
+                    .acquire_for(s, &self.id, self.provider, model, speed)
+                    .await
+                {
+                    Ok(account) => {
+                        *self.account = account;
+                        return Ok(());
                     }
+                    Err(error) if error.is_conflict() => {
+                        // Only retained resumes hold this reservation. While an
+                        // account is unavailable let another branch run.
+                        needs_slot = s.worker.resuming.lock().await.remove(&self.id);
+                        if needs_slot {
+                            s.worker.notify();
+                        }
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
+            }
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+                () = self.cancel.cancelled() => {}
+                () = s.shutdown.cancelled() => {}
             }
         }
         Ok(())

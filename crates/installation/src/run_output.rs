@@ -654,7 +654,15 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             text(&run["snapshot"], "delegation")
         ) {
             (true, "requester") => format!(" {}", crate::delegation::INSTRUCTIONS),
-            (true, "delegated") => format!(" {}", crate::delegation::DELEGATED_INSTRUCTIONS),
+            (true, "delegated") => {
+                let tools =
+                    if crate::service::policy(&run["snapshot"]["agent"])["delegation"] == true {
+                        crate::delegation::INSTRUCTIONS
+                    } else {
+                        "You cannot use cairn_workspace.delegate_task to start another Cairn task."
+                    };
+                format!(" {} {tools}", crate::delegation::DELEGATED_INSTRUCTIONS)
+            }
             _ => String::new(),
         },
     );
@@ -814,7 +822,7 @@ pub(crate) fn native_privileges(mode: &Value) -> &'static str {
 mod tests {
 
     #[test]
-    fn delegated_tasks_allow_native_subagents_and_forbid_nested_cairn_tasks() {
+    fn delegated_tasks_always_allow_native_subagents_and_follow_the_cairn_grant() {
         let run = serde_json::json!({
             "isolated": true,
             "snapshot": { "delegation": "delegated" },
@@ -822,6 +830,13 @@ mod tests {
         let prompt = super::prompt(&run, true);
 
         assert!(prompt.contains("You cannot use cairn_workspace.delegate_task"));
+        assert!(prompt.contains("You may use your coding agent's native subagents"));
+
+        let mut authorized = run;
+        authorized["snapshot"]["agent"] = serde_json::json!({ "access": { "delegation": true } });
+        let prompt = super::prompt(&authorized, true);
+        assert!(prompt.contains("This agent may delegate"));
+        assert!(!prompt.contains("You cannot use cairn_workspace.delegate_task"));
         assert!(prompt.contains("You may use your coding agent's native subagents"));
     }
 

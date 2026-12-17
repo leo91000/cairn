@@ -1484,6 +1484,38 @@ pub(crate) fn send_as_in(
     send(db, chat, parse_message(input)?, None, origin)
 }
 
+pub(crate) fn held_answers_key(id: &str) -> String {
+    format!("stopped-answers:{id}")
+}
+
+/// Explicit Stop holds answers already in the queue. A new answer can still
+/// start a turn during an ordinary pause.
+pub(crate) fn hold_queued_answers(db: &Db<'_>, id: &str) -> Result<()> {
+    let answers: Vec<_> = db
+        .conversation_messages(id)?
+        .into_iter()
+        .filter(|message| {
+            message.question_id.is_some()
+                && matches!(
+                    message.status,
+                    MessageStatus::Queued | MessageStatus::Sending
+                )
+        })
+        .map(|message| message.id.clone())
+        .collect();
+    if !answers.is_empty() {
+        db.set(&held_answers_key(id), &json!(answers), None)?;
+    }
+    Ok(())
+}
+
+fn held_answers(db: &Db<'_>, id: &str, paused: bool) -> Result<HashSet<String>> {
+    if paused && let Some(entries) = db.kv(&held_answers_key(id))? {
+        return Ok(serde_json::from_value(entries)?);
+    }
+    Ok(HashSet::new())
+}
+
 pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     let mut chat = conversation(db, id)?;
     require_live(&chat)?;
@@ -1500,6 +1532,9 @@ pub(crate) fn pause_in(db: &Db<'_>, id: &str, paused: bool) -> Result<Value> {
     }
     if chat.last_activity_at.is_none() {
         chat.last_activity_at = Some(chat.updated_at);
+    }
+    if !paused {
+        db.delete(&held_answers_key(id))?;
     }
     chat.paused = paused;
     chat.updated_at = now();

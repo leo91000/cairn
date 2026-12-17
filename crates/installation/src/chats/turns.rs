@@ -105,12 +105,13 @@ pub(super) fn steering_candidates(
     {
         return Ok(Vec::new());
     }
+    let held = held_answers(db, chat_id, paused)?;
     let mut steering = Vec::new();
     for mut message in db.conversation_messages(chat_id)? {
         let pending =
             message.status == MessageStatus::Queued || message.status == MessageStatus::Sending;
         // Answers to questions still flow while the chat is paused.
-        let deliverable = !paused || message.question_id.is_some();
+        let deliverable = !paused || (message.question_id.is_some() && !held.contains(&message.id));
         if deliverable
             && pending
             && message.id.as_str() != delivering.as_str().unwrap_or("")
@@ -201,11 +202,12 @@ pub(super) fn next_queued(db: &Db<'_>, chat_id: &str) -> Result<Option<Value>> {
     if guarded_success && continuation::holds_queue(db, &chat, wait_run.as_ref())? {
         return Ok(None);
     }
+    let held = held_answers(db, chat_id, chat.paused)?;
     messages
         .into_iter()
         .find(|message| {
             message.status == MessageStatus::Queued
-                && (!chat.paused || message.question_id.is_some())
+                && (!chat.paused || (message.question_id.is_some() && !held.contains(&message.id)))
         })
         .map(serde_json::to_value)
         .transpose()
@@ -906,7 +908,9 @@ pub(super) fn launch_turn(
                     .is_ok_and(|message| same_content(&current, &message))
         })
     };
-    let held_by_pause = chat.paused && !message["questionId"].is_string();
+    let held_by_pause = chat.paused
+        && (!message["questionId"].is_string()
+            || held_answers(db, chat_id, chat.paused)?.contains(text(&message, "id")));
     if chat.lifecycle != cairn_contracts::ConversationLifecycle::Active
         || held_by_pause
         || !unchanged

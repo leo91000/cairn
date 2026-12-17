@@ -3707,6 +3707,16 @@
             "null"
           ]
         },
+        "maxConcurrentTasks": {
+          "description": "Only the root conversation can choose this shared limit, on its first delegation.",
+          "format": "uint8",
+          "maximum": 32,
+          "minimum": 1,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "model": {
           "maxLength": 120,
           "pattern": "^[\\w./:\\[\\]-]*$",
