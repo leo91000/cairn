@@ -261,29 +261,48 @@ async function loadHistory(key: string, prepare: boolean): Promise<CachedHistory
   }
 }
 
-export function writeHistory(scope: string, path: string, value: CachedHistory) {
-  const key = `${scope}:${path}`
-  const current = epoch
-  if (!valid(value) || forgotten.has(key))
-    return removeHistory(scope, path)
-  value = saved(value)
-  let text = JSON.stringify(value)
-  // Most conversations fit: only a long one pays for measuring each event.
+// A slug and its canonical ID can point at the same long history. Encode and
+// trim once, keeping the per-path eviction, deletion and copy-on-read rules.
+export async function writeHistory(scope: string, paths: string | string[], value: CachedHistory) {
+  const targets = typeof paths === 'string' ? [paths] : paths
+  const writable = targets.filter(path => !forgotten.has(`${scope}:${path}`))
+  if (!writable.length)
+    return
+  if (!valid(value)) {
+    await Promise.all(writable.map(path => removeHistory(scope, path)))
+    return
+  }
+
+  const snapshot = saved(value)
+  let text = JSON.stringify(snapshot)
   if (text.length * 2 + 4096 > MAX_HISTORY)
-    text = JSON.stringify(recentHistory(value))
-  if (text.length * 2 > MAX_ENTRY)
-    return removeHistory(scope, path)
-  remember(key, text)
+    text = JSON.stringify(recentHistory(snapshot))
+
+  const size = text.length * 2
+  if (size > MAX_ENTRY) {
+    await Promise.all(writable.map(path => removeHistory(scope, path)))
+    return
+  }
+
+  const current = epoch
+  const savedAt = snapshot.savedAt
+  const keys = writable.map(path => `${scope}:${path}`)
+  for (const key of keys)
+    remember(key, text)
+
   return enqueue(async () => {
     if (current !== epoch)
       return
     await transaction<void>('readwrite', (store) => {
-      store.put({
-        key,
-        text,
-        savedAt: value.savedAt,
-        size: text.length * 2,
-      })
+      for (const key of keys) {
+        store.put({
+          key,
+          text,
+          savedAt,
+          size,
+        })
+      }
+
       evict(store)
     })
   })

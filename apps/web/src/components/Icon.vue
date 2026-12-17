@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { IconName } from '../icons'
+import { iconBase } from '../ui'
 
 withDefaults(defineProps<{ name: IconName, size?: number }>(), { size: 18 })
 </script>
@@ -7,8 +8,8 @@ withDefaults(defineProps<{ name: IconName, size?: number }>(), { size: 18 })
 <template>
   <i
     aria-hidden="true"
-    class="ui-icon inline-block size-(--icon-size) shrink-0 align-middle not-italic"
-    :class="name"
+    class="size-(--icon-size)"
+    :class="[iconBase, name]"
     :style="{ '--icon-size': `${size}px` }"
   />
 </template>

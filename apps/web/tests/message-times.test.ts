@@ -14,12 +14,12 @@ afterEach(() => {
 it('retains exact native labels across streamed updates and forgets messages outside the reader', () => {
   const timestamp = Date.UTC(2026, 9, 19, 12, 30)
   const label = new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-  const calls = vi.spyOn(Date.prototype, 'toLocaleTimeString')
+  const calls = vi.spyOn(Date.prototype, 'toISOString')
   const clock = new MessageTimes()
   clock.beginRender()
   const first = clock.format(timestamp)
   expect(first).toEqual({
-    datetime: new Date(timestamp).toISOString(),
+    datetime: '2026-10-19T12:30:00.000Z',
     title: new Date(timestamp).toLocaleString(),
     label,
   })

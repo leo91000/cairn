@@ -7,7 +7,7 @@ import {
   useId,
 } from 'vue'
 import { expandFoldedKey } from '../activity-details'
-import { actionSentence, agentSteps } from '../agent-steps'
+import { actionSentence, agentSteps, stepCounts } from '../agent-steps'
 import {
   Check,
   ChevronDown,
@@ -25,6 +25,7 @@ import {
   Terminal,
 } from '../icons'
 import { exclusiveSuspensionLabel } from '../run-status'
+import { iconBase } from '../ui'
 import ActivityArtifactCard from './ActivityArtifactCard.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -41,7 +42,7 @@ const running = (artifact: ActivityArtifact) => artifact.status === 'running' &&
 const shown = computed(() => props.artifacts.filter(artifact => !running(artifact)))
 const steps = computed(() => agentSteps(shown.value))
 const sentence = computed(() => props.active && props.suspended && shown.value.some(artifact => artifact.status === 'running') ? exclusiveSuspensionLabel : actionSentence(shown.value))
-const failures = computed(() => steps.value.filter(step => step.failed).length)
+const counts = computed(() => stepCounts(shown.value))
 // A folded run shows the kinds of the calls it stands for.
 const foldedKinds: Record<string, ActivityArtifact['kind']> = {
   command_execution: 'command',
@@ -120,7 +121,7 @@ function stepState(step: (typeof steps.value)[number]) {
 
 <template>
   <section
-    v-if="steps.length"
+    v-if="shown.length"
     class="agent-actions my-3 overflow-hidden rounded-[18px]"
     :class="expanded ? 'border border-line bg-surface' : 'bg-variant'"
     data-testid="agent-actions"
@@ -132,23 +133,22 @@ function stepState(step: (typeof steps.value)[number]) {
       @click="expanded = !expanded"
     >
       <span v-if="!expanded" class="flex shrink-0 -space-x-2" aria-hidden="true">
-        <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><Icon :name="glyphs[kind]" :size="13" /></span>
+        <span v-for="kind in kinds" :key="kind" class="grid size-6.5 place-items-center rounded-full border-2 border-variant bg-surface text-muted"><i aria-hidden="true" class="size-[13px]" :class="[iconBase, glyphs[kind]]" /></span>
       </span>
       <span class="min-w-0 flex-1">
         <span class="block" :class="expanded ? 'truncate text-xs text-muted' : 'line-clamp-2 text-base text-ink'">{{ sentence }}</span>
         <!-- A single step is the sentence itself: only several steps or a failure need a count. -->
-        <span v-if="!expanded && (steps.length > 1 || failures)" class="flex items-center gap-1.5 text-2xs text-muted">
-          <template v-if="steps.length > 1">{{ `${steps.length} steps` }}</template>
-          <template v-if="failures">
-            <span v-if="steps.length > 1" aria-hidden="true">·</span><span class="inline-flex items-center gap-1 text-coral"><span class="size-1.5 rounded-full bg-coral" />{{ failures === 1 ? '1 failure' : `${failures} failures` }}</span>
+        <span v-if="!expanded && (counts.count > 1 || counts.failures)" class="flex items-center gap-1.5 text-2xs text-muted">
+          <template v-if="counts.count > 1">{{ `${counts.count} steps` }}</template>
+          <template v-if="counts.failures">
+            <span v-if="counts.count > 1" aria-hidden="true">·</span><span class="inline-flex items-center gap-1 text-coral"><span class="size-1.5 rounded-full bg-coral" />{{ counts.failures === 1 ? '1 failure' : `${counts.failures} failures` }}</span>
           </template>
         </span>
       </span>
-      <Icon
-        :name="ChevronDown"
-        :size="18"
-        class="shrink-0 text-muted transition-transform"
-        :class="expanded ? 'rotate-180' : ''"
+      <i
+        aria-hidden="true"
+        class="size-[18px] text-muted transition-transform"
+        :class="[iconBase, ChevronDown, { 'rotate-180': expanded }]"
       />
     </button>
     <ol v-if="expanded" :id="timelineId" class="m-0! list-none pr-2.5 pb-3 pl-3.5">

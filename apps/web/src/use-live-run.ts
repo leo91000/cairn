@@ -224,7 +224,9 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
   // can deliver it. Terminal failures release that job.
   const carriesList = ref(false)
   const error = ref('')
-  const position = ref<ReadingPosition>()
+  // A checkpoint for the next mount, persistence and reconnect. Making this
+  // reactive would render the chat and every loaded row on each scroll event.
+  let position: ReadingPosition | undefined
   const hasOlder = ref(false)
   const loadingOlder = ref(false)
   const olderError = ref('')
@@ -257,7 +259,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
   function savePosition(value: ReadingPosition, key?: string) {
     if (key && key !== path())
       return
-    position.value = value
+    position = value
     scheduleSave()
   }
 
@@ -295,8 +297,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     let older = cached?.hasOlder ?? false
     // Counts history replacements: a page requested before one no longer joins the rows.
     let replacements = 0
-    let storedPosition = cached?.position
-    position.value = storedPosition
+    position = cached?.position
 
     // A saved window is already ordered for display. Index it only if the
     // stream changes the timeline or the reader requests another page.
@@ -328,7 +329,6 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     persist = () => {
       if (options.save === false || !scope || !sync.complete || !detail || !history || current !== generation || !state.authenticated || state.signingOut)
         return
-      storedPosition = position.value
       const record = {
         version: 2 as const,
         cursor,
@@ -339,10 +339,9 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
         oldest,
         hasOlder: older,
         savedAt: Date.now(),
-        position: storedPosition,
+        position,
       }
-      for (const path of saved())
-        void writeHistory(scope, path, record)
+      void writeHistory(scope, saved(), record)
     }
 
     fetchOlder = async () => {
@@ -433,7 +432,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
           oldest = 0
           older = false
           sync.invalidate()
-          position.value = undefined
+          position = undefined
           olderError.value = ''
           if (scope)
             saved().forEach(path => void removeHistory(scope, path))
@@ -503,7 +502,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
             saved().forEach(path => void removeHistory(scope, path))
         }
       }).finally(() => { checking = false })
-    }, cached ? { cursor: cached.cursor, history: cached.history } : undefined, () => position.value?.follow ?? true, options.list ? '&list=1&listPages=1' : value === '/chats/stream' ? '&listPages=1' : '')
+    }, cached ? { cursor: cached.cursor, history: cached.history } : undefined, () => position?.follow ?? true, options.list ? '&list=1&listPages=1' : value === '/chats/stream' ? '&listPages=1' : '')
   }
 
   watch([path, () => state.authenticated && !state.signingOut, () => state.csrf], ([value, enabled]) => {
@@ -517,7 +516,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     unfold = undefined
     loadingOlder.value = false
     olderError.value = ''
-    position.value = undefined
+    position = undefined
     sync.reset()
     hasOlder.value = false
     snapshot.value = undefined
@@ -566,7 +565,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     catchingUp,
     synced,
     error,
-    position,
+    get position() { return position },
     savePosition,
     connectionNotice: computed(() => error.value ? '' : status.value === 'offline' ? (snapshot.value ? 'Offline · showing saved conversation' : 'Offline') : status.value === 'reconnecting' ? 'Reconnecting…' : snapshot.value && (stale.value || (status.value === 'connecting' && slow.value)) ? 'Updating…' : ''),
     reconnect: () => connection?.reconnect(),

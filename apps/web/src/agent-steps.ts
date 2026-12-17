@@ -1,6 +1,33 @@
 import type { ActivityArtifact } from './activity'
 import { MAX_ACTIVITY_GROUP_SIZE } from './activity'
 
+function settledRead(item: ActivityArtifact) {
+  return item.kind === 'read' && item.status !== 'error' && item.status !== 'running'
+}
+
+function endOfStep(artifacts: ActivityArtifact[], start: number) {
+  let end = start + 1
+  if (settledRead(artifacts[start]!)) {
+    while (end < artifacts.length && end - start < MAX_ACTIVITY_GROUP_SIZE && settledRead(artifacts[end]!))
+      end++
+  }
+
+  return end
+}
+
+/** Count collapsed steps without allocating details, file lists or output lines. */
+export function stepCounts(artifacts: ActivityArtifact[]) {
+  let count = 0
+  let failures = 0
+  for (let index = 0; index < artifacts.length; index = endOfStep(artifacts, index)) {
+    count++
+    if (artifacts[index]!.status === 'error')
+      failures++
+  }
+
+  return { count, failures }
+}
+
 /** One line of the agent's timeline; consecutive reads fold into a single step. Mirrors Android's AgentSteps.kt. */
 export interface AgentStep {
   id: string
@@ -27,15 +54,12 @@ export function agentSteps(artifacts: ActivityArtifact[]): AgentStep[] {
   let index = 0
   while (index < artifacts.length) {
     const artifact = artifacts[index]!
-    const settledRead = (item?: ActivityArtifact) => item?.kind === 'read' && item.status !== 'error' && !isRunning(item)
     if (settledRead(artifact)) {
-      let end = index
-      while (end - index + 1 < MAX_ACTIVITY_GROUP_SIZE && settledRead(artifacts[end + 1]))
-        end++
-      const group = artifacts.slice(index, end + 1)
+      const end = endOfStep(artifacts, index)
+      const group = artifacts.slice(index, end)
       const files = [...new Set(group.flatMap(item => item.files.map(file => fileName(file.path))))]
       steps.push(step(group, group.length > 1 ? `Read ${files.length} files` : artifact.title, files.join(' · ')))
-      index = end + 1
+      index = end
       continue
     }
 

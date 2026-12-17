@@ -5,6 +5,7 @@ import corpus from '../../../tests/fixtures/timeline-corpus.json'
 import {
   activityEntries,
   ActivityGroups,
+  FOLDED_ACTIVITY,
   proposedPlanApproval,
   teamEntries,
 } from '../src/activity'
@@ -758,6 +759,67 @@ it.each([false, true])('keeps newer tool groups stable when older pages arrive o
   // A full newer group must survive the prepend rather than being repartitioned from index zero.
   expect(extended.find(entry => entry.id === loaded[1]!.id)?.artifacts.map(item => item.command))
     .toEqual(loaded[1]!.artifacts.map(item => item.command))
+})
+
+it('reuses unchanged folded rows and refreshes a replacement with the same event ID', () => {
+  const groups = new ActivityGroups()
+  const folded: ChatEvent = {
+    id: 8,
+    chatId: 'r',
+    createdAt: 8,
+    type: FOLDED_ACTIVITY,
+    text: '',
+    payload: { count: 2, kinds: { command_execution: 2 } },
+  }
+  const earlier = {
+    ...folded,
+    id: 1,
+    type: 'turn.started',
+    timeline: true,
+  }
+  const rows = (events: ChatEvent[]) => activityEntries(events, true, groups).find(entry => entry.kind === 'group')!.artifacts
+  const actions = rows([folded])
+  expect(rows([earlier, folded])).toBe(actions)
+  const updated = rows([earlier, { ...folded, payload: { count: 5 } }])
+  expect(updated[0]?.folded?.count).toBe(5)
+  expect(actions[0]?.folded?.count).toBe(2)
+})
+
+it('keeps cached descriptions independent of turn boundaries and later snapshots', () => {
+  const groups = new ActivityGroups()
+  const start: ChatEvent = {
+    chatId: 'r',
+    id: 2,
+    createdAt: 2,
+    type: 'item.started',
+    text: '',
+    payload: {
+      item: {
+        id: 'tool',
+        type: 'command_execution',
+        command: 'echo start',
+        detail_omitted: true,
+      },
+    },
+  }
+  const end = {
+    ...start,
+    id: 3,
+    type: 'item.completed',
+    createdAt: 3,
+  }
+  const turn = {
+    ...start,
+    id: 1,
+    type: 'turn.started',
+    timeline: true,
+  }
+  const rows = (events: ChatEvent[]) => activityEntries(events, true, groups).find(entry => entry.kind === 'group')!.artifacts
+  const finished = rows([start, end])
+  expect(finished[0]).toMatchObject({ status: 'done', durationMs: 1 })
+  const running = rows([turn, start])
+  expect(running[0]).toMatchObject({ id: '1:tool', status: 'running', sourceIds: ['r:2'] })
+  expect(finished[0]).toMatchObject({ id: '0:tool', status: 'done', sourceIds: ['r:2', 'r:3'] })
 })
 
 it('preserves full groups through folded older starts and reused tool IDs across turns', () => {
