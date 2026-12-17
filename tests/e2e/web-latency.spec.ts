@@ -735,6 +735,7 @@ for (const width of [1440, 390]) {
     await session.detach()
     expect(metrics.distance).toBeGreaterThan(0)
     await expect(replies).toHaveCount(messages)
+    await expect(feed.getByTestId('agent-actions')).toHaveCount(messages)
     await expect(replies.first()).toContainText('Sample 0.')
     await expect(replies.first()).toBeInViewport()
     await page.getByRole('button', { name: 'Latest messages' }).click()
