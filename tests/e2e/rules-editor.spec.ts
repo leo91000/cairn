@@ -134,6 +134,26 @@ test('large legacy lists compile and save without changing their values', async 
   expect((await workspace.api(path)).definition.steps).toEqual(steps)
 })
 
+test('Clock rules can save decimals expanded by browser JSON serialization', async ({ page, workspace }) => {
+  const { agent } = await rulesFixture(workspace)
+  await page.goto(workspacePath(`/rules/new?agent=${agent.id}`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await editor.fill(`return rule({
+    name: "Small decimals",
+    executionAgentId: "${agent.id}",
+    trigger: clock("0 9 * * *"),
+    steps: Array.from({ length: 20 }, (_, i) =>
+      storeValue("s" + i, "data" + i, Array(3100).fill(1e-6))),
+  })`)
+  await page.getByRole('button', { name: 'Create rule', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Small decimals', exact: true })).toBeVisible()
+  const entry = (await workspace.api('/api/hook-rules')).rules.find((r: any) => r.name === 'Small decimals')
+  const { definition } = await workspace.api(`/api/hook-rules/${entry.id}`)
+  expect(JSON.stringify(definition).length).toBeGreaterThan(540_000)
+  expect(definition.steps[19].action.value.value[3099]).toBe(1e-6)
+})
+
 test('the editor prevents lossy legacy integer conversions', async ({ page, workspace }) => {
   const { definition } = await rulesFixture(workspace)
   const steps = [{

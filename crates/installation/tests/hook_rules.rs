@@ -135,6 +135,25 @@ return rule({{
     );
     assert!(invalid_result.get("definition").is_none());
 
+    for (value, message) in [
+        ("1 / 0", "finite"),
+        ("{ nested: [NaN] }", "finite"),
+        ("new Number(Infinity)", "finite"),
+        ("[undefined]", "JSON values"),
+    ] {
+        let code = source.replace(r#"cel("payload.author")"#, value);
+        let (status, error) = f.post(OWNER, path, json!({ "code": code })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let code = source.replace(r#"cel("payload.author")"#, "[null, 1.25]");
+    let (status, result) = f.post(OWNER, path, json!({ "code": code })).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["definition"]["steps"][0]["then"][0]["action"]["value"]["value"],
+        json!([null, 1.25])
+    );
+
     let raw_number = |number: &str| {
         source.replace(
             r#"cel("payload.author")"#,

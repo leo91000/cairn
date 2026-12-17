@@ -38,11 +38,13 @@ pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefin
     }
 
     let program = format!(
-        "{}\nreturn (async () => {{\n{}\n}})()",
+        "{}\nreturn serializeRule(await (async () => {{\n{}\n}})())",
         include_str!("helpers.js"),
         source
     );
     let output = s.code_mode.compile_rule(&program).await?;
+    let output: Value = serde_json::from_str(output.as_str().unwrap_or_default())
+        .map_err(|_| Error::bad("Return a JSON rule with 'return rule({ ... })'."))?;
     if !output.is_object() || output.get("code").is_some() {
         return Err(Error::bad("Return a rule with 'return rule({ ... })'."));
     }

@@ -26,7 +26,9 @@ pub(crate) const MAX_PROMPT_CHARS: usize = 50_000;
 // key, author and full-length briefs.
 pub(crate) const MAX_START_AGENT_INPUT: usize = MAX_PROMPT_CHARS * 6 + 4096;
 const MAX_CLOCK_DEFINITION: usize = 320_000;
-pub(crate) const MAX_RULE_WRITE_BYTES: usize = 540_000;
+// Browsers expand 1e-6 to 0.000001. Allow four extra bytes per five
+// compiled bytes plus the request envelope, without raising storage limits.
+pub(crate) const MAX_RULE_WRITE_BYTES: usize = 800_000;
 pub(crate) const MAX_WAIT_SECONDS: u32 = 7 * 86_400;
 pub(crate) const MAX_TRIGGERINGS_PER_HOUR: u32 = 600;
 pub(crate) const MAX_CONVERSATIONS_PER_HOUR: u32 = 100;

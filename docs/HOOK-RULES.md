@@ -507,7 +507,8 @@ block conversion to prevent rounding. When a stored literal is a whole-valued
 double such as `1.0`, JavaScript would change its CEL type to `int`. The
 installation blocks conversion in that case too. New JavaScript rules must
 also produce numbers that survive a JavaScript JSON round trip. Validation
-rejects unsafe integers and whole-valued doubles emitted with `JSON.rawJSON`.
+rejects non-finite numbers, unsafe integers and whole-valued doubles emitted
+with `JSON.rawJSON`. Use `null` explicitly for empty array items.
 Use strings for large identifiers. Android checks the stored
 number before generating source. Browsers read both `1.0` and `1` as `1`, so
 the web editor and saved versions flag generated code. To copy these rules,

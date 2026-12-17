@@ -571,9 +571,11 @@ The schedule shortcut and plugin template installer still create ordinary rules.
 
 A state-only revision change is refreshed while preserving the draft. A newer
 saved definition can be reviewed, adopted or explicitly replaced by the draft
-as the next version. An uncertain creation keeps its original identity and
-submitted definition. Later edits can be saved as the next version, including
-after native recreation. Both clients recognize a committed replacement after
+as the next version. Both rule editors reuse the same creation UUID with the
+latest checked draft, including after native recreation. If the first request
+committed, they show that saved version and its compiled steps before offering
+to save later edits as a new version. Otherwise they create only the latest
+draft. Both clients recognize a committed replacement after
 a lost response by comparing source and compiled steps with the saved version.
 
 If edit rights disappear, both retain the draft for copying. Android uses a
@@ -1491,8 +1493,6 @@ Rule engine limits (ADR-0075 F): the Rust-generated web and Android catalog mode
 share the 1,000-item and 16 MiB event-data limits across unresolved admissions and
 active triggerings. The server grants one action at a time per rule and shares
 executor slots between rules after each action. There is no platform difference.
-
-Both rule editors reuse the same creation UUID with the latest checked draft. If the first request committed, they show that saved version, including its compiled steps, before offering to save later edits as a new version. Otherwise they create only the latest draft.
 
 Rule editor recovery on Android retains at most 32 encrypted snapshots of up to 4 MiB each for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. A failed load after Android recreation leaves the restored draft visible for copying, with a retry before saving. Web recovery uses the current editor session draft.
 
