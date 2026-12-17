@@ -856,6 +856,7 @@ describe('parallel CI coverage', () => {
       ['journeys-3', 14],
       ['journeys-4', 14],
       ['webkit-1', 14],
+      ['webkit-2', 14],
       ['webkit-3', 14],
       ['webkit-4', 14],
     ])
