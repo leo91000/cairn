@@ -5013,6 +5013,13 @@
       "additionalProperties": false,
       "description": "Everything its creator writes. A saved definition becomes an immutable version.",
       "properties": {
+        "code": {
+          "description": "JavaScript that produced this definition. Only evaluated at validation and save.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
           "default": "",
           "maxLength": 2000,
@@ -5606,6 +5613,28 @@
         "cursor": {
           "description": "The `nextCursor` of the previous page.",
           "maxLength": 200,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ruleId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ruleId"
+      ],
+      "type": "object"
+    },
+    "ListHookRuleVersionsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "description": "The nextCursor of the previous page, omitted for the newest versions.",
+          "maxLength": 10,
           "minLength": 1,
           "type": [
             "string",
@@ -11265,8 +11294,22 @@
     "ValidateHookRuleInput": {
       "additionalProperties": false,
       "properties": {
+        "code": {
+          "description": "Provide code or an existing definition, never both.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "definition": {
-          "$ref": "#/definitions/HookRuleDefinition"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleDefinition"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "ruleId": {
           "description": "The rule being edited, if any.",
@@ -11277,9 +11320,6 @@
           ]
         }
       },
-      "required": [
-        "definition"
-      ],
       "type": "object"
     },
     "WaitCondition": {
@@ -12054,6 +12094,7 @@
     "ListHookRuleTemplatesOutput": "serialize",
     "ListHookRuleTriggeringsInput": "deserialize",
     "ListHookRuleTriggeringsOutput": "serialize",
+    "ListHookRuleVersionsInput": "deserialize",
     "ListHookRuleVersionsOutput": "serialize",
     "ListHookRulesInput": "deserialize",
     "ListHookRulesOutput": "serialize",
@@ -14990,6 +15031,13 @@
       "additionalProperties": false,
       "description": "Everything its creator writes. A saved definition becomes an immutable version.",
       "properties": {
+        "code": {
+          "description": "JavaScript that produced this definition. Only evaluated at validation and save.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
           "default": "",
           "maxLength": 2000,
@@ -15782,6 +15830,13 @@
     "ListHookRuleVersionsOutput": {
       "additionalProperties": false,
       "properties": {
+        "nextCursor": {
+          "description": "Present when older versions remain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "versions": {
           "items": {
             "$ref": "#/definitions/HookRuleVersion"
@@ -21451,6 +21506,17 @@
     "ValidateHookRuleOutput": {
       "additionalProperties": false,
       "properties": {
+        "definition": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleDefinition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For source validation, pass this exact snapshot to create or replace."
+        },
         "problems": {
           "items": {
             "$ref": "#/definitions/HookRuleProblem"

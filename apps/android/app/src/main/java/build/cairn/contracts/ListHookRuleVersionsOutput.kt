@@ -5,7 +5,10 @@ import kotlinx.serialization.Serializable
 
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
-data class ListHookRuleVersionsOutput(val versions: List<HookRuleVersion>) {
-
+data class ListHookRuleVersionsOutput(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val nextCursor: String? = null,
+    val versions: List<HookRuleVersion>,
+) {
     init {}
 }

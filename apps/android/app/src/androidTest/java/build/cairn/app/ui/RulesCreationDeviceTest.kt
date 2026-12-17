@@ -184,14 +184,14 @@ class RulesCreationDeviceTest : RulesCreationCases() {
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Terminé · 1 actions").performClick()
+                compose.onNodeWithText("Terminé · 1 actions").performScrollTo().performClick()
                 compose.waitUntil(10000) {
                     compose
                         .onAllNodesWithText("Ouvrir la conversation")
                         .fetchSemanticsNodes()
                         .isNotEmpty()
                 }
-                compose.onNodeWithText("Ouvrir la conversation").performClick()
+                compose.onNodeWithText("Ouvrir la conversation").performScrollTo().performClick()
                 assertEquals(chatId, opened.get())
                 compose.onNodeWithText("Lancer maintenant").performScrollTo().performClick()
                 compose.waitUntil(10000) {

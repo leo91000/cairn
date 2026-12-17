@@ -25,7 +25,7 @@ pnpm test:e2e --project=journeys-chats tests/e2e/chats.spec.ts \
 
 ## Rules in the native Android app
 
-`rules.spec.ts` and `rules-editor.spec.ts` exercise the visual editor, history,
+`rules.spec.ts` and `rules-editor.spec.ts` exercise the JavaScript editor, history,
 creator controls and member visibility against the real services on Chromium and
 WebKit. Each scenario starts its own installation, disposable Beacon schema
 and account, so earlier scenarios cannot consume its authenticated request

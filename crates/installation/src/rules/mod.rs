@@ -7,6 +7,7 @@
 //! belongs to a membership and stops for good when that membership ends.
 mod capability;
 mod catalog;
+mod code;
 pub mod engine;
 pub(crate) mod interpreter;
 pub(crate) mod storage;
@@ -362,16 +363,19 @@ fn save_version(
     if !checked.problems.is_empty() {
         return Err(refuse(&checked.problems));
     }
-    let previous_trigger = (row.version > 0)
+    let previous = (row.version > 0)
         .then(|| db.hook_rule_version(&row.id, row.version))
         .transpose()?
         .flatten()
-        .map(|version| version.definition.trigger);
-    let trigger_changed = previous_trigger.as_ref() != Some(&definition.trigger);
+        .map(|version| version.definition);
+    if let Some(problem) = code::conversion_problem(previous.as_ref(), definition)? {
+        return Err(refuse(&[problem]));
+    }
+    let previous_trigger = previous.as_ref().map(|old| &old.trigger);
+    let trigger_changed = previous_trigger != Some(&definition.trigger);
     let at = now();
     if row.disabled_at.is_none()
-        && let Some(problem) =
-            new_clock_date_problem(&definition.trigger, previous_trigger.as_ref(), at)
+        && let Some(problem) = new_clock_date_problem(&definition.trigger, previous_trigger, at)
     {
         return Err(refuse(&[problem]));
     }
@@ -712,6 +716,16 @@ fn fresh_identity(db: &Db<'_>, id: &str) -> Result<()> {
     Ok(())
 }
 
+// Run asynchronous checks outside the transaction, but apply their result
+// only to a fresh write. An earlier save may have committed even if the
+// client lost its response and the worker is now unavailable.
+async fn prepare_write(s: &Service, definition: &HookRuleDefinition) -> Result<Instances> {
+    code::verify(s, definition).await?;
+    let instances = instances(s, definition).await?;
+    refresh_native(s, definition).await?;
+    Ok(instances)
+}
+
 pub(crate) async fn create(
     s: &Service,
     input: CreateHookRuleInput,
@@ -720,8 +734,7 @@ pub(crate) async fn create(
     actor.require_scope("manage")?;
     actor.recheck().await?;
     let rule = creation_id(input.creation_id)?;
-    let instances = instances(s, &input.definition).await?;
-    refresh_native(s, &input.definition).await?;
+    let prepared = prepare_write(s, &input.definition).await;
     let _authors = s.memberships.authors.lock().await;
     actor.recheck().await?;
     let author = Author::resolve(s, &actor).await?;
@@ -738,6 +751,7 @@ pub(crate) async fn create(
                 }
                 return view(db, &rule, &viewer);
             }
+            let instances = prepared?;
             author.unblocked(db, &writer)?;
             fresh_identity(db, &rule)?;
             let mut row = new_row(rule.clone(), &writer, !input.enabled);
@@ -759,8 +773,7 @@ pub(crate) async fn replace(
 ) -> Result<HookRule> {
     actor.require_scope("manage")?;
     actor.recheck().await?;
-    let instances = instances(s, &input.definition).await?;
-    refresh_native(s, &input.definition).await?;
+    let prepared = prepare_write(s, &input.definition).await;
     let _authors = s.memberships.authors.lock().await;
     actor.recheck().await?;
     let author = Author::resolve(s, &actor).await?;
@@ -786,6 +799,7 @@ pub(crate) async fn replace(
                     "This rule changed. Reload it before saving.",
                 ));
             }
+            let instances = prepared?;
             author.unblocked(db, &writer)?;
             save_version(db, &mut row, &input.definition, &writer, &instances)?;
             db.audit(
@@ -1206,7 +1220,7 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
 
 pub(crate) async fn versions(
     s: &Service,
-    input: HookRuleInput,
+    input: ListHookRuleVersionsInput,
     actor: Actor,
 ) -> Result<ListHookRuleVersionsOutput> {
     actor.require_scope("read")?;
@@ -1216,8 +1230,16 @@ pub(crate) async fn versions(
             actor.authorize(db)?;
             let rule = input.rule_id.to_string();
             required(db.hook_rule(&rule)?, "Rule not found")?;
-            let versions = db
-                .hook_rule_versions(&rule)?
+            let newest = match input.cursor {
+                None => u32::MAX,
+                Some(cursor) => cursor
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| Error::bad("Invalid version cursor."))?,
+            };
+            let (page, next_cursor) = db.hook_rule_versions(&rule, newest)?;
+            let versions = page
                 .into_iter()
                 .map(|version| HookRuleVersion {
                     version: version.version,
@@ -1232,7 +1254,10 @@ pub(crate) async fn versions(
                     definition: version.definition,
                 })
                 .collect();
-            Ok(ListHookRuleVersionsOutput { versions })
+            Ok(ListHookRuleVersionsOutput {
+                versions,
+                next_cursor,
+            })
         })
         .await
 }
@@ -1246,7 +1271,16 @@ pub(crate) async fn validate(
 ) -> Result<ValidateHookRuleOutput> {
     actor.require_scope("read")?;
     actor.recheck().await?;
-    let instances = instances(s, &input.definition).await?;
+    let from_code = input.code.is_some();
+    let definition = match (input.code, input.definition) {
+        (Some(source), None) => code::compile(s, source).await?,
+        (None, Some(definition)) => {
+            code::verify(s, &definition).await?;
+            definition
+        }
+        _ => return Err(Error::bad("Provide either code or definition.")),
+    };
+    let instances = instances(s, &definition).await?;
     let viewer = actor.viewer();
     s.store
         .read(move |db| {
@@ -1276,29 +1310,32 @@ pub(crate) async fn validate(
             let mut checked = validation::check(
                 db,
                 &validation::Request {
-                    definition: &input.definition,
+                    definition: &definition,
                     creator: &creator,
                     instances: &instances,
                     origin: &origin,
                 },
             )?;
+            let previous = stored
+                .as_ref()
+                .map(|rule| db.hook_rule_version(&rule.id, rule.version))
+                .transpose()?
+                .flatten()
+                .map(|version| version.definition);
+            if let Some(problem) = code::conversion_problem(previous.as_ref(), &definition)? {
+                checked.problems.push(problem);
+            }
             if stored
                 .as_ref()
                 .is_none_or(|rule| rule.disabled_at.is_none())
             {
-                let previous = stored
-                    .as_ref()
-                    .map(|rule| db.hook_rule_version(&rule.id, rule.version))
-                    .transpose()?
-                    .flatten()
-                    .map(|version| version.definition.trigger);
-                if let Some(problem) =
-                    new_clock_date_problem(&input.definition.trigger, previous.as_ref(), now())
-                {
+                let trigger = previous.as_ref().map(|old| &old.trigger);
+                if let Some(problem) = new_clock_date_problem(&definition.trigger, trigger, now()) {
                     checked.problems.push(problem);
                 }
             }
             Ok(ValidateHookRuleOutput {
+                definition: (from_code && checked.problems.is_empty()).then_some(definition),
                 problems: checked.problems,
                 warnings: checked.warnings,
             })

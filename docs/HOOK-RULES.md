@@ -2,8 +2,8 @@
 
 A hook rule applies a tree of steps to each event of one hook
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md), « Règles de hook »).
-It answers « when X happens, do Y » without code: a plugin declares hooks, tools and
-resources; a person writes the rule. This guide describes the rule model, who may do
+A plugin declares hooks, tools and resources. A person writes JavaScript that
+builds a rule for Cairn to run. This guide describes the rule model, who may do
 what with it and how the web app, Android app, public MCP and `cairn_installation`
 reach it. The rule engine runs the stored versions.
 
@@ -439,22 +439,94 @@ only the agents they may use.
 A rule created through the public MCP, which needs the manage scope, belongs to the
 owner who authorized the client.
 
-### The editor
+### Writing a rule in JavaScript
 
-On the web and Android the rule is drawn on a canvas, from its starting node through
-its steps; the canvas fills the editor and is moved by dragging. A new rule starts from
-an empty starting node; touching it lists the events the person's agents may listen
-to, by plugin instance, with the plugin's mark and the hook's title, then asks whose
-rights to use when several agents hold the chosen hook and none was settled yet (by
-the page that opened the editor, an earlier choice, or an agent that holds it too). Choosing the Clock then asks
-when it runs; its starting node reopens that schedule. The starting node then shows
-the event, its instance (for the Clock, its schedule) and the execution agent. A plugin page that opens the editor
-for one of its instances starts from that instance's first hook. The « + » on each
-link adds a step; touching a step edits it in a panel. A rule being created is not
-judged before its first save attempt: until then its status reads Draft and its nodes
-carry no marks; only the editor of the step being edited lists that step's problems.
-Saving too early names what is missing and shakes the node concerned; an unnamed rule takes its
-event's title. Description and hourly limits are in a separate sheet.
+Open **Rules → New rule** on web or Android. Replace the agent ID with one
+from the reference panel. The catalog also lists available hook and tool IDs,
+payload fields and agent grants. For example, this rule records each run
+and asks an agent for a weekday summary unless its previous turn is still busy.
+
+```text
+const agent = "00000000-0000-4000-8000-000000000001"
+const weekdays = clock("0 9 * * MON-FRI", "Europe/Paris")
+
+return rule({
+  name: "Morning brief",
+  trigger: weekdays,
+  executionAgentId: agent,
+  steps: [
+    storeValue("remember", "lastRun", cel("now")),
+    when("available", not(ruleConversationWorking()), [
+      startAgent("brief", agent, "Summarize yesterday’s changes."),
+    ]),
+  ],
+})
+```
+
+JavaScript runs in an isolated worker during validation and again on save.
+Write a function body returning one rule. Use ordinary JavaScript for constants,
+functions and generating steps. Use `cel("payload.author")` for a value that
+depends on the event or `template("From {{payload.author}}")` for text. Plain
+values are literals. Wrap data that looks like a formula or template in
+`literal(value)`. Step IDs must be unique.
+
+- `rule({name, trigger, executionAgentId, steps, description?, limits?})`
+  defaults to an empty description, 60 triggerings and 10 conversations per hour.
+- Triggers are `clock(cron, timezone)`, `once(epochMs, timezone)`,
+  `plugin(instanceId, hook)` and `conversation(hook)`. Time zones default to UTC.
+- Use `when(id, condition, thenSteps, elseSteps = [])` and
+  `forEach(id, items, itemName, steps)` to branch and iterate.
+- Combine `all(...conditions)`, `any(...conditions)`, `not(condition)`,
+  `compare(left, operator, right?)` and boolean CEL expressions.
+  `authorIn(author, people)` takes resource references. Other predicates are
+  `authorStartedConversation(author, key)`, `conversationExists(key)`,
+  `authorQuota(author, limit, windowMinutes)` and `ruleConversationWorking()`.
+- Actions include `startAgent(id, agentId, prompt, options = {})`,
+  `callTool(id, instanceId, tool, input)`, `steerConversation(id, key, message)`,
+  `answerQuestion(id, key, answer)`, `cancelConversation(id, key)`,
+  `storeValue(id, name, value, key?)` and `wait(id, seconds)`. The optional key
+  scopes a stored value to a conversation. Use `action(id, actionObject, label)`
+  for a custom label. See the definitions above for action options.
+
+The worker has no installation credentials or access to host operations.
+Checking code launches no actions. Review the compiled definition, including
+the execution agent, before saving. Save rejects a different result, so avoid
+randomness and reading the current time in JavaScript. Source is limited to
+320,000 bytes. Source and compiled definition together must fit in 512 KiB.
+The existing compiled size limits still apply. Compiled JavaScript rules can
+nest JSON objects and arrays up to 96 levels deep, including the outer rule,
+to leave room for HTTP and MCP messages. Everyone who can read the rule
+can read its source, including comments. Keep credentials out of it.
+
+The immutable version contains both source and validated steps. Events and
+retries execute only those steps under the creator’s existing permissions,
+approval rules and budgets. Older versions, quick schedules and plugin
+templates remain usable. When a version has no source, the editor wraps its
+existing definition in `return rule(...)`, using compact JSON for large lists.
+If an older definition contains an integer outside JavaScript’s safe range,
+use the structured API with a client that preserves large integers. Both editors
+block conversion to prevent rounding. When a stored literal is a whole-valued
+double such as `1.0`, JavaScript would change its CEL type to `int`. The
+installation blocks conversion in that case too. New JavaScript rules must
+also produce numbers that survive a JavaScript JSON round trip. Validation
+rejects non-finite numbers, unsafe integers and whole-valued doubles emitted
+with `JSON.rawJSON`. Use `null` explicitly for empty array items.
+Use strings for large identifiers. Android checks the stored
+number before generating source. Browsers read both `1.0` and `1` as `1`, so
+the web editor and saved versions flag generated code. To copy these rules,
+use the structured API with a client that preserves numeric types. Both
+editors also direct you to the structured API
+if even compact source would exceed the 320,000-byte source limit or the
+524,288-byte combined version limit. Saving creates a new version.
+
+Use **Saved compiled rule** to inspect the exact steps that run, even if checking
+the program again would produce different values. Web flags numbers outside the
+safe integer range. To inspect these exactly, read the raw HTTP version response
+with a lossless JSON parser. The Versions tab loads older
+snapshots on demand. HTTP and MCP return the newest versions first, up to 50
+versions or 300,000 bytes of definitions per page. A larger version is returned alone.
+Pass
+`nextCursor` as `cursor` to read the next page until there is no cursor.
 
 ### Agents with installation access
 

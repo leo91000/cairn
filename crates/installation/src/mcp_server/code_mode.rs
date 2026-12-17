@@ -68,10 +68,18 @@ impl CodeMode {
         *self.executable.lock().unwrap() = Some(executable);
     }
 
+    /// A compiler has no installation identity. Even an explicit cairn.call
+    /// request cannot leave the worker through an authorized host operation.
+    pub(crate) async fn compile_rule(&self, code: &str) -> Result<Value> {
+        match Box::pin(self.execute(None, code, Value::Null, &mut None)).await? {
+            Completed::Value(value) => Ok(value),
+            Completed::Truncated { .. } => Err(Error::bad("Compiled rule is too large.")),
+        }
+    }
+
     async fn execute(
         &self,
-        s: &Arc<Service>,
-        auth: &Authorization,
+        host: Option<(&Arc<Service>, &Authorization)>,
         code: &str,
         data: Value,
         denied_scope: &mut Option<String>,
@@ -106,10 +114,14 @@ impl CodeMode {
                 .take()
                 .ok_or_else(|| Error::internal("Code worker output unavailable."))?,
         );
-        let names = operations()
-            .iter()
-            .map(|op| text(op, "name").to_owned())
-            .collect();
+        let names = if host.is_some() {
+            operations()
+                .iter()
+                .map(|op| text(op, "name").to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         let execution = async {
             write(
@@ -125,6 +137,9 @@ impl CodeMode {
             loop {
                 match read(&mut output).await? {
                     Frame::Call { name, args } => {
+                        let Some((s, auth)) = host else {
+                            return Err(Error::bad("Rule code cannot call the installation."));
+                        };
                         calls += 1;
                         if calls > MAX_CALLS {
                             return Err(Error::too_many_requests(
@@ -173,9 +188,19 @@ impl CodeMode {
                 }
             }
         };
-        let result = tokio::time::timeout(DEADLINE, execution)
+        let deadline = if host.is_some() {
+            DEADLINE
+        } else {
+            Duration::from_secs(3)
+        };
+        let result = tokio::time::timeout(deadline, execution)
             .await
-            .unwrap_or_else(|_| Err(Error::timeout("Code deadline exceeded (30 seconds).")));
+            .unwrap_or_else(|_| {
+                Err(Error::timeout(format!(
+                    "Code deadline exceeded ({} seconds).",
+                    deadline.as_secs()
+                )))
+            });
         // Normal completion, failure and timeout all reap the worker. Dropping a
         // cancelled HTTP request also kills it through kill_on_drop.
         let _ = child.kill().await;
@@ -292,8 +317,7 @@ pub(crate) async fn call(
             "execute" => {
                 s.code_mode
                     .execute(
-                        s,
-                        &auth,
+                        Some((s, &auth)),
                         text(&args, "code"),
                         args["input"].clone(),
                         &mut denied_scope,

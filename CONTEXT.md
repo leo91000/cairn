@@ -261,7 +261,8 @@ conversation suivent l’accès à son agent, et l’Horloge n’exige aucun dro
 _Avoid_ : webhook (le mécanisme HTTP), trigger
 
 **Règle de hook** :
-Ce que son créateur décide, sans code, de faire quand un hook se produit : un arbre de
+Son créateur écrit en JavaScript ce qui doit se passer quand un hook se produit.
+À l’enregistrement, Cairn vérifie le code et conserve avec lui un arbre de
 conditions, de boucles et d’actions (démarrer un agent, orienter une conversation,
 appeler un outil…). Elle agit avec l’autorité de son créateur, seul à pouvoir la
 modifier. Un plugin peut proposer des modèles de règles prêts à l’emploi.

@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class HookRuleDefinition(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val code: String? = null,
     val description: String = "",
     val executionAgentId: String,
     val limits: HookRuleLimits,

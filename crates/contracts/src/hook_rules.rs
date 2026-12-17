@@ -418,6 +418,10 @@ impl Default for HookRuleLimits {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookRuleDefinition {
+    /// JavaScript that produced this definition. Only evaluated at validation and save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code: Option<String>,
     #[schemars(length(min = 1, max = 100))]
     pub name: String,
     #[serde(default)]
@@ -675,8 +679,23 @@ pub struct DeleteHookRuleOutput {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ListHookRuleVersionsInput {
+    pub rule_id: HookRuleId,
+    /// The nextCursor of the previous page, omitted for the newest versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 10))]
+    #[ts(optional = nullable)]
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ListHookRuleVersionsOutput {
     pub versions: Vec<HookRuleVersion>,
+    /// Present when older versions remain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
@@ -686,7 +705,13 @@ pub struct ValidateHookRuleInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional = nullable)]
     pub rule_id: Option<HookRuleId>,
-    pub definition: HookRuleDefinition,
+    /// Provide code or an existing definition, never both.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub definition: Option<HookRuleDefinition>,
 }
 
 /// A problem that prevents saving, located by a JSON Pointer into the definition.
@@ -700,6 +725,10 @@ pub struct HookRuleProblem {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ValidateHookRuleOutput {
+    /// For source validation, pass this exact snapshot to create or replace.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub definition: Option<HookRuleDefinition>,
     pub problems: Vec<HookRuleProblem>,
     pub warnings: Vec<HookRuleWarning>,
 }

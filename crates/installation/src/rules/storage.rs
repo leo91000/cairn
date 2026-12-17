@@ -230,12 +230,33 @@ impl Db<'_> {
             .optional()
     }
 
-    pub(crate) fn hook_rule_versions(&self, id: &str) -> Result<Vec<VersionRow>> {
-        Ok(self
-            .0
-            .prepare_cached("SELECT rule_id,version,definition,saved_by,source,conversation_id,native_grant,saved_at FROM hook_rule_versions WHERE rule_id=? ORDER BY version DESC")?
-            .query_map([id], version)?
-            .collect::<rusqlite::Result<_>>()?)
+    pub(crate) fn hook_rule_versions(
+        &self,
+        id: &str,
+        newest: u32,
+    ) -> Result<(Vec<VersionRow>, Option<String>)> {
+        // MCP encodes the JSON once as structured data and again as escaped text.
+        // Reserve up to 3x the definition bytes plus metadata within 1 MiB.
+        // Always return one complete version so execute can project a large one.
+        const PAGE_BYTES: i64 = 300_000;
+        const PAGE_VERSIONS: usize = 50;
+        let mut statement = self.0.prepare_cached(
+            "SELECT rule_id,version,definition,saved_by,source,conversation_id,native_grant,saved_at,
+                    length(CAST(definition AS BLOB))
+             FROM hook_rule_versions WHERE rule_id=? AND version<=? ORDER BY version DESC",
+        )?;
+        let mut rows = statement.query(params![id, newest])?;
+        let mut versions = Vec::new();
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            bytes += row.get::<_, i64>(8)?;
+            if versions.len() >= PAGE_VERSIONS || (!versions.is_empty() && bytes > PAGE_BYTES) {
+                let next: u32 = row.get(1)?;
+                return Ok((versions, Some(next.to_string())));
+            }
+            versions.push(version(row)?);
+        }
+        Ok((versions, None))
     }
 
     /// Versions are immutable: a new one never replaces an earlier number.
