@@ -187,7 +187,7 @@ test('the editor prevents lossy legacy integer conversions', async ({ page, work
   await expect(page.getByRole('button', { name: 'Save version' })).toBeDisabled()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveCount(0)
   await page.getByRole('link', { name: 'Back to the rules', exact: true }).click()
-  await expect(page).toHaveURL(workspacePath('/rules'))
+  await expect(page).toHaveURL(workspacePath(`/rules?rule=${original.id}`))
 })
 
 test('New conversation returns focus to an unsaved Rule field or opens the composer', async ({ page }) => {
