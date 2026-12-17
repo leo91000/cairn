@@ -47,6 +47,11 @@ return rule({
   await expect(create).toBeDisabled()
   await editor.fill(code)
   await expect(create).toBeEnabled()
+  const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
+  await expect(mirror.locator('.hljs-keyword').first()).toHaveText('const')
+  await expect(mirror.locator('.hljs-comment')).toHaveText('// Remember the last sender in support.')
+  expect(await mirror.textContent()).toBe(code)
+  await editor.scrollIntoViewIfNeeded()
   await page.screenshot({ path: info.outputPath('javascript-editor.png') })
   await create.click()
   await expect(page.getByRole('heading', { name: 'Support reminders', exact: true })).toBeVisible()
@@ -54,10 +59,16 @@ return rule({
   const path = `/api/hook-rules/${entry.id}`
   const { code: saved, ...compiled } = (await workspace.api(path)).definition
   expect(saved).toBe(code)
+  const source = page.locator('pre').filter({ has: page.locator('.hljs-comment') })
+  await expect(source.locator('.hljs-string').first()).toHaveText('"support"')
+  expect(await source.textContent()).toBe(code)
+  await source.scrollIntoViewIfNeeded()
+  await page.screenshot({ path: info.outputPath('javascript-view.png') })
   expect(compiled.steps[0].then[1].action.value.value).toEqual({ __v_isRef: true, value: 'red' })
   await page.getByText('Saved compiled rule', { exact: true }).click()
   const snapshot = page.locator('details[open] > pre').filter({ hasText: 'payload.author' })
   await expect(snapshot).toBeVisible()
+  await expect(snapshot.locator('.hljs-attr').first()).toBeVisible()
   expect(JSON.parse(await snapshot.textContent() ?? '')).toEqual(compiled)
   workspace.service.emitHook(instanceId, 'message', { channel: 'support', author: 'alice', content: 'check' }, 'js-rule')
   await expect.poll(async () => (await workspace.api(`${path}/triggerings`)).triggerings[0]?.status, { timeout: 20000 }).toBe('completed')
@@ -70,8 +81,54 @@ return rule({
   await page.getByRole('button', { name: 'Versions', exact: true }).click()
   const original = page.getByRole('region', { name: 'Versions', exact: true }).locator(':scope > article').filter({ hasText: 'Version 1 ·' })
   await original.getByText('View this version’s code', { exact: true }).click()
+  await expect(original.locator('.hljs-keyword').first()).toHaveText('const')
   await original.getByText('Saved compiled rule', { exact: true }).click()
   expect(JSON.parse(await original.locator('details details pre').textContent() ?? '')).toEqual(compiled)
+})
+
+test('highlighting follows native editing, scroll, composition and large drafts', async ({ page, workspace }) => {
+  await rulesFixture(workspace)
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
+  const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(500)}`
+  await editor.fill(draft)
+  await expect(mirror.locator('b')).toHaveCount(0)
+  expect(await mirror.textContent()).toBe(draft)
+  const metrics = (element: Element) => {
+    const css = getComputedStyle(element)
+    return [css.fontFamily, css.fontSize, css.lineHeight, css.tabSize, css.padding, css.letterSpacing]
+  }
+
+  expect(await editor.evaluate(metrics)).toEqual(await mirror.evaluate(metrics))
+  await editor.evaluate((field) => {
+    field.scrollTop = 90
+    field.scrollLeft = 120
+  })
+  await expect.poll(() => mirror.evaluate((pre) => {
+    const rect = pre.getBoundingClientRect()
+    const field = pre.nextElementSibling!.getBoundingClientRect()
+    return [Math.round(field.x - rect.x), Math.round(field.y - rect.y)]
+  })).toEqual([120, 90])
+  await editor.dispatchEvent('compositionstart')
+  await expect(mirror).toHaveCount(0)
+  await editor.dispatchEvent('compositionend')
+  await expect(mirror).toHaveCount(1)
+  await editor.fill('const n = 1')
+  await editor.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(6, 7))
+  await editor.press('x')
+  await expect(mirror).toHaveText('const x = 1')
+  await editor.press('End')
+  await editor.press('2')
+  await expect(mirror.locator('.hljs-number')).toHaveText('12')
+  await editor.press('Control+z')
+  await expect(editor).toHaveValue('const x = 1')
+  const large = `// ${'x'.repeat(64_000)}`
+  await editor.fill(large)
+  await expect(mirror).toHaveCount(0)
+  await expect(editor).toHaveValue(large)
+  expect(await editor.evaluate(el => getComputedStyle(el).color)).not.toBe('rgba(0, 0, 0, 0)')
 })
 
 test('a stale agent or plugin selection cannot silently enable a fallback', async ({ page, workspace }) => {

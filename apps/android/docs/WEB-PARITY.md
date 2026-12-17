@@ -553,7 +553,12 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
 Both apps edit JavaScript source and show the source and stored compiled steps
-for each saved version. Readers can load older versions in pages. Android
+for each saved version. Both highlight JavaScript in the editor and saved versions
+and color the compiled JSON. Web uses Highlight.js and a native textarea. Android
+uses color spans in Compose, treating template literals as a single string.
+Both fall back to plain text above 64,000 UTF-16 code units. Android also limits
+styling to 4,096 spans. The stored source, selection and copy operations are unchanged.
+Readers can load older versions in pages. Android
 compacts large previews and pages long read-only text. Above 320,000 UTF-16
 code units the copy button copies only the displayed page.
 A rule opened from a plugin or agent uses that context in the starter code.

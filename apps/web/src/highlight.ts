@@ -10,8 +10,6 @@ import go from 'highlight.js/lib/languages/go'
 import graphql from 'highlight.js/lib/languages/graphql'
 import ini from 'highlight.js/lib/languages/ini'
 import java from 'highlight.js/lib/languages/java'
-import javascript from 'highlight.js/lib/languages/javascript'
-import json from 'highlight.js/lib/languages/json'
 import kotlin from 'highlight.js/lib/languages/kotlin'
 import less from 'highlight.js/lib/languages/less'
 import lua from 'highlight.js/lib/languages/lua'
@@ -41,8 +39,6 @@ for (const [name, grammar] of Object.entries({
   graphql,
   ini,
   java,
-  javascript,
-  json,
   kotlin,
   less,
   lua,
@@ -62,8 +58,4 @@ for (const [name, grammar] of Object.entries({
 }))
   hljs.registerLanguage(name, grammar)
 
-export function highlight(code: string, language = 'plaintext') {
-  if (code.length <= 64000 && hljs.getLanguage(language))
-    return hljs.highlight(code, { language, ignoreIllegals: true }).value
-  return code.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
-}
+export { highlight } from './highlight-core'
