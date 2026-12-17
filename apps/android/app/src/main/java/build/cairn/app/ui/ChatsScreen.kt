@@ -2588,7 +2588,7 @@ internal fun ChatPage(
             if (stopping && chat != null)
                 Confirm(
                     "Arrêter l’agent ?",
-                    "La conversation sera mise en pause. Le travail déjà effectué sera conservé.",
+                    "La conversation sera mise en pause et toutes ses tâches déléguées en cours seront arrêtées. Le travail déjà effectué sera conservé.",
                     state.busy,
                     state.error,
                     { stopping = false },

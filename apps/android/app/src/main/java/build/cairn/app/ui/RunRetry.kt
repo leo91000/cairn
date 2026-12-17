@@ -202,6 +202,13 @@ internal fun RecoveryNotice(
                             Text("Annuler la reprise")
                         }
                 }
+                if (cancelRetry != null)
+                    Text(
+                        "Annuler la reprise arrête aussi toutes les tâches déléguées en cours.",
+                        Modifier.padding(bottom = 10.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 if (details)
                     Text(
                         retry.cause.message,

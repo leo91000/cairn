@@ -1,6 +1,7 @@
 //! Durable, fair reservations. The controller alone confirms physical suspension.
 use super::exclusive_state::Reservation;
 use crate::{
+    capabilities::plugin_packages::Authority,
     config::{id, now},
     error::{Error, Result},
     project_workspaces,
@@ -428,6 +429,56 @@ async fn controller(s: &Service, node: &str, action: &str, body: Option<&Value>)
         .map_err(|_| Error::unavailable("Invalid exclusive reservation acknowledgement."))
 }
 
+// Plugin resource ancestry needs the plugin host. Resolve it outside the write
+// transaction and bind the resulting proofs to the execution and grant revisions.
+async fn delegated_proofs(s: &Service, chats: Vec<String>) -> Result<Vec<Authority>> {
+    let delegated = s
+        .store
+        .read(move |db| {
+            let mut runs = Vec::new();
+            for chat in chats {
+                if db.lineage(&chat)?.is_some() {
+                    runs.push(crate::error::required(
+                        db.run(&chat)?,
+                        "Reservation participant missing.",
+                    )?);
+                }
+            }
+            Ok(runs)
+        })
+        .await?;
+    let mut proofs = Vec::new();
+    for run in delegated {
+        proofs.push(
+            crate::delegation::authorize_async_with(s, &run, Authority::for_execution(&run))
+                .await?,
+        );
+    }
+    Ok(proofs)
+}
+
+async fn reservation_proofs(s: &Service, record: &Reservation) -> Result<Vec<Authority>> {
+    if record.state == ExclusiveState::Releasing {
+        return Ok(Vec::new());
+    }
+    let chats = std::iter::once(record.owner_chat_id.clone())
+        .chain(record.input.member_chat_ids.iter().map(ToString::to_string))
+        .collect();
+    let remaining = (record.expires_at.unwrap_or(record.wait_until) - now()).clamp(0, 40_000);
+    tokio::time::timeout(
+        Duration::from_millis(remaining as u64),
+        delegated_proofs(s, chats),
+    )
+    .await
+    .map_err(|_| Error::unavailable("Reservation authorization timed out."))?
+}
+
+fn covered(db: &Db<'_>, proofs: &Result<Vec<Authority>>) -> bool {
+    proofs
+        .as_ref()
+        .is_ok_and(|list| list.iter().all(|proof| proof.authorize(db).is_ok()))
+}
+
 async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
     let observed = controller(s, node_id, "", None).await?;
     let highest_epoch = observed["highestEpoch"].as_u64().unwrap_or(0);
@@ -485,9 +536,37 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                     chosen = Some(record);
                 }
             }
-            let Some(mut record) = chosen else {
+            Ok(chosen)
+        })
+        .await?;
+    let Some(candidate) = pending else {
+        return Ok(());
+    };
+    let proofs = reservation_proofs(s, &candidate).await;
+    let pending = s
+        .store
+        .transaction(move |db| {
+            let Some(mut record) = db.exclusive_reservation(&candidate.id)? else {
                 return Ok(None);
             };
+            if record.state != candidate.state || record.epoch != candidate.epoch {
+                return Ok(None);
+            }
+            if record.state == ExclusiveState::Releasing {
+                return Ok(Some(record));
+            }
+            if now() >= record.expires_at.unwrap_or(record.wait_until)
+                || !covered(db, &proofs)
+                || !valid_record(db, &record)?
+            {
+                if record.state == ExclusiveState::Queued {
+                    record.state = ExclusiveState::Expired;
+                    db.save_exclusive_reservation(&record)?;
+                    return Ok(None);
+                }
+                record.state = ExclusiveState::Releasing;
+                db.save_exclusive_reservation(&record)?;
+            }
             if record.state == ExclusiveState::Queued {
                 record.epoch = Some(db.next_exclusive_epoch(highest_epoch)?);
                 record.expires_at = Some(now() + record.input.duration_seconds as i64 * 1000);
@@ -558,6 +637,7 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             }
         }
     };
+    let proofs = reservation_proofs(s, &record).await;
     let request_id = request_id.to_owned();
     s.store
         .transaction(move |db| {
@@ -576,12 +656,17 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                 && confirmed["epoch"].as_u64() == current.epoch
                 && confirmed["state"] == "acquired"
             {
-                current.state =
-                    if valid_record(db, &current)? && current.state != ExclusiveState::Releasing {
-                        ExclusiveState::Acquired
-                    } else {
-                        ExclusiveState::Releasing
-                    };
+                current.state = if current.state != ExclusiveState::Releasing
+                    && confirmed["expiresAt"]
+                        .as_i64()
+                        .is_some_and(|until| until > now())
+                    && covered(db, &proofs)
+                    && valid_record(db, &current)?
+                {
+                    ExclusiveState::Acquired
+                } else {
+                    ExclusiveState::Releasing
+                };
                 if current.acquired_at.is_none() {
                     current.acquired_at = Some(now());
                 }
@@ -737,4 +822,40 @@ async fn administrative_pause_at(s: &Service, node: &str, attempt: &str) -> Resu
     value["administrativePausedMs"]
         .as_u64()
         .ok_or_else(|| Error::unavailable("Invalid execution suspension accounting."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugin_grant_fixture::{Fixture, contribution};
+    use std::sync::atomic::Ordering;
+
+    #[tokio::test]
+    async fn reservation_checks_live_resource_ancestry_and_fences_changed_grants() {
+        let (f, bearer) = Fixture::delegated_manager().await;
+        let child =
+            f.s.store
+                .read(move |db| project_workspaces::authorize_in(db, &bearer))
+                .await
+                .unwrap();
+        let participants = vec![f.run.clone(), text(&child, "chatId").to_owned()];
+        let proofs = delegated_proofs(&f.s, participants.clone()).await;
+        assert_eq!(proofs.as_ref().unwrap().len(), 1);
+        f.moved_parent.store(true, Ordering::SeqCst);
+        assert!(delegated_proofs(&f.s, participants.clone()).await.is_err());
+        f.moved_parent.store(false, Ordering::SeqCst);
+        f.set(json!([contribution(
+            "tool",
+            "grant_probe_post",
+            json!([{ "resourceType": "channel", "id": "general" }])
+        )]))
+        .await;
+        assert!(
+            !f.s.store
+                .read(move |db| Ok(covered(db, &proofs)))
+                .await
+                .unwrap()
+        );
+        assert!(delegated_proofs(&f.s, participants).await.is_err());
+    }
 }
