@@ -2711,3 +2711,100 @@ async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
         StatusCode::BAD_REQUEST
     );
 }
+
+#[tokio::test]
+async fn handler_refuses_an_oversized_snapshot_without_blocking_the_next_event() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let definition = json!({
+        "name": "Snapshot budget",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": r#"
+            if (payload.author === 'deep') {
+                await cairn.storeValue('started', true)
+                await cairn.storeValue('deep', JSON.parse('['.repeat(125)+'1'+']'.repeat(125)))
+                return
+            }
+            if (payload.author === 'shrink') {
+                if (values.deep !== undefined) throw new Error('Deep value committed')
+                if (values.b3 !== undefined || values.b2.length !== 60000) throw new Error('Bad snapshot')
+                await cairn.storeValue('b2', 'small')
+                return
+            }
+            for (let i = 0; i < 5; i++)
+                await cairn.storeValue(payload.author + i, 'x'.repeat(60000))
+        "#,
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    for (author, expected, actions) in [
+        ("a", "completed", 5),
+        ("b", "failed", 3),
+        ("deep", "failed", 1),
+        ("shrink", "completed", 1),
+    ] {
+        support_message(&f, author, author).await;
+        engine::tick(&f.s).await.unwrap();
+        let listed = history(&f, OWNER, rule).await;
+        let latest = &listed["triggerings"][0];
+        assert_eq!(latest["status"], expected, "{listed}");
+        assert_eq!(latest["actions"], actions, "{listed}");
+        if expected == "failed" {
+            let failed = detail(&f, OWNER, latest).await;
+            let reason = if author == "deep" {
+                "nesting"
+            } else {
+                "replay journal"
+            };
+            assert!(text(&failed, "error").contains(reason));
+        }
+    }
+}
+
+#[tokio::test]
+async fn handler_conversion_checks_legacy_values_before_save() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 30).await;
+    let id = rule.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_values VALUES(?1,'deep',?2,0)",
+                rusqlite::params![id, format!("{}1{}", "[".repeat(100), "]".repeat(100))],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let definition = json!({
+        "name": "Convert",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": "await cairn.storeValue('ok', true)",
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (_, validation) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "ruleId": rule, "definition": definition }),
+        )
+        .await;
+    assert_eq!(
+        validation["problems"][0]["path"], "/handler",
+        "{validation}"
+    );
+    assert!(text(&validation["problems"][0], "message").contains("nesting"));
+}

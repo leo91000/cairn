@@ -482,13 +482,18 @@ in order after Cairn matches the operation and arguments against the saved
 journal. A different call or a missing prior call fails the triggering. Waits and
 safe retries use the existing scheduler. An action failure stops the handler.
 Use deterministic code and JSON data. Large 64-bit integers in event data,
-remembered values and results arrive as exact decimal strings. Pass large IDs as
+remembered values and results arrive as exact decimal strings. Large floating-point
+inputs arrive as their JSON number text. Only the handler copy changes. Pass large IDs as
 strings. Unsafe numbers and explicit null keys are rejected before dispatch. Date and
 Math.random are unavailable. The performance clock is fixed at the trigger time. Each pass has a three-second deadline and the
 worker's CPU and memory limits. Up to 500 calls, including 50 plugin calls
 (counting retries), are allowed per triggering. The initial values and request
-hashes must fit in the 512 KiB control state. Large loops repeat their pure
-computation on each pass. Code is visible to rule readers. Keep secrets out.
+hashes must fit in the 512 KiB control state. Handler writes and conversions
+reserve 34,524 bytes for the full journal and cursor envelope. If the rule's
+remembered values (including keys) would exceed the remaining 489,764 bytes,
+Cairn refuses the write or conversion so future events can still run.
+Action arguments and remembered values must fit within 96 levels of JSON
+nesting. Large loops repeat their pure computation on each pass. Code is visible to rule readers. Keep secrets out.
 
 For HTTP and both MCP interfaces send `definition` to `validate_hook_rule`
 with `name`, `trigger`, `executionAgentId`, `limits`, `handler: {tools: []}`,

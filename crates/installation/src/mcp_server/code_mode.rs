@@ -80,7 +80,7 @@ fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
                 .as_f64()
                 .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0) =>
         {
-            if !incoming || number.is_f64() {
+            if !incoming {
                 return Err(Error::bad(
                     "Use a string for numbers outside JavaScript’s safe range.",
                 ));

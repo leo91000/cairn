@@ -371,6 +371,11 @@ fn save_version(
     if let Some(problem) = code::conversion_problem(previous.as_ref(), definition)? {
         return Err(refuse(&[problem]));
     }
+    if definition.handler.is_some()
+        && let Some(problem) = engine::handler_snapshot_problem(db, &row.id, None)?
+    {
+        return Err(refuse(&[problem]));
+    }
     let previous_trigger = previous.as_ref().map(|old| &old.trigger);
     let trigger_changed = previous_trigger != Some(&definition.trigger);
     let at = now();
@@ -1328,6 +1333,12 @@ pub(crate) async fn validate(
                 .flatten()
                 .map(|version| version.definition);
             if let Some(problem) = code::conversion_problem(previous.as_ref(), &definition)? {
+                checked.problems.push(problem);
+            }
+            if definition.handler.is_some()
+                && let Some(rule) = &stored
+                && let Some(problem) = engine::handler_snapshot_problem(db, &rule.id, None)?
+            {
                 checked.problems.push(problem);
             }
             if stored

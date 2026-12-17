@@ -233,6 +233,11 @@ pub(super) async fn plan(
         return Ok(Plan::Done);
     };
 
+    if !super::super::code::fits_rule_depth(&args) {
+        return Err(Error::bad(
+            "Handler arguments exceed 96 levels of JSON nesting.",
+        ));
+    }
     let call: HandlerRequest = serde_json::from_value(json!({ (name): args }))
         .map_err(|error| Error::bad(format!("Invalid handler call: {error}")))?;
     let action = action(definition, handler, call)?;

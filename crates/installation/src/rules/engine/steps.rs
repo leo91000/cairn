@@ -866,6 +866,18 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
                     if db.hook_triggering(&triggering.id)?.is_none() || guard(db, &triggering)? {
                         return Ok(Step::Done);
                     }
+                    // An older builder version may still be running after conversion.
+                    let current = required(db.hook_rule(&row.id)?, "Rule not found")?;
+                    let needs_snapshot = version.definition.handler.is_some()
+                        || (current.version != triggering.version
+                            && required(db.hook_rule_version(&row.id, current.version)?, "Rule version not found")?
+                                .definition.handler.is_some());
+                    if needs_snapshot
+                        && let Some(problem) = handler_snapshot_problem(db, &row.id, Some((&name, &input)))?
+                    {
+                        return refuse(db, &triggering, &problem.message);
+                    }
+
                     let state_bytes: i64 = db.0.query_row(
                         "SELECT coalesce(sum(length(CAST(value AS BLOB))),0) FROM hook_rule_values WHERE rule_id=?1 AND name<>?2",
                         params![row.id, name], |row| row.get(0),

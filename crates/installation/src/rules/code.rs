@@ -7,6 +7,10 @@ use serde_json::Value;
 // wrapping the checked definition in HTTP and MCP requests and responses.
 const MAX_COMPILED_DEPTH: usize = 96;
 
+pub(super) fn fits_rule_depth(value: &Value) -> bool {
+    fits_depth(value, MAX_COMPILED_DEPTH)
+}
+
 fn fits_depth(value: &Value, remaining: usize) -> bool {
     match value {
         Value::Array(items) => {
@@ -65,7 +69,7 @@ pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefin
     if !output.is_object() || output.get("code").is_some() || output.get("handler").is_some() {
         return Err(Error::bad("Return a rule with 'return rule({ ... })'."));
     }
-    if !fits_depth(&output, MAX_COMPILED_DEPTH) {
+    if !fits_rule_depth(&output) {
         return Err(Error::bad(format!(
             "A compiled rule can nest JSON objects and arrays at most {MAX_COMPILED_DEPTH} levels deep.",
         )));
