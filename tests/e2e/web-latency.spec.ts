@@ -699,15 +699,22 @@ for (const width of [1440, 390]) {
       const start = await frame()
       let previous = start
       let distance = 0
+      let waitingMs = 0
       while (previous - start < 60000) {
         const top = element.scrollTop
         if (top < 1 && replies.length >= total)
           break
+        const count = replies.length
         const delta = Math.min(180, top)
         element.scrollTop = top - delta
         distance += delta
         const now = await frame()
-        frames.push(now - previous)
+        // Idle callbacks at the page boundary must not inflate scroll FPS.
+        // Include the frame that actually adds the older replies.
+        if (delta || replies.length !== count)
+          frames.push(now - previous)
+        else
+          waitingMs += now - previous
         previous = now
       }
 
@@ -715,7 +722,8 @@ for (const width of [1440, 390]) {
       return {
         distance,
         elapsedMs: previous - start,
-        fps: frames.length * 1000 / (previous - start),
+        waitingMs,
+        fps: frames.length * 1000 / (previous - start - waitingMs),
         p95Ms: frames[Math.ceil(frames.length * 0.95) - 1],
         p99Ms: frames[Math.ceil(frames.length * 0.99) - 1],
         worstMs: frames.at(-1),

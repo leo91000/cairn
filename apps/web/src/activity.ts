@@ -1094,12 +1094,13 @@ export class ActivityGroups {
   describe(event: ChatEvent, type: string, previous?: ActivitySubagent) {
     // Subagent descriptions inherit state from earlier snapshots. Other
     // descriptions change only at the top level when snapshots coalesce.
-    if (type === 'subagent')
+    // The timeline retains every update of a running call. Only cache
+    // completed summaries so we do not keep each superseded output as well.
+    if (type === 'subagent' || event.type !== 'item.completed')
       return describeItem(event, previous)
     let description = this.descriptions.get(event)
     if (!description) {
       description = describeItem(event)
-      // Avoid retaining large intermediate output from superseded calls.
       if (description.detail)
         this.descriptions.set(event, description)
       else

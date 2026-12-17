@@ -817,6 +817,10 @@ it('keeps cached descriptions independent of turn boundaries and later snapshots
   const rows = (events: ChatEvent[]) => activityEntries(events, true, groups).find(entry => entry.kind === 'group')!.artifacts
   const finished = rows([start, end])
   expect(finished[0]).toMatchObject({ status: 'done', durationMs: 1 })
+  expect(rows([end])[0]).toMatchObject({ time: 3, sourceIds: ['r:3'] })
+  expect(rows([end])[0]!.blocks).toBe(finished[0]!.blocks)
+  const update = { ...start, type: 'item.updated' }
+  expect(rows([update])[0]!.blocks).not.toBe(rows([update])[0]!.blocks)
   const running = rows([turn, start])
   expect(running[0]).toMatchObject({ id: '1:tool', status: 'running', sourceIds: ['r:2'] })
   expect(finished[0]).toMatchObject({ id: '0:tool', status: 'done', sourceIds: ['r:2', 'r:3'] })

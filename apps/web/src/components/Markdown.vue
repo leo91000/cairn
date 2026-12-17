@@ -1,17 +1,13 @@
-<script lang="ts">
-import {
-  computed,
-  defineAsyncComponent,
-  onBeforeUnmount,
-  ref,
-} from 'vue'
-</script>
-
 <script setup lang="ts">
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import type { ArtifactResolver } from '../markdown-media'
 import DOMPurify from 'dompurify'
 import { marked, Renderer } from 'marked'
+import {
+  computed,
+  onBeforeUnmount,
+  ref,
+} from 'vue'
 import { api, apiResourceUrl } from '../api'
 import { clientPerformance } from '../client-performance'
 import { artifactLink } from '../deliverables'
@@ -21,12 +17,9 @@ import { HighlightCache } from '../highlight-cache'
 import { Check, Copy } from '../icons'
 import { markdownHtml as vMarkdownHtml } from '../markdown-html'
 import { markdownMedia } from '../markdown-media'
+import { ArtifactViewer, DiagramViewer } from '../markdown-viewers'
 
 const props = defineProps<{ content: string, compactLinks?: boolean, resolveArtifact?: ArtifactResolver }>()
-// Share the async component definitions across the entire transcript.
-const ArtifactViewer = defineAsyncComponent(() => import('./ArtifactViewer.vue'))
-const DiagramViewer = defineAsyncComponent(() => import('./DiagramViewer.vue'))
-
 const opening = ref<{ items: Deliverable[], id: string }>()
 const viewing = ref<{ source: string, returnFocus: HTMLElement }>()
 const unavailable = ref(false)
