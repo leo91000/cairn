@@ -100,8 +100,8 @@ class LiveTest {
                         )
 
                 server.enqueue(response(12))
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val session = LiveSession().also { it.followsLatest = false }
                 val pages = OlderPages()
                 var applied: LiveSnapshot? = null
@@ -221,17 +221,16 @@ class LiveTest {
                                 .setBody(frame(3, batch))
                         }
                     }
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val route = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(value, route, api.streamGeneration.get())
                 val final = withTimeout(10000) { api.live(route, session).first { it.synced } }
 
-                assertEquals(
-                    "1",
-                    server.takeRequest().requestUrl!!.queryParameter("after"),
-                )
+                val resume = server.takeRequest()
+                assertEquals("127.0.0.1:${server.port}", resume.getHeader("Host"))
+                assertEquals("1", resume.requestUrl!!.queryParameter("after"))
                 val worker =
                     build.cairn.app.ui.fixtureEntries(final.events).single().agents.single()
                 assertEquals(build.cairn.app.ui.SubagentState.DONE, worker.state)
@@ -274,8 +273,8 @@ class LiveTest {
                             )
                         )
                 )
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val path = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(
@@ -332,8 +331,8 @@ class LiveTest {
                                 .setBody(frame(900, batch))
                         }
                     }
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val path = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(
@@ -410,8 +409,8 @@ class LiveTest {
                 server.enqueue(
                     MockResponse().setHeader("Content-Type", "text/event-stream").setBody(body)
                 )
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val session = LiveSession()
                 val final =
                     withTimeout(15000) {
@@ -543,8 +542,8 @@ class LiveTest {
                             )
                         )
                 )
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val path = "/chats/c1/stream"
                 val session = LiveSession()
                 session.restore(
@@ -620,8 +619,8 @@ class LiveTest {
                         .setBody(frame(1, first) + frame(1, paused) + frame(1, moved))
                         .setSocketPolicy(SocketPolicy.KEEP_OPEN)
                 )
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 // Snapshots are conflated: the last one carries every change applied in order.
                 val last =
                     withTimeout(10000) {
@@ -719,8 +718,8 @@ class LiveTest {
                         .setHeader("Content-Type", "text/event-stream")
                         .setBody(frame(1, second))
                 )
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val snapshots =
                     withTimeout(10000) {
                         api.live("/chats/chat/stream")
@@ -772,8 +771,8 @@ class LiveTest {
                 server.enqueue(response(2, appended(2, " Cairn")))
                 server.enqueue(response(1, reply(1, "Autre conversation")))
                 server.enqueue(response(1, reply(1, "Nouvelle session")))
-                server.start()
-                val api = CairnApi(server.url("/"), MemoryVault())
+                val origin = server.startLoopback()
+                val api = CairnApi(origin, MemoryVault())
                 val session = LiveSession()
                 withTimeout(10000) {
                     api.live("/chats/one/stream", session).first { it.cursor == 1L }
@@ -813,10 +812,10 @@ class LiveTest {
             server.enqueue(
                 MockResponse().setResponseCode(401).setBody("{\"error\":\"Session expired\"}")
             )
-            server.start()
+            val origin = server.startLoopback()
             val snapshots =
                 withTimeout(5000) {
-                    CairnApi(server.url("/"), MemoryVault()).live("/chats/stream").toList()
+                    CairnApi(origin, MemoryVault()).live("/chats/stream").toList()
                 }
             assertEquals(401, snapshots.single().httpStatus)
             assertEquals(1, server.requestCount)
@@ -827,8 +826,8 @@ class LiveTest {
     fun `logout cancels an open SSE read immediately`() = runBlocking {
         MockWebServer().use { server ->
             server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
-            server.start()
-            val api = CairnApi(server.url("/"), MemoryVault())
+            val origin = server.startLoopback()
+            val api = CairnApi(origin, MemoryVault())
             val collection = launch(Dispatchers.Default) { api.live("/chats/stream").collect() }
             assertNotNull(withContext(Dispatchers.IO) { server.takeRequest(5, TimeUnit.SECONDS) })
             api.closeStreams()
@@ -857,15 +856,15 @@ class LiveTest {
     fun `binary transfers include authentication and reject oversized downloads without a partial file`() =
         runBlocking {
             MockWebServer().use { server ->
-                server.start()
+                val origin = server.startLoopback()
                 val vault =
                     MemoryVault().apply {
                         write(
-                            server.url("/").toString(),
+                            origin.toString(),
                             "cairn_session=fixture; Path=/; Max-Age=3600",
                         )
                     }
-                val api = CairnApi(server.url("/"), vault).apply { csrf = "fixture-csrf" }
+                val api = CairnApi(origin, vault).apply { csrf = "fixture-csrf" }
                 val file = File.createTempFile("cairn-file", ".txt")
                 try {
                     file.writeText("Contenu")

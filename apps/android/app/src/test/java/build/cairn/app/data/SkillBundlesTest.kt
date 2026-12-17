@@ -649,8 +649,8 @@ class SkillBundlesTest {
                         """{"scope":"global","name":"review","revision":"rev-2","limits":{},"files":[]}"""
                     )
             )
-            server.start()
-            val api = CairnApi(server.url("/"), MemoryVault(), installationId = "i")
+            val origin = server.startLoopback()
+            val api = CairnApi(origin, MemoryVault(), installationId = "i")
             val bundle =
                 api.applyDraftSkillChanges(
                     "global",
@@ -692,8 +692,8 @@ class SkillBundlesTest {
                 MockResponse()
                     .setBody("""{"scope":"p1","name":"notes","revision":"r","limits":{}}""")
             )
-            server.start()
-            val api = CairnApi(server.url("/"), MemoryVault(), installationId = "i")
+            val origin = server.startLoopback()
+            val api = CairnApi(origin, MemoryVault(), installationId = "i")
             api.applyDraftSkillChanges("p1", "notes", null, SkillDraft.create("notes").changes())
             val json = wireJson.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject
             assertEquals("null", json["base"].toString())
