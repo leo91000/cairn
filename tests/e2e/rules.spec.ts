@@ -406,6 +406,7 @@ test('a member sees shared rule metadata and locked history, with only permitted
     await expect(member.locator('details[open] pre').filter({ hasText: 'PRIVATE EVENT FOR THE CREATOR' })).toBeVisible()
     await expect(member.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(0)
     await member.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}&instance=${fixture.instanceId}`))
+    await member.getByRole('button', { name: 'Use legacy builder' }).click()
     const source = `return rule(${JSON.stringify({ ...fixture.definition, name: 'Member code' })})`
     await member.getByRole('textbox', { name: 'Rule code' }).fill(source)
     await member.getByRole('button', { name: 'Create rule', exact: true }).click()

@@ -15,7 +15,7 @@ const saved = computed(() => savedDefinition(props.definition))
     <pre class="overflow-auto">{{ displayRuleCode(definition) }}</pre>
     <details v-if="definition.code != null">
       <summary class="cursor-pointer text-sm font-semibold">
-        Saved compiled rule
+        {{ definition.handler ? 'Saved settings' : 'Saved compiled rule' }}
       </summary>
       <p v-if="saved.unsafe" class="mt-3 text-sm text-muted">
         Large integers may be rounded in this view. For exact values, read the version through the structured API with a lossless JSON parser.

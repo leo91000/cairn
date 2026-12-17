@@ -136,7 +136,7 @@ async function fill(label: string, value: string | (() => string)) {
 // Source can span many lines. Select the whole document and confirm it was
 // cleared before typing, so a failed selection never appends to a draft.
 async function editCode(source: string, valid = true) {
-  await tap('Code JavaScript', true)
+  await scrollTo('Code JavaScript', true)
   const focused = async () => nativeNodes(await screen()).find(node => node.attributes.class === 'android.widget.EditText' && node.attributes.focused === 'true')
   await expect.poll(focused).toBeTruthy()
   await expect.poll(async () => {
@@ -256,37 +256,26 @@ test('native rules persist edits, integer waits and every creator control agains
     definition: {
       ...fixture.definition,
       name: 'Native wait',
-      steps: [
-        { type: 'action', id: 'pause', action: { type: 'wait', seconds: { type: 'literal', value: 600 } } },
-        {
-          type: 'action',
-          id: 'remember',
-          label: 'Syntaxe JSON',
-          action: {
-            type: 'storeValue',
-            scope: 'rule',
-            name: 'last',
-            value: { type: 'literal', value: 'done' },
-          },
-        },
-      ],
+      handler: { tools: [] },
+      code: 'await cairn.wait(600)',
+      steps: [],
     },
     enabled: false,
   })
   await scrollTo('Native wait')
   await scrollTo('Modifier')
-  const waitSource = program(fixture.agent.id, fixture.instanceId, 'Native wait', 'wait("pause",900),storeValue("remember","last","done")')
+  const waitSource = 'await cairn.wait(900); await cairn.storeValue("last","done")'
   await editCode(waitSource)
   await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(2)
-  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.steps[0].action.seconds).toEqual({ type: 'literal', value: 900 })
+  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.code).toBe(waitSource)
   await scrollTo('Modifier')
   await editCode('return rule({', false)
   expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(2)
   await editCode(waitSource.replace('"done"', '{count:2}'))
   await tap('Enregistrer')
   await expect.poll(async () => (await workspace.api(`/api/hook-rules/${waiting.id}`)).version).toBe(3)
-  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.steps[1].action.value).toEqual({ type: 'literal', value: { count: 2 } })
+  expect((await workspace.api(`/api/hook-rules/${waiting.id}`)).definition.code).toBe(waitSource.replace('"done"', '{count:2}'))
   await expect.poll(async () => {
     const nodes = nativeNodes(await screen())
     return nodes.some(node => node.attributes.text === 'Native wait' && node.attributes.class === 'android.widget.TextView')

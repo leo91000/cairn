@@ -39,8 +39,8 @@ class RuleDraftStore(
             ) = size > 8
         }
     private var generation = 0L
-    // Draft and original may each contain 320 KB before JSON escaping.
-    private val maxCharacters = 2 * 320_000
+    // Both drafts include the escaped handler body and its settings.
+    private val maxCharacters = 2 * 640_000
     private val maxBytes = 4 * 1024 * 1024
     private val maxSnapshots = 32
     private val maxAgeMillis = 7L * 24 * 60 * 60 * 1000

@@ -31,6 +31,10 @@ import { ArrowLeft } from '../icons'
 import { rulePreview } from '../page-previews'
 import {
   generatedSourceNotice,
+  handlerDraft,
+  handlerFields,
+  handlerRequest,
+  handlerSignatures,
   ruleCode,
   signatures,
   starterCode,
@@ -51,6 +55,18 @@ const saving = ref(false)
 const error = ref('')
 const code = ref('')
 const original = ref('')
+const fields = ref<ReturnType<typeof handlerFields> | null>(null)
+const draft = computed(() => JSON.stringify([fields.value, code.value]))
+const dirty = computed(() => !!original.value && draft.value !== original.value)
+
+function legacyBuilder() {
+  if (!catalog.value || rule.value || draft.value !== original.value)
+    return
+  fields.value = null
+  code.value = starterCode(catalog.value, route.query.agent, route.query.instance)
+  original.value = draft.value
+}
+
 const creationId = crypto.randomUUID()
 const conflict = shallowRef<HookRule | null>(null)
 const comparingConflict = ref(false)
@@ -91,14 +107,17 @@ async function load() {
 
     const { source, problem } = loadedRule
       ? ruleCode(loadedRule.definition)
-      : { source: starterCode(loadedCatalog, route.query.agent, route.query.instance), problem: undefined }
+      : { source: 'await cairn.storeValue("lastRun", now)', problem: undefined }
     if (problem) {
       error.value = problem
       return
     }
 
+    fields.value = loadedRule
+      ? (loadedRule.definition.handler ? handlerFields(loadedRule.definition) : null)
+      : handlerDraft(loadedCatalog, route.query.agent, route.query.instance)
     code.value = source
-    original.value = source
+    original.value = draft.value
   }
   catch (cause) {
     error.value = (cause as Error).message
@@ -115,20 +134,21 @@ function check(delay = 0) {
   validationError.value = ''
   checking.value = !!source.trim()
   if (!checking.value) {
-    validationError.value = 'Enter JavaScript that returns a rule.'
+    validationError.value = 'Enter JavaScript for this rule.'
     return
   }
 
   timer = setTimeout(async () => {
     try {
-      const result = await validateHookRule(api, { ruleId: targetRuleId.value ?? creationId, code: source })
+      const body = fields.value ? { definition: handlerRequest(fields.value, source) } : { code: source }
+      const result = await validateHookRule(api, { ruleId: targetRuleId.value ?? creationId, ...body })
       if (request !== generation)
         return
       warnings.value = result.warnings
       problems.value = result.problems
       if (result.problems.length)
         return
-      if (result.definition?.code !== source)
+      if (result.definition?.code !== source || !!result.definition.handler !== !!fields.value)
         throw new Error('The installation did not return this code. Check its version.')
       definition.value = result.definition
     }
@@ -143,11 +163,12 @@ function check(delay = 0) {
   }, delay)
 }
 
-watch([code, targetRuleId], () => check(450), { flush: 'sync' })
+watch([draft, targetRuleId], () => check(450), { flush: 'sync' })
 
 async function save() {
   if (!definition.value || saving.value || !ready.value)
     return
+  const submittedDraft = draft.value
   const submitted = JSON.parse(JSON.stringify(definition.value)) as HookRuleDefinition
   saving.value = true
   error.value = ''
@@ -191,7 +212,7 @@ async function save() {
       return
     if (typeof saved.id !== 'string' || !saved.id || !saved.definition || typeof saved.allowed?.edit !== 'boolean')
       throw new Error('The save response was incomplete. Your draft is still here; retry saving.')
-    if (code.value !== submitted.code || !sameRuleDefinition(saved.definition, submitted)) {
+    if (draft.value !== submittedDraft || !sameRuleDefinition(saved.definition, submitted)) {
       rule.value = saved
       conflict.value = saved.allowed.edit ? saved : null
       error.value = 'Your save succeeded. Your later edits are preserved; save them as the next version.'
@@ -221,8 +242,9 @@ function useLatest() {
   }
 
   rule.value = conflict.value
+  fields.value = rule.value.definition.handler ? handlerFields(rule.value.definition) : null
   code.value = source
-  original.value = code.value
+  original.value = draft.value
   error.value = ''
   conflict.value = null
   comparingConflict.value = false
@@ -241,10 +263,10 @@ onMounted(() => {
   void load()
 })
 
-guardEditorNavigation(() => leavingAfterSave || code.value === original.value || confirmLeave(), 'id')
+guardEditorNavigation(() => leavingAfterSave || !dirty.value || confirmLeave(), 'id')
 
 function beforeUnload(event: BeforeUnloadEvent) {
-  if (!leavingAfterSave && code.value !== original.value)
+  if (!leavingAfterSave && dirty.value)
     event.preventDefault()
 }
 
@@ -272,7 +294,7 @@ onBeforeUnmount(() => {
         <h1 class="m-0! truncate text-base! font-semibold">
           {{ rule?.definition?.name || 'New rule' }}
         </h1>
-        <span class="text-xs text-muted">{{ rule ? `Version ${rule.version}` : 'JavaScript' }}{{ code !== original ? ' · Unsaved' : '' }}</span>
+        <span class="text-xs text-muted">{{ rule ? `Version ${rule.version}` : 'JavaScript' }}{{ dirty ? ' · Unsaved' : '' }}</span>
       </div>
       <UiButton v-if="original" :disabled="saving || checking" @click="check()">
         Check
@@ -309,6 +331,32 @@ onBeforeUnmount(() => {
           <span class="font-mono font-semibold">rule.js</span>
           <span role="status" :class="ready ? 'text-success' : 'text-muted'">{{ checking ? 'Checking…' : ready ? 'Valid rule' : 'Needs attention' }}</span>
         </div>
+        <div v-if="fields" class="grid max-h-64 shrink-0 gap-2 overflow-auto border-b border-line p-3 text-sm">
+          <div class="grid gap-2 sm:grid-cols-2">
+            <label>Name <input v-model="fields.name" class="w-full" maxlength="100"></label>
+            <label>Execution agent
+              <select v-model="fields.executionAgentId" class="w-full">
+                <option disabled value="">Choose an agent</option>
+                <option v-for="agent in catalog.agents" :key="agent.agentId" :value="agent.agentId">{{ agent.name }}</option>
+              </select>
+            </label>
+          </div>
+          <label>Trigger (JSON)
+            <input v-model="fields.trigger" class="w-full font-mono text-xs" spellcheck="false">
+          </label>
+          <details>
+            <summary class="cursor-pointer">
+              Description, limits and allowed targets
+            </summary>
+            <textarea
+              v-model="fields.options"
+              aria-label="Rule settings"
+              rows="10"
+              class="w-full font-mono text-xs"
+              spellcheck="false"
+            />
+          </details>
+        </div>
         <textarea
           v-model="code"
           aria-label="Rule code"
@@ -340,7 +388,20 @@ onBeforeUnmount(() => {
         <h2 class="m-0! text-base! font-semibold">
           Rule reference
         </h2>
-        <p class="text-muted">
+        <p v-if="fields" class="text-muted">
+          JavaScript runs on each event. Use payload, event, values and now (Unix milliseconds).
+          Await each call. Checking runs no actions. Add { "instanceId": "…", "tool": "…" } to handler.tools before calling a plugin.
+          Set handler.startAgentId or handler.projectId to override the default launch.
+        </p>
+        <button
+          v-if="fields && !rule && draft === original"
+          type="button"
+          class="text-sm underline"
+          @click="legacyBuilder"
+        >
+          Use legacy builder
+        </button>
+        <p v-if="!fields" class="text-muted">
           JavaScript builds the rule when you check and save. Use <code>cel('payload.field')</code> or <code>template()</code> for event data. Checking runs no actions.
         </p>
         <ClockPreview
@@ -350,7 +411,7 @@ onBeforeUnmount(() => {
         />
         <details v-if="compiled" class="rounded-xl border border-line p-3">
           <summary class="cursor-pointer font-semibold">
-            Compiled rule
+            {{ fields ? 'Checked settings' : 'Compiled rule' }}
           </summary>
           <pre class="mt-3 overflow-x-auto text-xs">{{ compiled }}</pre>
         </details>
@@ -358,7 +419,7 @@ onBeforeUnmount(() => {
           <summary class="cursor-pointer font-semibold">
             Helpers
           </summary>
-          <code v-for="signature in signatures" :key="signature" class="mt-2 block text-xs wrap-anywhere">{{ signature }}</code>
+          <code v-for="signature in fields ? handlerSignatures : signatures" :key="signature" class="mt-2 block text-xs wrap-anywhere">{{ signature }}</code>
         </details>
         <details class="rounded-xl border border-line p-3">
           <summary class="cursor-pointer font-semibold">
@@ -368,9 +429,9 @@ onBeforeUnmount(() => {
             {{ agent.name }}<code class="block select-all text-xs wrap-anywhere">{{ agent.agentId }}</code>
           </p>
         </details>
-        <details v-for="(items, title) in { Hooks: catalog.hooks, Tools: catalog.tools, Actions: catalog.actions, Conditions: catalog.conditions, Operators: catalog.operators, Variables: catalog.variables, Functions: catalog.functions }" :key="title" class="rounded-xl border border-line p-3">
+        <details v-for="(items, title) in fields ? { Hooks: catalog.hooks, Tools: catalog.tools } : { Hooks: catalog.hooks, Tools: catalog.tools, Actions: catalog.actions, Conditions: catalog.conditions, Operators: catalog.operators, Variables: catalog.variables, Functions: catalog.functions }" :key="title" class="rounded-xl border border-line p-3">
           <summary class="cursor-pointer font-semibold">
-            {{ title }} ({{ items.length }})
+            {{ title }} ({{ items?.length }})
           </summary>
           <pre class="mt-3 overflow-x-auto text-xs">{{ JSON.stringify(items, null, 2) }}</pre>
         </details>

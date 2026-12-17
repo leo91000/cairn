@@ -202,6 +202,7 @@ impl Engine {
     }
 }
 
+mod handler;
 mod intake;
 mod steps;
 mod storage;

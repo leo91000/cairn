@@ -1,0 +1,22 @@
+/* global cairn, input, run, serializeRule */
+// The manager handles each call in order. No MCP operation is authorized.
+const invoke = (kind, args) => cairn.call(kind, JSON.parse(serializeRule(args)))
+const api = Object.freeze({
+  callTool: (instanceId, tool, input = {}) => invoke('callTool', { instanceId, tool, input }),
+  startAgent: options => invoke('startAgent', options),
+  steerConversation: (key, message) => invoke('steerConversation', { key, message }),
+  answerQuestion: (key, answer) => invoke('answerQuestion', { key, answer }),
+  cancelConversation: key => invoke('cancelConversation', { key }),
+  storeValue: (name, value, key) => invoke('storeValue', { name, value, key }),
+  wait: seconds => invoke('wait', { seconds }),
+})
+
+function unavailable() {
+  throw new Error('Use now and event.id for repeatable handlers.')
+}
+
+Math.random = unavailable
+globalThis.Date = unavailable
+globalThis.performance = Object.freeze({ timeOrigin: input.now, now: () => 0 })
+// eslint-disable-next-line antfu/no-top-level-await -- embedded in an async worker body
+await run(api, input.payload, input.event, input.values, input.now)

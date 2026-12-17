@@ -54,14 +54,15 @@ pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefin
     }
 
     let program = format!(
-        "{}\nreturn serializeRule(await (async () => {{\n{}\n}})())",
+        "{}\n{}\nreturn serializeRule(await (async () => {{\n{}\n}})())",
+        include_str!("serialize.js"),
         include_str!("helpers.js"),
         source
     );
     let output = s.code_mode.compile_rule(&program).await?;
     let output: Value = serde_json::from_str(output.as_str().unwrap_or_default())
         .map_err(|_| Error::bad("Return a JSON rule with 'return rule({ ... })'."))?;
-    if !output.is_object() || output.get("code").is_some() {
+    if !output.is_object() || output.get("code").is_some() || output.get("handler").is_some() {
         return Err(Error::bad("Return a rule with 'return rule({ ... })'."));
     }
     if !fits_depth(&output, MAX_COMPILED_DEPTH) {
@@ -83,6 +84,19 @@ pub(super) async fn compile(s: &Service, source: String) -> Result<HookRuleDefin
 }
 
 pub(super) async fn verify(s: &Service, definition: &HookRuleDefinition) -> Result<()> {
+    if definition.handler.is_some() {
+        let body = definition.code.as_deref().unwrap_or_default();
+        if body.trim().is_empty() || body.len() > 320_000 || !definition.steps.is_empty() {
+            return Err(Error::bad(
+                "Provide a JavaScript handler up to 320 KB without steps.",
+            ));
+        }
+        // Parse the same async function as dispatch without invoking it.
+        s.code_mode
+            .compile_rule(&format!("{}\nreturn true", handler_function(body)))
+            .await?;
+        return Ok(());
+    }
     let Some(source) = &definition.code else {
         return Ok(());
     };
@@ -92,4 +106,11 @@ pub(super) async fn verify(s: &Service, definition: &HookRuleDefinition) -> Resu
         ));
     }
     Ok(())
+}
+
+pub(super) fn handler_function(body: &str) -> String {
+    format!(
+        "const run = new (async function(){{}}).constructor('cairn','payload','event','values','now',{});",
+        Value::String(body.to_owned())
+    )
 }

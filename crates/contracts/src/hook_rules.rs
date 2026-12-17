@@ -414,11 +414,39 @@ impl Default for HookRuleLimits {
     }
 }
 
+/// Static targets of a JavaScript event handler. Calls cannot select other grants.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleHandler {
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub tools: Vec<RuleHandlerTool>,
+    /// Defaults to the execution agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub project_id: Option<ProjectId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RuleHandlerTool {
+    pub instance_id: PluginInstanceId,
+    #[schemars(length(min = 1, max = 200))]
+    pub tool: String,
+}
+
 /// Everything its creator writes. A saved definition becomes an immutable version.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HookRuleDefinition {
-    /// JavaScript that produced this definition. Only evaluated at validation and save.
+    /// With handler, code is the async event body and steps must be empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub handler: Option<RuleHandler>,
+    /// Event JavaScript, or the legacy definition builder when handler is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub code: Option<String>,
@@ -430,6 +458,7 @@ pub struct HookRuleDefinition {
     pub trigger: HookRuleTrigger,
     /// Its rights frame the plugin hook the rule listens to and the tools it calls.
     pub execution_agent_id: AgentId,
+    #[serde(default)]
     #[schemars(length(max = 100))]
     pub steps: Vec<RuleNode>,
     pub limits: HookRuleLimits,

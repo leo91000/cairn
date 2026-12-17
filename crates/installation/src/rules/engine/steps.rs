@@ -271,6 +271,22 @@ pub(super) fn plan(
         Ok(None) => return Plan::Done,
         Err(error) => return Plan::Fail(error),
     };
+    evaluate_action(node, &evaluator, cursor, None)
+}
+
+pub(super) fn evaluate_action(
+    node: &RuleNode,
+    evaluator: &evaluate::Evaluator,
+    cursor: Cursor,
+    pending: Option<&Pending>,
+) -> Plan {
+    if let Some(pending) = pending {
+        return Plan::Act(Box::new(Acting {
+            node: node.clone(),
+            input: pending.input.clone(),
+            cursor,
+        }));
+    }
     let RuleNode::Action { action, .. } = node else {
         return Plan::Fail("The interpreter stopped on a block.".into());
     };
@@ -287,7 +303,7 @@ pub(super) fn plan(
             ..
         } => evaluator.value(value, &items),
         RuleAction::Wait { seconds } => evaluator.value(seconds, &items),
-        _ => conversation_input(action, &evaluator, &items),
+        _ => conversation_input(action, evaluator, &items),
     };
     let starts_agent = matches!(action, RuleAction::StartAgent { .. });
     let input_limit = if starts_agent {
@@ -532,29 +548,34 @@ pub(super) async fn step(s: &Arc<Service>, id: &str) -> Result<Step> {
         return Ok(Step::Done);
     }
 
-    let base = base(&triggering.event, values, triggering.created_at);
-    let (definition, cursor, pending) = (
-        version.definition.clone(),
-        triggering.cursor.clone(),
-        triggering.pending.clone(),
-    );
-    let deadline = std::time::Instant::now() + EVALUATION;
-    let facts = EngineFacts {
-        store: s.store.clone(),
-        runtime: tokio::runtime::Handle::current(),
-        rule: row.id.clone(),
-        creator: row.creator_account_id.clone(),
-        triggering: triggering.id.clone(),
+    let planned = if let Some(handler) = &version.definition.handler {
+        let plan = handler::plan(s, &version.definition, handler, &triggering, values).await;
+        Ok(Ok(plan.unwrap_or_else(|error| Plan::Fail(error.message))))
+    } else {
+        let base = base(&triggering.event, values, triggering.created_at);
+        let (definition, cursor, pending) = (
+            version.definition.clone(),
+            triggering.cursor.clone(),
+            triggering.pending.clone(),
+        );
+        let deadline = std::time::Instant::now() + EVALUATION;
+        let facts = EngineFacts {
+            store: s.store.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            rule: row.id.clone(),
+            creator: row.creator_account_id.clone(),
+            triggering: triggering.id.clone(),
+        };
+        tokio::time::timeout(
+            EVALUATION,
+            tokio::task::spawn_blocking(move || {
+                evaluate::with_deadline(deadline, || {
+                    plan(&definition, cursor, pending, base, &facts)
+                })
+            }),
+        )
+        .await
     };
-    let planned = tokio::time::timeout(
-        EVALUATION,
-        tokio::task::spawn_blocking(move || {
-            evaluate::with_deadline(deadline, || {
-                plan(&definition, cursor, pending, base, &facts)
-            })
-        }),
-    )
-    .await;
     let (node, input, cursor) = match planned {
         Err(_) => {
             let error = "Evaluating this step took more than 10 seconds.";

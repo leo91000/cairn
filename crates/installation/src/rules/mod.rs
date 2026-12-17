@@ -298,7 +298,7 @@ async fn instances(s: &Service, definition: &HookRuleDefinition) -> Result<Insta
 /// Started agents restricted to native nodes need a fresh native authority observation.
 async fn refresh_native(s: &Service, definition: &HookRuleDefinition) -> Result<()> {
     let mut agents = BTreeSet::new();
-    validation::visit_actions(&definition.steps, &mut |action| {
+    validation::visit_actions(&validation::targets(definition), &mut |action| {
         if let RuleAction::StartAgent { agent_id, .. } = action {
             agents.insert(agent_id.to_string());
         }
@@ -447,7 +447,7 @@ pub(crate) fn exposure(db: &Db<'_>, agent: &Agent) -> Result<Vec<&'static str>> 
 
 fn agents_used(definition: &HookRuleDefinition) -> Vec<String> {
     let mut agents = vec![definition.execution_agent_id.to_string()];
-    validation::visit_actions(&definition.steps, &mut |action| {
+    validation::visit_actions(&validation::targets(definition), &mut |action| {
         if let RuleAction::StartAgent { agent_id, .. } = action
             && !agents.contains(&agent_id.to_string())
         {
@@ -642,15 +642,20 @@ fn summary(db: &Db<'_>, row: &RuleRow, viewer: &Viewer) -> Result<HookRuleSummar
     let definition = &version.definition;
     let mut started_agent_ids = Vec::new();
     let mut tool_instance_ids = Vec::new();
-    validation::visit_actions(&definition.steps, &mut |action| match action {
-        RuleAction::StartAgent { agent_id, .. } if !started_agent_ids.contains(agent_id) => {
-            started_agent_ids.push(*agent_id);
-        }
-        RuleAction::CallTool { instance_id, .. } if !tool_instance_ids.contains(instance_id) => {
-            tool_instance_ids.push(*instance_id);
-        }
-        _ => {}
-    });
+    validation::visit_actions(
+        &validation::targets(definition),
+        &mut |action| match action {
+            RuleAction::StartAgent { agent_id, .. } if !started_agent_ids.contains(agent_id) => {
+                started_agent_ids.push(*agent_id);
+            }
+            RuleAction::CallTool { instance_id, .. }
+                if !tool_instance_ids.contains(instance_id) =>
+            {
+                tool_instance_ids.push(*instance_id);
+            }
+            _ => {}
+        },
+    );
     let blocks = blocks(db, row, definition)?;
     let allowed = allowed(db, row, definition, &blocks, viewer)?;
     let next_run = next_run(db, row, &blocks)?;
@@ -1002,7 +1007,7 @@ pub(crate) fn clock_rule_uses_project(db: &Db<'_>, project: &str) -> Result<bool
     for definition in definitions {
         let definition: HookRuleDefinition = serde_json::from_str(&definition?)?;
         let mut used = false;
-        validation::visit_actions(&definition.steps, &mut |action| {
+        validation::visit_actions(&validation::targets(&definition), &mut |action| {
             if let RuleAction::StartAgent {
                 project_id: Some(id),
                 ..
@@ -1210,7 +1215,7 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
         return Ok(false);
     };
     let mut directs = false;
-    validation::visit_actions(&version.definition.steps, &mut |action| {
+    validation::visit_actions(&validation::targets(&version.definition), &mut |action| {
         directs |= validation::directs_by_key(action);
     });
     Ok(directs
@@ -1335,7 +1340,9 @@ pub(crate) async fn validate(
                 }
             }
             Ok(ValidateHookRuleOutput {
-                definition: (from_code && checked.problems.is_empty()).then_some(definition),
+                definition: ((from_code || definition.handler.is_some())
+                    && checked.problems.is_empty())
+                .then_some(definition),
                 problems: checked.problems,
                 warnings: checked.warnings,
             })

@@ -119,3 +119,61 @@ export const signatures = [
   'wait(id, seconds)',
   'cel(expression) · template(text) · literal(value)',
 ]
+
+export function handlerFields({
+  name,
+  executionAgentId,
+  trigger,
+  description,
+  limits,
+  handler,
+}: HookRuleDefinition) {
+  return {
+    name,
+    executionAgentId,
+    trigger: JSON.stringify(trigger),
+    options: JSON.stringify({ description, limits, handler }, null, 2),
+  }
+}
+
+export function handlerDraft(catalog: HookRuleCatalog, agent: unknown, instance: unknown) {
+  const selected = catalog.agents.find(entry => entry.agentId === agent)?.agentId
+  const hook = catalog.hooks.find(({ trigger, agentIds }) =>
+    trigger.type === 'plugin' && trigger.instanceId === instance && (!selected || agentIds.includes(selected)))
+  const agents = hook?.agentIds ?? catalog.agents.map(entry => entry.agentId)
+  return handlerFields({
+    name: 'My rule',
+    executionAgentId: selected ?? (!agent && agents.length === 1 ? agents[0] : ''),
+    trigger: hook?.trigger ?? (typeof instance === 'string' && instance
+      ? { type: 'plugin', instanceId: instance, hook: '' }
+      : { type: 'clock', cron: '0 9 * * *', timezone: 'UTC' }),
+    handler: { tools: [] },
+    limits: catalog.limits.defaultLimits,
+    description: '',
+    steps: [],
+  })
+}
+
+export function handlerRequest(fields: ReturnType<typeof handlerFields>, code: string): HookRuleDefinition {
+  const options = JSON.parse(fields.options)
+  if (!options?.handler || typeof options.handler !== 'object' || Array.isArray(options.handler))
+    throw new Error('Include handler with a tools list in the settings.')
+  return {
+    ...options,
+    name: fields.name,
+    executionAgentId: fields.executionAgentId,
+    trigger: JSON.parse(fields.trigger),
+    steps: [],
+    code,
+  }
+}
+
+export const handlerSignatures = [
+  'await cairn.startAgent({ prompt, key?, author?, ifBound?, deduplicationKey? })',
+  'await cairn.callTool(instanceId, tool, input)',
+  'await cairn.storeValue(name, value, key?)',
+  'await cairn.wait(seconds)',
+  'await cairn.steerConversation(key, message)',
+  'await cairn.answerQuestion(key, answer)',
+  'await cairn.cancelConversation(key)',
+]

@@ -45,6 +45,11 @@ pub(crate) struct Frame {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Cursor {
     pub frames: Vec<Frame>,
+    /// Handler replay compares each request before disclosing its recorded result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_values: Option<Map<String, Json>>,
     /// Hydrated from the latest completed step records; never duplicated in a checkpoint.
     #[serde(skip)]
     pub steps: Map<String, Json>,
@@ -95,6 +100,8 @@ impl Default for Cursor {
                 next: 0,
                 iteration: None,
             }],
+            calls: Vec::new(),
+            initial_values: None,
             steps: Map::new(),
             count: 0,
             authors: Vec::new(),
