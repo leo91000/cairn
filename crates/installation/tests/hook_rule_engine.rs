@@ -2644,15 +2644,73 @@ async fn handler_runs_on_events_and_replays_completed_calls_through_a_wait() {
 }
 
 #[tokio::test]
+async fn handler_checks_the_current_rule_value_after_a_newer_event_takes_over() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let definition = json!({
+        "name": "Latest scan",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": r#"
+            await cairn.storeValue('activeScan', event.id)
+            if (payload.author === 'bob') return
+            if (!await cairn.valueEquals('activeScan', event.id)) throw new Error('Missing write')
+            await cairn.wait(60)
+            if (values.activeScan !== undefined) throw new Error('Snapshot changed')
+            if (!await cairn.valueEquals('activeScan', event.id)) return
+            await cairn.storeValue('cursor', 'stale')
+        "#,
+        "steps": [],
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+
+    support_message(&f, "first", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    let listed = history(&f, OWNER, rule).await;
+    let first = &listed["triggerings"][0];
+    assert_eq!(first["status"], "waiting", "{listed}");
+
+    support_message(&f, "second", "bob").await;
+    engine::tick(&f.s).await.unwrap();
+    f.s.store
+        .write(|db| {
+            db.0.execute(
+                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='waiting'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    engine::tick(&f.s).await.unwrap();
+    let finished = detail(&f, OWNER, first).await;
+    assert_eq!(finished["status"], "completed", "{finished}");
+    assert_eq!(finished["actions"], 2, "{finished}");
+}
+
+#[tokio::test]
 async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
     let source = r#"
         const options = {channel: 'support', author: payload.author}
+        if (await cairn.valueEquals('started', true)) return
         await cairn.callTool(event.instanceId, 'grant_probe_post', options)
+        if (await cairn.valueEquals('started', null)) return
         await cairn.callTool(event.instanceId, 'grant_probe_post', {...options, retry:true})
         const started = await cairn.startAgent({prompt:'Hello', key:'support', author:payload.author})
         await cairn.storeValue('started', started.started)
+        if (!await cairn.valueEquals('started', true)) return
         await cairn.callTool(event.instanceId, 'undeclared', {})
     "#;
     let mut definition = json!({

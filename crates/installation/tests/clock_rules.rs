@@ -629,6 +629,15 @@ async fn run_now_records_a_capacity_refusal() {
 
 #[tokio::test]
 async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
+    check_clock_overlap(false).await;
+}
+
+#[tokio::test]
+async fn handler_clock_rule_skips_working_conversations_and_replays_its_guard() {
+    check_clock_overlap(true).await;
+}
+
+async fn check_clock_overlap(handler: bool) {
     let app = App::new().await;
 
     // 1. Preview schedule validates cron + timezone.
@@ -654,10 +663,25 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // 2. Create a cron Clock rule with !ruleConversationWorking guard.
-    let def = schedule_rule_definition(
+    let mut def = schedule_rule_definition(
         "Morning triage",
         &json!({ "type": "clock", "cron": "*/5 * * * *", "timezone": "UTC" }),
     );
+    if handler {
+        app.service
+            .code_mode
+            .use_worker(env!("CARGO_BIN_EXE_cairn").into());
+        def["handler"] = json!({ "tools": [] });
+        def["steps"] = json!([]);
+        def["code"] = json!(
+            r#"
+            if (await cairn.ruleConversationWorking()) return
+            await cairn.startAgent({prompt: 'Check inbox and summarize.'})
+            if (!await cairn.ruleConversationWorking()) throw new Error('Missing turn')
+            await cairn.storeValue('started', true)
+        "#
+        );
+    }
     let (status, created) = app
         .request(
             &app.owner,
@@ -688,6 +712,17 @@ async fn clock_cron_rule_catches_up_once_guards_overlap_and_runs_now() {
 
     // Tick the rules engine: should emit exactly ONE catch-up triggering and start 1 conversation.
     app.wait_for_clock_admission(&rule_id, missed).await;
+    if handler {
+        let rule = rule_id.clone();
+        let started: bool = app.service.store.read(move |db| {
+            Ok(db.0.query_row(
+                "SELECT EXISTS(SELECT 1 FROM hook_rule_values WHERE rule_id=? AND name='started' AND value='true')",
+                [rule],
+                |row| row.get(0),
+            )?)
+        }).await.unwrap();
+        assert!(started);
+    }
 
     let (status, chats) = app
         .request(&app.owner, "GET", "/api/chats", Value::Null)

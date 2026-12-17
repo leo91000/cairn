@@ -94,6 +94,8 @@ internal val handlerMethods =
         "startAgent",
         "callTool",
         "storeValue",
+        "ruleConversationWorking",
+        "valueEquals",
         "wait",
         "steerConversation",
         "answerQuestion",

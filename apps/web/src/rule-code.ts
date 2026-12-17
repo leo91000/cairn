@@ -172,6 +172,8 @@ export const handlerSignatures = [
   'await cairn.startAgent({ prompt, key?, author?, ifBound?, deduplicationKey? })',
   'await cairn.callTool(instanceId, tool, input)',
   'await cairn.storeValue(name, value, key?)',
+  'await cairn.ruleConversationWorking()',
+  'await cairn.valueEquals(name, expected)',
   'await cairn.wait(seconds)',
   'await cairn.steerConversation(key, message)',
   'await cairn.answerQuestion(key, answer)',

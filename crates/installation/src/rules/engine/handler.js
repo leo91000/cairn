@@ -2,6 +2,8 @@
 // The manager handles each call in order. No MCP operation is authorized.
 const invoke = (kind, args) => cairn.call(kind, JSON.parse(serializeRule(args, true)))
 const api = Object.freeze({
+  ruleConversationWorking: () => invoke('ruleConversationWorking', {}),
+  valueEquals: (name, expected) => invoke('valueEquals', { name, expected }),
   callTool: (instanceId, tool, input = {}) => invoke('callTool', { instanceId, tool, input }),
   startAgent: options => invoke('startAgent', options),
   steerConversation: (key, message) => invoke('steerConversation', { key, message }),

@@ -299,7 +299,9 @@ pub(super) fn handler_snapshot_problem(
     rule: &str,
     update: Option<(&str, &Json)>,
 ) -> Result<Option<cairn_contracts::HookRuleProblem>> {
-    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 67 + 1024;
+    // Each JSON entry takes 67 bytes for an action or 68 for a predicate.
+    // Keep the existing allowance, including 524 bytes for the cursor envelope.
+    const JOURNAL_RESERVE: usize = validation::MAX_STEPS as usize * 68 + 524;
 
     let mut values = db.hook_rule_values(rule)?;
     if let Some((name, value)) = update {
