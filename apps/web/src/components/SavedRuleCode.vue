@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { HookRuleDefinition } from '../../../../packages/contracts/generated/typescript/HookRuleDefinition'
 import { computed } from 'vue'
-import { displayRuleCode, savedDefinition } from '../rule-code'
+import { displayRuleCode, generatedSourceNotice, savedDefinition } from '../rule-code'
 
 const props = defineProps<{ definition: HookRuleDefinition }>()
 const saved = computed(() => savedDefinition(props.definition))
@@ -9,6 +9,9 @@ const saved = computed(() => savedDefinition(props.definition))
 
 <template>
   <div class="grid min-w-0 gap-3">
+    <p v-if="definition.code == null" class="text-sm text-muted">
+      {{ generatedSourceNotice }}
+    </p>
     <pre class="overflow-auto">{{ displayRuleCode(definition) }}</pre>
     <details v-if="definition.code != null">
       <summary class="cursor-pointer text-sm font-semibold">

@@ -107,11 +107,12 @@ abstract class RulesEditorCases {
     }
 
     @Test
-    fun largeIntegerLiteralsCannotBeRoundedByConversion() {
-        for (number in listOf("9007199254740993", "-9007199254740993")) {
+    fun lossyNumbersAreNeverOfferedAsJavaScript() {
+        for (number in listOf("9007199254740993", "-9007199254740993", "1.0", "1.0e2", "-0.0")) {
             val definition =
                 wireJson.parseToJsonElement("""{"steps":[{"value":[$number]}]}""").jsonObject
-            assertNotNull(ruleSource(definition).problem)
+            assertTrue(requireNotNull(ruleSource(definition).problem).contains("API"))
+            assertFalse(displayRuleSource(definition).contains("return rule("))
             assertTrue(displayRuleSource(definition).contains(number))
             val text = wireJson.parseToJsonElement("""{"steps":[{"value":"$number"}]}""").jsonObject
             assertNull(ruleSource(text).problem)

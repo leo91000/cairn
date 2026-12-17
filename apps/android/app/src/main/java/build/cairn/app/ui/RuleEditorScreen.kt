@@ -28,15 +28,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 private val formatted = Json { prettyPrint = true }
-private const val unsafeIntegerMessage =
-    "Cette règle contient un entier que JavaScript risque d’arrondir. Modifiez la définition d’origine avec l’API pour conserver sa valeur."
 
-private fun JsonElement.hasUnsafeInteger(): Boolean =
+private fun JsonElement.hasLossyNumber(): Boolean =
     when (this) {
-        is JsonObject -> values.any { it.hasUnsafeInteger() }
-        is JsonArray -> any { it.hasUnsafeInteger() }
+        is JsonObject -> values.any { it.hasLossyNumber() }
+        is JsonArray -> any { it.hasLossyNumber() }
         is JsonPrimitive ->
-            !isString && doubleOrNull?.let { kotlin.math.abs(it) > 9007199254740991.0 } == true
+            !isString &&
+                doubleOrNull?.let {
+                    kotlin.math.abs(it) > 9007199254740991.0 ||
+                        (longOrNull == null && it % 1.0 == 0.0)
+                } == true
     }
 
 private val prototypeKey = Regex("""([{,]\s*)"__proto__":""")
@@ -49,8 +51,11 @@ internal data class RuleSource(val text: String, val problem: String? = null)
 internal fun ruleSource(definition: JsonObject): RuleSource {
     val source = definition.text("code")
     if (source.isNotEmpty()) return RuleSource(source)
-    if (definition.hasUnsafeInteger())
-        return RuleSource(definition.toString(), unsafeIntegerMessage)
+    if (definition.hasLossyNumber())
+        return RuleSource(
+            definition.toString(),
+            "JavaScript risque de modifier un nombre ou son type CEL. Utilisez l’API pour conserver les valeurs et les types d’origine.",
+        )
 
     fun fits(code: String): Boolean =
         code.toByteArray().size <= 320_000 &&

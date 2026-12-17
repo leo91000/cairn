@@ -1,6 +1,10 @@
 import type { HookRuleCatalog } from '../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleDefinition } from '../../../packages/contracts/generated/typescript/HookRuleDefinition'
 
+// The browser already parsed 1.0 and 1 as the same number. Only the
+// installation can check a conversion against the original stored version.
+export const generatedSourceNotice = 'Generated from a structured rule. Copying this code can turn 1.0 into 1 and change CEL results. Use the structured API to preserve numeric types.'
+
 const unsafeIntegerMessage = 'This rule contains an integer outside JavaScript’s safe range. To avoid rounding it, edit the original definition through the API.'
 
 function unsafeInteger(value: unknown) {

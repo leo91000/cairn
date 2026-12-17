@@ -22,6 +22,7 @@ import { api, ApiError, notify } from '../api'
 import ClockPreview from '../components/ClockPreview.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import SavedRuleCode from '../components/SavedRuleCode.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
@@ -29,7 +30,7 @@ import { sameRuleDefinition } from '../hook-rules'
 import { ArrowLeft } from '../icons'
 import { rulePreview } from '../page-previews'
 import {
-  displayRuleCode,
+  generatedSourceNotice,
   ruleCode,
   signatures,
   starterCode,
@@ -306,7 +307,7 @@ onBeforeUnmount(() => {
           Save my draft as the next version
         </UiButton>
       </div>
-      <pre v-if="comparingConflict" class="overflow-x-auto text-xs">{{ displayRuleCode(conflict.definition) }}</pre>
+      <SavedRuleCode v-if="comparingConflict" :definition="conflict.definition" class="text-xs" />
     </section>
     <div v-if="catalog && original" class="grid min-h-0 flex-1 gap-4 overflow-auto lg:grid-cols-[minmax(0,1fr)_20rem]">
       <section class="flex min-h-[24rem] min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-raised">
@@ -326,6 +327,9 @@ onBeforeUnmount(() => {
           @keydown.meta.enter.prevent="check()"
         />
         <div class="max-h-40 overflow-auto border-t border-line px-4 py-3 text-sm" aria-live="polite">
+          <p v-if="rule && rule.definition.code == null" class="m-0! text-muted">
+            {{ generatedSourceNotice }}
+          </p>
           <div v-if="validationError" class="text-danger" role="alert">
             {{ validationError }}
           </div>

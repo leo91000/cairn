@@ -505,8 +505,11 @@ If an older definition contains an integer outside JavaScript’s safe range,
 use the structured API with a client that preserves large integers. Both editors
 block conversion to prevent rounding. When a stored literal is a whole-valued
 double such as `1.0`, JavaScript would change its CEL type to `int`. The
-installation blocks conversion in that case too. Use the structured API with
-a client that preserves numeric types. They also direct you to the structured API
+installation blocks conversion in that case too. Android checks the stored
+number before generating source. Browsers read both `1.0` and `1` as `1`, so
+the web editor and saved versions flag generated code. To copy these rules,
+use the structured API with a client that preserves numeric types. Both
+editors also direct you to the structured API
 if even compact source would exceed the 320,000-byte source limit or the
 524,288-byte combined version limit. Saving creates a new version.
 

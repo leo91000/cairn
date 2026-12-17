@@ -31,6 +31,7 @@ for (const selection of ['manual', 'automatic'] as const) {
       .filter({ hasText: `Version ${number} ·` })
     await inline.getByRole('button', { name: 'Versions', exact: true }).press('Enter')
     await versions(inline, 1).getByText('View this version’s code', { exact: true }).press('Enter')
+    await expect(versions(inline, 1).getByText(/Use the structured API to preserve numeric types/)).toBeVisible()
     await expect(versions(inline, 1).getByText('Acknowledge the message', { exact: false })).toBeVisible()
 
     for (const [width, detail] of [[1180, sheet], [1181, inline]] as const) {
@@ -202,9 +203,12 @@ test('rules show the actual saved code, creator controls and real triggering his
   await expect(page.locator('details[open] pre').filter({ hasText: 'Received: Could you help with this request?' })).toBeVisible()
   await expect(page.getByRole('link', { name: /Plugin-supplied link/ })).toHaveCount(0)
   await page.screenshot({ path: testInfo.outputPath('rules-history.png') })
+  const generated = page.getByText(/Copying this code can turn 1\.0 into 1/).first()
   await page.getByRole('button', { name: 'Code', exact: true }).click()
+  await expect(generated).toBeVisible()
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveValue(/Support messages/)
+  await expect(generated).toBeVisible()
   await expect(page.getByRole('button', { name: 'Save version', exact: true })).toBeEnabled()
   await page.screenshot({ path: testInfo.outputPath('rules-editor-page.png'), animations: 'disabled' })
   expect(pageErrors).toEqual([])
