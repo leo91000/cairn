@@ -2,7 +2,7 @@ import type { HookRuleDefinition } from '../../../packages/contracts/generated/t
 import type { RuleNode } from '../../../packages/contracts/generated/typescript/RuleNode'
 import { expect, it } from 'vitest'
 import { sameRuleDefinition } from '../src/hook-rules'
-import { displayRuleCode, ruleCode } from '../src/rule-code'
+import { displayRuleCode, ruleCode, savedDefinition } from '../src/rule-code'
 import { scheduledTimestamp } from '../src/schedule-time'
 
 const action: RuleNode = {
@@ -102,6 +102,14 @@ it('directs the user to the structured API when even compact code exceeds the ve
   }
   expect(ruleCode(snapshot).problem).toContain('structured API')
   expect(displayRuleCode(snapshot)).toContain(JSON.stringify(snapshot))
+})
+
+it('shows numeric literals in compiled code and warns when JSON parsing may have rounded them', () => {
+  const snapshot = JSON.parse('{"code":"return original()","steps":[{"value":9007199254740992}]}')
+  const saved = savedDefinition(snapshot)
+  expect(saved.unsafe).toBe(true)
+  expect(JSON.parse(saved.json)).toEqual({ steps: [{ value: 2 ** 53 }] })
+  expect(savedDefinition(definition()).unsafe).toBe(false)
 })
 
 it('rejects unsafe legacy integers even when JSON parsing already rounded them', () => {

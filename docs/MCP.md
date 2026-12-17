@@ -512,8 +512,26 @@ return { nextCursor, versions: versions.map(({ version, definition }) => ({
 })) }
 ```
 
-To inspect a large version, pass its page cursor and return only that version’s
-`definition.code` or `definition.steps` from `execute`.
+For a large version, use `execute.input` to pass `ruleId`, the page’s starting
+`cursor` (omit on page one), `version` and an initial `offset` of zero. Return
+bounded slices so even escape-heavy strings fit. Keep the page and version
+fixed and pass each `nextOffset` back until it is null. A new version may move
+the first page. If that happens, locate the requested version again.
+
+```text
+const { ruleId, cursor, version, offset } = input
+const page = await cairn.call("list_hook_rule_versions", { ruleId, cursor })
+const saved = page.versions.find(entry => entry.version === version)
+if (!saved) throw new Error("Locate the version again")
+const text = saved.definition.code ?? JSON.stringify(saved.definition.steps)
+let end = Math.min(offset + 16000, text.length)
+if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--
+const part = text.slice(offset, end)
+return { version, offset, part, nextOffset: end < text.length ? end : null }
+```
+
+For large writes, pass source or definitions as data in `execute.input`.
+Keep the function body short and return only the fields you need.
 
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,

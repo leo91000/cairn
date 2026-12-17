@@ -511,7 +511,9 @@ if even compact source would exceed the 320,000-byte source limit or the
 524,288-byte combined version limit. Saving creates a new version.
 
 Use **Saved compiled rule** to inspect the exact steps that run, even if checking
-the program again would produce different values. The Versions tab loads older
+the program again would produce different values. Web flags numbers outside the
+safe integer range. To inspect these exactly, read the raw HTTP version response
+with a lossless JSON parser. The Versions tab loads older
 snapshots on demand. HTTP and MCP return the newest versions first, up to 50
 versions or 300,000 bytes of definitions per page. A larger version is returned alone.
 Pass

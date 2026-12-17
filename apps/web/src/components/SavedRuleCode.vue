@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import type { HookRuleDefinition } from '../../../../packages/contracts/generated/typescript/HookRuleDefinition'
+import { computed } from 'vue'
 import { displayRuleCode, savedDefinition } from '../rule-code'
 
-defineProps<{ definition: HookRuleDefinition }>()
+const props = defineProps<{ definition: HookRuleDefinition }>()
+const saved = computed(() => savedDefinition(props.definition))
 </script>
 
 <template>
@@ -12,7 +14,10 @@ defineProps<{ definition: HookRuleDefinition }>()
       <summary class="cursor-pointer text-sm font-semibold">
         Saved compiled rule
       </summary>
-      <pre class="mt-3 overflow-auto text-xs">{{ savedDefinition(definition) }}</pre>
+      <p v-if="saved.unsafe" class="mt-3 text-sm text-muted">
+        Large integers may be rounded in this view. For exact values, read the version through the structured API with a lossless JSON parser.
+      </p>
+      <pre class="mt-3 overflow-auto text-xs">{{ saved.json }}</pre>
     </details>
   </div>
 </template>

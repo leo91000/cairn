@@ -291,6 +291,7 @@ abstract class RulesCreationCases {
     ) {
         val id = "da2dd0ad-91ce-4566-b426-77c03628f59e"
         val unavailable = AtomicBoolean(true)
+        val catalogUnavailable = AtomicBoolean(false)
 
         val failureMessage =
             if (reject) "Creation rejected"
@@ -350,7 +351,11 @@ abstract class RulesCreationCases {
                             }
                             return json("""{"definition":$snapshot,"problems":[],"warnings":[]}""")
                         }
-                        if (path.endsWith("/hook-rules/catalog")) return json(catalog)
+                        if (path.endsWith("/hook-rules/catalog")) {
+                            if (catalogUnavailable.get())
+                                return json("""{"error":"Catalog unavailable"}""", 503)
+                            return json(catalog)
+                        }
                         if (request.method == "POST" && path.endsWith("/hook-rules")) {
                             val body =
                                 wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
@@ -474,9 +479,18 @@ abstract class RulesCreationCases {
                 val latest = "return rule({ name: 'Latest draft' })"
                 if (!replace) editor.performTextReplacement(latest)
                 if (restore) {
+                    catalogUnavailable.set(true)
                     restoration.emulateSavedInstanceStateRestore()
+                    val retry = "Réessayer le chargement"
                     waitFor {
-                        compose.onAllNodesWithTag("rule-code").fetchSemanticsNodes().isNotEmpty()
+                        compose.onAllNodesWithText(retry).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    editor.assertTextContains(latest)
+                    save.assertIsNotEnabled()
+                    catalogUnavailable.set(false)
+                    compose.onNodeWithText(retry).performScrollTo().performClick()
+                    waitFor {
+                        compose.onAllNodesWithText(retry).fetchSemanticsNodes().isEmpty()
                     }
                     editor.assertTextContains(latest)
                 }

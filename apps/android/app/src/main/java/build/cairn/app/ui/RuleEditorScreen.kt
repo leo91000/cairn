@@ -171,14 +171,16 @@ fun RuleEditorScreen(
     var creationDefinition by retained.creation
     val targetRuleId = ruleId.ifBlank { recoveredRuleId }
     val creationId = rememberSaveable(cacheScope, ruleId) { java.util.UUID.randomUUID().toString() }
-    var catalog by remember(cacheScope) { mutableStateOf<HookRuleCatalog?>(null) }
+    var catalog by remember(cacheScope, ruleId) { mutableStateOf<HookRuleCatalog?>(null) }
+    var loadAttempt by remember(cacheScope, ruleId) { mutableIntStateOf(0) }
+    var loadFailed by remember(cacheScope, ruleId) { mutableStateOf(false) }
     var loading by remember { mutableStateOf(true) }
     var checking by remember { mutableStateOf(false) }
     var checked by remember { mutableStateOf(false) }
     var validationError by remember { mutableStateOf("") }
     var validationAttempt by remember { mutableIntStateOf(0) }
     var saving by remember { mutableStateOf(false) }
-    var canEdit by remember { mutableStateOf(true) }
+    var canEdit by remember(cacheScope, ruleId) { mutableStateOf(false) }
     var problems by remember { mutableStateOf<List<HookRuleProblem>>(emptyList()) }
     var warnings by remember { mutableStateOf<List<String>>(emptyList()) }
     var error by remember { mutableStateOf("") }
@@ -194,11 +196,13 @@ fun RuleEditorScreen(
         }
     }
     BackHandler { leave() }
-    LaunchedEffect(ruleId, cacheScope) {
+    LaunchedEffect(ruleId, cacheScope, loadAttempt) {
         loading = true
+        loadFailed = false
+        canEdit = false
+        error = ""
         try {
             val loaded: HookRuleCatalog = vm.api.get("/hook-rules/catalog")
-            catalog = loaded
             val rule: JsonObject? =
                 if (targetRuleId.isBlank()) null
                 else vm.api.get("/hook-rules/${segment(targetRuleId)}")
@@ -207,7 +211,6 @@ fun RuleEditorScreen(
                     "Un accès à un agent est nécessaire pour créer une règle. Demandez-le au propriétaire."
                 return@LaunchedEffect
             }
-            canEdit = rule == null || rule.allowed("edit")
             if (original.isEmpty()) {
                 val source =
                     if (rule == null) RuleSource(starterCode(loaded, agentFilter, instanceFilter))
@@ -221,9 +224,12 @@ fun RuleEditorScreen(
                 revision = rule?.text("revision").orEmpty()
                 loadedVersion = rule?.text("version")?.toIntOrNull() ?: 0
             }
+            catalog = loaded
+            canEdit = rule == null || rule.allowed("edit")
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            error = e.message.orEmpty()
+            loadFailed = true
+            error = e.message.orEmpty().ifBlank { "Le chargement a échoué." }
         } finally {
             loading = false
         }
@@ -273,6 +279,7 @@ fun RuleEditorScreen(
             problems.isEmpty() &&
             definition?.text("code") == draft &&
             canEdit &&
+            catalog != null &&
             !saving &&
             !loading
     fun save() {
@@ -405,11 +412,15 @@ fun RuleEditorScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
-            if (!canEdit) Text("Seul le créateur peut modifier cette règle.")
+            if (loadFailed) {
+                TextButton(onClick = { loadAttempt++ }) { Text("Réessayer le chargement") }
+            }
+            if (catalog != null && !canEdit) Text("Seul le créateur peut modifier cette règle.")
             if (retained.problem.value.isNotBlank()) {
                 Text(retained.problem.value, color = MaterialTheme.colorScheme.error)
-                CopyButton("Copier le brouillon", draft, sensitive = true)
             }
+            if ((loadFailed || retained.problem.value.isNotBlank()) && draft.isNotEmpty())
+                CopyButton("Copier le brouillon", draft, sensitive = true)
             conflict?.let { latest ->
                 Text(
                     "La version ${latest.text("version")} a été enregistrée pendant votre modification. Votre brouillon est conservé."
@@ -447,7 +458,7 @@ fun RuleEditorScreen(
                     Text("Enregistrer mon brouillon à la suite")
                 }
             }
-            if (catalog != null && original.isNotBlank()) {
+            if (original.isNotBlank() || draft.isNotEmpty()) {
                 OutlinedTextField(
                     value = draft,
                     onValueChange = {

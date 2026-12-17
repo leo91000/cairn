@@ -53,7 +53,12 @@ export function displayRuleCode(definition: HookRuleDefinition) {
 }
 
 export function savedDefinition({ code: _code, ...definition }: HookRuleDefinition) {
-  return JSON.stringify(definition, (_, value) => unsafeInteger(value) ? '[unsafe integer]' : value, 2)
+  let unsafe = false
+  const json = JSON.stringify(definition, (_, value) => {
+    unsafe ||= unsafeInteger(value)
+    return value
+  }, 2)
+  return { json, unsafe }
 }
 
 export function starterCode(catalog: HookRuleCatalog, agent: unknown, instance: unknown) {
