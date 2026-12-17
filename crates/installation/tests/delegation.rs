@@ -701,16 +701,30 @@ async fn a_parked_wait_recovering_after_restart_yields_the_only_slot() {
 
 #[tokio::test]
 async fn parked_ancestors_with_held_followups_yield_the_only_slot() {
-    verify_parked_parent(false, true).await;
+    verify_parked_parent(ParkedParent::Ready, true).await;
 }
 
 #[tokio::test]
 async fn a_completed_provider_yields_its_slot_during_cleanup_with_or_without_followups() {
-    verify_parked_parent(true, false).await;
-    verify_parked_parent(true, true).await;
+    for state in [
+        ParkedParent::Closing,
+        ParkedParent::Restarted,
+        ParkedParent::Fencing,
+    ] {
+        verify_parked_parent(state, false).await;
+        verify_parked_parent(state, true).await;
+    }
 }
 
-async fn verify_parked_parent(recovering: bool, follow_up: bool) {
+#[derive(Clone, Copy)]
+enum ParkedParent {
+    Ready,
+    Closing,
+    Restarted,
+    Fencing,
+}
+
+async fn verify_parked_parent(state: ParkedParent, follow_up: bool) {
     let f = Fixture::new(true).await;
     let root = f.conversation(MAIN_AGENT_ID).await;
     let first = f
@@ -736,11 +750,24 @@ async fn verify_parked_parent(recovering: bool, follow_up: bool) {
     .unwrap();
     f.finish(&child).await;
     let leaf = f.running(text(&nested, "chatId")).await;
-    if recovering {
+    let queued = matches!(state, ParkedParent::Restarted | ParkedParent::Fencing);
+    if matches!(state, ParkedParent::Fencing) {
+        f.s.store
+            .save_checkpoint_boundary(
+                &child.run,
+                json!({
+                    "launched": true, "completed": true, "settled": { "status": "succeeded" },
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    if !matches!(state, ParkedParent::Ready) {
         f.s.store
             .change_run(
                 &child.run,
                 cairn_installation::runs::RunChanges {
+                    status: queued.then_some(cairn_contracts::RunStatus::Queued),
                     recovery_pending: Some(true),
                     ..Default::default()
                 },
@@ -750,7 +777,7 @@ async fn verify_parked_parent(recovering: bool, follow_up: bool) {
     }
     assert_eq!(
         f.s.store.run(&child.chat).await.unwrap()["status"],
-        "succeeded"
+        if queued { "queued" } else { "succeeded" }
     );
     f.delegate(&leaf, json!({"task":"Check the schema"}))
         .await

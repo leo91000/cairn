@@ -58,14 +58,34 @@ pub(crate) fn descendants(db: &Db<'_>, id: &str) -> Result<Vec<String>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-// An old remote provider still consumes a slot until fenced. Recovery that
-// only needs to retire a completed environment does not.
-fn unfinished_provider(db: &Db<'_>, id: &str) -> Result<bool> {
-    Ok(crate::worker::checkpoint::RunCheckpoint::load_in(db, id)?
-        .is_some_and(|checkpoint| checkpoint.launched() && !checkpoint.completed()))
+// A restart can put both an unlaunched turn and a completed turn awaiting
+// cleanup back in the queue. Only the former needs a new provider slot.
+enum Recovery {
+    Pending,
+    Unfenced,
+    Settling(RunStatus),
 }
 
-fn queue_needs_slot(db: &Db<'_>, id: &str) -> Result<bool> {
+fn recovery(db: &Db<'_>, id: &str) -> Result<Recovery> {
+    let Some(saved) = crate::worker::checkpoint::RunCheckpoint::load_in(db, id)? else {
+        return Ok(Recovery::Pending);
+    };
+    if saved.launched() && !saved.completed() {
+        return Ok(Recovery::Unfenced);
+    }
+    if saved.turn_pending == Some(true) {
+        return Ok(Recovery::Pending);
+    }
+    if let Some(outcome) = saved.settled() {
+        return Ok(Recovery::Settling(outcome.status));
+    }
+    if saved.completed() && !saved.provider_failed() {
+        return Ok(Recovery::Settling(RunStatus::Succeeded));
+    }
+    Ok(Recovery::Pending)
+}
+
+fn queue_needs_slot(db: &Db<'_>, id: &str, outcome: Option<RunStatus>) -> Result<bool> {
     let Some(chat) = db.conversation(id)?.filter(|chat| chat.wakeup.is_some()) else {
         return Ok(true);
     };
@@ -75,6 +95,9 @@ fn queue_needs_slot(db: &Db<'_>, id: &str) -> Result<bool> {
     // Estimate which input can run once cleanup finishes. Only the local copy
     // changes. The scheduler still requires recovery to actually finish.
     run["recoveryPending"] = false.into();
+    if let Some(status) = outcome {
+        run["status"] = status.as_str().into();
+    }
     Ok(
         !chats::continuation::retirement_blocks_wait(db, &chat, &run)?
             && !chats::continuation::holds_queue(db, &chat, Some(&run))?,
@@ -86,7 +109,7 @@ fn queue_needs_slot(db: &Db<'_>, id: &str) -> Result<bool> {
 fn demand(db: &Db<'_>, root: &str, caller: &str) -> Result<usize> {
     let query = format!(
         "{TREE}
-        SELECT t.id, coalesce(e.status IN ('running','queued'),0) AS executing,
+        SELECT t.id, e.status,
             coalesce(e.recovery_pending=1 AND e.status<>'waiting',0) AS recovering,
             c.paused=0 AND EXISTS(
                 SELECT 1 FROM chat_messages m WHERE m.chat_id=t.id
@@ -94,20 +117,31 @@ fn demand(db: &Db<'_>, root: &str, caller: &str) -> Result<usize> {
         FROM tree t JOIN conversations c ON c.id=t.id
         LEFT JOIN conversation_executions e ON e.chat_id=t.id
         WHERE t.id NOT IN (?1,?2) AND c.lifecycle='active'
-        AND (executing OR recovering OR pending_input)"
+        AND (e.status IN ('running','queued') OR recovering OR pending_input)"
     );
     let mut statement = db.0.prepare_cached(&query)?;
     let mut rows = statement.query([root, caller])?;
     let mut busy = 0;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let executing: bool = row.get(1)?;
+        let status: Option<String> = row.get(1)?;
         let recovering: bool = row.get(2)?;
         let pending: bool = row.get(3)?;
-        if executing
-            || (recovering && unfinished_provider(db, &id)?)
-            || (pending && queue_needs_slot(db, &id)?)
-        {
+        let outcome = if recovering {
+            match recovery(db, &id)? {
+                Recovery::Unfenced => {
+                    busy += 1;
+                    continue;
+                }
+                Recovery::Settling(status) => Some(status),
+                Recovery::Pending => None,
+            }
+        } else {
+            None
+        };
+        let executing = status.as_deref() == Some("running")
+            || (status.as_deref() == Some("queued") && outcome.is_none());
+        if executing || (pending && queue_needs_slot(db, &id, outcome)?) {
             busy += 1;
         }
     }
@@ -221,7 +255,9 @@ pub(crate) fn can_launch(db: &Db<'_>, id: &str, active: &HashSet<String>) -> Res
     let mut occupied = 0;
     while let Some(row) = rows.next()? {
         let child: String = row.get(0)?;
-        if active.contains(&child) || (row.get::<_, bool>(1)? && unfinished_provider(db, &child)?) {
+        if active.contains(&child)
+            || (row.get::<_, bool>(1)? && matches!(recovery(db, &child)?, Recovery::Unfenced))
+        {
             occupied += 1;
             if occupied >= maximum {
                 return Ok(false);
