@@ -90,14 +90,18 @@ async fn managed(f: &Fixture, parent: &Actor) -> Actor {
     managed_as(f, parent, text(&f.agent, "id")).await
 }
 
-async fn managed_as(f: &Fixture, parent: &Actor, agent: &str) -> Actor {
-    let created = delegated_call(
+async fn create_as(f: &Fixture, parent: &Actor, agent: &str) -> Value {
+    delegated_call(
         f,
         &parent.configuration,
         "create_chat",
         json!({ "agentId": agent }),
     )
-    .await;
+    .await
+}
+
+async fn managed_as(f: &Fixture, parent: &Actor, agent: &str) -> Actor {
+    let created = create_as(f, parent, agent).await;
     assert_ne!(created["result"]["isError"], true, "{created}");
     let chat_id = created["result"]["structuredContent"]["result"]["id"]
         .as_str()
@@ -624,18 +628,28 @@ async fn concurrent_opposing_directions_commit_only_one_acyclic_effect() {
 
 #[tokio::test]
 async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backends() {
-    for backend in ["native", "firecracker"] {
+    for (backend, task_edges) in [
+        ("native", 0),
+        ("firecracker", 0),
+        ("native", 19),
+        ("firecracker", 19),
+    ] {
         let f = fixture(backend).await;
         let accepted = root(&f).await;
         let refused = root(&f).await;
         let mut previous = Value::Null;
         let mut last = Value::Null;
-        // The destination plus fifteen stored ancestors is sixteen scopes.
-        for _ in 0..15 {
+        // Interleave tasks between installation edges. One historical edge
+        // has no explicit access marker and must still count as installation.
+        for index in 0..15 + task_edges {
             let mut run = f.run();
             run["status"] = "running".into();
             run["nativeParentChatId"] = previous;
-            run["nativeParentAccess"] = "installation".into();
+            if (7..7 + task_edges).contains(&index) {
+                run["nativeParentAccess"] = "delegation".into();
+            } else if task_edges == 0 || index != 2 {
+                run["nativeParentAccess"] = "installation".into();
+            }
             add_conversation_run_fixture(&f.service.store, &mut run).await;
             previous = run["chatId"].clone();
             last = run;
@@ -651,6 +665,9 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             run: last,
             configuration,
         };
+        let created = create_as(&f, &caller, text(&f.agent, "id")).await;
+        assert_ne!(created["result"]["isError"], true, "{backend}: {created}");
+
         let response = send(&f, &caller, &accepted, &id()).await;
         assert_ne!(response["result"]["isError"], true, "{backend}: {response}");
         let saved = f
@@ -676,7 +693,11 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             .await
             .unwrap();
         let over_limit = Actor {
-            chat: Value::Null,
+            chat: f
+                .service
+                .conversation_boundary(text(&extra, "chatId"))
+                .await
+                .unwrap(),
             run: extra,
             configuration,
         };
@@ -687,6 +708,9 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             .await
             .unwrap();
         let before_messages = messages(&f, &refused).await;
+        let created = create_as(&f, &over_limit, text(&f.agent, "id")).await;
+        assert_eq!(created["result"]["isError"], true, "{backend}: {created}");
+
         let response = send(&f, &over_limit, &refused, &id()).await;
         assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
         assert_eq!(
@@ -698,7 +722,77 @@ async fn directing_authority_keeps_the_sixteen_scope_depth_bound_on_both_backend
             before
         );
         assert_eq!(messages(&f, &refused).await, before_messages);
+
+        let (status, empty) = f
+            .call(
+                &f.trusted,
+                "POST",
+                "/api/chats",
+                json!({ "agentId": f.agent["id"] }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let response = delegated_call(
+            &f,
+            &over_limit.configuration,
+            "send_chat_message",
+            json!({
+                "chatId": empty["id"],
+                "message": { "id": id(), "text": "First turn" },
+            }),
+        )
+        .await;
+        assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
+        let chat_id = text(&empty, "id").to_owned();
+        assert!(
+            f.service
+                .store
+                .read(move |db| Ok(db.conversation_messages(&chat_id)?.is_empty()))
+                .await
+                .unwrap()
+        );
+
+        // Task delegation remains available at the installation boundary.
+        // Directing even that same child through management still costs a scope.
+        let task = delegated(&f, &over_limit).await;
+        let response = send(&f, &over_limit, &task, &id()).await;
+        assert_eq!(response["result"]["isError"], true, "{backend}: {response}");
+
+        if backend == "firecracker" {
+            check_mixed_vm_depth(&f, &refused, &over_limit).await;
+        }
     }
+}
+
+async fn check_mixed_vm_depth(f: &Fixture, shallow: &Actor, deep: &Actor) {
+    // The target keeps its shallow parent. The caller must pass its own check.
+    let task = delegated(f, shallow).await;
+    let before = messages(f, &task).await;
+    let response = send(f, deep, &task, &id()).await;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert_eq!(messages(f, &task).await, before);
+    let saved = f
+        .service
+        .store
+        .run(text(&task.run, "chatId"))
+        .await
+        .unwrap();
+    assert_eq!(saved["nativeParentChatId"], shallow.run["chatId"]);
+    assert_eq!(saved["nativeProvenanceUnknown"], false);
+
+    // In-budget mixed direction is allowed, but losing native authority
+    // must not erase the existing chain for subsequent VM management.
+    let response = send(f, shallow, deep, &id()).await;
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let saved = f
+        .service
+        .store
+        .run(text(&deep.run, "chatId"))
+        .await
+        .unwrap();
+    assert_eq!(saved["nativeProvenanceUnknown"], true);
+    let created = create_as(f, deep, text(&f.agent, "id")).await;
+    assert_eq!(created["result"]["isError"], true, "{created}");
 }
 
 #[tokio::test]
