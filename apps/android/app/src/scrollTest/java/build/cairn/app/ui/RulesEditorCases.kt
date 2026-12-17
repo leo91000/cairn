@@ -1,12 +1,21 @@
 package build.cairn.app.ui
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import build.cairn.app.data.*
 import kotlinx.serialization.json.*
 import org.junit.*
 import org.junit.Assert.*
+
+internal fun SemanticsNodeInteraction.ruleLayout(): AnnotatedString {
+    val layouts = mutableListOf<TextLayoutResult>()
+    performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+    return layouts.single().layoutInput.text
+}
 
 abstract class RulesEditorCases {
     @get:Rule val compose = createComposeRule()
@@ -22,9 +31,37 @@ abstract class RulesEditorCases {
         compose.setContent {
             CairnTheme { Column { SavedRuleSource(definition) } }
         }
-        compose.onNodeWithText(code).assertIsDisplayed()
+        val shown = compose.onNodeWithText(code).assertIsDisplayed().ruleLayout()
+        assertEquals(code, shown.text)
+        assertTrue(shown.spanStyles.map { it.item.color }.distinct().size >= 3)
         compose.onNodeWithText("Voir la règle compilée enregistrée").performClick()
-        compose.onNodeWithText("{\n    \"name\": \"⏰\"\n}").assertIsDisplayed()
+        val json =
+            compose.onNodeWithText("{\n    \"name\": \"⏰\"\n}").assertIsDisplayed().ruleLayout()
+        assertEquals(
+            listOf("\"name\"", "\"⏰\""),
+            json.spanStyles.map { json.text.substring(it.start, it.end) },
+        )
+    }
+
+    @Test
+    fun draftColorsKeepOriginalOffsetsAndBoundLargeInputs() {
+        lateinit var syntax: RuleSyntax
+        compose.setContent { CairnTheme { syntax = rememberRuleSyntax() } }
+        val code = "/* ⏰\n */ const n = 42; log('it\\'s //') // test"
+        val draft = syntax.filter(AnnotatedString(code))
+        assertEquals(code, draft.text.text)
+        assertEquals(
+            listOf("/* ⏰\n */", "const", "42", "log", "'it\\'s //'", "// test"),
+            draft.text.spanStyles.map { code.substring(it.start, it.end) },
+        )
+        for (offset in 0..code.length) {
+            assertEquals(offset, draft.offsetMapping.originalToTransformed(offset))
+            assertEquals(offset, draft.offsetMapping.transformedToOriginal(offset))
+        }
+        for (large in listOf("//".padEnd(64001), "1,".repeat(4097))) {
+            val text = AnnotatedString(large)
+            assertSame(text, syntax.highlight(text))
+        }
     }
 
     @Test

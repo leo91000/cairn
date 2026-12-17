@@ -16,6 +16,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.TextFieldValue
@@ -128,9 +129,16 @@ internal fun ruleTextPages(source: String): List<String> {
 }
 
 @Composable
-internal fun RuleSourceView(source: String) {
+internal fun RuleSourceView(source: String, syntax: RuleSyntax? = rememberRuleSyntax()) {
     val pages = remember(source) { ruleTextPages(source) }
     var page by remember(source) { mutableIntStateOf(0) }
+    // Highlight before paging so comments and strings may span page boundaries.
+    val highlighted =
+        remember(source, syntax) {
+            val text = AnnotatedString(source)
+            syntax?.highlight(text) ?: text
+        }
+    val start = pages.take(page).sumOf { it.length }
     if (pages.size > 1) {
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             TextButton(onClick = { page-- }, enabled = page > 0) { Text("Précédent") }
@@ -140,7 +148,7 @@ internal fun RuleSourceView(source: String) {
     }
     SelectionContainer {
         Text(
-            pages[page],
+            highlighted.subSequence(start, start + pages[page].length),
             Modifier.fillMaxWidth(),
             fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.bodySmall,
@@ -608,6 +616,7 @@ fun RuleEditorScreen(
                     onValueChange = ::edit,
                     modifier = Modifier.fillMaxWidth().testTag("rule-code"),
                     label = { Text("Code JavaScript") },
+                    visualTransformation = rememberRuleSyntax(),
                     readOnly = !canEdit,
                     minLines = 12,
                     maxLines = 24,
@@ -712,7 +721,7 @@ fun RuleEditorScreen(
                     Text("Agents", style = MaterialTheme.typography.titleMedium)
                     for (agent in loaded.agents) {
                         Text(agent.name)
-                        RuleSourceView(agent.agentId)
+                        RuleSourceView(agent.agentId, syntax = null)
                     }
                     Text("Catalogue", style = MaterialTheme.typography.titleMedium)
                     RuleSourceView(formatted.encodeToString(HookRuleCatalog.serializer(), loaded))

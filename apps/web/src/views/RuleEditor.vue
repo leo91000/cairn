@@ -6,7 +6,6 @@ import type { HookRuleProblem } from '../../../../packages/contracts/generated/t
 import type { HookRuleWarning } from '../../../../packages/contracts/generated/typescript/HookRuleWarning'
 import {
   computed,
-  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -23,10 +22,12 @@ import { api, ApiError, notify } from '../api'
 import ClockPreview from '../components/ClockPreview.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import RuleCodeInput from '../components/RuleCodeInput.vue'
 import SavedRuleCode from '../components/SavedRuleCode.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
+import { highlight } from '../highlight-core'
 import { sameRuleDefinition } from '../hook-rules'
 import { ArrowLeft } from '../icons'
 import { rulePreview } from '../page-previews'
@@ -60,37 +61,6 @@ const fields = ref<ReturnType<typeof handlerFields> | null>(null)
 const draft = computed(() => JSON.stringify([fields.value, code.value]))
 const dirty = computed(() => !!original.value && draft.value !== original.value)
 
-const editor = ref<HTMLTextAreaElement>()
-const caret = ref(-1)
-const prefix = computed(() => {
-  if (!fields.value || caret.value < 0 || /[\w$]/.test(code.value[caret.value] ?? ''))
-    return null
-  return /\bcairn\.([a-z]*)$/i.exec(code.value.slice(Math.max(0, caret.value - 32), caret.value))?.[1] ?? null
-})
-const completions = computed(() => prefix.value === null
-  ? []
-  : handlerSignatures
-      .map(signature => signature.slice('await cairn.'.length).split('(')[0])
-      .filter(name => name.startsWith(prefix.value ?? '') && name !== prefix.value))
-
-function updateCaret() {
-  const field = editor.value
-  caret.value = field && field.selectionStart === field.selectionEnd ? field.selectionStart : -1
-}
-
-async function complete(name: string) {
-  if (prefix.value === null)
-    return
-  const start = caret.value - prefix.value.length
-  const suffix = code.value.slice(caret.value)
-  code.value = code.value.slice(0, start) + name + (suffix.startsWith('(') ? '' : '()') + suffix
-  const position = start + name.length + 1
-  caret.value = -1
-  await nextTick()
-  editor.value?.focus()
-  editor.value?.setSelectionRange(position, position)
-}
-
 function legacyBuilder() {
   if (!catalog.value || rule.value || draft.value !== original.value)
     return
@@ -110,10 +80,11 @@ let generation = 0
 let timer: ReturnType<typeof setTimeout>
 
 const ready = computed(() => !!definition.value && definition.value.code === code.value && !checking.value && !problems.value.length && (!rule.value || rule.value.allowed.edit))
-const compiled = computed(() => {
+const compiledHtml = computed(() => {
   if (!definition.value)
     return ''
-  return JSON.stringify({ ...definition.value, code: undefined }, null, 2)
+  const json = JSON.stringify({ ...definition.value, code: undefined }, null, 2)
+  return highlight(json, 'json')
 })
 
 async function load() {
@@ -389,33 +360,7 @@ onBeforeUnmount(() => {
             />
           </details>
         </div>
-        <div v-if="completions.length" class="flex flex-wrap gap-2 px-4 py-2">
-          <button
-            v-for="name in completions"
-            :key="name"
-            type="button"
-            class="rounded-lg bg-hover px-2 py-1 font-mono text-xs"
-            @click="complete(name)"
-          >
-            {{ name }}()
-          </button>
-        </div>
-        <textarea
-          ref="editor"
-          v-model="code"
-          aria-label="Rule code"
-          wrap="off"
-          autocomplete="off"
-          autocapitalize="off"
-          spellcheck="false"
-          class="min-h-56 w-full flex-1 resize-none rounded-none! border-0! bg-transparent! p-4! font-mono! text-sm! leading-6! text-ink [tab-size:2] focus-visible:outline-accent"
-          @input="updateCaret"
-          @click="updateCaret"
-          @keyup="updateCaret"
-          @select="updateCaret"
-          @keydown.ctrl.enter.prevent="check()"
-          @keydown.meta.enter.prevent="check()"
-        />
+        <RuleCodeInput v-model="code" :handler="!!fields" @check="check()" />
         <div class="max-h-40 overflow-auto border-t border-line px-4 py-3 text-sm" aria-live="polite">
           <p v-if="rule && rule.definition.code == null" class="m-0! text-muted">
             {{ generatedSourceNotice }}
@@ -457,11 +402,11 @@ onBeforeUnmount(() => {
           :cron="definition.trigger.cron"
           :timezone="definition.trigger.timezone"
         />
-        <details v-if="compiled" class="rounded-xl border border-line p-3">
+        <details v-if="compiledHtml" class="rounded-xl border border-line p-3">
           <summary class="cursor-pointer font-semibold">
             {{ fields ? 'Checked settings' : 'Compiled rule' }}
           </summary>
-          <pre class="mt-3 overflow-x-auto text-xs">{{ compiled }}</pre>
+          <pre class="mt-3 overflow-x-auto text-xs" v-html="compiledHtml" />
         </details>
         <details class="rounded-xl border border-line p-3" open>
           <summary class="cursor-pointer font-semibold">

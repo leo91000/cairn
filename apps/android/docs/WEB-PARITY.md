@@ -557,7 +557,16 @@ trigger JSON and advanced settings (limits, description and allowed targets).
 Android accepts the execution agent ID from the reference, web offers a selector.
 Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls. Both
 editors retain the legacy builder option and show source and saved settings or steps
-for each saved version. Readers can load older versions in pages. Android
+for each saved version. Both highlight JavaScript in the editor and saved versions
+and color the compiled JSON. Web uses Highlight.js and a native textarea. Android
+uses color spans in Compose, treating template literals as a single string.
+Both fall back to plain text above 64,000 UTF-16 code units. Android also limits
+styling to 4,096 spans. The web editor uses native text when any line has
+more than 48 highlighting tag boundaries to keep the caret aligned at
+fractional zoom. Web also uses plain text for literal nulls and for saved
+source containing carriage returns to preserve the
+original characters. The stored source, selection and copy operations are unchanged.
+Readers can load older versions in pages. Android
 compacts large previews and pages long read-only text. Above 320,000 UTF-16
 code units the copy button copies only the displayed page.
 A rule opened from a plugin or agent uses that context in the starter code.

@@ -490,6 +490,9 @@ abstract class RulesCreationCases {
                     if (replace) "Original" else "await cairn.storeValue",
                     substring = true,
                 )
+                assertTrue(
+                    editor.ruleLayout().spanStyles.map { it.item.color }.distinct().size >= 2
+                )
                 editor.performTextReplacement("invalid")
                 waitFor {
                     compose
