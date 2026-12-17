@@ -766,6 +766,21 @@ class ConversationPresentationTest {
     }
 
     @Test
+    fun `a disconnected node does not hide an expired recovery`() {
+        val expired =
+            ConversationExecution(
+                chatId = "chat",
+                status = "queued",
+                nodeState = "waiting-for-node",
+                recoveryPending = true,
+                accountWaitReason = "Time limit reached.",
+            )
+        val notice = chatWaitNotice(expired)!!.message
+        assertTrue(notice.contains("Time limit reached."))
+        assertFalse(notice.contains("automatiquement"))
+    }
+
+    @Test
     fun `steer names the active agent and foreground work until delivery`() {
         val execution =
             ConversationExecution(chatId = "chat", status = "running", provider = "claude")

@@ -28,11 +28,12 @@ const MAINTENANCE_INTERVAL_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const RECOVERY_WAIT_REASON: &str = "Waiting for the previous execution to stop before recovery.";
 
-pub(super) const RETRY_AFTER_STOP: &str =
-    "Execution interrupted. Cairn will retry automatically once the previous process stops.";
+pub(super) const RETRY_AFTER_STOP: &str = "Execution interrupted. Once the previous process stops, Cairn will retry automatically if time remains and it is safe to resume.";
+const EXPIRED_RECOVERY_WAIT: &str = "Time limit reached. Waiting for the previous process to stop.";
 
 pub(super) fn preserve_recovery_notice(reason: &str) -> bool {
-    reason.starts_with(CAPACITY_WAIT_REASON) || reason == RETRY_AFTER_STOP
+    reason.starts_with(CAPACITY_WAIT_REASON)
+        || matches!(reason, RETRY_AFTER_STOP | EXPIRED_RECOVERY_WAIT)
 }
 
 /// Starts the reason of a run that stays queued until a node has room for it.
@@ -540,16 +541,39 @@ async fn recover_or_wait(s: &Service, run: &Value) -> Result<bool> {
     if let Ok(ready) = recover(s, run).await {
         return Ok(ready);
     }
-    if run["accountWaitReason"] != RECOVERY_WAIT_REASON
-        && !preserve_recovery_notice(text(run, "accountWaitReason"))
-    {
-        let patch = crate::runs::RunChanges {
-            account_wait_reason: Some(Some((RECOVERY_WAIT_REASON).to_owned())),
-            ..Default::default()
-        };
-        s.store.change_run(text(run, "chatId"), patch).await?;
-    }
-    Ok(false)
+    // A failed fence can consume the last of the budget. Re-read it with
+    // the current run so a late observation cannot undo Stop or a new turn.
+    let id = text(run, "chatId").to_owned();
+    s.store
+        .transaction(move |db| {
+            let Some(current) = db.run_state(&id)? else {
+                return Ok(false);
+            };
+            if current.status != RunStatus::Queued || current.cancel_requested_at.is_some() {
+                return Ok(false);
+            }
+
+            let reason = current.account_wait_reason.as_deref().unwrap_or_default();
+            let notice = if reason == RETRY_AFTER_STOP
+                && RunCheckpoint::load_in(db, &id)?
+                    .is_some_and(|saved| matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))))
+            {
+                EXPIRED_RECOVERY_WAIT
+            } else if reason == RECOVERY_WAIT_REASON || preserve_recovery_notice(reason) {
+                return Ok(false);
+            } else {
+                RECOVERY_WAIT_REASON
+            };
+            db.change_run(
+                &id,
+                crate::runs::RunChanges {
+                    account_wait_reason: Some(Some(notice.into())),
+                    ..Default::default()
+                },
+            )?;
+            Ok(false)
+        })
+        .await
 }
 
 async fn recover_codex_close(s: &Service, run: &Value) -> Result<bool> {

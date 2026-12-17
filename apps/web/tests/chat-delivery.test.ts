@@ -192,6 +192,9 @@ describe('chat delivery presentation', () => {
     expect(chatDelivery(detail, [{ content: { kind: 'userMessage', messageId: 's' } } as TimelineEntry]).sending).toEqual([])
     const offline = { ...detail.execution!, status: 'queued', nodeState: 'waiting-for-node' } as const
     expect(chatWaitNotice(offline)?.message).toContain('automatically')
+    const expired = chatWaitNotice({ ...offline, recoveryPending: true, accountWaitReason: 'Time limit reached.' })
+    expect(expired?.message).toContain('Time limit reached.')
+    expect(expired?.message).not.toContain('retry')
     expect(chatWaitNotice({ ...offline, recoveryPending: true, accountWaitReason: 'Waiting for the previous VM to stop.' })?.message).toContain('automatically')
   })
   it('does not present paused messages as an ongoing send', () => {

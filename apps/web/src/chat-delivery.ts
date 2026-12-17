@@ -24,8 +24,13 @@ export function chatWaitNotice(run: ConversationExecution | null | undefined) {
   if (run.cancelRequestedAt != null)
     return { account: null, message: 'Stop requested. Waiting for the execution to stop.' }
   const reason = run.accountWaitReason?.trim()
-  if (run.nodeState === 'waiting-for-node' && (!reason || (run.recoveryPending && !run.accountRequired)))
-    return { account: null, message: 'Waiting for an available execution node. Cairn will retry automatically when access returns.' }
+  if (run.nodeState === 'waiting-for-node' && (!reason || (run.recoveryPending && !run.accountRequired))) {
+    const next = reason && reason !== 'Waiting for the previous VM to stop.'
+      ? reason
+      : 'Cairn will retry automatically when access returns if time remains and it is safe to resume.'
+    return { account: null, message: `Execution node unavailable. ${next}` }
+  }
+
   if (!reason)
     return null
   // Set when the user must connect, reconnect or resume an account of the run's coding agent.

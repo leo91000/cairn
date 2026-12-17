@@ -58,10 +58,14 @@ internal fun chatWaitNotice(
         execution.nodeState == "waiting-for-node" &&
             (execution.accountWaitReason.isNullOrBlank() ||
                 (execution.recoveryPending && execution.accountRequired == null))
-    )
-        return ChatWaitNotice(
-            "En attente d’une machine disponible. Cairn réessaiera automatiquement dès que l’accès sera rétabli."
-        )
+    ) {
+        val next =
+            execution.accountWaitReason?.trim()?.takeUnless {
+                it.isBlank() || it == "Waiting for the previous VM to stop."
+            }
+                ?: "Cairn réessaiera automatiquement au retour de la machine si le délai et l’état du message le permettent."
+        return ChatWaitNotice("Machine indisponible. $next")
+    }
     val reason = execution.accountWaitReason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val provider = execution.accountRequired ?: return ChatWaitNotice(reason)
     return ChatWaitNotice(

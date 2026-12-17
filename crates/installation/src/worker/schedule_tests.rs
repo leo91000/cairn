@@ -2331,16 +2331,28 @@ async fn failed_fences_spend_the_same_durable_deadline() {
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": "old-attempt", "completed": true, "terminalCode": 0,
+        "controllerRecoveryReservation": "old-attempt", "controllerRecoveries": 1,
         "remainingMs": 350,
     }))
     .unwrap();
     saved.store(&service.store, &run).await.unwrap();
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                account_wait_reason: Some(Some(RETRY_AFTER_STOP.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let mut previous = 350;
     for index in 0..2 {
         assert!(
-            recover(&service, &service.store.run(&run).await.unwrap())
+            !recover_or_wait(&service, &service.store.run(&run).await.unwrap())
                 .await
-                .is_err()
+                .unwrap()
         );
         let saved = RunCheckpoint::load(&service.store, &run)
             .await
@@ -2356,6 +2368,16 @@ async fn failed_fences_spend_the_same_durable_deadline() {
         previous = remaining;
     }
     assert_eq!(previous, 0);
+    assert_eq!(
+        service
+            .store
+            .run_state(&run)
+            .await
+            .unwrap()
+            .account_wait_reason
+            .as_deref(),
+        Some(EXPIRED_RECOVERY_WAIT)
+    );
     allow.store(true, Ordering::SeqCst);
     assert!(
         !recover(&service, &service.store.run(&run).await.unwrap())
