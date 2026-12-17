@@ -11,6 +11,45 @@ import {
   workspacePath,
 } from './fixtures'
 
+test('unconfirmed deliveries preserve an image-only resend and leave the draft alone', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  await workspace.api(`/api/chats/${chat.id}/pause`, 'POST', { paused: true })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await authenticateWorkspace(page)
+  const composer = page.getByRole('textbox', { name: 'Message', exact: true })
+  await page.getByLabel('Attach files', { exact: true }).setInputFiles([{
+    name: 'only.svg',
+    mimeType: 'image/svg+xml',
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>'),
+  }])
+  await page.getByRole('button', { name: 'Preview only.svg' }).waitFor()
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await expect.poll(() => workspace.service.store.chatMessages(chat.id)).toHaveLength(1)
+  const [original] = workspace.service.store.chatMessages(chat.id)
+  workspace.service.store.unconfirmedDelivery(chat.id, original.id)
+  await page.reload()
+  await composer.fill('Draft in progress')
+  await page.getByText('Delivery unconfirmed (1)').click()
+  const notice = page.locator('details').filter({ hasText: 'Delivery unconfirmed' })
+  await expect(notice.getByRole('button', { name: 'Preview only.svg' })).toBeVisible()
+  await notice.getByRole('button', { name: 'Resend', exact: true }).click()
+  await expect(notice).toHaveCount(0)
+  await expect(composer).toHaveValue('Draft in progress')
+  const [replacement] = (await workspace.api(`/api/chats/${chat.id}`)).messages
+  expect(replacement.id).not.toBe(original.id)
+  expect(replacement.attachments).toEqual(original.attachments)
+  expect(replacement.status).toBe('queued')
+  workspace.service.store.unconfirmedDelivery(chat.id, replacement.id)
+  await page.reload()
+  await page.getByText('Delivery unconfirmed (1)').click()
+  await notice.getByRole('button', { name: 'Dismiss' }).click()
+  await expect(notice).toHaveCount(0)
+  await page.reload()
+  await expect(composer).toHaveValue('Draft in progress')
+  await expect(notice).toHaveCount(0)
+  expect((await workspace.api(`/api/chats/${chat.id}`)).messages).toEqual([])
+})
+
 test('sent SVGs remain images in the mosaic, viewer and clipboard', async ({ page, workspace }) => {
   test.setTimeout(60000)
   await useRelayForHttpMocks(page)

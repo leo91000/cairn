@@ -117,6 +117,7 @@ export type ActivityEntry
     /** The person's message this card delivered. */
     messageId?: string
     delivery?: string
+    receivedBy?: string
     /** The model provider that wrote this reply, when the engine chose among several. */
     via?: string
     /** Native reply identity and persisted event range for side questions. */
@@ -553,6 +554,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
           text: questionAnswerText(content.text, content.questionId),
           attachments: content.attachments,
           ...(content.plan === true ? { plan: true } : {}),
+          ...(content.receivedBy ? { receivedBy: content.receivedBy } : {}),
           ...(content.messageId ? { messageId: content.messageId } : {}),
         })
         continue

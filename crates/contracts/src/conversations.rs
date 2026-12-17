@@ -140,6 +140,10 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub plan: bool,
+    /// Unconfirmed implementation approvals require a fresh review of the proposed plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub requires_plan_approval: bool,
     #[serde(default)]
     pub speed: String,
     #[serde(default)]
@@ -450,6 +454,10 @@ pub struct Chat {
     pub execution: Option<ConversationExecution>,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
+    /// Retire local sends even when a client missed the whole unconfirmed delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_delivery_ids: Option<Vec<String>>,
 }
 
 fn idle() -> ConversationStatus {
@@ -677,6 +685,23 @@ pub struct ConfirmChatInput {
     pub chat_id: ConversationId,
     #[serde(default)]
     pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolveChatDeliveryInput {
+    pub chat_id: ConversationId,
+    #[serde(deserialize_with = "uuid_string")]
+    #[schemars(with = "uuid::Uuid")]
+    pub message_id: String,
+    /// Queue a new copy, or dismiss the unresolved delivery without replay.
+    pub resend: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatDeliveryResolution {
+    pub resent_message_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]

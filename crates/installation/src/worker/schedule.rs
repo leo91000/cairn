@@ -27,6 +27,15 @@ use tokio_util::sync::CancellationToken;
 const MAINTENANCE_INTERVAL_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const RECOVERY_WAIT_REASON: &str = "Waiting for the previous execution to stop before recovery.";
+
+pub(super) const RETRY_AFTER_STOP: &str = "Execution interrupted. Once the previous process stops, Cairn will retry automatically if time remains and it is safe to resume.";
+const EXPIRED_RECOVERY_WAIT: &str = "Time limit reached. Waiting for the previous process to stop.";
+
+pub(super) fn preserve_recovery_notice(reason: &str) -> bool {
+    reason.starts_with(CAPACITY_WAIT_REASON)
+        || matches!(reason, RETRY_AFTER_STOP | EXPIRED_RECOVERY_WAIT)
+}
+
 /// Starts the reason of a run that stays queued until a node has room for it.
 pub(super) const CAPACITY_WAIT_REASON: &str = "Waiting for capacity.";
 
@@ -532,16 +541,39 @@ async fn recover_or_wait(s: &Service, run: &Value) -> Result<bool> {
     if let Ok(ready) = recover(s, run).await {
         return Ok(ready);
     }
-    if run["accountWaitReason"] != RECOVERY_WAIT_REASON
-        && !text(run, "accountWaitReason").starts_with(CAPACITY_WAIT_REASON)
-    {
-        let patch = crate::runs::RunChanges {
-            account_wait_reason: Some(Some((RECOVERY_WAIT_REASON).to_owned())),
-            ..Default::default()
-        };
-        s.store.change_run(text(run, "chatId"), patch).await?;
-    }
-    Ok(false)
+    // A failed fence can consume the last of the budget. Re-read it with
+    // the current run so a late observation cannot undo Stop or a new turn.
+    let id = text(run, "chatId").to_owned();
+    s.store
+        .transaction(move |db| {
+            let Some(current) = db.run_state(&id)? else {
+                return Ok(false);
+            };
+            if current.status != RunStatus::Queued || current.cancel_requested_at.is_some() {
+                return Ok(false);
+            }
+
+            let reason = current.account_wait_reason.as_deref().unwrap_or_default();
+            let notice = if reason == RETRY_AFTER_STOP
+                && RunCheckpoint::load_in(db, &id)?
+                    .is_some_and(|saved| matches!(saved.remaining_ms, Some(Some(i64::MIN..=0))))
+            {
+                EXPIRED_RECOVERY_WAIT
+            } else if reason == RECOVERY_WAIT_REASON || preserve_recovery_notice(reason) {
+                return Ok(false);
+            } else {
+                RECOVERY_WAIT_REASON
+            };
+            db.change_run(
+                &id,
+                crate::runs::RunChanges {
+                    account_wait_reason: Some(Some(notice.into())),
+                    ..Default::default()
+                },
+            )?;
+            Ok(false)
+        })
+        .await
 }
 
 async fn recover_codex_close(s: &Service, run: &Value) -> Result<bool> {
@@ -1637,7 +1669,29 @@ fn finish_recovery_in(
             && saved.terminal_code() != Some(0)
             && saved.finalization_error().is_none()
         {
-            db.event(id, &EventKind::Error, &message, None)?;
+            // The controller can report a lost connection after the worker
+            // has already reserved a recovery. Apply the same distinction
+            // here as for failures observed before the stop fence.
+            let retrying = saved.has_controller_recovery_reservation()
+                && !matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+                && saved.supervision_error().is_none()
+                && !saved.antigravity_replay_refused(turn)
+                && saved.settled().is_none()
+                && !saved.provider_failed()
+                && !saved.native_replay_refused()
+                && !saved.wait_launch_claimed(&record.boundary)
+                && !controller_budget_exhausted(
+                    saved,
+                    current,
+                    record.placement.native_mode_interruption.is_some(),
+                    &record.boundary,
+                );
+            let kind = if retrying {
+                EventKind::Status
+            } else {
+                EventKind::Error
+            };
+            db.event(id, &kind, &message, None)?;
         }
     }
     let checkpoint = event_checkpoint

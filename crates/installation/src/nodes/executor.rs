@@ -359,7 +359,10 @@ impl Executor {
         {
             use crate::background_jobs::protocol::{Request, resume_paused_by_storage};
             let request: Request = serde_json::from_slice(body)?;
-            if let Request::ResumeTurn { .. } = request {
+            if let Request::ResumeTurn {
+                plan: continuation, ..
+            } = request
+            {
                 let staging_error = |error: Error| {
                     if self.native
                         && error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL)
@@ -389,6 +392,43 @@ impl Executor {
                 )
                 .await
                 .map_err(staging_error)?;
+                // The first input travels in ResumeTurn, outside messages.json.
+                // The regular steer poll may never observe a change for this turn.
+                if self.native
+                    && let Some(files) = continuation["chat"]["execution"]["attachments"].as_array()
+                    && !files.is_empty()
+                {
+                    let inbox = self
+                        .data
+                        .join("runs")
+                        .join(text(&plan, "runId"))
+                        .join("chat-input");
+                    seed(
+                        client,
+                        master,
+                        token,
+                        attempt,
+                        json!({"kind":"inbox", "turnAttachments": files}),
+                        &inbox,
+                    )
+                    .await
+                    .map_err(|error| {
+                        if error.code.as_deref() == Some(crate::native::ingress::CAPACITY_REFUSAL) {
+                            return resume_paused_by_storage();
+                        }
+                        tracing::warn!(attempt, %error, "Attachment staging refused before dispatch");
+                        Error::coded(
+                            502,
+                            crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE,
+                            "Attachments could not be prepared before starting the turn.",
+                        )
+                    })?;
+                    tracing::debug!(
+                        attempt,
+                        files = files.len(),
+                        "Retained turn attachments ready"
+                    );
+                }
                 let descriptor = fetch(
                     client,
                     master,

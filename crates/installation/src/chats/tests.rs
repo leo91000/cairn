@@ -498,7 +498,7 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
                 &crate::native::policy::Origin::Human("alice".into()),
             )
             .unwrap_err();
-            assert!(retried.message.contains("cancelled"), "{}", retried.message);
+            assert!(retried.message.contains("returned unsent"), "{}", retried.message);
 
             // The composer that restores a returned message withdraws it and its mark.
             edit_as(db, "chat", "turn", None, &crate::native::policy::Origin::Human("alice".into()))?;
@@ -587,6 +587,53 @@ async fn a_failed_compaction_returns_nothing_and_holds_rule_messages() {
             assert_eq!(unsent.held.iter().map(|message| message.id.as_str()).collect::<Vec<_>>(), ["rule"]);
             settle_turn(db, "chat", &run)?;
             assert!(conversation(db, "chat")?.paused);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn dismissing_or_repeating_a_delivery_decision_does_not_direct_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let authority = json!({
+                "nativePrincipals": ["alice"],
+                "nativeAuthorityNodes": ["node"],
+                "nativeProvenanceUnknown": false,
+            });
+            let mut chat = authority.clone();
+            chat["id"] = "chat".into();
+            chat["agentId"] = "agent".into();
+            db.save_conversation_boundary(&chat)?;
+            let mut run = authority.clone();
+            run["chatId"] = "chat".into();
+            run["status"] = "failed".into();
+            run["snapshot"] = json!({ "agent": { "provider": "claude" } });
+            db.add_run_fixture(&run)?;
+
+            db.put_message(&json!({
+                "chatId": "chat", "id": "message", "text": "Hi",
+                "status": "cancelled", "createdAt": 100,
+            }))?;
+            for member in ["bob", "carol"] {
+                let origin = crate::native::policy::Origin::Human(member.into());
+                resolve_delivery(db, "chat", "message", false, &origin)?;
+                for boundary in [
+                    db.run("chat")?.unwrap(),
+                    db.conversation_boundary("chat")?.unwrap(),
+                ] {
+                    for key in [
+                        "nativePrincipals",
+                        "nativeAuthorityNodes",
+                        "nativeProvenanceUnknown",
+                    ] {
+                        assert_eq!(boundary[key], authority[key]);
+                    }
+                }
+            }
             Ok(())
         })
         .await

@@ -22,8 +22,11 @@ import org.junit.Assert.*
 abstract class ImagePasteCases {
     @get:Rule val compose = createComposeRule()
 
-    @Test
-    fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() {
+    @Test fun pastedImageJoinsTheAttachmentsAndIsSentWithTheMessage() = conversation(false)
+
+    @Test fun resendingAnUnconfirmedImageKeepsTheDraft() = conversation(true)
+
+    private fun conversation(unconfirmed: Boolean) {
         MockWebServer().use { server ->
             val app = ApplicationProvider.getApplicationContext<Application>()
             val uploads = CopyOnWriteArrayList<Pair<String, Long>>()
@@ -60,10 +63,30 @@ abstract class ImagePasteCases {
                                 ),
                         ),
                 )
+            val resolutions = CopyOnWriteArrayList<JsonObject>()
+            val messageId = "55555555-5555-4555-8555-555555555555"
+            val imageOnly =
+                ChatMessage(
+                    chatId = execution.chatId,
+                    id = messageId,
+                    status = "cancelled",
+                    attachments =
+                        listOf(
+                            ChatAttachment(
+                                id = "77777777-7777-4777-8777-777777777777",
+                                chatId = execution.chatId,
+                                name = "image.png",
+                                size = 40,
+                                mediaType = "image/png",
+                                kind = "image",
+                            )
+                        ),
+                )
             val chat =
                 Chat(
                     id = "6cc6efab-10af-54c7-a91b-dcff664166a1",
                     title = "Capture",
+                    messages = if (unconfirmed) listOf(imageOnly) else emptyList(),
                     agentName = agent.name,
                     execution = execution,
                 )
@@ -108,6 +131,11 @@ abstract class ImagePasteCases {
                                         )
                                     )
                                 )
+                        }
+                        if (path.endsWith("/messages/$messageId/resolve")) {
+                            resolutions +=
+                                wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject
+                            return MockResponse().setBody("""{"resentMessageId":"new"}""")
                         }
                         val body =
                             when (path) {
@@ -176,6 +204,23 @@ abstract class ImagePasteCases {
             compose.waitUntil(20000) {
                 compose.onAllNodesWithText("Votre message…").fetchSemanticsNodes().isNotEmpty() &&
                     !vm.state.value.busy
+            }
+            if (unconfirmed) {
+                val field = compose.onNode(hasSetTextAction())
+                field.performTextInput("Brouillon")
+                compose.onNodeWithText("Livraison non confirmée (1)").performClick()
+                compose.onNodeWithText("Renvoyer").performScrollTo().performClick()
+                // Read semantics to advance Robolectric's UI loop while the
+                // request completes, just as the normal-send case does below.
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Renvoyer").fetchSemanticsNodes().isNotEmpty() &&
+                        resolutions.isNotEmpty() &&
+                        !vm.state.value.busy
+                }
+                assertEquals(JsonPrimitive(true), resolutions.single()["resend"])
+                assertTrue(sent.isEmpty())
+                field.assertTextContains("Brouillon")
+                return
             }
             // Account restoration purges files from the previous installation context.
             val image =

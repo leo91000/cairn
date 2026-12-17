@@ -8,7 +8,7 @@ import {
 
 export function retryState(run: ConversationExecution | null | undefined, at = Date.now()) {
   const retry = run?.retry
-  if (run?.status !== 'queued' || !retry?.nextAttemptAt || run.accountRequired)
+  if (run?.status !== 'queued' || run.cancelRequestedAt != null || !retry?.nextAttemptAt || run.accountRequired)
     return null
   const reason = run.accountWaitReason?.trim()
   if (reason && !reason.startsWith('Temporary agent error.'))

@@ -20,6 +20,8 @@ sealed interface TimelineContent {
         val plan: Boolean? = null,
         @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
         val questionId: String? = null,
+        @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+        val receivedBy: String? = null,
         val sentAt: Long,
         val text: String,
     ) : TimelineContent {

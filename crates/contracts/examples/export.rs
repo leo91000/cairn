@@ -300,6 +300,8 @@ fn main() {
         SwitchChatCodingAgentInput,
         EditChatMessageInput,
         ChatMessageReference,
+        ResolveChatDeliveryInput,
+        ChatDeliveryResolution,
         ListChatsInput,
         GetChatInput,
         ReadChatContentInput,
@@ -373,6 +375,7 @@ fn main() {
         GET "/chats/{chatId}" => getChat(ChatInput) -> Chat;
         POST "/chats/{chatId}/messages" => sendChatMessage(SendChatMessageInput) -> ChatMessage, {"bodyField": "message"};
         PUT "/chats/{chatId}/messages/{messageId}" => editChatMessage(EditChatMessageInput) -> ChatMessage, {"bodyField": "message"};
+        POST "/chats/{chatId}/messages/{messageId}/resolve" => resolveChatDelivery(ResolveChatDeliveryInput) -> ChatDeliveryResolution;
         DELETE "/chats/{chatId}/messages/{messageId}" => deleteChatMessage(ChatMessageReference) -> DeleteChatMessageOutput;
         POST "/chats/{chatId}/fork" => forkChat(ForkChatInput) -> Chat;
         PUT "/chats/{chatId}" => renameChat(RenameChatInput) -> Chat;

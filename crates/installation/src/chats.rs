@@ -399,6 +399,7 @@ fn conversation_view_with_run(
         questions: Vec::new(),
         side_questions: Vec::new(),
         messages: Vec::new(),
+        resolved_delivery_ids: None,
         execution: None,
     };
     side_questions::view(db, &mut view, run)?;
@@ -596,12 +597,19 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     }
     result["questions"] = serde_json::to_value(questions(db, id)?)?;
     result["sideQuestions"] = serde_json::to_value(side_questions::side_questions(db, id)?)?;
-    result["messages"] = if undelivered {
+    let mut messages = if undelivered {
         db.undelivered_messages(id)?
     } else {
         db.messages(id)?
+    };
+    // A reconnect can skip the entire queued -> cancelled -> resolved sequence.
+    // Send only the original IDs so another client can retire its local copies.
+    let resolved = db.resolved_delivery_ids(id)?;
+    if !resolved.is_empty() {
+        messages.retain(|message| !resolved.contains(text(message, "id")));
+        result["resolvedDeliveryIds"] = serde_json::to_value(resolved)?;
     }
-    .into();
+    result["messages"] = messages.into();
     result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }
@@ -675,6 +683,15 @@ fn changes_running_agent(message: &Message, run: &Value) -> Result<bool> {
         || differs(&message.model, &agent["model"])
         || differs(&message.reasoning, &agent["reasoning"])
         || (!message.speed.is_empty() && message.speed != running_speed))
+}
+
+// Older versions did not record which messages came from the Implement
+// buttons. Protect both historical prompts when no explicit marker exists.
+fn implementation_prompt(text: &str) -> bool {
+    matches!(
+        text,
+        "Implement the plan you proposed." | "Implémente le plan que tu as proposé."
+    )
 }
 
 fn retained_followup_key(message: &str) -> String {
@@ -1060,14 +1077,17 @@ pub(crate) fn send_with_delivery(
         // A retry must not report a message that went back to its author, or was withdrawn,
         // as accepted (ADR-0091).
         if existing.status == MessageStatus::Cancelled {
-            return Err(Error::conflict(
-                "This message was cancelled. Send it again as a new message.",
-            ));
+            let reason = if existing.returned_to.is_some() {
+                "This message was cancelled and returned unsent. Its author can send the draft as a new message."
+            } else {
+                "Delivery was unconfirmed. Do not retry with a new ID. Check the conversation. Use resolve_chat_delivery only on explicit request if the notice is still open."
+            };
+            return Err(Error::conflict(reason));
         }
         return Ok(serde_json::to_value(existing)?);
     }
-    if let Some(approval) = approval {
-        require_current_proposal(db, &chat, &messages, &values, &approval)?;
+    if let Some(approval) = &approval {
+        require_current_proposal(db, &chat, &messages, &values, approval)?;
     }
     require_sendable(db, &chat, &messages, &values.id)?;
     // Questionnaire answers continue an accepted plan turn even if the feature was disabled.
@@ -1124,6 +1144,15 @@ pub(crate) fn send_with_delivery(
     values.status = MessageStatus::Queued;
     values.created_at = created_at;
     let saved = db.save_message(&values)?;
+    // Only a marker survives. Never retain or reuse the transient approval.
+    // Mark manually written copies of the old button labels as ordinary too.
+    if approval.is_some() || implementation_prompt(&saved.text) {
+        db.set(
+            &format!("message-approval:{}", saved.id),
+            &Value::Bool(approval.is_some()),
+            None,
+        )?;
+    }
     if retired_followup && saved.mode == MessageMode::Steer {
         // Keep the submitted mode for idempotent retries while the queue retains
         // the original admission decision through later provider turns.
@@ -1140,6 +1169,68 @@ pub(crate) fn send_with_delivery(
     Ok(serde_json::to_value(saved)?)
 }
 
+/// Decide once, inside the send transaction. Keep the original as an idempotency
+/// record: a late retry of its original UUID must never submit it again.
+pub(crate) fn resolve_delivery(
+    db: &Db<'_>,
+    chat_id: &str,
+    message_id: &str,
+    resend: bool,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    let chat = conversation(db, chat_id)?;
+    // Checking access must not add a directing principal on dismissal or
+    // idempotent retries. Only a new send commits execution provenance.
+    crate::native::policy::chat_grant(db, &serde_json::to_value(&chat)?, origin)?;
+    require_live(&chat)?;
+    let source = required(find_message(db, chat_id, message_id)?, "Message not found")?;
+    if source.status != MessageStatus::Cancelled || source.returned_to.is_some() {
+        return Err(Error::conflict("This message has no unconfirmed delivery."));
+    }
+
+    let key = format!("delivery-resolved:{message_id}");
+    if let Some(previous) = db.kv(&key)? {
+        if previous["resentMessageId"].is_string() != resend {
+            return Err(Error::conflict("This delivery was already resolved."));
+        }
+        return Ok(previous);
+    }
+
+    let resent_message_id = if resend {
+        if source.requires_plan_approval {
+            return Err(Error::conflict(
+                "Review and approve the current plan again before implementing it.",
+            ));
+        }
+        if source.question_id.is_some() {
+            return Err(Error::conflict(
+                "A questionnaire answer cannot be resent as a message.",
+            ));
+        }
+        let input = parse_message(json!({
+            "id": id(),
+            "text": source.text,
+            "attachmentIds": source.attachments.iter().map(|file| &file.id).collect::<Vec<_>>(),
+            "provider": source.provider,
+            "model": source.model,
+            "reasoning": source.reasoning,
+            "speed": source.speed,
+            "plan": source.plan,
+            "mode": "queue",
+        }))?;
+        let sent = send(db, chat_id, input, None, origin)?;
+        Some(text(&sent, "id").to_owned())
+    } else {
+        // Refresh live views without changing queue order or resuming a paused chat.
+        db.save_conversation(&chat)?;
+        None
+    };
+    let decision =
+        serde_json::to_value(cairn_contracts::ChatDeliveryResolution { resent_message_id })?;
+    db.set(&key, &decision, None)?;
+    Ok(decision)
+}
+
 /// Deletes a queued ordinary message. Submitted questionnaire answers are immutable.
 fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
     if message.question_id.is_some() {
@@ -1148,6 +1239,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
         ));
     }
     db.delete(&retained_followup_key(&message.id))?;
+    db.delete(&format!("message-approval:{}", message.id))?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],
@@ -1272,6 +1364,17 @@ pub(crate) fn edit_as(
     let kept_plan = values.get("plan").is_none();
     let was_plan = current.plan;
     let next: cairn_contracts::ChatMessage = serde_json::from_value(values)?;
+
+    // The fallback for older messages follows the original button label.
+    // Preserve that decision if an edit crosses the label boundary.
+    let was_implementation = implementation_prompt(&current.text);
+    if was_implementation != implementation_prompt(&next.text) {
+        let key = format!("message-approval:{}", current.id);
+        if db.kv(&key)?.is_none() {
+            db.set(&key, &Value::Bool(was_implementation), None)?;
+        }
+    }
+
     current.text = next.text;
     current.provider = next.provider;
     current.model = next.model;

@@ -357,8 +357,13 @@ async fn forward(
             Ok(Ok(response)) => response,
             Ok(Err(error))
                 if native
-                    && error.code.as_deref()
-                        == Some(crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE) =>
+                    && matches!(
+                        error.code.as_deref(),
+                        Some(
+                            crate::background_jobs::protocol::RESUME_PAUSED_BY_STORAGE
+                                | crate::background_jobs::protocol::RESUME_ATTACHMENTS_UNAVAILABLE
+                        )
+                    ) =>
             {
                 let reply = End {
                     data: Some(STANDARD.encode(json!({ "code": error.code }).to_string())),

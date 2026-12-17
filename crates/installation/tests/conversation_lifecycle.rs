@@ -1987,8 +1987,7 @@ async fn quota_switch_keeps_a_plan_turn_on_an_engine_that_enforces_it() {
     restarted.worker.close().await;
 }
 
-#[tokio::test]
-async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries() {
+async fn proposal_ready_to_approve() -> (App, String, Value) {
     let app = App::new().await;
     let chat = app.create_chat().await;
     let run = text(&chat, "id").to_owned();
@@ -2038,6 +2037,94 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
     let approval = json!({
         "sourceId": format!("{run}:{event_id}"), "revision": snapshot["revision"],
     });
+    (app, path, approval)
+}
+
+#[tokio::test]
+async fn editing_an_ordinary_message_to_the_implement_label_keeps_it_resendable() {
+    let app = App::new().await;
+    let path = chat_path(&app.create_chat().await);
+    let (status, body) = app
+        .request("POST", &format!("{path}/pause"), json!({ "paused": true }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let message = id();
+    let messages = format!("{path}/messages");
+    let (status, body) = app
+        .request("POST", &messages, json!({ "id": message, "text": "Draft" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = "Implement the plan you proposed.";
+    let (status, mut edited) = app
+        .request(
+            "PUT",
+            &format!("{messages}/{message}"),
+            json!({ "text": text }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+
+    edited["status"] = "cancelled".into();
+    app.service
+        .store
+        .transaction(move |db| db.put_message(&edited))
+        .await
+        .unwrap();
+    let (status, body) = app
+        .request(
+            "POST",
+            &format!("{messages}/{message}/resolve"),
+            json!({ "resend": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"][0]["text"], text);
+    assert_eq!(detail["messages"][0]["status"], "queued");
+}
+
+#[tokio::test]
+async fn unconfirmed_implementation_cannot_be_resent_without_reviewing_the_plan() {
+    let (app, path, approval) = proposal_ready_to_approve().await;
+    let messages = format!("{path}/messages");
+    let message = id();
+    // MCP callers can approve with their own text. The guard follows the
+    // approval, independently of the prompt used by either app.
+    let (status, mut sent) = app
+        .request(
+            "POST",
+            &messages,
+            json!({
+                "id": message, "text": "Proceed with the reviewed change", "planApproval": approval,
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    sent["status"] = "cancelled".into();
+    app.service
+        .store
+        .transaction(move |db| db.put_message(&sent))
+        .await
+        .unwrap();
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"][0]["requiresPlanApproval"], true);
+    let resolve = format!("{messages}/{message}/resolve");
+    let (status, body) = app
+        .request("POST", &resolve, json!({ "resend": true }))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, body) = app
+        .request("POST", &resolve, json!({ "resend": false }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"], json!([]));
+}
+
+#[tokio::test]
+async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries() {
+    let (app, path, approval) = proposal_ready_to_approve().await;
     let messages = format!("{path}/messages");
     let first_request = json!({
         "id": id(), "text": "Implement the plan you proposed.", "planApproval": approval,
@@ -2072,8 +2159,7 @@ async fn implementation_approval_is_atomic_with_concurrent_requests_and_retries(
     )
     .await;
     let (_, snapshot) = app.get(&path).await;
-    let stale =
-        json!({ "sourceId": format!("{run}:{event_id}"), "revision": snapshot["revision"] });
+    let stale = json!({ "sourceId": approval["sourceId"], "revision": snapshot["revision"] });
     // B is accepted after A captured the card, before A's request reaches the manager.
     app.enable_plan().await;
     let revision = json!({ "id": id(), "text": "Revise the approach", "plan": true });

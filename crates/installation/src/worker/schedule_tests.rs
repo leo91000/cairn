@@ -2331,16 +2331,28 @@ async fn failed_fences_spend_the_same_durable_deadline() {
     let saved = RunCheckpoint::from_value(json!({
         "prepared": { "backend": "native", "isolated": true },
         "runnerId": "old-attempt", "completed": true, "terminalCode": 0,
+        "controllerRecoveryReservation": "old-attempt", "controllerRecoveries": 1,
         "remainingMs": 350,
     }))
     .unwrap();
     saved.store(&service.store, &run).await.unwrap();
+    service
+        .store
+        .change_run(
+            &run,
+            crate::runs::RunChanges {
+                account_wait_reason: Some(Some(RETRY_AFTER_STOP.into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let mut previous = 350;
     for index in 0..2 {
         assert!(
-            recover(&service, &service.store.run(&run).await.unwrap())
+            !recover_or_wait(&service, &service.store.run(&run).await.unwrap())
                 .await
-                .is_err()
+                .unwrap()
         );
         let saved = RunCheckpoint::load(&service.store, &run)
             .await
@@ -2356,6 +2368,16 @@ async fn failed_fences_spend_the_same_durable_deadline() {
         previous = remaining;
     }
     assert_eq!(previous, 0);
+    assert_eq!(
+        service
+            .store
+            .run_state(&run)
+            .await
+            .unwrap()
+            .account_wait_reason
+            .as_deref(),
+        Some(EXPIRED_RECOVERY_WAIT)
+    );
     allow.store(true, Ordering::SeqCst);
     assert!(
         !recover(&service, &service.store.run(&run).await.unwrap())
@@ -2825,6 +2847,48 @@ async fn cancellation_interrupts_a_pending_scheduler_observation() {
     task.abort();
     let _ = task.await;
     server.abort();
+}
+
+#[tokio::test]
+async fn delayed_native_interruption_reports_progress_only_for_reserved_recovery() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            for (reserved, remaining, retry) in [
+                (true, None, true),
+                (true, Some(0), false),
+                (false, None, false),
+            ] {
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        recovery_pending: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "terminalCode": 75, "controllerRecoveries": 3,
+                    "controllerRecoveryReservation": reserved.then_some("attempt"),
+                    "pendingNativeStartError": "Connection interrupted", "remainingMs": remaining,
+                }))?;
+                saved.store_in(db, &run)?;
+                assert_eq!(finish_recovery(db, &run, Some(&saved))?, retry);
+                let events = db.events_fixture(&run, 0, 100)?;
+                let event = events
+                    .iter()
+                    .rev()
+                    .find(|e| e["text"] == "Connection interrupted")
+                    .unwrap();
+                assert_eq!(event["type"], if retry { "status" } else { "error" });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
 }
 
 #[tokio::test]

@@ -1362,6 +1362,16 @@
           ],
           "default": null
         },
+        "resolvedDeliveryIds": {
+          "description": "Retire local sends even when a client missed the whole unconfirmed delivery.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "revision": {
           "default": "",
           "type": "string"
@@ -1640,6 +1650,17 @@
       ],
       "type": "object"
     },
+    "ChatDeliveryResolution": {
+      "properties": {
+        "resentMessageId": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ChatEvent": {
       "description": "The event's ordering identity is distinct from a client's presentation identity.",
       "properties": {
@@ -1815,6 +1836,10 @@
         "reasoning": {
           "default": "",
           "type": "string"
+        },
+        "requiresPlanApproval": {
+          "description": "Unconfirmed implementation approvals require a fresh review of the proposed plan.",
+          "type": "boolean"
         },
         "returnedTo": {
           "description": "The person a failed or stopped turn returned this unsent message to. Only their\ncomposer restores it; messages from rules and agents are returned to nobody.",
@@ -8774,6 +8799,29 @@
       ],
       "type": "object"
     },
+    "ResolveChatDeliveryInput": {
+      "additionalProperties": false,
+      "properties": {
+        "chatId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "messageId": {
+          "format": "uuid",
+          "type": "string"
+        },
+        "resend": {
+          "description": "Queue a new copy, or dismiss the unresolved delivery without replay.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "chatId",
+        "messageId",
+        "resend"
+      ],
+      "type": "object"
+    },
     "ResolvePluginResourceInput": {
       "additionalProperties": false,
       "properties": {
@@ -10685,6 +10733,13 @@
                 "null"
               ]
             },
+            "receivedBy": {
+              "description": "The coding agent that acknowledged a steering message.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "sentAt": {
               "description": "When the person sent it, at or before its delivery.",
               "format": "int64",
@@ -11886,6 +11941,7 @@
     "ChatAttachment": "deserialize",
     "ChatCompaction": "deserialize",
     "ChatContentOutput": "deserialize",
+    "ChatDeliveryResolution": "deserialize",
     "ChatEvent": "deserialize",
     "ChatExecution": "deserialize",
     "ChatHistoryWindowOutput": "serialize",
@@ -12111,6 +12167,7 @@
     "ReplaceAgentPluginGrantsInput": "deserialize",
     "ReplaceHookRuleInput": "deserialize",
     "ReplaceProjectInput": "deserialize",
+    "ResolveChatDeliveryInput": "deserialize",
     "ResolvePluginResourceInput": "deserialize",
     "ResolvePluginResourceOutput": "serialize",
     "ResumeChatInput": "deserialize",
@@ -20866,6 +20923,13 @@
               "type": "boolean"
             },
             "questionId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "receivedBy": {
+              "description": "The coding agent that acknowledged a steering message.",
               "type": [
                 "string",
                 "null"

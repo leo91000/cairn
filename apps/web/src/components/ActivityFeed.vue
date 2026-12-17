@@ -1192,12 +1192,14 @@ defineExpose({
                     <p class="mt-1.5! mb-0! flex justify-end gap-2 text-2xs text-muted">
                       <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                       <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
+                      <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                       <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                     </p>
                   </div>
                   <p v-else class="m-0! flex justify-end gap-2 text-2xs text-muted">
                     <span v-if="entry.plan" class="inline-flex items-center gap-1 font-semibold text-accent" title="Plan turn: the agent explores and proposes without changing anything"><Icon :name="NotebookPen" :size="12" />Plan</span>
                     <span v-if="entry.delivery" role="status">{{ entry.delivery }}</span>
+                    <span v-else-if="entry.receivedBy" role="status">Received by {{ entry.receivedBy }}</span>
                     <time :datetime="messageTimes.format(entry.time).datetime" :title="messageTimes.format(entry.time).title">{{ messageTimes.format(entry.time).label }}</time>
                   </p>
                   <MessageActions

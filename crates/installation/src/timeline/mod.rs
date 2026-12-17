@@ -124,6 +124,7 @@ fn card_with(mut card: Card, (kind, content): &(String, String)) -> Result<Card>
             plan: false,
             text: String::new(),
             message_id: None,
+            received_by: None,
             question_id: None,
             sent_at: 0,
             attachments: Vec::new(),
@@ -429,6 +430,7 @@ fn hydrate(card: Card, source: &Source, run: &str) -> TimelineEntry {
                 plan: payload["plan"].as_bool().unwrap_or(false),
                 text: reducer::message_text(&event),
                 message_id: string("messageId"),
+                received_by: string("receivedBy"),
                 question_id: string("questionId"),
                 sent_at,
                 attachments: serde_json::from_value::<Vec<ChatAttachment>>(

@@ -431,6 +431,19 @@ impl Db<'_> {
         Ok(self.load_messages(chat, Some(id), false)?.pop())
     }
 
+    pub(crate) fn resolved_delivery_ids(
+        &self,
+        chat: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT id FROM chat_messages WHERE chat_id=?1 AND status='cancelled'
+             AND EXISTS (SELECT 1 FROM kv WHERE key='delivery-resolved:'||chat_messages.id)",
+        )?;
+        Ok(query
+            .query_map([chat], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub(crate) fn undelivered_messages(&self, chat: &str) -> Result<Vec<Value>> {
         self.load_messages(chat, None, true)?
             .into_iter()
@@ -453,21 +466,28 @@ impl Db<'_> {
                 "chat_id=?1 AND ?2 IS NULL"
             };
             // A message a failed or stopped turn returned names the person it went back to.
-            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
+            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END,
+                CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-approval:'||chat_messages.id) END
+                FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
             let rows = statement
                 .query_map(params![chat, message], |r| {
+                    let text: String = r.get(3)?;
+                    let status = MessageStatus::parse(&r.get::<_, String>(9)?).unwrap();
+                    let requires_plan_approval = status == MessageStatus::Cancelled
+                        && r.get::<_, Option<bool>>(15)?.unwrap_or_else(|| super::implementation_prompt(&text));
                     Ok((
                         ChatMessage {
                             id: r.get(0)?,
                             chat_id: r.get(1)?,
                             revision: r.get(2)?,
-                            text: r.get(3)?,
+                            text,
+                            requires_plan_approval,
                             provider: r.get(4)?,
                             model: r.get(5)?,
                             reasoning: r.get(6)?,
                             speed: r.get(7)?,
                             mode: MessageMode::parse(&r.get::<_, String>(8)?).unwrap(),
-                            status: MessageStatus::parse(&r.get::<_, String>(9)?).unwrap(),
+                            status,
                             created_at: r.get(10)?,
                             question_id: r.get(11)?,
                             attachments: Vec::new(),

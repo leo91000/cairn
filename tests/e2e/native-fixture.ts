@@ -88,6 +88,7 @@ export class NativeFixture {
       this.call('waitObservationSource', run, wakeup, condition, evidence),
     seedEvents: (id: string, events: Pick<ChatEvent, 'type' | 'text' | 'payload'>[]) => this.call('seedEvents', id, events),
     events: (id: string, after = 0, limit = 10000): ChatEvent[] => this.call('events', id, after, limit),
+    unconfirmedDelivery: (chat: string, message: string) => this.call('unconfirmedDelivery', chat, message),
     chatMessages: (id: string): any[] => this.call('chatMessages', id),
     insertArtifact: (value: unknown) => this.call('insertArtifact', value),
     set: (key: string, value: unknown, expires?: number) => this.call('set', key, value, expires),

@@ -5,7 +5,7 @@ import { providers } from '../../../packages/contracts/accounts'
 
 export interface SendingMessage {
   message: ChatMessage
-  /** Said under the message only when the person can act on it; an ordinary send says nothing. */
+  /** Pending steering or an account wait. Ordinary sends stay unlabelled. */
   label: string
   /** The run waits for something the conversation explains in its own notice, not for the agent. */
   held?: boolean
@@ -19,7 +19,18 @@ export function scheduledWakeup(chat: ChatDetail | null | undefined) {
 }
 
 export function chatWaitNotice(run: ConversationExecution | null | undefined) {
-  const reason = run?.status === 'queued' ? run.accountWaitReason?.trim() : ''
+  if (run?.status !== 'queued')
+    return null
+  if (run.cancelRequestedAt != null)
+    return { account: null, message: 'Stop requested. Waiting for the execution to stop.' }
+  const reason = run.accountWaitReason?.trim()
+  if (run.nodeState === 'waiting-for-node' && (!reason || (run.recoveryPending && !run.accountRequired))) {
+    const next = reason && reason !== 'Waiting for the previous VM to stop.'
+      ? reason
+      : 'Cairn will retry automatically when access returns if time remains and it is safe to resume.'
+    return { account: null, message: `Execution node unavailable. ${next}` }
+  }
+
   if (!reason)
     return null
   // Set when the user must connect, reconnect or resume an account of the run's coding agent.
@@ -30,12 +41,29 @@ export function chatWaitNotice(run: ConversationExecution | null | undefined) {
   }
 }
 
+/**
+ * Once a submission appears in the queue, the server owns its lifetime.
+ * Another device can resolve it without us ever seeing the cancelled row.
+ * Keep a delivered-only handoff until its transcript card catches up.
+ */
+export function optimisticMessage(outgoing: ChatMessage | null, chat: ChatDetail | null, cards: TimelineEntry[] = []) {
+  if (!outgoing || chat?.resolvedDeliveryIds?.includes(outgoing.id)
+    || chat?.messages.some(message => message.id === outgoing.id && message.status !== 'delivered')
+    || cards.some(card => card.content.kind === 'userMessage' && card.content.messageId === outgoing.id)) {
+    return null
+  }
+
+  return outgoing
+}
+
 /** The dispatch queue is durable storage; only waiting follow-ups belong in the UI queue. */
-export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], outgoing: ChatMessage | null = null) {
+export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], outgoing: ChatMessage | null = null, foregroundSubagent = false) {
   const acknowledged = new Set(cards.flatMap(card => card.content.kind === 'userMessage' && card.content.messageId ? [card.content.messageId] : []))
   const messages = (chat?.messages ?? []).filter(message => message.status === 'queued' || message.status === 'sending')
-  if (outgoing && !messages.some(message => message.id === outgoing.id))
-    messages.push(outgoing)
+  const optimistic = optimisticMessage(outgoing, chat)
+  if (optimistic)
+    messages.push(optimistic)
+
   // As on Android, a run waiting on its background work is still active.
   const active = !!chat?.execution && ['queued', 'running', 'waiting'].includes(chat.execution.status)
   // A scheduled wait resumes the task before queued follow-ups start, unless a person queued one:
@@ -59,12 +87,22 @@ export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], ou
       // redaction) from the server; preserve genuinely waiting answers below.
       if (message.questionId)
         continue
-      // Sending, starting the agent and handing it a steer are the engine's business: the
-      // conversation shows the agent thinking instead. Only a wait the person can resolve is named.
       const notice = chat?.execution?.status === 'queued' ? chatWaitNotice(chat.execution) : null
+      const provider = chat?.execution?.provider || message.provider || chat?.provider
+      const agent = provider ? providers[provider].label : 'the agent'
+      let label = ''
+      if (notice?.account) {
+        label = `Waiting for a ${notice.account} account`
+      }
+      else if (!notice && !local && message.mode === 'steer') {
+        label = foregroundSubagent && provider === 'claude' && !starting
+          ? 'Waiting for Claude Code · a subagent is still working'
+          : `Waiting for ${agent}`
+      }
+
       sending.push({
         message,
-        label: notice?.account ? `Waiting for a ${notice.account} account` : '',
+        label,
         ...(notice ? { held: true } : {}),
       })
     }

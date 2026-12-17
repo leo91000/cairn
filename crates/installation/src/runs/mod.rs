@@ -516,6 +516,15 @@ impl Db<'_> {
                 let placement_change = change.placement.take();
                 let explicit_provider = change.provider.is_some();
                 let (snapshot, boundary) = change.apply(&mut state);
+                // Stop and a stale fence result can arrive in either order. The
+                // merged state is authoritative, even while the node is offline.
+                if state.status == RunStatus::Queued
+                    && state.recovery_pending
+                    && state.cancel_requested_at.is_some()
+                {
+                    state.account_wait_reason =
+                        Some("Stop requested. Waiting for the execution to stop.".into());
+                }
                 if let Some(change) = placement_change {
                     db.change_run_placement(chat_id, *change)?;
                 }

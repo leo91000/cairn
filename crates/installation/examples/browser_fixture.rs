@@ -303,6 +303,15 @@ async fn main() -> Result<()> {
                         arg(2).as_i64().unwrap_or(10000),
                     )?
                     .into(),
+                "unconfirmedDelivery" => {
+                    let mut message = db
+                        .messages(string(0))?
+                        .into_iter()
+                        .find(|message| message["id"] == string(1))
+                        .unwrap();
+                    message["status"] = "cancelled".into();
+                    db.put_message(&message)?
+                }
                 "chatMessages" => db.messages(string(0))?.into(),
                 "event" => {
                     db.event(

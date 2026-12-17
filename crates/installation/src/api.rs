@@ -511,6 +511,15 @@ async fn chat_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
             )
             .await?
         }
+        ("POST", ["chats", id, "messages", message, "resolve"]) => {
+            chat_command(
+                s,
+                input,
+                "resolve_chat_delivery",
+                json!({ "chatId": id, "messageId": message, "resend": input.body["resend"] }),
+            )
+            .await?
+        }
         ("DELETE", ["chats", id, "messages", message]) => {
             chat_command(
                 s,

@@ -732,6 +732,95 @@ class ConversationPresentationTest {
     }
 
     @Test
+    fun `a message resolved on another device does not reappear after reconnect`() {
+        for (status in listOf("queued", "sending")) {
+            val pending =
+                optimisticMessage(
+                    first,
+                    Chat(id = "chat", messages = listOf(first.copy(status = status))),
+                )
+            assertEquals(null, pending)
+            assertTrue(chatDelivery(Chat(id = "chat"), emptyList(), pending).sending.isEmpty())
+        }
+    }
+
+    @Test
+    fun `a reconnect that missed every row retires only resolved sends`() {
+        val chat = Chat(id = "chat", resolvedDeliveryIds = listOf(first.id))
+        assertEquals(second, optimisticMessage(second, chat))
+        assertEquals(null, optimisticMessage(first, chat))
+        assertTrue(chatDelivery(chat, emptyList(), first).sending.isEmpty())
+    }
+
+    @Test
+    fun `stop overrides recovery and offline node notices`() {
+        val stopping = retryRun.copy(cancelRequestedAt = 1, recoveryPending = true)
+        assertNull(retryNotice(stopping, 1000))
+        for (run in
+            listOf(
+                stopping.copy(nodeState = "waiting-for-node", accountWaitReason = null),
+                stopping.copy(accountWaitReason = "Cairn will retry automatically."),
+            )) {
+            assertTrue(chatWaitNotice(run)!!.message.contains("Arrêt demandé"))
+        }
+    }
+
+    @Test
+    fun `a disconnected node does not hide an expired recovery`() {
+        val expired =
+            ConversationExecution(
+                chatId = "chat",
+                status = "queued",
+                nodeState = "waiting-for-node",
+                recoveryPending = true,
+                accountWaitReason = "Time limit reached.",
+            )
+        val notice = chatWaitNotice(expired)!!.message
+        assertTrue(notice.contains("Time limit reached."))
+        assertFalse(notice.contains("automatiquement"))
+    }
+
+    @Test
+    fun `steer names the active agent and foreground work until delivery`() {
+        val execution =
+            ConversationExecution(chatId = "chat", status = "running", provider = "claude")
+        val steer = first.copy(mode = "steer", status = "sending")
+        val chat = Chat(id = "chat", execution = execution, messages = listOf(steer))
+        assertEquals(
+            "En attente de Claude Code",
+            chatDelivery(chat, emptyList()).sending.single().label,
+        )
+        assertTrue(
+            chatDelivery(chat, emptyList(), foregroundSubagent = true)
+                .sending
+                .single()
+                .label
+                .contains("sous-agent")
+        )
+        assertTrue(
+            chatDelivery(
+                    chat.copy(messages = listOf(steer.copy(status = "cancelled"))),
+                    emptyList(),
+                    steer,
+                )
+                .sending
+                .isEmpty()
+        )
+        assertTrue(
+            chatWaitNotice(
+                    execution.copy(
+                        status = "queued",
+                        nodeState = "waiting-for-node",
+                        recoveryPending = true,
+                        accountWaitReason = "Waiting for the previous VM to stop.",
+                    )
+                )!!
+                .message
+                .contains("automatiquement")
+        )
+    }
+
+    @Test
     fun `steering and acknowledgements do not duplicate or expose private replies`() {
         val execution = ConversationExecution(chatId = "chat", status = "running")
         val privateAnswer =

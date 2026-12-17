@@ -362,6 +362,7 @@ fn gate(
         }
         ("POST", ["chats", id, "side-questions"])
         | ("POST", ["chats", id, "messages"])
+        | ("POST", ["chats", id, "messages", _, "resolve"])
         | ("PUT", ["chats", id, "messages", _])
         | ("POST", ["chats", id, "questions", _, "answer" | "cancel"])
         | ("POST", ["chats", id, "wait", "resume"])

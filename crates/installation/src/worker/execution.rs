@@ -669,7 +669,19 @@ async fn record_failure_for_revision(
             if replay_refused {
                 patch.resume_available = Some(false);
             }
-            let kind = if shutdown.is_cancelled() || paused {
+            // A retry already reserved by this transaction is progress. Keep
+            // the diagnostic in the run log without ending the conversation
+            // with a failure card. A refusal or spent budget remains an error.
+            let retrying = recover_controller && status == RunStatus::Queued && !replay_refused;
+            if retrying {
+                let reason = if needs_fence {
+                    super::schedule::RETRY_AFTER_STOP
+                } else {
+                    "Execution interrupted. Cairn will retry automatically."
+                };
+                patch.account_wait_reason = Some(Some(reason.into()));
+            }
+            let kind = if shutdown.is_cancelled() || paused || retrying {
                 EventKind::Status
             } else {
                 EventKind::Error
@@ -796,17 +808,10 @@ async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
         recovery_pending: Some(true),
         finished_at: (!preserves_success).then_some(None),
         account_wait_reason: Some(Some(
-            (if current
+            current
                 .account_wait_reason
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with(super::schedule::CAPACITY_WAIT_REASON)
-            {
-                current.account_wait_reason.as_deref().unwrap_or_default()
-            } else {
-                VM_STOP_WAIT_REASON
-            })
-            .to_owned(),
+                .filter(|reason| super::schedule::preserve_recovery_notice(reason))
+                .unwrap_or_else(|| VM_STOP_WAIT_REASON.to_owned()),
         )),
         ..Default::default()
     };
