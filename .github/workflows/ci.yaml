@@ -826,6 +826,8 @@ jobs:
           - group: webkit-2
             projects: layout-webkit-*
             shard: 2/4
+            # Subdomain draft transfers can push this shard past ten minutes.
+            test-timeout-minutes: 14
           - group: webkit-3
             projects: layout-webkit-*
             shard: 3/4
