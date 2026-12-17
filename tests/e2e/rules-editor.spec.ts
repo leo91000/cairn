@@ -94,6 +94,8 @@ test('highlighting follows native editing, scroll and composition', async ({ pag
   const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
   const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(220)}`
   await editor.fill(draft)
+  await expect(editor).toHaveCSS('outline-style', 'solid')
+  await expect(editor).toHaveCSS('outline-offset', '-2px')
   await expect(mirror.locator('b')).toHaveCount(0)
   expect(await mirror.textContent()).toBe(draft)
   const metrics = (element: Element) => {

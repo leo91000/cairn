@@ -48,7 +48,7 @@ onUpdated(syncScroll)
       autocomplete="off"
       autocapitalize="off"
       spellcheck="false"
-      class="absolute inset-0 size-full resize-none rounded-none! border-0! bg-transparent! caret-ink focus-visible:outline-accent"
+      class="absolute inset-0 size-full resize-none rounded-none! border-0! bg-transparent! caret-ink focus-visible:inset-focus-ring"
       :class="html ? 'text-transparent selection:text-ink forced-colors:text-ink' : 'text-ink'"
       @scroll="syncScroll"
       @compositionstart="composing = true"
