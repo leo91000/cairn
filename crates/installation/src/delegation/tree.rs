@@ -63,7 +63,8 @@ pub(crate) fn descendants(db: &Db<'_>, id: &str) -> Result<Vec<String>> {
 fn demand(db: &Db<'_>, root: &str, caller: &str) -> Result<usize> {
     let query = format!(
         "{TREE}
-        SELECT t.id, coalesce(e.status IN ('running','queued') OR e.recovery_pending=1,0) AS executing
+        SELECT t.id, coalesce(e.status IN ('running','queued')
+            OR (e.recovery_pending=1 AND e.status<>'waiting'),0) AS executing
         FROM tree t JOIN conversations c ON c.id=t.id
         LEFT JOIN conversation_executions e ON e.chat_id=t.id
         WHERE t.id NOT IN (?1,?2) AND c.lifecycle='active'
@@ -79,7 +80,9 @@ fn demand(db: &Db<'_>, root: &str, caller: &str) -> Result<usize> {
             let id: String = row.get(0)?;
             if let Some(chat) = db.conversation(&id)?
                 && chat.wakeup.is_some()
-                && chats::continuation::holds_queue(db, &chat, db.run(&id)?.as_ref())?
+                && let Some(run) = db.run(&id)?
+                && (chats::continuation::retirement_blocks_wait(db, &chat, &run)?
+                    || chats::continuation::holds_queue(db, &chat, Some(&run))?)
             {
                 continue;
             }

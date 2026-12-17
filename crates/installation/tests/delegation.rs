@@ -670,6 +670,36 @@ async fn deleting_a_completed_root_requires_confirmation_for_its_pending_grandch
 }
 
 #[tokio::test]
+async fn a_parked_wait_recovering_after_restart_yields_the_only_slot() {
+    let f = Fixture::new(true).await;
+    let root = f.conversation(MAIN_AGENT_ID).await;
+    let first = f
+        .delegate(&root, json!({"task": "Review", "maxConcurrentTasks": 1}))
+        .await
+        .unwrap();
+    let child = f.running(text(&first, "chatId")).await;
+    f.s.store
+        .change_run(
+            &child.run,
+            cairn_installation::runs::RunChanges {
+                status: Some(cairn_contracts::RunStatus::Waiting),
+                recovery_pending: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let status = delegation::status(&f.s, &root.token, &json!({"chatId": child.chat}))
+        .await
+        .unwrap();
+    assert_eq!(status["tasks"][0]["finished"], false);
+    f.delegate(&root, json!({"task":"Review another job"}))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn parked_ancestors_with_held_followups_yield_the_only_slot() {
     let f = Fixture::new(true).await;
     let root = f.conversation(MAIN_AGENT_ID).await;
@@ -1178,11 +1208,17 @@ async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_
     let f = Fixture::new(true).await;
     let requester = f.conversation(MAIN_AGENT_ID).await;
     let delegated = f
-        .delegate(&requester, json!({ "task": "Check the job" }))
+        .delegate(
+            &requester,
+            json!({ "task": "Check the job", "maxConcurrentTasks": 1 }),
+        )
         .await
         .unwrap();
     let child = text(&delegated, "chatId");
     let turn = f.running(child).await;
+    f.s.chat_send(child, json!({"id": id(), "text": "Later"}))
+        .await
+        .unwrap();
     let run = f.s.store.run(&turn.run).await.unwrap();
     let mut saved = f.s.conversation_boundary(child).await.unwrap();
     saved["environmentExpired"] = true.into();
@@ -1229,6 +1265,9 @@ async fn retirement_completes_the_requesters_wait_without_discarding_the_childs_
     .unwrap();
     assert_eq!(wait["deferred"], false);
     assert_eq!(wait["observation"]["status"], "cancelled");
+    f.delegate(&requester, json!({"task": "Review another job"}))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

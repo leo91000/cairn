@@ -88,7 +88,12 @@ impl Worker {
             if let Ok(active) = self.active.clone().try_lock_owned() {
                 break active;
             }
-            drop(self.active.lock().await);
+            // Keep our FIFO position when all checks run in the transaction.
+            // Two local waiters dropping the lock would pass it back and forth.
+            let active = self.active.clone().lock_owned().await;
+            if !authorize.requires_async_recheck() {
+                break active;
+            }
         };
         let worker = self.clone();
         let jobs = s.accepted_jobs.clone();
@@ -949,6 +954,30 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_local_stop_and_delete_both_progress_after_lock_contention() {
+        let root = tempfile::tempdir().unwrap();
+        let s = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let first = s.chat_create(json!({})).await.unwrap();
+        let other = s.chat_create(json!({})).await.unwrap();
+        let active = s.worker.active.lock().await;
+        let stop = s
+            .worker
+            .stop_chat_authorized(&s, text(&first, "id"), |_| Ok(()));
+        let delete = s.chat_delete(text(&other, "id"), true);
+        // Poll both callers before releasing the lock so both are in the FIFO.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (stopped, deleted, ()) =
+                tokio::join!(biased; stop, delete, async move { drop(active) });
+            assert_eq!(stopped.unwrap()["paused"], true);
+            assert_eq!(deleted.unwrap()["lifecycle"], "deleted");
+        })
+        .await
+        .expect("Concurrent local requests must retain their place in the queue");
+    }
 
     #[tokio::test]
     async fn stop_rechecks_remote_authority_outside_the_worker_lock() {
