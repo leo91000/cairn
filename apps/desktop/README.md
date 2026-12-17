@@ -33,7 +33,8 @@ cargo run --release --locked
 This directory pins its own Rust version. The server and desktop have separate
 workspaces and lockfiles. The binary embeds the web brand icon, the Android client's
 DM Sans and Manrope fonts, Lucide icons from GPUI Kit and the generated
-contracts. Include the font licenses from `apps/android/app/src/main/assets/licenses`
+contracts. The four provider marks in `assets/` come from the web client's
+Simple Icons collection (CC0 1.0 via Iconify, version 16.30.0). Include the font licenses from `apps/android/app/src/main/assets/licenses`
 and GPUI Kit's Lucide notice when redistributing the binary. No Node or web server is needed on the desktop.
 
 The default Beacon is `https://cairn.build`. Set `CAIRN_BEACON_ORIGIN` to a
@@ -64,9 +65,14 @@ you switch between chats in the same installation.
   Waiting and Recent. Ctrl+K focuses the filter. Ctrl+N starts a conversation.
 - Pick an agent and project from the new conversation header or composer.
   Sending the first message creates the conversation. The plus button adds
-  files. Use the model picker for provider, model, reasoning, speed and Plan
-  mode. Type `$` for skills available to the agent in the project.
+  files. Select the model name to choose a coding agent, model, reasoning
+  level, Codex speed or OpenCode connection. Search appears above six visible
+  models. Escape closes the picker. Changes to a running agent apply to the
+  next turn. The Plan button appears beside the model when enabled.
+  Type `$` for skills available to the agent in the project.
   Ctrl+Enter sends, Ctrl+Shift+Enter queues. Use Command on macOS.
+- **Settings → Agents** uses the same picker to edit an agent’s defaults.
+  Connect accounts under **Settings → Coding agents**.
 - The conversation menu (•••) includes Follow, rename, sharing, questions,
   history and delivery actions. Reading earlier history pauses Follow.
   The Fil keeps updating. Hover over a message to copy or fork it.

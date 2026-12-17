@@ -289,11 +289,31 @@ impl Form {
         Ok(result)
     }
 
-    pub fn render(&self, catalog: &V, cx: &mut Cx) -> Div {
+    pub fn agent_settings(&self) -> Option<&V> {
+        let settings = &self.initial["settings"];
+        (settings["access"].is_object() && settings["provider"].is_string()).then_some(settings)
+    }
+
+    pub fn agent_id(&self) -> &str {
+        text(&self.initial["agentId"])
+    }
+
+    pub fn render(&self, view: &Cairn, cx: &mut Cx) -> Div {
+        let catalog = &view.form_catalog;
         let mut content = stack();
         let agent = self.initial["settings"]["access"].is_object();
         let mut advanced_header = false;
         for (i, field) in self.fields.iter().enumerate() {
+            if self.agent_settings().is_some() {
+                match field.path.as_str() {
+                    "/settings/provider" => {
+                        content = content.child(view.model_trigger(cx));
+                        continue;
+                    }
+                    "/settings/model" | "/settings/reasoning" | "/settings/speed" => continue,
+                    _ => {}
+                }
+            }
             if agent && advanced_agent(&field.path) {
                 if !advanced_header {
                     advanced_header = true;
@@ -495,7 +515,7 @@ impl Form {
                 "advanced",
                 "Edit JSON",
                 false,
-                |s, w, c| match s.params.value(c) {
+                |s, w, c| match s.form_input(c) {
                     Ok(body) => {
                         s.editor
                             .update(c, |v, c| v.set_value(workspace::pretty(&body), w, c));
@@ -514,5 +534,16 @@ fn invalidate<T>(s: &mut Cairn, _: Entity<T>, event: &InputEvent, cx: &mut Cx) {
     if matches!(event, InputEvent::Change) {
         s.confirmed = false;
         cx.notify()
+    }
+}
+
+impl Cairn {
+    // The confirmation and advanced JSON editor must see the same overrides.
+    pub fn form_input(&self, cx: &App) -> Result {
+        let mut input = self.params.value(cx)?;
+        if self.params.agent_settings().is_some() {
+            self.selection.apply(&mut input["settings"]);
+        }
+        Ok(input)
     }
 }

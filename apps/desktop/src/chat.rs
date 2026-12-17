@@ -6,7 +6,7 @@ pub struct Draft {
     pub message: Entity<TextareaState>,
     pub files: Vec<PathBuf>,
     pub plan: bool,
-    pub selection: picker::Selection,
+    pub selection: models::Selection,
     pub pending: Option<Submission>,
 }
 
@@ -129,6 +129,7 @@ impl Cairn {
             self.error = "Select an agent first.".into();
             return;
         }
+        let provider = self.model_provider().to_owned();
         let body = json!({
             "agentId": self.agent,
             "projectId": (!self.project.is_empty()).then_some(&self.project),
@@ -143,6 +144,9 @@ impl Cairn {
                     s.error = "Missing conversation id".into();
                     return;
                 }
+                if send {
+                    s.selection.provider = provider;
+                }
                 s.open_created(key, reply, send, w, c);
             },
         )
@@ -156,6 +160,11 @@ impl Cairn {
         if self.busy {
             return;
         }
+        if self.plan && (!self.plan_enabled || self.model_provider() == "opencode") {
+            self.error =
+                "Plan is unavailable. Switch to a compatible coding agent or turn Plan off.".into();
+            return;
+        }
         if self.page == Page::New {
             self.create(true, w, cx);
             return;
@@ -166,11 +175,11 @@ impl Cairn {
 
         let body = json!({
             "text": message,
-            "mode": mode,
+            "mode": self.selection.delivery_mode(mode, &self.data, self.plan),
             "model": self.selection.model,
             "reasoning": self.selection.effort,
             "speed": self.selection.speed,
-            "provider": self.selection.provider,
+            "provider": self.model_provider(),
             "plan": self.plan,
         });
         let submission = Submission::prepare(self.pending.as_ref(), body, &self.files);

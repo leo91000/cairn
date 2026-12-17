@@ -135,6 +135,7 @@ impl Cairn {
                 move |s, w, c| {
                     if s.api.installation != selected {
                         s.api.installation = selected.clone();
+                        s.plan_enabled = false;
                         s.agent.clear();
                         s.project.clear();
                         s.filtering = false;
@@ -347,6 +348,10 @@ impl Cairn {
             .update(cx, |v, cx| v.set_value(pretty(&body), w, cx));
         self.page(Page::Form, w, cx);
         self.form_catalog = V::Null;
+        if let Some(settings) = self.params.agent_settings() {
+            self.selection = models::Selection::from_settings(settings);
+            self.prepare_models(cx);
+        }
         if body["settings"]["access"].is_object() {
             self.request(
                 w,
@@ -396,7 +401,7 @@ impl Cairn {
             serde_json::from_str::<V>(&self.editor.read(cx).value())
                 .map_err(|_| "The parameters must be valid JSON.".to_owned())
         } else {
-            self.params.value(cx)
+            self.form_input(cx)
         };
         let input = match input {
             Ok(value) => value,
@@ -478,7 +483,7 @@ impl Cairn {
                 ))
                 .child(Textarea::new(&self.editor));
         } else {
-            content = content.child(self.params.render(&self.form_catalog, cx))
+            content = content.child(self.params.render(self, cx))
         }
         if !self.params.advanced
             && matches!(

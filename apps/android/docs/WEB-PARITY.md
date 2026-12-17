@@ -1,5 +1,22 @@
 # Web, Android and GPUI desktop parity
 
+## Sélecteur de modèles GPUI (2026-12-18)
+
+Dans une conversation, le bouton affiche le modèle, le raisonnement et la
+vitesse applicables. Le panneau reprend les choix du web, y compris les
+valeurs héritées, la recherche, la vitesse Codex et les connexions OpenCode.
+Le formulaire d’agent utilise le même panneau pour ses réglages par défaut.
+Il indique où connecter un compte pour éviter de perdre les modifications
+du formulaire. Le mode Plan est accessible à côté du bouton.
+
+Sous Linux, le test local compare le web Chromium et GPUI sur la même
+installation avec des fournisseurs simulés. Les deux clients ont exécuté
+Ling 3.1 Flash Free via OpenCode Go avec le niveau High. Les essais GPUI
+couvrent aussi les deux thèmes, le changement de modèle Codex, la vitesse
+indisponible, la persistance du brouillon et les réglages de l’agent.
+Les contrats, le client web et le client Android restent inchangés.
+Le parcours Android n’a pas été rejoué pour cette modification du bureau.
+
 ## Parité du bureau GPUI (2026-12-17)
 
 Le Fil et les conversations reçoivent les événements en continu. Le bureau

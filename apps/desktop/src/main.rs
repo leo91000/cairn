@@ -12,6 +12,8 @@ mod form;
 mod grants;
 mod live;
 mod media;
+mod model_menu;
+mod models;
 mod origin;
 mod passkeys;
 mod picker;
@@ -186,9 +188,9 @@ struct Cairn {
     agent: String,
     project: String,
     plan: bool,
-    selection: picker::Selection,
-    model_catalog: V,
-    picker_provider: String,
+    selection: models::Selection,
+    picker: models::Picker,
+    plan_enabled: bool,
     suggestions: Option<std::collections::BTreeMap<String, String>>,
     data: V,
     form: V,
@@ -201,7 +203,6 @@ struct Cairn {
     chats: V,
     filter: Entity<InputState>,
     filtering: bool,
-    model_open: bool,
     choosing: bool,
     closed_sections: [bool; 5],
     expanded: String,
@@ -273,8 +274,8 @@ impl Cairn {
             project: String::new(),
             plan: false,
             selection: Default::default(),
-            model_catalog: V::Null,
-            picker_provider: String::new(),
+            picker: Default::default(),
+            plan_enabled: false,
             suggestions: None,
             data: V::Null,
             form: V::Null,
@@ -287,7 +288,6 @@ impl Cairn {
             chats: V::Null,
             filter,
             filtering: false,
-            model_open: false,
             choosing: false,
             closed_sections: [false; 5],
             expanded: String::new(),
@@ -304,6 +304,12 @@ impl Cairn {
             let key = &event.keystroke;
             if (key.modifiers.control || key.modifiers.platform) && key.key == "q" {
                 cx.quit();
+                return;
+            }
+            if s.picker.open() {
+                if key.key == "escape" {
+                    s.close_models(w, cx);
+                }
                 return;
             }
             if s.ceremony.is_some()
@@ -416,9 +422,8 @@ impl Cairn {
         self.subscribe(w, cx);
         self.generation += 1;
         self.data = json!({"chat":reply});
-        self.model_open = false;
+        self.picker = Default::default();
         self.suggestions = None;
-        self.model_catalog = V::Null;
         self.choosing = false;
         self.scroll = Default::default();
         if send {
@@ -460,9 +465,8 @@ impl Cairn {
         self.error.clear();
         self.status.clear();
         self.search.update(cx, |v, cx| v.set_value("", w, cx));
-        self.model_open = false;
+        self.picker = Default::default();
         self.suggestions = None;
-        self.model_catalog = V::Null;
         self.choosing = false;
         self.expanded.clear();
         self.activity = false;
@@ -824,6 +828,9 @@ impl Render for Cairn {
         if self.page == Page::Login {
             return body.child(self.login(cx));
         }
+        if matches!(self.page, Page::New | Page::Chat(_)) && !self.data.is_null() {
+            self.prepare_models(cx);
+        }
         let main = match self.page.clone() {
             Page::Account => self.account(cx),
             Page::Fil => self.fil(cx),
@@ -842,6 +849,9 @@ impl Render for Cairn {
                 |body| body.p_8(),
             ),
         ))
+        .when(self.picker.open(), |body| {
+            body.relative().child(self.model_menu(w, cx))
+        })
     }
 }
 

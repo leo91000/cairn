@@ -3,31 +3,32 @@ use super::*;
 impl Cairn {
     pub fn composer(&self, cx: &mut Cx) -> Div {
         let mut controls = strip()
-            .child(action_icon(
-                cx,
-                "attach",
-                "plus",
-                "Attach files",
-                Self::attach,
-            ))
-            .child(
+            .child(action_icon(cx, "attach", "plus", "Attach files", Self::attach).size(px(32.)))
+            .child(self.model_trigger(cx));
+        if self.plan_enabled || self.plan {
+            let enabled = self.plan || self.model_provider() != "opencode";
+            controls = controls.child(
                 strip()
-                    .id("model-picker")
-                    .cursor_pointer()
-                    .rounded_full()
-                    .bg(color(cx, CANVAS, 0x22222b))
+                    .id("plan")
                     .px_3()
-                    .py_2()
-                    .text_size(px(12.))
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|s, _, _, c| {
-                        s.toggle_models(c);
-                        c.notify()
-                    }))
-                    .child(icon("bot", 16.))
-                    .child(div().max_w(px(174.)).truncate().child(self.model(cx)))
-                    .child(icon("chevron-down", 12.)),
+                    .h(px(32.))
+                    .rounded_full()
+                    .text_color(subtle(cx))
+                    .child(icon("list-checks", 15.))
+                    .child("Plan")
+                    .when(self.plan, |el| {
+                        el.bg(color(cx, 0xdbeafe, 0x20344a))
+                            .text_color(color(cx, ACCENT, 0x8db8e8))
+                    })
+                    .when(!enabled, |el| el.opacity(0.5))
+                    .when(enabled, |el| {
+                        el.cursor_pointer().on_click(cx.listener(|s, _, _, c| {
+                            s.plan = !s.plan;
+                            c.notify()
+                        }))
+                    }),
             );
+        }
         if self.page == Page::New {
             let project = rows(&self.data["projects"])
                 .iter()
@@ -62,10 +63,8 @@ impl Cairn {
             .rounded(px(26.))
             .bg(surface(cx))
             .px_3()
-            .py_2();
-        if self.model_open {
-            content = content.child(self.model_choices(cx))
-        }
+            .pt(px(9.))
+            .pb_3();
         if self.suggestions.is_some() {
             content = content.child(self.skill_choices(cx))
         }
@@ -123,21 +122,6 @@ impl Cairn {
                     .h(px(63.)),
             )
             .child(controls)
-    }
-
-    fn model(&self, _: &App) -> String {
-        let mut label = if self.selection.model.is_empty() {
-            "Default model".to_owned()
-        } else {
-            self.selection.model.clone()
-        };
-        if !self.selection.effort.is_empty() {
-            label.push_str(&format!(" · {}", self.selection.effort))
-        }
-        if self.plan {
-            label.push_str(" · Plan")
-        }
-        label
     }
 
     pub fn new_chat(&self, cx: &mut Cx) -> Div {

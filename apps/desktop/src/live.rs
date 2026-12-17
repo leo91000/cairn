@@ -352,6 +352,9 @@ impl Cairn {
                                 live.direct = direct;
                                 live.connected = true
                             }
+                            if let Some(enabled) = batch["state"]["planTurnsEnabled"].as_bool() {
+                                s.plan_enabled = enabled;
+                            }
                             update_list(&mut s.chats, &mut batch);
                             if s.alerts.enabled && s.chats.is_array() {
                                 s.notify_changes(c)
