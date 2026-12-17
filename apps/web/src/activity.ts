@@ -610,33 +610,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
       continue
     // A finished run of calls the server folded: one row until the reader opens it.
     if (event.type === FOLDED_ACTIVITY) {
-      const data = record(event.payload)
-      const count = typeof data.count === 'number' ? data.count : 0
-      const startedAt = typeof data.startedAt === 'number' ? data.startedAt : event.createdAt
-      const kinds = Object.fromEntries(Object.entries(record(data.kinds)).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
-      const artifact: ActivityArtifact = {
-        id: `folded:${event.chatId}:${event.id}`,
-        sourceIds: [`${event.chatId}:${event.id}`],
-        time: startedAt,
-        kind: 'folded',
-        title: count === 1 ? '1 action' : `${count.toLocaleString()} actions`,
-        subtitle: foldedKinds(kinds),
-        status: 'done',
-        blocks: [],
-        files: [],
-        tasks: [],
-        raw: pretty(data),
-        durationMs: Math.max(0, event.createdAt - startedAt),
-        folded: {
-          chatId: event.chatId,
-          eventId: event.id,
-          from: typeof data.from === 'number' ? data.from : event.id,
-          first: typeof data.first === 'number' ? data.first : typeof data.from === 'number' ? data.from : event.id,
-          to: typeof data.to === 'number' ? data.to : event.id,
-          count,
-          kinds,
-        },
-      }
+      const artifact = groups.folded(event)
       const last = entries.at(-1)
       if (last?.kind === 'group')
         last.artifacts.push(artifact)
@@ -984,7 +958,7 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
     const running = !failed && (status === 'in_progress' || event.type.endsWith('.started')) && event.type.startsWith('item.')
     // A call whose earlier snapshots the page superseded carries the time it started.
     const startedAt = typeof item.started_at === 'number' ? item.started_at : undefined
-    const artifact = describeItem(event, artifacts.get(id)?.subagent)
+    const artifact = groups.describe(event, type, artifacts.get(id)?.subagent)
     artifact.id = id
     artifact.time = startedAt ?? event.createdAt
     if (startedAt !== undefined && !running && artifact.kind !== 'subagent')
@@ -1067,9 +1041,74 @@ export function teamEntries(entries: ActivityEntry[], groups = new ActivityGroup
   return groups.entries(entries)
 }
 
+function foldedArtifact(event: ChatEvent): ActivityArtifact {
+  const data = record(event.payload)
+  const count = typeof data.count === 'number' ? data.count : 0
+  const startedAt = typeof data.startedAt === 'number' ? data.startedAt : event.createdAt
+  const kinds = Object.fromEntries(Object.entries(record(data.kinds)).filter((entry): entry is [string, number] => typeof entry[1] === 'number'))
+  return {
+    id: `folded:${event.chatId}:${event.id}`,
+    sourceIds: [`${event.chatId}:${event.id}`],
+    time: startedAt,
+    kind: 'folded',
+    title: count === 1 ? '1 action' : `${count.toLocaleString()} actions`,
+    subtitle: foldedKinds(kinds),
+    status: 'done',
+    blocks: [],
+    files: [],
+    tasks: [],
+    get raw() { return pretty(data) },
+    durationMs: Math.max(0, event.createdAt - startedAt),
+    folded: {
+      chatId: event.chatId,
+      eventId: event.id,
+      from: typeof data.from === 'number' ? data.from : event.id,
+      first: typeof data.first === 'number' ? data.first : typeof data.from === 'number' ? data.from : event.id,
+      to: typeof data.to === 'number' ? data.to : event.id,
+      count,
+      kinds,
+    },
+  }
+}
+
 /** Preserve full visible groups across pagination, without counting hidden events or global IDs. */
 export class ActivityGroups {
   private fullPositions = new Map<string, { position: number, group: string }>()
+
+  // LiveTimeline publishes immutable events. Cache only the event-local part:
+  // a prepend can change turn IDs, start times, parents and group boundaries.
+  private foldedEvents = new WeakMap<ChatEvent, ActivityArtifact>()
+  private descriptions = new WeakMap<ChatEvent, ActivityArtifact>()
+  private previousGroups = new Map<string, ActivityArtifact[]>()
+
+  folded(event: ChatEvent) {
+    let artifact = this.foldedEvents.get(event)
+    if (!artifact) {
+      artifact = foldedArtifact(event)
+      this.foldedEvents.set(event, artifact)
+    }
+
+    return artifact
+  }
+
+  describe(event: ChatEvent, type: string, previous?: ActivitySubagent) {
+    // Subagent descriptions inherit state from earlier snapshots. Other
+    // descriptions change only at the top level when snapshots coalesce.
+    // The timeline retains every update of a running call. Only cache
+    // completed summaries so we do not keep each superseded output as well.
+    if (type === 'subagent' || event.type !== 'item.completed')
+      return describeItem(event, previous)
+    let description = this.descriptions.get(event)
+    if (!description) {
+      description = describeItem(event)
+      if (description.detail)
+        this.descriptions.set(event, description)
+      else
+        return description
+    }
+
+    return { ...description }
+  }
 
   entries(entries: ActivityEntry[]): ActivityEntry[] {
     const result: ActivityEntry[] = []
@@ -1132,6 +1171,18 @@ export class ActivityGroups {
     }
 
     // Bound the cache to the currently loaded timeline. Partial edge groups may still grow.
+    // Unchanged folded groups need no new Vue props or step summaries.
+    const nextGroups = new Map<string, ActivityArtifact[]>()
+    for (const entry of result) {
+      if (entry.kind !== 'group')
+        continue
+      const previous = this.previousGroups.get(entry.id)
+      if (previous?.length === entry.artifacts.length && previous.every((item, index) => item === entry.artifacts[index]))
+        entry.artifacts = previous
+      nextGroups.set(entry.id, entry.artifacts)
+    }
+
+    this.previousGroups = nextGroups
     this.fullPositions = nextPositions
     return result
   }

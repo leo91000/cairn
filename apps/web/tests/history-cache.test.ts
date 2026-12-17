@@ -49,6 +49,22 @@ it('isolates sessions and routes, and copies snapshots before retaining them', a
   expect(await readHistory('session', '/chats/b/stream')).toBeUndefined()
   expect(await cacheScope('session')).not.toContain('session')
 })
+it('serializes a history once for both routes and never revives a forgotten alias', async () => {
+  const paths = ['/chats/a/stream', '/chats/alias/stream']
+  const history = record()
+  const encode = vi.fn(() => 'saved')
+  history.events[0]!.payload = { toJSON: encode }
+  await writeHistory('s', paths, history)
+  expect(encode).toHaveBeenCalledTimes(1)
+  const first = peekHistory('s', paths[0]!)!
+  first.events[0]!.text = 'changed'
+  expect(peekHistory('s', paths[1]!)!.events[0]!.text).toBe('saved')
+  await forgetHistory('s', paths[0]!)
+  await writeHistory('s', paths, { ...history, cursor: 9 })
+  expect(peekHistory('s', paths[0]!)).toBeUndefined()
+  expect(peekHistory('s', paths[1]!)?.cursor).toBe(9)
+})
+
 it('saves a conversation without the list and the duplicated chat execution, and the list apart', async () => {
   const execution = { chatId: 'c', status: 'succeeded' }
   const value = {

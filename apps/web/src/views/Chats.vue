@@ -2133,7 +2133,7 @@ function key(event: KeyboardEvent) {
             ref="activity"
             :key="streamPath"
             :cache-key="streamPath"
-            :position="live.position.value"
+            :position="live.position"
             :deliverables="deliverables"
             :outcome="detail?.execution?.status === 'succeeded' ? detail.execution.outcome : null"
             :sending="delivery.sending"
