@@ -1,6 +1,6 @@
 import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
-import { actionSentence, agentSteps } from '../src/agent-steps'
+import { actionSentence, agentSteps, stepCounts } from '../src/agent-steps'
 import { fixtureEntries } from './timeline-fixture'
 
 let id = 0
@@ -48,6 +48,17 @@ function artifacts(events: ChatEvent[], chat = true) {
 }
 
 describe('agent steps', () => {
+  it('counts failures and consecutive read boundaries exactly as the expanded timeline does', () => {
+    const items = artifacts([
+      ...Array.from({ length: 32 }, () => command('cat file.ts', 0)),
+      command('cat missing.ts', 1),
+      command('cat pending.ts', null, 'item.started'),
+      command('pnpm test', 1),
+    ])
+    const steps = agentSteps(items)
+    expect(stepCounts(items)).toEqual({ count: steps.length, failures: steps.filter(step => step.failed).length })
+  })
+
   it('summarises the actions between two messages in one sentence', () => {
     const items = artifacts([command('sed -n 1,80p src/cart.ts', 0), command('sed -n 1,40p src/cart.test.ts', 0), command('rg -n discount src', 0), edit('src/cart.ts', 'src/cart.test.ts'), command('pnpm test', 1), command('pnpm test', 0)])
     expect(actionSentence(items)).toBe('Read 2 files, searched once, edited 2 files, ran 2 commands')

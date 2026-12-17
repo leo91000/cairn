@@ -2,8 +2,7 @@
 import { onBeforeUnmount, ref } from 'vue'
 import { notify } from '../api'
 import { Check, Copy, GitFork } from '../icons'
-import { iconButton } from '../ui'
-import Icon from './Icon.vue'
+import { iconBase, iconButton } from '../ui'
 
 const props = defineProps<{ text: string, source?: number }>()
 const emit = defineEmits<{ fork: [source: number] }>()
@@ -35,7 +34,7 @@ onBeforeUnmount(() => clearTimeout(timer))
       :title="copied ? 'Copied' : 'Copy message'"
       @click="copy"
     >
-      <Icon :name="copied ? Check : Copy" :size="16" />
+      <i aria-hidden="true" class="size-[16px]" :class="[iconBase, copied ? Check : Copy]" />
     </button>
     <button
       v-if="source"
@@ -46,7 +45,7 @@ onBeforeUnmount(() => clearTimeout(timer))
       aria-haspopup="dialog"
       @click="emit('fork', source)"
     >
-      <Icon :name="GitFork" :size="16" />
+      <i aria-hidden="true" class="size-[16px]" :class="[iconBase, GitFork]" />
     </button>
   </div>
 </template>

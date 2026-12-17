@@ -439,7 +439,9 @@ test('agent Markdown embeds scoped versions and replaces inaccessible images', a
   await expect(message).not.toContainText(foreign.title)
 
   await expect(message.getByRole('link', { name: 'Preview unavailable · Open Corrupt' })).toBeVisible()
-  await video.dispatchEvent('error')
+  // A decoder error after loadedmetadata may already have replaced the video
+  // with its fallback. Dispatch only if the preview is still mounted.
+  await message.evaluate(root => root.querySelector('video[controls]')?.dispatchEvent(new Event('error')))
   await message.getByRole('link', { name: 'Preview unavailable · Open Walkthrough' }).click()
   await expect(page.getByRole('dialog').locator('video')).toBeVisible()
   await page.getByRole('button', { name: 'Close viewer' }).click()

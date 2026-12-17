@@ -31,7 +31,9 @@ function updateHtml(element: HTMLElement, next: HTMLElement) {
 // highlighting, table wrapping and the existing link/image transformations.
 export const markdownHtml: ObjectDirective<HTMLElement, HTMLElement> = {
   beforeMount(element, { value }) {
-    updateHtml(element, value)
+    // A new reply has no prefix or suffix to reconcile.
+    while (value.firstChild)
+      element.append(value.firstChild)
   },
   updated(element, { value, oldValue }) {
     if (value !== oldValue)

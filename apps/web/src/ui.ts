@@ -12,4 +12,7 @@ export const buttonSizes = {
 } as const
 export type ButtonVariant = keyof typeof buttonVariants
 export type ButtonSize = keyof typeof buttonSizes
+// Fixed-size glyphs repeated in the transcript share Icon's presentation
+// without keeping a separate component instance for each one.
+export const iconBase = 'ui-icon inline-block shrink-0 align-middle not-italic'
 export const iconButton = 'icon-button inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-accent disabled:cursor-not-allowed disabled:opacity-50 phone:min-h-11 phone:min-w-11'
