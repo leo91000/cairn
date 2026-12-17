@@ -2041,6 +2041,50 @@ async fn proposal_ready_to_approve() -> (App, String, Value) {
 }
 
 #[tokio::test]
+async fn editing_an_ordinary_message_to_the_implement_label_keeps_it_resendable() {
+    let app = App::new().await;
+    let path = chat_path(&app.create_chat().await);
+    let (status, body) = app
+        .request("POST", &format!("{path}/pause"), json!({ "paused": true }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let message = id();
+    let messages = format!("{path}/messages");
+    let (status, body) = app
+        .request("POST", &messages, json!({ "id": message, "text": "Draft" }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let text = "Implement the plan you proposed.";
+    let (status, mut edited) = app
+        .request(
+            "PUT",
+            &format!("{messages}/{message}"),
+            json!({ "text": text }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+
+    edited["status"] = "cancelled".into();
+    app.service
+        .store
+        .transaction(move |db| db.put_message(&edited))
+        .await
+        .unwrap();
+    let (status, body) = app
+        .request(
+            "POST",
+            &format!("{messages}/{message}/resolve"),
+            json!({ "resend": true }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, detail) = app.get(&path).await;
+    assert_eq!(detail["messages"][0]["text"], text);
+    assert_eq!(detail["messages"][0]["status"], "queued");
+}
+
+#[tokio::test]
 async fn unconfirmed_implementation_cannot_be_resent_without_reviewing_the_plan() {
     let (app, path, approval) = proposal_ready_to_approve().await;
     let messages = format!("{path}/messages");

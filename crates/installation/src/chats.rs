@@ -1364,6 +1364,17 @@ pub(crate) fn edit_as(
     let kept_plan = values.get("plan").is_none();
     let was_plan = current.plan;
     let next: cairn_contracts::ChatMessage = serde_json::from_value(values)?;
+
+    // The fallback for older messages follows the original button label.
+    // Preserve that decision if an edit crosses the label boundary.
+    let was_implementation = implementation_prompt(&current.text);
+    if was_implementation != implementation_prompt(&next.text) {
+        let key = format!("message-approval:{}", current.id);
+        if db.kv(&key)?.is_none() {
+            db.set(&key, &Value::Bool(was_implementation), None)?;
+        }
+    }
+
     current.text = next.text;
     current.provider = next.provider;
     current.model = next.model;
