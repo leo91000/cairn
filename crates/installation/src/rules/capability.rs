@@ -8,8 +8,8 @@ crate::capabilities::operations! {
         "List every hook rule of the installation with its state, optionally those that use an agent or a plugin instance. Every member sees every rule. For the agenda, group rules with blocks as stopped, sort unblocked clock triggers by nextRun (Unix milliseconds, when known), and show other unblocked triggers as events. Check allowed before enabling or disabling.";
     "get_hook_rule", "read", HookRuleInput => HookRule,
         "Read a hook rule: its hook, execution agent, tree of steps, limits, state and what the caller may do with it.";
-    "list_hook_rule_versions", "read", HookRuleInput => ListHookRuleVersionsOutput,
-        "List a rule's immutable versions, newest first, with who saved each one, from where, in which conversation and with which native authority.";
+    "list_hook_rule_versions", "read", ListHookRuleVersionsInput => ListHookRuleVersionsOutput,
+        "List a rule's immutable versions, newest first, with who saved each one, from where, in which conversation and with which native authority. Pass nextCursor as cursor to read older versions.";
     "list_hook_rule_triggerings", "read", ListHookRuleTriggeringsInput => ListHookRuleTriggeringsOutput,
         "List a rule's triggerings, newest first, with how many ended without any action in the last day. Every member sees their state; the event, actions and errors only its creator, the owner and members with access to its execution agent.";
     "get_hook_rule_triggering", "read", HookRuleTriggeringInput => HookRuleTriggering,

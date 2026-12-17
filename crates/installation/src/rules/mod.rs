@@ -1209,7 +1209,7 @@ fn directs_by_key(db: &Db<'_>, row: &RuleRow, input: &ListHookRulesInput) -> Res
 
 pub(crate) async fn versions(
     s: &Service,
-    input: HookRuleInput,
+    input: ListHookRuleVersionsInput,
     actor: Actor,
 ) -> Result<ListHookRuleVersionsOutput> {
     actor.require_scope("read")?;
@@ -1219,8 +1219,16 @@ pub(crate) async fn versions(
             actor.authorize(db)?;
             let rule = input.rule_id.to_string();
             required(db.hook_rule(&rule)?, "Rule not found")?;
-            let versions = db
-                .hook_rule_versions(&rule)?
+            let newest = match input.cursor {
+                None => u32::MAX,
+                Some(cursor) => cursor
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| Error::bad("Invalid version cursor."))?,
+            };
+            let (page, next_cursor) = db.hook_rule_versions(&rule, newest)?;
+            let versions = page
                 .into_iter()
                 .map(|version| HookRuleVersion {
                     version: version.version,
@@ -1235,7 +1243,10 @@ pub(crate) async fn versions(
                     definition: version.definition,
                 })
                 .collect();
-            Ok(ListHookRuleVersionsOutput { versions })
+            Ok(ListHookRuleVersionsOutput {
+                versions,
+                next_cursor,
+            })
         })
         .await
 }

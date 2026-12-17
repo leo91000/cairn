@@ -15,6 +15,15 @@ test('JavaScript produces a checked rule, runs on real events and reopens byte f
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(new RegExp(agent.id))
   await expect(editor).toHaveValue(new RegExp(instanceId))
+  const actions = page.locator('details').filter({ has: page.locator('summary', { hasText: /^Actions / }) })
+  await actions.locator('summary').click()
+  await expect(actions.locator('pre')).toContainText('"inputSchema"')
+  await expect(actions.locator('pre')).toContainText('"startAgent"')
+  await actions.locator('summary').click()
+  const limits = page.locator('details').filter({ has: page.locator('summary', { hasText: 'Limits' }) })
+  await limits.locator('summary').click()
+  await expect(limits.locator('pre')).toContainText('"maxTriggeringsPerHour"')
+  await limits.locator('summary').click()
   const create = page.getByRole('button', { name: 'Create rule', exact: true })
   await editor.fill('return rule({')
   await expect(page.getByText(/Invalid JavaScript/)).toBeVisible()
@@ -42,7 +51,12 @@ return rule({
   await expect(page.getByRole('heading', { name: 'Support reminders', exact: true })).toBeVisible()
   const entry = (await workspace.api('/api/hook-rules')).rules.find((r: any) => r.name === 'Support reminders')
   const path = `/api/hook-rules/${entry.id}`
-  expect((await workspace.api(path)).definition.code).toBe(code)
+  const { code: saved, ...compiled } = (await workspace.api(path)).definition
+  expect(saved).toBe(code)
+  await page.getByText('Saved compiled rule', { exact: true }).click()
+  const snapshot = page.locator('details[open] > pre').filter({ hasText: 'payload.author' })
+  await expect(snapshot).toBeVisible()
+  expect(JSON.parse(await snapshot.textContent() ?? '')).toEqual(compiled)
   workspace.service.emitHook(instanceId, 'message', { channel: 'support', author: 'alice', content: 'check' }, 'js-rule')
   await expect.poll(async () => (await workspace.api(`${path}/triggerings`)).triggerings[0]?.status, { timeout: 20000 }).toBe('completed')
   await page.getByRole('button', { name: 'Edit', exact: true }).click()
@@ -51,6 +65,32 @@ return rule({
   await page.getByRole('button', { name: 'Save version', exact: true }).click()
   await expect.poll(async () => (await workspace.api(path)).version).toBe(2)
   expect((await workspace.api(`${path}/versions`)).versions[1].definition.code).toBe(code)
+  await page.getByRole('button', { name: 'Versions', exact: true }).click()
+  const original = page.getByRole('region', { name: 'Versions', exact: true }).locator(':scope > article').filter({ hasText: 'Version 1 ·' })
+  await original.getByText('View this version’s code', { exact: true }).click()
+  await original.getByText('Saved compiled rule', { exact: true }).click()
+  expect(JSON.parse(await original.locator('details details pre').textContent() ?? '')).toEqual(compiled)
+})
+
+test('loads older versions by cursor without replacing newer versions', async ({ page, workspace }) => {
+  const { definition } = await rulesFixture(workspace)
+  const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
+  const path = `/api/hook-rules/${rule.id}/versions`
+  const [version] = (await workspace.api(path)).versions
+  await useRelayForHttpMocks(page)
+  await page.route(`**${path}*`, async (route) => {
+    const cursor = new URL(route.request().url()).searchParams.get('cursor')
+    const json = cursor === '1' ? { versions: [version] } : { versions: [{ ...version, version: 2 }], nextCursor: '1' }
+    await route.fulfill({ json })
+  })
+  await page.goto(workspacePath(`/rules?rule=${rule.id}`))
+  await signIn(page)
+  await page.getByRole('button', { name: 'Versions', exact: true }).click()
+  const more = page.getByRole('button', { name: 'Load older versions' })
+  await more.click()
+  await expect(more).toHaveCount(0)
+  await expect(page.getByText('Version 2', { exact: false })).toBeVisible()
+  await expect(page.getByText('Version 1', { exact: false }).filter({ hasText: 'saved' })).toBeVisible()
 })
 
 test('legacy rules remain editable without losing nested typed values', async ({ page, workspace }) => {

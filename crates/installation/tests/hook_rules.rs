@@ -195,6 +195,73 @@ return rule({{
     assert_eq!(versions["versions"][0]["definition"], *snapshot);
 }
 
+#[tokio::test]
+async fn large_version_histories_page_across_http_and_both_mcp_surfaces() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let mut definition = definition(&f, MAIN_AGENT_ID);
+    let code = format!("//{}\nreturn rule({definition})", "x".repeat(220_000));
+    let (status, checked) = f
+        .post(OWNER, "/api/hook-rules/validate", json!({ "code": code }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    definition = checked["definition"].clone();
+    let (status, mut rule) = create(&f, OWNER, definition.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = rule["id"].clone();
+    let path = format!("/api/hook-rules/{}", text(&rule, "id"));
+    for n in 2..=4 {
+        definition["code"] = format!("// version {n}\n{code}").into();
+        let (status, saved) = f
+            .put(
+                OWNER,
+                &path,
+                json!({
+                    "ruleId": id,
+                    "revision": rule["revision"],
+                    "definition": definition,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        rule = saved;
+    }
+
+    let path = format!("{path}/versions");
+    let (status, first) = f.get(OWNER, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    let cursor = text(&first, "nextCursor");
+    let (status, last) = f.get(OWNER, &format!("{path}?cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(last.get("nextCursor").is_none());
+    let numbers: Vec<_> = [&first, &last]
+        .into_iter()
+        .flat_map(|page| page["versions"].as_array().unwrap())
+        .map(|v| v["version"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, [4, 3, 2, 1]);
+
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (endpoint, bearer) in [
+        ("/mcp", reader.as_str()),
+        ("/mcp-installation", f.bearer.as_str()),
+    ] {
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "list_hook_rule_versions",
+                json!({ "ruleId": id, "cursor": cursor }),
+            )
+            .await;
+        assert_eq!(mcp_result(&response), &last);
+    }
+    assert_eq!(
+        f.get(OWNER, &format!("{path}?cursor=bad")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 fn kinds(rule: &Value) -> Vec<&str> {
     rule["blocks"]
         .as_array()

@@ -368,11 +368,17 @@ onBeforeUnmount(() => {
             {{ agent.name }}<code class="block select-all text-xs wrap-anywhere">{{ agent.agentId }}</code>
           </p>
         </details>
-        <details v-for="(items, title) in { Hooks: catalog.hooks, Tools: catalog.tools, Conditions: catalog.conditions, Operators: catalog.operators, Variables: catalog.variables, Functions: catalog.functions }" :key="title" class="rounded-xl border border-line p-3">
+        <details v-for="(items, title) in { Hooks: catalog.hooks, Tools: catalog.tools, Actions: catalog.actions, Conditions: catalog.conditions, Operators: catalog.operators, Variables: catalog.variables, Functions: catalog.functions }" :key="title" class="rounded-xl border border-line p-3">
           <summary class="cursor-pointer font-semibold">
             {{ title }} ({{ items.length }})
           </summary>
           <pre class="mt-3 overflow-x-auto text-xs">{{ JSON.stringify(items, null, 2) }}</pre>
+        </details>
+        <details class="rounded-xl border border-line p-3">
+          <summary class="cursor-pointer font-semibold">
+            Limits
+          </summary>
+          <pre class="mt-3 overflow-x-auto text-xs">{{ JSON.stringify(catalog.limits, null, 2) }}</pre>
         </details>
       </aside>
     </div>

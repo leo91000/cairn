@@ -304,9 +304,10 @@ async fn rule_routes(s: &Arc<Service>, input: &Input, route: Route<'_>) -> Resul
         }
         ("POST", ["hook-rules"]) => ("create_hook_rule", input.body.clone()),
         ("GET", ["hook-rules", id]) => ("get_hook_rule", json!({ "ruleId": id })),
-        ("GET", ["hook-rules", id, "versions"]) => {
-            ("list_hook_rule_versions", json!({ "ruleId": id }))
-        }
+        ("GET", ["hook-rules", id, "versions"]) => (
+            "list_hook_rule_versions",
+            json!({ "ruleId": id, "cursor": query("cursor") }),
+        ),
         ("GET", ["hook-rules", id, "triggerings"]) => (
             "list_hook_rule_triggerings",
             json!({ "ruleId": id, "cursor": query("cursor") }),

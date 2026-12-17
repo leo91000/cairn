@@ -78,6 +78,22 @@ internal fun displayRuleSource(definition: JsonObject): String {
 }
 
 @Composable
+internal fun SavedRuleSource(definition: JsonObject) {
+    RuleSourceView(displayRuleSource(definition))
+    if (definition.text("code").isBlank()) return
+
+    var expanded by remember(definition) { mutableStateOf(false) }
+    TextButton(onClick = { expanded = !expanded }) {
+        Text(if (expanded) "Masquer la règle compilée" else "Voir la règle compilée enregistrée")
+    }
+    if (expanded) {
+        RuleSourceView(
+            formatted.encodeToString(JsonObject.serializer(), JsonObject(definition - "code"))
+        )
+    }
+}
+
+@Composable
 internal fun RuleSourceView(source: String) {
     SelectionContainer {
         Text(

@@ -5629,6 +5629,28 @@
       ],
       "type": "object"
     },
+    "ListHookRuleVersionsInput": {
+      "additionalProperties": false,
+      "properties": {
+        "cursor": {
+          "description": "The nextCursor of the previous page, omitted for the newest versions.",
+          "maxLength": 10,
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ruleId": {
+          "format": "uuid",
+          "type": "string"
+        }
+      },
+      "required": [
+        "ruleId"
+      ],
+      "type": "object"
+    },
     "ListHookRulesInput": {
       "additionalProperties": false,
       "properties": {
@@ -12072,6 +12094,7 @@
     "ListHookRuleTemplatesOutput": "serialize",
     "ListHookRuleTriggeringsInput": "deserialize",
     "ListHookRuleTriggeringsOutput": "serialize",
+    "ListHookRuleVersionsInput": "deserialize",
     "ListHookRuleVersionsOutput": "serialize",
     "ListHookRulesInput": "deserialize",
     "ListHookRulesOutput": "serialize",
@@ -15807,6 +15830,13 @@
     "ListHookRuleVersionsOutput": {
       "additionalProperties": false,
       "properties": {
+        "nextCursor": {
+          "description": "Present when older versions remain.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "versions": {
           "items": {
             "$ref": "#/definitions/HookRuleVersion"

@@ -499,6 +499,8 @@ To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
 `problems` first. Only a valid program returns a `definition`. Inspect it and pass it unchanged to
 `create_hook_rule` or `replace_hook_rule`. Saving verifies the compiled result.
 Validation also accepts an existing `definition` instead of `code`.
+`list_hook_rule_versions` returns source and compiled steps in pages, newest first.
+Pass `nextCursor` as `cursor` until the response omits `nextCursor`.
 
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,

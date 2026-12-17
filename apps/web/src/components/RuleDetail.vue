@@ -29,11 +29,11 @@ import {
   X,
   Zap,
 } from '../icons'
-import { displayRuleCode } from '../rule-code'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
 import RuleHistory from './RuleHistory.vue'
+import SavedRuleCode from './SavedRuleCode.vue'
 import UiButton from './UiButton.vue'
 import UiSegments from './UiSegments.vue'
 
@@ -43,10 +43,12 @@ const props = defineProps<{
   catalog: HookRuleCatalog | null
   versions: HookRuleVersion[] | null
   versionsError: string
+  hasOlderVersions: boolean
+  loadingVersions: boolean
   sheet?: boolean
   creatorName?: string
 }>()
-const emit = defineEmits<{ changed: [rule: HookRule | null], close: [] }>()
+const emit = defineEmits<{ changed: [rule: HookRule | null], close: [], olderVersions: [] }>()
 const router = useRouter()
 
 const tab = defineModel<'code' | 'history' | 'versions'>('tab', { required: true })
@@ -298,7 +300,7 @@ const sources: Record<string, string> = {
       :key="latestTriggering"
       :rule-id="rule.id"
     />
-    <pre v-else-if="tab === 'code'" class="min-w-0 overflow-auto rounded-xl border border-line bg-surface p-4 text-sm">{{ displayRuleCode(rule.definition) }}</pre>
+    <SavedRuleCode v-else-if="tab === 'code'" :definition="rule.definition" class="rounded-xl border border-line bg-surface p-4 text-sm" />
     <section v-else class="grid gap-2" aria-label="Versions">
       <p v-if="versionsError" role="alert" class="m-0! text-sm text-danger">
         {{ versionsError }}
@@ -328,10 +330,13 @@ const sources: Record<string, string> = {
             {{ expandedVersions.includes(version.version) ? 'Hide this version’s code' : 'View this version’s code' }}
           </summary>
           <div class="mt-3">
-            <pre class="overflow-auto text-xs">{{ displayRuleCode(version.definition) }}</pre>
+            <SavedRuleCode v-if="expandedVersions.includes(version.version)" :definition="version.definition" class="text-xs" />
           </div>
         </details>
       </article>
+      <UiButton v-if="hasOlderVersions" :disabled="loadingVersions" @click="emit('olderVersions')">
+        Load older versions
+      </UiButton>
     </section>
 
     <Modal v-if="deleting" title="Delete this rule?" @close="deleting = false">

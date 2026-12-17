@@ -630,9 +630,15 @@ internal fun RuleDetailPanel(
             }
         }
         when (tab) {
-            "code" -> RuleSourceView(displayRuleSource(JsonObject(definition)))
+            "code" -> SavedRuleSource(JsonObject(definition))
             "history" -> key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
-            "versions" -> RuleVersionsPanel(vm, id, openConversation)
+            "versions" ->
+                key(id) {
+                    RuleVersionsPanel(openConversation) { cursor ->
+                        val query = cursor?.let { "?cursor=${segment(it)}" }.orEmpty()
+                        vm.api.get<JsonObject>("/hook-rules/${segment(id)}/versions$query")
+                    }
+                }
         }
     }
     if (deleting)
@@ -665,22 +671,32 @@ internal fun RuleDetailPanel(
 }
 
 @Composable
-private fun RuleVersionsPanel(
-    vm: CairnViewModel,
-    id: String,
+internal fun RuleVersionsPanel(
     openConversation: (String) -> Unit,
+    fetch: suspend (String?) -> JsonObject,
 ) {
-    var versions by remember(id) { mutableStateOf<List<JsonElement>>(emptyList()) }
+    var versions by remember { mutableStateOf<List<JsonElement>>(emptyList()) }
+    var cursor by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    LaunchedEffect(id) {
+    val scope = rememberCoroutineScope()
+    suspend fun loadPage() {
+        if (loading) return
+        loading = true
+        error = ""
         try {
-            versions =
-                vm.api.get<JsonObject>("/hook-rules/${segment(id)}/versions").list("versions")
+            val page = fetch(cursor)
+            versions = versions + page.list("versions")
+            cursor = page["nextCursor"]?.jsonPrimitive?.contentOrNull
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             error = e.message.orEmpty()
+        } finally {
+            loading = false
         }
     }
+
+    LaunchedEffect(Unit) { loadPage() }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         versions.forEach { version ->
@@ -709,13 +725,21 @@ private fun RuleVersionsPanel(
                         TextButton(onClick = { openConversation(version.text("conversationId")) }) {
                             Text("Ouvrir la conversation d’origine")
                         }
-                    version.obj("definition")?.let {
-                        Text(it.text("name"))
-                        RuleSourceView(displayRuleSource(it))
+                    version.obj("definition")?.let { definition ->
+                        Text(definition.text("name"))
+                        var expanded by remember { mutableStateOf(false) }
+                        TextButton(onClick = { expanded = !expanded }) {
+                            Text(if (expanded) "Masquer le code" else "Voir le code")
+                        }
+                        if (expanded) SavedRuleSource(definition)
                     }
                 }
             }
         }
+        if (cursor != null || error.isNotEmpty())
+            TextButton(onClick = { scope.launch { loadPage() } }, enabled = !loading) {
+                Text(if (error.isEmpty()) "Charger les versions précédentes" else "Réessayer")
+            }
     }
 }
 

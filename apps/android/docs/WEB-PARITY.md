@@ -552,7 +552,8 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `set_hook_rule_enabled` operation under their respective grants.
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
-Both apps edit JavaScript source and show the source for each saved version.
+Both apps edit JavaScript source and show the source and stored compiled steps
+for each saved version. Readers can load older versions in pages.
 A rule opened from a plugin or agent uses that context in the starter code.
 Both show the helper reference, catalog, validation results, compiled definition
 and a preview of recurring Clock dates. Code is checked on the installation

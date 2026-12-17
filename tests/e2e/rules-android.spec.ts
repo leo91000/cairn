@@ -144,8 +144,15 @@ async function editCode(source: string, valid = true) {
     await adb('shell', 'input', 'keyevent', 'KEYCODE_DEL')
     return (await focused())?.attributes.text
   }, { timeout: 10000 }).toBe('')
-  await adb('shell', 'input', 'text', `'${source.replaceAll(' ', '%s')}'`)
-  await expect.poll(async () => (await focused())?.attributes.text).toBe(source)
+  // A single burst of hundreds of adb key events can be truncated under load.
+  // Wait for each prefix to reach the focused field before sending more.
+  const chunkSize = 80
+  for (let start = 0; start < source.length; start += chunkSize) {
+    const chunk = source.slice(start, start + chunkSize)
+    await adb('shell', 'input', 'text', `'${chunk.replaceAll(' ', '%s')}'`)
+    await expect.poll(async () => (await focused())?.attributes.text).toBe(source.slice(0, start + chunkSize))
+  }
+
   await adb('shell', 'input', 'keyevent', 'KEYCODE_BACK')
   await expect.poll(async () => Boolean(positionIn(await screen(), 'Enregistrer')), { timeout: 12000 }).toBe(valid)
 }

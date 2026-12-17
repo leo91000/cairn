@@ -14,12 +14,41 @@ abstract class RulesEditorCases {
     @Test
     fun savedSourceKeepsCommentsWhitespaceAndUnicode() {
         val code = "// équipe\nreturn rule({ name: '⏰' })\n"
-        val definition = buildJsonObject { put("code", code) }
+        val definition = buildJsonObject {
+            put("code", code)
+            put("name", "⏰")
+        }
         assertEquals(code, ruleSource(definition).text)
         compose.setContent {
-            CairnTheme { Column { RuleSourceView(displayRuleSource(definition)) } }
+            CairnTheme { Column { SavedRuleSource(definition) } }
         }
         compose.onNodeWithText(code).assertIsDisplayed()
+        compose.onNodeWithText("Voir la règle compilée enregistrée").performClick()
+        compose.onNodeWithText("{\n    \"name\": \"⏰\"\n}").assertIsDisplayed()
+    }
+
+    @Test
+    fun versionsLoadOlderSnapshotsOnDemand() {
+        compose.setContent {
+            CairnTheme {
+                RuleVersionsPanel({}) { cursor ->
+                    val json =
+                        if (cursor == null) """{"versions":[{"version":2}],"nextCursor":"1"}"""
+                        else {
+                            check(cursor == "1")
+                            """{"versions":[{"version":1,"definition":{"name":"Archive","code":"return original()"}}]}"""
+                        }
+                    wireJson.parseToJsonElement(json).jsonObject
+                }
+            }
+        }
+        compose.onNodeWithText("Version 2").assertIsDisplayed()
+        compose.onNodeWithText("Charger les versions précédentes").performClick()
+        compose.onNodeWithText("Charger les versions précédentes").assertDoesNotExist()
+        compose.onNodeWithText("Version 2").assertExists()
+        compose.onNodeWithText("Version 1").assertExists()
+        compose.onNodeWithText("Voir le code").performClick()
+        compose.onNodeWithText("return original()").assertExists()
     }
 
     @Test

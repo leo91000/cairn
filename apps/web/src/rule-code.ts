@@ -52,6 +52,10 @@ export function displayRuleCode(definition: HookRuleDefinition) {
   return problem ? `${problem}\n\n${source}` : source
 }
 
+export function savedDefinition({ code: _code, ...definition }: HookRuleDefinition) {
+  return JSON.stringify(definition, (_, value) => unsafeInteger(value) ? '[unsafe integer]' : value, 2)
+}
+
 export function starterCode(catalog: HookRuleCatalog, agent: unknown, instance: unknown) {
   const agentId = catalog.agents.find(entry => entry.agentId === agent)?.agentId
   const hook = catalog.hooks.find(({ trigger, agentIds }) =>

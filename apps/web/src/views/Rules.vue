@@ -52,6 +52,9 @@ const wide = ref(wideQuery.matches)
 const tab = ref<'code' | 'history' | 'versions'>('code')
 const versions = ref<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
+const versionCursor = ref<string | null>(null)
+const loadingVersions = ref(false)
+let versionRequest = 0
 const expandedVersions = ref<number[]>([])
 const deleting = ref(false)
 const ruleList = useTemplateRef<HTMLElement>('ruleList')
@@ -300,26 +303,44 @@ watch([detailId, listScope], () => {
   void loadShown()
 }, { immediate: true })
 
-watch([detailId, tab, listScope], async ([id, section], _previous, onCleanup) => {
+watch([detailId, tab, listScope], ([id, section], _previous, onCleanup) => {
   versions.value = null
+  versionCursor.value = null
   versionsError.value = ''
+  loadingVersions.value = false
   if (!id || section !== 'versions')
     return
 
-  let current = true
   onCleanup(() => {
-    current = false
+    versionRequest++
   })
+  void loadVersions()
+})
+
+async function loadVersions() {
+  const id = detailId.value
+  if (!id || loadingVersions.value)
+    return
+
+  const request = ++versionRequest
+  loadingVersions.value = true
+  versionsError.value = ''
   try {
-    const output = await listHookRuleVersions(api, { ruleId: id })
-    if (current)
-      versions.value = output.versions
+    const output = await listHookRuleVersions(api, { ruleId: id, cursor: versionCursor.value })
+    if (request !== versionRequest)
+      return
+    versions.value = [...(versions.value ?? []), ...output.versions]
+    versionCursor.value = output.nextCursor ?? null
   }
   catch (e) {
-    if (current)
+    if (request === versionRequest)
       versionsError.value = (e as Error).message
   }
-})
+  finally {
+    if (request === versionRequest)
+      loadingVersions.value = false
+  }
+}
 
 async function loadCatalog() {
   catalogLoading.value = true
@@ -498,9 +519,12 @@ onBeforeUnmount(() => {
             :rule="shownRule"
             :versions="versions"
             :versions-error="versionsError"
+            :has-older-versions="!!versionCursor"
+            :loading-versions="loadingVersions"
             :catalog="catalog"
             :creator-name="creatorName(shownRule.creatorAccountId)"
             :sheet="!wide || hasAgenda"
+            @older-versions="loadVersions"
             @changed="changed"
             @close="closeSheet"
           />

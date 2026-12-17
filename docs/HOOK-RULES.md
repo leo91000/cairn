@@ -507,6 +507,12 @@ block conversion to prevent rounding. They also direct you to the structured API
 if even compact source would exceed the 320,000-byte source limit or the
 524,288-byte combined version limit. Saving creates a new version.
 
+Use **Saved compiled rule** to inspect the exact steps that run, even if checking
+the program again would produce different values. The Versions tab loads older
+snapshots on demand. HTTP and MCP return the newest versions first, up to 50
+versions or 800,000 bytes of definitions per page. Pass
+`nextCursor` as `cursor` to read the next page until there is no cursor.
+
 ### Agents with installation access
 
 `cairn_installation` reads rules, their versions, the catalog and rule templates, and
