@@ -174,6 +174,16 @@ describe('chat delivery presentation', () => {
     expect(optimisticMessage(outgoing, resolved)).toBeNull()
     expect(chatDelivery(resolved, [], outgoing).sending).toEqual([])
   })
+  it('shows Stop even while waiting to fence a disconnected node', () => {
+    const stopping = chat([], {
+      ...running,
+      status: 'queued',
+      recoveryPending: true,
+      cancelRequestedAt: 1,
+    }).execution!
+    expect(chatWaitNotice({ ...stopping, nodeState: 'waiting-for-node' })?.message).toContain('Stop requested')
+    expect(chatWaitNotice({ ...stopping, accountWaitReason: 'Cairn will retry automatically.' })?.message).toContain('Stop requested')
+  })
   it('explains a pending steer until the agent acknowledges it', () => {
     const steer = message('s', { mode: 'steer', status: 'sending' })
     const detail = chat([steer], { ...running, provider: 'claude' })

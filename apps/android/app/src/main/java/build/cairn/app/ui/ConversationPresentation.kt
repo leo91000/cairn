@@ -49,6 +49,8 @@ internal fun chatWaitNotice(
     now: Long = System.currentTimeMillis(),
 ): ChatWaitNotice? {
     if (execution?.status != "queued") return null
+    if (execution.cancelRequestedAt != null)
+        return ChatWaitNotice("Arrêt demandé. En attente de la fin de l’exécution.")
     retryNotice(execution, now)?.let {
         return ChatWaitNotice(it)
     }

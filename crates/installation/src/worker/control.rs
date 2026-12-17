@@ -1552,6 +1552,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_during_recovery_supersedes_even_a_late_retry_notice() {
+        let root = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(root.path()).unwrap();
+        store
+            .transaction(|db| {
+                let retry = super::super::schedule::RETRY_AFTER_STOP;
+                db.add_run_fixture(&json!({
+                    "id": "run", "taskId": "chat", "status": "queued",
+                    "recoveryPending": true, "accountWaitReason": retry,
+                }))?;
+                request_cancel(db, "run", false)?;
+                for late_fence in [false, true] {
+                    if late_fence {
+                        db.change_run(
+                            "run",
+                            crate::runs::RunChanges {
+                                account_wait_reason: Some(Some(retry.into())),
+                                ..Default::default()
+                            },
+                        )?;
+                    }
+                    let run = db.run_state("run")?.unwrap();
+                    assert!(run.cancel_requested_at.is_some());
+                    assert_eq!(run.status, RunStatus::Queued);
+                    assert!(
+                        run.account_wait_reason
+                            .unwrap()
+                            .starts_with("Stop requested.")
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn stop_before_worker_restoration_queues_managed_antigravity_fencing() {
         let root = tempfile::tempdir().unwrap();
         let store = crate::store::Store::open(root.path()).unwrap();

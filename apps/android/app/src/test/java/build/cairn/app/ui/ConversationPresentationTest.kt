@@ -753,6 +753,19 @@ class ConversationPresentationTest {
     }
 
     @Test
+    fun `stop overrides recovery and offline node notices`() {
+        val stopping = retryRun.copy(cancelRequestedAt = 1, recoveryPending = true)
+        assertNull(retryNotice(stopping, 1000))
+        for (run in
+            listOf(
+                stopping.copy(nodeState = "waiting-for-node", accountWaitReason = null),
+                stopping.copy(accountWaitReason = "Cairn will retry automatically."),
+            )) {
+            assertTrue(chatWaitNotice(run)!!.message.contains("Arrêt demandé"))
+        }
+    }
+
+    @Test
     fun `steer names the active agent and foreground work until delivery`() {
         val execution =
             ConversationExecution(chatId = "chat", status = "running", provider = "claude")

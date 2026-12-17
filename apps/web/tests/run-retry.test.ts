@@ -31,6 +31,7 @@ describe('retry notice', () => {
   })
 
   it('keeps account and fencing waits visible and stops when the run starts', () => {
+    expect(retryNotice({ ...run, cancelRequestedAt: 1 }, 1000)).toBeNull()
     expect(retryNotice({ ...run, accountRequired: 'codex' }, 1000)).toBeNull()
     expect(retryNotice({ ...run, accountWaitReason: 'Waiting for the previous VM to stop.' }, 1000)).toBeNull()
     expect(retryNotice({ ...run, status: 'running' }, 1000)).toBeNull()

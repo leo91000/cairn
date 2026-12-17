@@ -1065,6 +1065,7 @@ async fn installation_catalog_exposes_clock_rules_and_conversation_controls() {
         "fork_chat",
         "send_chat_message",
         "edit_chat_message",
+        "resolve_chat_delivery",
         "delete_chat_message",
         "rename_chat",
         "set_chat_paused",

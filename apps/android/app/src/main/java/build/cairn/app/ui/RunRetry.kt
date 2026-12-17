@@ -23,7 +23,12 @@ internal fun retryNotice(
 ): String? {
     val retry = execution?.retry ?: return null
     val nextAttempt = retry.nextAttemptAt?.takeIf { it != 0L } ?: return null
-    if (execution.status != "queued" || !execution.accountRequired.isNullOrEmpty()) return null
+    if (
+        execution.status != "queued" ||
+            execution.cancelRequestedAt != null ||
+            !execution.accountRequired.isNullOrEmpty()
+    )
+        return null
 
     val reason = execution.accountWaitReason?.trim().orEmpty()
     if (reason.isNotEmpty() && !reason.startsWith("Temporary agent error.")) return null

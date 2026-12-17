@@ -19,8 +19,12 @@ export function scheduledWakeup(chat: ChatDetail | null | undefined) {
 }
 
 export function chatWaitNotice(run: ConversationExecution | null | undefined) {
-  const reason = run?.status === 'queued' ? run.accountWaitReason?.trim() : ''
-  if (run?.status === 'queued' && run.nodeState === 'waiting-for-node' && (!reason || (run.recoveryPending && !run.accountRequired)))
+  if (run?.status !== 'queued')
+    return null
+  if (run.cancelRequestedAt != null)
+    return { account: null, message: 'Stop requested. Waiting for the execution to stop.' }
+  const reason = run.accountWaitReason?.trim()
+  if (run.nodeState === 'waiting-for-node' && (!reason || (run.recoveryPending && !run.accountRequired)))
     return { account: null, message: 'Waiting for an available execution node. Cairn will retry automatically when access returns.' }
   if (!reason)
     return null
