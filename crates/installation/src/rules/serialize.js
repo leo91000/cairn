@@ -3,6 +3,9 @@
 // computation cannot silently become a literal null in the worker response.
 function serializeRule(definition, action = false) {
   return JSON.stringify(definition, function (key, value) {
+    // Raw numbers bypass the replacer's finite check and can overflow on parse.
+    if (action && JSON.isRawJSON(value))
+      throw new TypeError('Use ordinary JSON values in a Cairn call.')
     if (typeof value === 'object' && Object.prototype.toString.call(value) === '[object Number]')
       value = value.valueOf()
     if (typeof value === 'number' && !Number.isFinite(value))

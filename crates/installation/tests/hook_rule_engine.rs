@@ -2549,6 +2549,8 @@ async fn handler_runs_on_events_and_replays_completed_calls_through_a_wait() {
             () => cairn.storeValue('sender', 'secret', payload.key),
             () => cairn.startAgent({prompt:'never',key:'test',ifBound:'steer',deduplicationKey:null}),
             () => cairn.storeValue('large', 9007199254740993),
+            () => cairn.storeValue('metric', JSON.rawJSON('1e400')),
+            () => cairn.storeValue('nested', { id: JSON.rawJSON('9007199254740993') }),
         ]) {
             let rejected = false
             try { await invalid() } catch { rejected = true }

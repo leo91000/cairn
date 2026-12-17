@@ -484,7 +484,8 @@ safe retries use the existing scheduler. An action failure stops the handler.
 Use deterministic code and JSON data. Large 64-bit integers in event data,
 remembered values and results arrive as exact decimal strings. Large floating-point
 inputs arrive as their JSON number text. Only the handler copy changes. Pass large IDs as
-strings. Unsafe numbers and explicit null keys are rejected before dispatch. Date and
+strings. Cairn calls reject unsafe numbers, JSON.rawJSON wrappers and explicit
+null keys before dispatch. Date and
 Math.random are unavailable. The performance clock is fixed at the trigger time. Each pass has a three-second deadline and the
 worker's CPU and memory limits. Up to 500 calls, including 50 plugin calls
 (counting retries), are allowed per triggering. The initial values and request
