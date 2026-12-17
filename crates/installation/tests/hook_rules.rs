@@ -96,6 +96,82 @@ async fn create(f: &Fixture, account: &str, definition: Value) -> (StatusCode, V
     .await
 }
 
+#[tokio::test]
+async fn javascript_is_compiled_without_authority_and_only_the_reviewed_steps_can_be_saved() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = format!(
+        r#"// Preserve comments and reusable JavaScript.
+const remember = field => storeValue("remember", field, cel("payload.author"))
+return rule({{
+  name: "Remember the sender",
+  trigger: plugin("{}", "message"),
+  executionAgentId: "{MAIN_AGENT_ID}",
+  steps: [when("guard", all(not(ruleConversationWorking()), compare(cel("payload.author"), "present")), [remember("lastAuthor")])],
+}})"#,
+        f.instance
+    );
+    let path = "/api/hook-rules/validate";
+    let (status, checked) = f.post(OWNER, path, json!({ "code": source })).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["problems"], json!([]), "{checked}");
+    let snapshot = &checked["definition"];
+    assert_eq!(snapshot["code"], source);
+    assert_eq!(
+        snapshot["steps"][0]["then"][0]["action"]["name"],
+        "lastAuthor"
+    );
+
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (endpoint, bearer) in [
+        ("/mcp", reader.as_str()),
+        ("/mcp-installation", f.bearer.as_str()),
+    ] {
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "validate_hook_rule",
+                json!({ "code": source }),
+            )
+            .await;
+        assert_eq!(mcp_result(&response)["definition"], *snapshot, "{response}");
+    }
+
+    let mut altered = snapshot.clone();
+    altered["name"] = "Misleading preview".into();
+    let (status, error) = create(&f, OWNER, altered).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (status, error) = f
+        .post(
+            OWNER,
+            path,
+            json!({
+                "code": "return await cairn.call('list_hook_rules')"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.to_string().contains("cannot call"), "{error}");
+    for input in [
+        json!({ "code": "return rule({" }),
+        json!({ "code": source, "definition": snapshot }),
+        json!({ "code": "return null" }),
+        json!({}),
+    ] {
+        let (status, error) = f.post(OWNER, path, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+
+    let (status, saved) = create(&f, OWNER, snapshot.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let id = text(&saved, "id");
+    let (_, versions) = f
+        .get(OWNER, &format!("/api/hook-rules/{id}/versions"))
+        .await;
+    assert_eq!(versions["versions"][0]["definition"], *snapshot);
+}
+
 fn kinds(rule: &Value) -> Vec<&str> {
     rule["blocks"]
         .as_array()

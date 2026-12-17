@@ -356,7 +356,7 @@ fun RulesScreen(
                                     style = MaterialTheme.typography.titleMedium,
                                 )
                                 Text(
-                                    "Réagissez à un événement avec des étapes visuelles.",
+                                    "Écrivez une règle JavaScript pour réagir à un événement.",
                                     style = MaterialTheme.typography.bodyMedium,
                                 )
                                 if (rules.isEmpty())
@@ -434,7 +434,7 @@ internal fun RuleDetailPanel(
     creator: String,
 ) {
     val scope = rememberCoroutineScope()
-    var tab by rememberSaveable(rule.text("id")) { mutableStateOf("flow") }
+    var tab by rememberSaveable(rule.text("id")) { mutableStateOf("code") }
     var latestTriggering by rememberSaveable(rule.text("id")) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -623,23 +623,16 @@ internal fun RuleDetailPanel(
         }
         if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        TabRow(selectedTabIndex = listOf("flow", "history", "versions").indexOf(tab)) {
-            listOf("flow" to "Arbre", "history" to "Historique", "versions" to "Versions")
-                .forEach { (key, title) ->
-                    Tab(selected = tab == key, onClick = { tab = key }, text = { Text(title) })
-                }
+        TabRow(selectedTabIndex = listOf("code", "history", "versions").indexOf(tab)) {
+            listOf("code" to "Code", "history" to "Historique", "versions" to "Versions").forEach {
+                (key, title) ->
+                Tab(selected = tab == key, onClick = { tab = key }, text = { Text(title) })
+            }
         }
         when (tab) {
-            "flow" ->
-                RuleFlowTree(
-                    definition.list("steps"),
-                    "/steps",
-                    catalog,
-                    { ruleAgentName(state, it) },
-                )
+            "code" -> RuleSourceView(ruleSource(JsonObject(definition)))
             "history" -> key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
-            "versions" ->
-                RuleVersionsPanel(vm, id, catalog, { ruleAgentName(state, it) }, openConversation)
+            "versions" -> RuleVersionsPanel(vm, id, openConversation)
         }
     }
     if (deleting)
@@ -675,8 +668,6 @@ internal fun RuleDetailPanel(
 private fun RuleVersionsPanel(
     vm: CairnViewModel,
     id: String,
-    catalog: HookRuleCatalog?,
-    agentName: (String) -> String,
     openConversation: (String) -> Unit,
 ) {
     var versions by remember(id) { mutableStateOf<List<JsonElement>>(emptyList()) }
@@ -720,7 +711,7 @@ private fun RuleVersionsPanel(
                         }
                     version.obj("definition")?.let {
                         Text(it.text("name"))
-                        RuleFlowTree(it.list("steps"), "/steps", catalog, agentName)
+                        RuleSourceView(ruleSource(it))
                     }
                 }
             }

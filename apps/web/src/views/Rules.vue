@@ -49,7 +49,7 @@ const query = ref('')
 const filter = ref<'all' | 'mine' | 'blocked'>('all')
 const wideQuery = window.matchMedia('(width > 1180px)')
 const wide = ref(wideQuery.matches)
-const tab = ref<'flow' | 'history' | 'versions'>('flow')
+const tab = ref<'code' | 'history' | 'versions'>('code')
 const versions = ref<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
 const expandedVersions = ref<number[]>([])
@@ -287,7 +287,7 @@ watch(listScope, () => {
 }, { immediate: true, flush: 'sync' })
 
 watch([selectedId, listScope], () => {
-  tab.value = 'flow'
+  tab.value = 'code'
   expandedVersions.value = []
   deleting.value = false
   autoSheetId.value = null
@@ -474,7 +474,7 @@ onBeforeUnmount(() => {
           @toggle="toggle"
         />
         <template v-else-if="!loading">
-          <Empty :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : 'A rule answers an event without code: when a message arrives, call a tool or start an agent.'">
+          <Empty :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : 'Write a JavaScript rule to call a tool or start an agent when an event arrives.'">
             <UiButton v-if="!rules.length" :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
               <Icon :name="Plus" :size="16" />Create a rule
             </UiButton>

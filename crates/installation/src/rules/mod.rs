@@ -7,6 +7,7 @@
 //! belongs to a membership and stops for good when that membership ends.
 mod capability;
 mod catalog;
+mod code;
 pub mod engine;
 pub(crate) mod interpreter;
 pub(crate) mod storage;
@@ -720,6 +721,7 @@ pub(crate) async fn create(
     actor.require_scope("manage")?;
     actor.recheck().await?;
     let rule = creation_id(input.creation_id)?;
+    code::verify(s, &input.definition).await?;
     let instances = instances(s, &input.definition).await?;
     refresh_native(s, &input.definition).await?;
     let _authors = s.memberships.authors.lock().await;
@@ -759,6 +761,7 @@ pub(crate) async fn replace(
 ) -> Result<HookRule> {
     actor.require_scope("manage")?;
     actor.recheck().await?;
+    code::verify(s, &input.definition).await?;
     let instances = instances(s, &input.definition).await?;
     refresh_native(s, &input.definition).await?;
     let _authors = s.memberships.authors.lock().await;
@@ -1246,7 +1249,16 @@ pub(crate) async fn validate(
 ) -> Result<ValidateHookRuleOutput> {
     actor.require_scope("read")?;
     actor.recheck().await?;
-    let instances = instances(s, &input.definition).await?;
+    let from_code = input.code.is_some();
+    let definition = match (input.code, input.definition) {
+        (Some(source), None) => code::compile(s, source).await?,
+        (None, Some(definition)) => {
+            code::verify(s, &definition).await?;
+            definition
+        }
+        _ => return Err(Error::bad("Provide either code or definition.")),
+    };
+    let instances = instances(s, &definition).await?;
     let viewer = actor.viewer();
     s.store
         .read(move |db| {
@@ -1276,7 +1288,7 @@ pub(crate) async fn validate(
             let mut checked = validation::check(
                 db,
                 &validation::Request {
-                    definition: &input.definition,
+                    definition: &definition,
                     creator: &creator,
                     instances: &instances,
                     origin: &origin,
@@ -1293,12 +1305,13 @@ pub(crate) async fn validate(
                     .flatten()
                     .map(|version| version.definition.trigger);
                 if let Some(problem) =
-                    new_clock_date_problem(&input.definition.trigger, previous.as_ref(), now())
+                    new_clock_date_problem(&definition.trigger, previous.as_ref(), now())
                 {
                     checked.problems.push(problem);
                 }
             }
             Ok(ValidateHookRuleOutput {
+                definition: from_code.then_some(definition),
                 problems: checked.problems,
                 warnings: checked.warnings,
             })

@@ -5013,6 +5013,13 @@
       "additionalProperties": false,
       "description": "Everything its creator writes. A saved definition becomes an immutable version.",
       "properties": {
+        "code": {
+          "description": "JavaScript that produced this definition. Only evaluated at validation and save.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
           "default": "",
           "maxLength": 2000,
@@ -11265,8 +11272,22 @@
     "ValidateHookRuleInput": {
       "additionalProperties": false,
       "properties": {
+        "code": {
+          "description": "Provide code or an existing definition, never both.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "definition": {
-          "$ref": "#/definitions/HookRuleDefinition"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleDefinition"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "ruleId": {
           "description": "The rule being edited, if any.",
@@ -11277,9 +11298,6 @@
           ]
         }
       },
-      "required": [
-        "definition"
-      ],
       "type": "object"
     },
     "WaitCondition": {
@@ -14990,6 +15008,13 @@
       "additionalProperties": false,
       "description": "Everything its creator writes. A saved definition becomes an immutable version.",
       "properties": {
+        "code": {
+          "description": "JavaScript that produced this definition. Only evaluated at validation and save.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
           "default": "",
           "maxLength": 2000,
@@ -21451,6 +21476,17 @@
     "ValidateHookRuleOutput": {
       "additionalProperties": false,
       "properties": {
+        "definition": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HookRuleDefinition"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For source validation, pass this exact snapshot to create or replace."
+        },
         "problems": {
           "items": {
             "$ref": "#/definitions/HookRuleProblem"

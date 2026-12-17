@@ -494,6 +494,12 @@ access. Giving or removing that access is owner-only from the web and Android ap
 never through MCP or `cairn_installation`
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
 
+To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
+`validate_hook_rule` with `code` and optionally `ruleId` when editing. Check
+`problems`, inspect the returned `definition` and pass it unchanged to
+`create_hook_rule` or `replace_hook_rule`. Saving verifies the compiled result.
+Validation also accepts an existing `definition` instead of `code`.
+
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,
 `get_hook_rule_catalog`, `validate_hook_rule`, `list_hook_rule_triggerings` and
