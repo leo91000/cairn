@@ -48,7 +48,8 @@ pub const DELEGATED_INSTRUCTIONS: &str = "Another conversation's agent delegated
     will read your final message as its report. Work only within the task, make the final \
     message a self-contained report of what you did and found, and push work it must read. \
     When the steps left belong to that conversation, report the outcome with waitingOn \
-    requester. You cannot delegate further.";
+    requester. You cannot use cairn_workspace.delegate_task to start another Cairn task. \
+    You may use your coding agent's native subagents whenever useful.";
 
 /// Whether a conversation turn may delegate, or reports to the conversation that delegated it.
 /// Kept in the run snapshot so each turn's instructions match its tools.
@@ -102,8 +103,8 @@ pub fn tools() -> Vec<Value> {
                 conversation: include the goal, project, branch or commit and the expected \
                 report. Reuse requestId when retrying the same delegation. Returns the delegated \
                 conversation; wait with wait_for and the task_finished condition, then read the \
-                report with task_status. Delegated conversations cannot delegate further, and at \
-                most 5 work at the same time.",
+                report with task_status. Delegated conversations cannot call delegate_task. \
+                You can have up to 5 active delegated tasks at a time.",
             "inputSchema": task_input(),
             "outputSchema": cairn_contracts::schema_for::<cairn_contracts::DelegatedTask>(cairn_contracts::Contract::Serialize),
         }),
@@ -162,7 +163,7 @@ pub(crate) fn requester(db: &Db<'_>, bearer: &str) -> Result<(Value, Conversatio
     }
     if chat.requested_by.is_some() {
         return Err(Error::forbidden(
-            "A delegated conversation cannot delegate further.",
+            "Delegated conversations cannot use Cairn task delegation tools.",
         ));
     }
     Ok((run, chat))

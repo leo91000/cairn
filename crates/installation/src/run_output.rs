@@ -814,6 +814,18 @@ pub(crate) fn native_privileges(mode: &Value) -> &'static str {
 mod tests {
 
     #[test]
+    fn delegated_tasks_allow_native_subagents_and_forbid_nested_cairn_tasks() {
+        let run = serde_json::json!({
+            "isolated": true,
+            "snapshot": { "delegation": "delegated" },
+        });
+        let prompt = super::prompt(&run, true);
+
+        assert!(prompt.contains("You cannot use cairn_workspace.delegate_task"));
+        assert!(prompt.contains("You may use your coding agent's native subagents"));
+    }
+
+    #[test]
     fn native_chat_turns_and_resumed_instructions_use_the_confirmed_mode() {
         for provider in ["codex", "claude", "opencode"] {
             let run = serde_json::json!({
