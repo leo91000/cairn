@@ -5,7 +5,12 @@ import { highlight } from '../highlight-core'
 import { displayRuleCode, generatedSourceNotice, savedDefinition } from '../rule-code'
 
 const props = defineProps<{ definition: HookRuleDefinition }>()
-const sourceHtml = computed(() => highlight(displayRuleCode(props.definition), 'javascript'))
+const source = computed(() => displayRuleCode(props.definition))
+// HTML parsing drops nulls and normalizes carriage returns. Keep these sources
+// in a plain text node so copying a saved version preserves every character.
+const sourceHtml = computed(() => source.value.includes('\0') || source.value.includes('\r')
+  ? null
+  : highlight(source.value, 'javascript'))
 const saved = computed(() => savedDefinition(props.definition))
 const compiledHtml = computed(() => highlight(saved.value.json, 'json'))
 </script>
@@ -15,7 +20,8 @@ const compiledHtml = computed(() => highlight(saved.value.json, 'json'))
     <p v-if="definition.code == null" class="text-sm text-muted">
       {{ generatedSourceNotice }}
     </p>
-    <pre class="overflow-auto [tab-size:2]" v-html="sourceHtml" />
+    <pre v-if="sourceHtml == null" class="overflow-auto [tab-size:2]">{{ source }}</pre>
+    <pre v-else class="overflow-auto [tab-size:2]" v-html="sourceHtml" />
     <details v-if="definition.code != null">
       <summary class="cursor-pointer text-sm font-semibold">
         Saved compiled rule

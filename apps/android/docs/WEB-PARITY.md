@@ -557,7 +557,10 @@ for each saved version. Both highlight JavaScript in the editor and saved versio
 and color the compiled JSON. Web uses Highlight.js and a native textarea. Android
 uses color spans in Compose, treating template literals as a single string.
 Both fall back to plain text above 64,000 UTF-16 code units. Android also limits
-styling to 4,096 spans. The stored source, selection and copy operations are unchanged.
+styling to 4,096 spans. The web editor uses native text for drafts with a line
+over 256 code units to keep the caret aligned. Web also uses plain text for
+literal nulls and for saved source containing carriage returns to preserve the
+original characters. The stored source, selection and copy operations are unchanged.
 Readers can load older versions in pages. Android
 compacts large previews and pages long read-only text. Above 320,000 UTF-16
 code units the copy button copies only the displayed page.

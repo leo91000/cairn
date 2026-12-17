@@ -86,13 +86,13 @@ return rule({
   expect(JSON.parse(await original.locator('details details pre').textContent() ?? '')).toEqual(compiled)
 })
 
-test('highlighting follows native editing, scroll, composition and large drafts', async ({ page, workspace }) => {
+test('highlighting follows native editing, scroll and composition', async ({ page, workspace }) => {
   await rulesFixture(workspace)
   await page.goto(workspacePath('/rules/new'))
   await signIn(page)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
-  const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(500)}`
+  const draft = `// <b>literal</b> & ⏰\n${'\tconst item = 123\n'.repeat(90)}${'x'.repeat(220)}`
   await editor.fill(draft)
   await expect(mirror.locator('b')).toHaveCount(0)
   expect(await mirror.textContent()).toBe(draft)
@@ -115,6 +115,9 @@ test('highlighting follows native editing, scroll, composition and large drafts'
   await expect(mirror).toHaveCount(0)
   await editor.dispatchEvent('compositionend')
   await expect(mirror).toHaveCount(1)
+  await editor.dispatchEvent('compositionstart')
+  await editor.dispatchEvent('change')
+  await expect(mirror).toHaveCount(1)
   await editor.fill('const n = 1')
   await editor.evaluate((field: HTMLTextAreaElement) => field.setSelectionRange(6, 7))
   await editor.press('x')
@@ -124,7 +127,36 @@ test('highlighting follows native editing, scroll, composition and large drafts'
   await expect(mirror.locator('.hljs-number')).toHaveText('12')
   await editor.press('Control+z')
   await expect(editor).toHaveValue('const x = 1')
-  const large = `// ${'x'.repeat(64_000)}`
+})
+
+test('highlighting keeps native text for dense, null-containing and oversized drafts', async ({ page, workspace }) => {
+  await rulesFixture(workspace)
+  await page.goto(workspacePath('/rules/new'))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  const mirror = page.locator('.rule-editor pre[aria-hidden="true"]')
+
+  // Fractional differences between adjacent spans can put the last token
+  // several characters past the caret when scrolled all the way right.
+  const dense = `const allowed = [${'1,'.repeat(2500)}]; // END`
+  await editor.fill(dense)
+  await editor.evaluate((field: HTMLTextAreaElement) => {
+    field.setSelectionRange(field.value.length - 3, field.value.length)
+    field.scrollLeft = field.scrollWidth
+  })
+  expect(await editor.evaluate((field: HTMLTextAreaElement) =>
+    field.value.slice(field.selectionStart, field.selectionEnd))).toBe('END')
+  await expect(mirror).toHaveCount(0)
+  expect(await editor.evaluate(el => getComputedStyle(el).color)).not.toBe('rgba(0, 0, 0, 0)')
+
+  const literal = 'const value = \'x\0y\''
+  await editor.fill(literal)
+  await expect(editor).toHaveValue(literal)
+  await expect(mirror).toHaveCount(0)
+  await editor.fill('const n = 2')
+  await expect(mirror.locator('.hljs-number')).toHaveText('2')
+
+  const large = `//${'x'.repeat(247)}\n`.repeat(257)
   await editor.fill(large)
   await expect(mirror).toHaveCount(0)
   await expect(editor).toHaveValue(large)
@@ -147,10 +179,14 @@ test('loads older versions by cursor without replacing newer versions', async ({
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
   const path = `/api/hook-rules/${rule.id}/versions`
   const [version] = (await workspace.api(path)).versions
+  const code = 'const value = \'x\0y\''
+  const windows = '// Windows\r\nreturn rule({})'
+  const older = { ...version, definition: { ...version.definition, code } }
+  const newer = { ...version, version: 2, definition: { ...version.definition, code: windows } }
   await useRelayForHttpMocks(page)
   await page.route(`**${path}*`, async (route) => {
     const cursor = new URL(route.request().url()).searchParams.get('cursor')
-    const json = cursor === '1' ? { versions: [version] } : { versions: [{ ...version, version: 2 }], nextCursor: '1' }
+    const json = cursor === '1' ? { versions: [older] } : { versions: [newer], nextCursor: '1' }
     await route.fulfill({ json })
   })
   await page.goto(workspacePath(`/rules?rule=${rule.id}`))
@@ -161,6 +197,12 @@ test('loads older versions by cursor without replacing newer versions', async ({
   await expect(more).toHaveCount(0)
   await expect(page.getByText('Version 2', { exact: false })).toBeVisible()
   await expect(page.getByText('Version 1', { exact: false }).filter({ hasText: 'saved' })).toBeVisible()
+  const versions = page.getByRole('region', { name: 'Versions', exact: true }).locator(':scope > article')
+  for (const [index, source] of [windows, code].entries()) {
+    const article = versions.nth(index)
+    await article.getByText('View this version’s code', { exact: true }).click()
+    expect(await article.locator('pre').first().textContent()).toBe(source)
+  }
 })
 
 test('legacy rules remain editable without losing nested typed values', async ({ page, workspace }) => {

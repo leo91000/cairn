@@ -10,9 +10,18 @@ const composing = ref(false)
 
 // The native field owns selection, undo, IME and accessibility. During
 // composition the DOM may already contain text that v-model hasn't received.
-const html = computed(() => composing.value || code.value.length > highlightLimit
-  ? ''
-  : highlight(code.value, 'javascript'))
+const html = computed(() => {
+  const source = code.value
+  if (composing.value || source.length > highlightLimit || source.includes('\0'))
+    return ''
+
+  // Browsers round glyph widths per token span. On long lines the accumulated
+  // error can put a different character under the native caret.
+  if (source.split('\n').some(line => line.length > 256))
+    return ''
+
+  return highlight(source, 'javascript')
+})
 
 function syncScroll() {
   if (input.value && mirror.value)
@@ -44,6 +53,7 @@ onUpdated(syncScroll)
       @scroll="syncScroll"
       @compositionstart="composing = true"
       @compositionend="composing = false"
+      @change="composing = false"
       @keydown.ctrl.enter.prevent="emit('check')"
       @keydown.meta.enter.prevent="emit('check')"
     />
