@@ -24,11 +24,7 @@ import kotlinx.serialization.json.*
 
 internal val LocalFocusMode = compositionLocalOf<(Boolean) -> Unit> { {} }
 
-/**
- * A message on its way to the agent. [label] is said under it only when the person can act on it;
- * an ordinary send says nothing. [held]: the run waits for something the conversation explains in
- * its own notice, not for the agent.
- */
+/** A pending send, with an explicit label for steering and account waits. */
 internal data class SendingMessage(
     val message: ChatMessage,
     val label: String,
@@ -56,6 +52,10 @@ internal fun chatWaitNotice(
     retryNotice(execution, now)?.let {
         return ChatWaitNotice(it)
     }
+    if (execution.nodeState == "waiting-for-node" && execution.accountWaitReason.isNullOrBlank())
+        return ChatWaitNotice(
+            "En attente d’une machine disponible. Cairn réessaiera automatiquement dès que l’accès sera rétabli."
+        )
     val reason = execution.accountWaitReason?.trim()?.takeIf { it.isNotEmpty() } ?: return null
     val provider = execution.accountRequired ?: return ChatWaitNotice(reason)
     return ChatWaitNotice(
@@ -170,11 +170,27 @@ internal fun ChatWaitingNotice(
     )
 }
 
+/**
+ * A second device can resolve a message while we miss its cancellation. Once the server owns it,
+ * never restore it from an optimistic local copy.
+ */
+internal fun optimisticMessage(
+    outgoing: ChatMessage?,
+    messages: List<ChatMessage>,
+    cards: List<TimelineCard> = emptyList(),
+): ChatMessage? = outgoing?.takeUnless { pending ->
+    messages.any { it.id == pending.id } ||
+        cards.any {
+            (it.content as? build.cairn.contracts.TimelineContent.A)?.messageId == pending.id
+        }
+}
+
 /** The server's durable dispatch queue is not necessarily a waiting user message. */
 internal fun chatDelivery(
     chat: Chat?,
     cards: List<TimelineCard>,
     outgoing: ChatMessage? = null,
+    foregroundSubagent: Boolean = false,
 ): ChatDelivery {
     val acknowledged =
         cards
@@ -182,7 +198,7 @@ internal fun chatDelivery(
             .toSet()
     val messages =
         chat?.messages.orEmpty().filter { it.status in setOf("queued", "sending") }.toMutableList()
-    if (outgoing != null && messages.none { it.id == outgoing.id }) messages.add(outgoing)
+    optimisticMessage(outgoing, chat?.messages.orEmpty())?.let { messages.add(it) }
     val active = chat?.execution?.active == true
     // A scheduled wait resumes the task before queued follow-ups start, unless a person queued one:
     // that one replaces the wait once the turn ends. After a turn that failed
@@ -208,17 +224,26 @@ internal fun chatDelivery(
                 (chat?.paused != true || message.questionId != null)
         if (local || starting || steering || (canStart && index == 0)) {
             // Private/question responses are rendered only from the server transcript.
-            // Sending, starting the agent and handing it a steer are the engine's business: the
-            // conversation shows the agent thinking instead. Only a wait the person can resolve is
-            // named.
             if (message.questionId == null) {
                 val notice =
                     if (chat?.execution?.status == "queued") chatWaitNotice(chat.execution)
                     else null
+                val provider =
+                    chat?.execution?.provider
+                        ?: message.provider.ifBlank { chat?.provider.orEmpty() }
+                val label =
+                    when {
+                        notice?.account != null -> "En attente d’un compte ${notice.account}"
+                        notice != null || local || message.mode != "steer" -> ""
+                        foregroundSubagent && provider == "claude" && !starting ->
+                            "En attente de Claude Code · un sous-agent travaille encore"
+                        provider.isBlank() -> "En attente de l’agent"
+                        else -> "En attente de ${providerLabel(provider)}"
+                    }
                 sending.add(
                     SendingMessage(
                         message,
-                        notice?.account?.let { "En attente d’un compte $it" }.orEmpty(),
+                        label,
                         held = notice != null,
                     )
                 )

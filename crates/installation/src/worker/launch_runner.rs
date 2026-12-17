@@ -165,7 +165,8 @@ impl Execution<'_> {
         use tokio::time::Instant;
 
         use crate::background_jobs::protocol::{
-            Event, RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE, Request,
+            Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_DEADLINE_ELAPSED,
+            RESUME_PAUSED_BY_STORAGE, Request,
         };
         let antigravity = self.provider == Provider::Antigravity;
         if antigravity && self.cancel.is_cancelled() {
@@ -462,6 +463,14 @@ impl Execution<'_> {
                     .as_ref()
                     .err()
                     .and_then(|error| error.code.as_deref());
+                // The node explicitly refused this request before contacting the
+                // controller. Lost responses still leave the dispatch uncertain.
+                if native && code == Some(RESUME_ATTACHMENTS_UNAVAILABLE) {
+                    *attempted = false;
+                    return Err(Error::conflict(
+                        "Cairn could not prepare the attachments. The message was not sent.",
+                    ));
+                }
                 if native && code == Some(RESUME_DEADLINE_ELAPSED) {
                     *attempted = false;
                     record_refusal(*pending_wait).await?;

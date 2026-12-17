@@ -646,6 +646,7 @@ impl<C: Cards> Reducer<'_, C> {
                     plan: false,
                     text: String::new(),
                     message_id: None,
+                    received_by: None,
                     question_id: None,
                     sent_at: 0,
                     attachments: Vec::new(),

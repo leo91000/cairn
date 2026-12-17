@@ -348,7 +348,9 @@ async fn assert_retirement_keeps_unstarted_wait(case: RetiringWaitLaunch) {
 #[tokio::test]
 async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_storage_refusal() {
     use super::super::checkpoint::NativeResume;
-    use crate::background_jobs::protocol::{Event, RESUME_PAUSED_BY_STORAGE, Request};
+    use crate::background_jobs::protocol::{
+        Event, RESUME_ATTACHMENTS_UNAVAILABLE, RESUME_PAUSED_BY_STORAGE, Request,
+    };
     use axum::{
         Json, Router,
         http::StatusCode,
@@ -372,6 +374,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         SaveDuringQuotaWait,
         TimelyStartWithLateAcknowledgement,
         AcknowledgementLostAfterQuotaGrowth,
+        AttachmentRefused,
         FirstAcknowledgementLost,
         ShutdownDuringQuotaWait,
         ShutdownDuringFreeze,
@@ -395,6 +398,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         Scenario::SaveDuringQuotaWait,
         Scenario::TimelyStartWithLateAcknowledgement,
         Scenario::AcknowledgementLostAfterQuotaGrowth,
+        Scenario::AttachmentRefused,
         Scenario::FirstAcknowledgementLost,
         Scenario::ShutdownDuringQuotaWait,
         Scenario::ShutdownDuringFreeze,
@@ -427,6 +431,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                 | Scenario::SaveDuringQuotaWait
                 | Scenario::TimelyStartWithLateAcknowledgement
                 | Scenario::AcknowledgementLostAfterQuotaGrowth
+                | Scenario::AttachmentRefused
                 | Scenario::FirstAcknowledgementLost
                 | Scenario::ShutdownDuringQuotaWait
                 | Scenario::ShutdownDuringFreeze
@@ -440,6 +445,7 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
         let authority_unavailable =
             matches!(scenario, Scenario::AuthorityUnavailableDuringQuotaWait);
         let hold_replaced = matches!(scenario, Scenario::HoldReplacedDuringQuotaWait);
+        let attachment_refused = matches!(scenario, Scenario::AttachmentRefused);
         let first_ack_lost = matches!(scenario, Scenario::FirstAcknowledgementLost);
         let ack_lost =
             first_ack_lost || matches!(scenario, Scenario::AcknowledgementLostAfterQuotaGrowth);
@@ -546,6 +552,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
                                 return std::future::pending::<Response>().await;
                             }
                             if requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                                if attachment_refused {
+                                    return (
+                                        StatusCode::BAD_GATEWAY,
+                                        Json(json!({ "code": RESUME_ATTACHMENTS_UNAVAILABLE })),
+                                    )
+                                        .into_response();
+                                }
                                 if first_ack_lost {
                                     return StatusCode::BAD_GATEWAY.into_response();
                                 }
@@ -884,7 +897,13 @@ async fn retained_resume_fences_cancellation_and_rechecks_authorization_after_st
             result
         };
         let saved = checkpoint.snapshot().await;
-        if before_dispatch {
+        if attachment_refused {
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(result.unwrap_err().message.contains("message was not sent"));
+            assert!(launch.args.is_empty());
+            assert_eq!(saved.launched_turn.as_deref(), Some("previous-message"));
+            assert_eq!(saved.native_resume, None);
+        } else if before_dispatch {
             assert_eq!(requests.load(Ordering::SeqCst), 0);
             let error = result.unwrap_err();
             assert!(launch.args.is_empty());

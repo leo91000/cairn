@@ -596,12 +596,7 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     }
     result["questions"] = serde_json::to_value(questions(db, id)?)?;
     result["sideQuestions"] = serde_json::to_value(side_questions::side_questions(db, id)?)?;
-    result["messages"] = if undelivered {
-        db.undelivered_messages(id)?
-    } else {
-        db.messages(id)?
-    }
-    .into();
+    result["messages"] = db.visible_messages(id, undelivered)?.into();
     result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }
@@ -1138,6 +1133,63 @@ pub(crate) fn send_with_delivery(
     // Cairn hooks retain the writer of the turn as well as its attestation.
     crate::rules::engine::conversations::record_input(db, chat_id, &saved.id, origin)?;
     Ok(serde_json::to_value(saved)?)
+}
+
+/// Decide once, inside the send transaction. Keep the original as an idempotency
+/// record: a late retry of its original UUID must never submit it again.
+pub(crate) fn resolve_delivery(
+    db: &Db<'_>,
+    chat_id: &str,
+    message_id: &str,
+    resend: bool,
+    origin: &crate::native::policy::Origin,
+) -> Result<Value> {
+    let chat = conversation(db, chat_id)?;
+    // Checking access must not add a directing principal on dismissal or
+    // idempotent retries. Only a new send commits execution provenance.
+    crate::native::policy::chat_grant(db, &serde_json::to_value(&chat)?, origin)?;
+    require_live(&chat)?;
+    let source = required(find_message(db, chat_id, message_id)?, "Message not found")?;
+    if source.status != MessageStatus::Cancelled || source.returned_to.is_some() {
+        return Err(Error::conflict("This message has no unconfirmed delivery."));
+    }
+
+    let key = format!("delivery-resolved:{message_id}");
+    if let Some(previous) = db.kv(&key)? {
+        if previous["resentMessageId"].is_string() != resend {
+            return Err(Error::conflict("This delivery was already resolved."));
+        }
+        return Ok(previous);
+    }
+
+    let resent_message_id = if resend {
+        if source.question_id.is_some() {
+            return Err(Error::conflict(
+                "A questionnaire answer cannot be resent as a message.",
+            ));
+        }
+        let input = parse_message(json!({
+            "id": id(),
+            "text": source.text,
+            "attachmentIds": source.attachments.iter().map(|file| &file.id).collect::<Vec<_>>(),
+            "provider": source.provider,
+            "model": source.model,
+            "reasoning": source.reasoning,
+            "speed": source.speed,
+            "plan": source.plan,
+            "mode": "queue",
+        }))?;
+        let sent = send(db, chat_id, input, None, origin)?;
+        Some(text(&sent, "id").to_owned())
+    } else {
+        // Refresh live views without changing queue order or resuming a paused chat.
+        db.save_conversation(&chat)?;
+        None
+    };
+    let decision =
+        serde_json::to_value(cairn_contracts::ChatDeliveryResolution { resent_message_id })?;
+    db.set(&key, &decision, None)?;
+    Ok(decision)
 }
 
 /// Deletes a queued ordinary message. Submitted questionnaire answers are immutable.

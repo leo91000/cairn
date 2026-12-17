@@ -38,15 +38,21 @@ pub(super) fn acknowledge(db: &Db<'_>, chat_id: &str, message_id: &str) -> Resul
         created_at: message.created_at,
         plan: message.plan,
     })?;
-    let turn: Option<String> =
-        db.0.prepare_cached(
-            "SELECT json_extract(boundary,'$.chatExecution.messageId') FROM conversation_executions WHERE chat_id=?",
-        )?
-        .query_row([&chat_id], |row| row.get::<_, Option<String>>(0))
-        .optional()?
-        .flatten();
-    if let Some(turn) = turn {
-        payload["turnMessageId"] = turn.into();
+    let execution = db.0.prepare_cached(
+        "SELECT json_extract(boundary,'$.chatExecution.messageId'),provider FROM conversation_executions WHERE chat_id=?",
+    )?
+    .query_row([&chat_id], |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?)))
+    .optional()?;
+    if let Some((turn, provider)) = execution {
+        if let Some(turn) = turn {
+            payload["turnMessageId"] = turn.into();
+        }
+        if message.mode == MessageMode::Steer
+            && message.question_id.is_none()
+            && let Some(provider) = provider.and_then(|name| Provider::parse(&name).ok())
+        {
+            payload["receivedBy"] = provider.label().into();
+        }
     }
     db.event(&chat_id, &EventKind::ChatUser, text, Some(&payload))?;
     touch(&mut chat);

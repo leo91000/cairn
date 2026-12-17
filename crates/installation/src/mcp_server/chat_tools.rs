@@ -427,7 +427,7 @@ pub(crate) async fn invoke(
             "create_chat" => {
                 crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
             }
-            "fork_chat" | "send_chat_message" | "edit_chat_message" => {
+            "fork_chat" | "send_chat_message" | "edit_chat_message" | "resolve_chat_delivery" => {
                 crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
             }
             _ if control => {
@@ -465,6 +465,7 @@ pub(crate) async fn invoke(
                 })
             }
             "send_chat_message"
+            | "resolve_chat_delivery"
             | "ask_chat_side_question"
             | "edit_chat_message"
             | "answer_chat_question"
@@ -741,7 +742,10 @@ pub(crate) async fn invoke(
     if origin.known() {
         if name == "create_chat" {
             crate::native::policy::refresh_agent(s, text(&args, "agentId")).await?;
-        } else if matches!(name, "send_chat_message" | "edit_chat_message") {
+        } else if matches!(
+            name,
+            "send_chat_message" | "edit_chat_message" | "resolve_chat_delivery"
+        ) {
             crate::native::policy::refresh_chat(s, text(&args, "chatId")).await?;
         }
     }
@@ -768,6 +772,13 @@ pub(crate) async fn invoke(
                     let message = chats::parse_edit(message)?;
                     chats::edit_as(db, id, text(&args, "messageId"), Some(message), &origin)
                 }
+                "resolve_chat_delivery" => chats::resolve_delivery(
+                    db,
+                    id,
+                    text(&args, "messageId"),
+                    args["resend"] == true,
+                    &origin,
+                ),
                 "delete_chat_message" => {
                     chats::edit_as(db, id, text(&args, "messageId"), None, &origin)
                 }

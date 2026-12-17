@@ -1637,7 +1637,26 @@ fn finish_recovery_in(
             && saved.terminal_code() != Some(0)
             && saved.finalization_error().is_none()
         {
-            db.event(id, &EventKind::Error, &message, None)?;
+            // The controller can report a lost connection after the worker
+            // has already reserved a recovery. Apply the same distinction
+            // here as for failures observed before the stop fence.
+            let retrying = saved.has_controller_recovery_reservation()
+                && saved.settled().is_none()
+                && !saved.provider_failed()
+                && !saved.native_replay_refused()
+                && !saved.wait_launch_claimed(&record.boundary)
+                && !controller_budget_exhausted(
+                    saved,
+                    current,
+                    record.placement.native_mode_interruption.is_some(),
+                    &record.boundary,
+                );
+            let kind = if retrying {
+                EventKind::Status
+            } else {
+                EventKind::Error
+            };
+            db.event(id, &kind, &message, None)?;
         }
     }
     let checkpoint = event_checkpoint

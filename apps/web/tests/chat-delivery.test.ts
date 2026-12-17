@@ -6,6 +6,7 @@ import {
   chatDelivery,
   chatWaitNotice,
   failureReason,
+  optimisticMessage,
   restoredComposer,
   resumesOnSend,
   returnedMessages,
@@ -154,8 +155,24 @@ describe('chat delivery presentation', () => {
   })
   it('keeps normal follow-ups queued but shows steering delivery in the transcript', () => {
     const result = chatDelivery(chat([message('first', { status: 'delivered' }), message('next'), message('steer', { mode: 'steer', status: 'sending' })], running), [])
-    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['steer', '']])
+    expect(result.sending.map(item => [item.message.id, item.label])).toEqual([['steer', 'Waiting for the agent']])
     expect(result.queued.map(item => item.id)).toEqual(['next'])
+  })
+  it('does not re-add a send resolved on another device while disconnected', () => {
+    for (const status of ['queued', 'sending'] as const) {
+      const outgoing = message('s')
+      const pending = optimisticMessage(outgoing, [message('s', { status })])
+      expect(pending).toBeNull()
+      expect(chatDelivery(chat([], running), [], pending).sending).toEqual([])
+    }
+  })
+  it('explains a pending steer until the agent acknowledges it', () => {
+    const steer = message('s', { mode: 'steer', status: 'sending' })
+    const detail = chat([steer], { ...running, provider: 'claude' })
+    expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for Claude Code')
+    expect(chatDelivery(detail, [], null, true).sending[0].label).toContain('subagent')
+    expect(chatDelivery(detail, [{ content: { kind: 'userMessage', messageId: 's' } } as TimelineEntry]).sending).toEqual([])
+    expect(chatWaitNotice({ ...detail.execution!, status: 'queued', nodeState: 'waiting-for-node' })?.message).toContain('automatically')
   })
   it('does not present paused messages as an ongoing send', () => {
     const detail = chat([message('next')], null, true)

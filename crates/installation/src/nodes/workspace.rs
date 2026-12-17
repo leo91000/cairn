@@ -761,6 +761,11 @@ async fn seed_source(
     let (mut writer, reader) = tokio::io::duplex(131072);
     let attempt = text(plan, "id").to_owned();
     let runtime = text(selection, "kind") == "runtime";
+    let turn_files = if selection["kind"] == "inbox" {
+        selection["turnAttachments"].as_array().cloned()
+    } else {
+        None
+    };
     let offer =
         if initial && plan["backend"] == "native" && selection[skill_cache::NEGOTIATE].is_array() {
             let root = source.clone();
@@ -805,6 +810,14 @@ async fn seed_source(
     tokio::spawn(async move {
         // A failed transfer ends the stream early, which the receiver rejects.
         if let Err(error) = super::files::send_filtered(&source, &mut writer, |path| {
+            if let Some(files) = &turn_files {
+                return path.strip_prefix("attachments").is_ok_and(|relative| {
+                    relative.as_os_str().is_empty()
+                        || files
+                            .iter()
+                            .any(|file| relative.starts_with(text(file, "id")))
+                });
+            }
             (!runtime || path != Path::new(".agents/skills"))
                 && (!skill_hit || path != Path::new("home/.agents/skills"))
                 && (!initial || initial_seed_path(path, project_root.as_deref(), skip_projects))
@@ -1418,6 +1431,9 @@ pub(super) async fn seed_with_stop(
     // Preserve the directory inode mounted into a native workload. Replacing a
     // bind-mounted directory would leave it reading the previous inbox forever.
     if crate::native::enabled() && selection["kind"] == "inbox" {
+        if let Some(files) = selection["turnAttachments"].as_array() {
+            return install_turn_attachments(temp.path(), target, files).await;
+        }
         return install_native_inbox(temp.path(), target).await;
     }
     if selection["kind"] == "runtime" {
@@ -1505,6 +1521,31 @@ async fn publish_notice_file(root: &Path, name: String, bytes: &[u8]) -> Result<
     })
     .await
     .map_err(Error::internal)??;
+    Ok(())
+}
+
+/// Publish just this turn's files into the existing mount. A concurrent steer
+/// refresh owns messages.json, which can be absent or newer than this seed.
+async fn install_turn_attachments(source: &Path, target: &Path, files: &[Value]) -> Result<()> {
+    prepare_native_inbox(source).await?;
+    inbox_directory(target).await?;
+    inbox_directory(&target.join("attachments")).await?;
+    for file in files {
+        let id = text(file, "id");
+        crate::validation::uuid(id)?;
+        let directory = Path::new("attachments").join(id);
+        let relative = directory.join(crate::attachments::filename(text(file, "name")));
+        let from = source.join(&relative);
+        let metadata = tokio::fs::metadata(&from).await.map_err(|error| {
+            tracing::warn!(id, %error, "Missing retained turn attachment");
+            Error::unavailable("Could not stage an attachment before starting the turn.")
+        })?;
+        if !metadata.is_file() || Some(metadata.len()) != file["size"].as_u64() {
+            return Err(Error::bad("Incomplete retained turn attachment."));
+        }
+        inbox_directory(&target.join(directory)).await?;
+        tokio::fs::rename(from, target.join(relative)).await?;
+    }
     Ok(())
 }
 
@@ -1672,6 +1713,80 @@ mod native_inbox_tests {
             b"[1]"
         );
         assert_eq!(tokio::fs::metadata(&target).await.unwrap().ino(), inode);
+    }
+
+    #[tokio::test]
+    async fn retained_turn_stages_an_image_without_publishing_a_steer() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("inbox");
+        let source = root.path().join("chat-input");
+        let id = crate::config::id();
+        let image = PathBuf::from("attachments").join(&id).join("shot.png");
+        let files = json!([{"id":id, "name":"shot.png", "size":5}]);
+        let files = files.as_array().unwrap();
+        crate::skills::private_dir(&target).await.unwrap();
+        crate::skills::private_dir(source.join(&image).parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(target.join("messages.json"), b"new steer")
+            .await
+            .unwrap();
+        let inode = tokio::fs::metadata(&target).await.unwrap().ino();
+        assert!(
+            install_turn_attachments(&source, &target, files)
+                .await
+                .is_err()
+        );
+        tokio::fs::write(source.join(&image), b"image")
+            .await
+            .unwrap();
+        let unrelated = source.join("attachments").join(crate::config::id());
+        crate::skills::private_dir(&unrelated).await.unwrap();
+        tokio::fs::write(unrelated.join("other.txt"), b"other")
+            .await
+            .unwrap();
+        tokio::fs::write(source.join("messages.json"), b"old steer")
+            .await
+            .unwrap();
+        let selection = json!({ "kind": "inbox", "turnAttachments": files });
+        let response = seed_source(&Value::Null, &Value::Null, root.path(), &selection, false)
+            .await
+            .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        let mut reader = bytes.as_ref();
+        super::super::files::receive(&mut reader, staging.path(), 64 * 1024)
+            .await
+            .unwrap();
+        assert!(!staging.path().join("messages.json").exists());
+        assert!(
+            !staging
+                .path()
+                .join(unrelated.strip_prefix(&source).unwrap())
+                .exists()
+        );
+        install_turn_attachments(staging.path(), &target, files)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::read(target.join(&image)).await.unwrap(),
+            b"image"
+        );
+        assert_eq!(
+            tokio::fs::metadata(target.join(&image))
+                .await
+                .unwrap()
+                .mode()
+                & 0o777,
+            0o444
+        );
+        assert_eq!(tokio::fs::metadata(&target).await.unwrap().ino(), inode);
+        assert_eq!(
+            tokio::fs::read(target.join("messages.json")).await.unwrap(),
+            b"new steer"
+        );
     }
 
     #[tokio::test]

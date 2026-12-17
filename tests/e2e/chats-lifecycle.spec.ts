@@ -512,10 +512,10 @@ test('ordinary sends and steering stay in the transcript while only follow-ups q
   await composer.fill(steer)
   await page.getByRole('button', { name: 'Send now', exact: true }).click()
   await expect(userMessages.filter({ hasText: steer })).toHaveCount(1)
-  await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveCount(0)
+  await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Waiting for Codex')
   await expect(page.getByTestId('queued-message')).toHaveCount(1)
   await page.screenshot({ path: test.info().outputPath('steer-and-real-queue-mobile.png'), animations: 'disabled' })
-  // Delivery is silent now; wait for the message to leave the dispatch queue.
+  await expect(userMessages.filter({ hasText: steer }).getByRole('status')).toHaveText('Received by Codex', { timeout: 15000 })
   await expect.poll(async () => (await workspace.api(`/api/chats/${chat.id}`)).messages.some((message: { text: string, status: string }) => message.text === steer && ['queued', 'sending'].includes(message.status)), { timeout: 15000 }).toBe(false)
   await expect(userMessages.filter({ hasText: steer })).toHaveCount(1)
   // Stopping returns what the turn never delivered to the composer; nothing waits to be resumed.

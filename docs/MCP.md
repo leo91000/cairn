@@ -296,7 +296,7 @@ freely composed ordinary messages.
 | --- | --- |
 | `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
-| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+| `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -309,6 +309,16 @@ metadata, execution state, user messages and questions; saved private answers ar
 Use `read_chat_history`, `read_chat_timeline` and `read_chat_content` for assistant
 replies and execution activity. Snapshot checksums detect concurrent changes;
 ordinary list offsets should be restarted when records change while paging.
+
+A pending steer can wait for a foreground tool or subagent. Its timeline card
+includes `receivedBy` when the coding agent acknowledges delivery. A cancelled
+message with no `returnedTo` has unconfirmed delivery. Both tools expose
+`resolve_chat_delivery({chatId, messageId, resend})` with run access. Use only
+on explicit instruction. The decision applies to everyone in the conversation.
+`false` dismisses the notice. `true` queues a fresh copy including the files and
+agent choices, leaving a paused queue paused. A questionnaire answer can only be
+dismissed. Repeating the same decision returns the original `resentMessageId`
+(null for dismissal). A conflicting decision is refused.
 
 `edit_chat_message` replaces a queued message, and `delete_chat_message` withdraws
 one, or a message a failed or stopped turn returned to the caller (`returnedTo`);

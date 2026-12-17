@@ -1387,15 +1387,18 @@ async fn environment_response(
     .and_then(|bytes| {
         if status == reqwest::StatusCode::BAD_GATEWAY {
             use crate::background_jobs::protocol::{
-                CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_DEADLINE_ELAPSED,
-                RESUME_PAUSED_BY_STORAGE,
+                CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME, RESUME_ATTACHMENTS_UNAVAILABLE,
+                RESUME_DEADLINE_ELAPSED, RESUME_PAUSED_BY_STORAGE,
             };
 
             let body = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             let message = "Execution controller failed to complete the control request.";
             if matches!(request, Request::ResumeTurn { .. })
-                && let Some(code @ (RESUME_PAUSED_BY_STORAGE | RESUME_DEADLINE_ELAPSED)) =
-                    body["code"].as_str()
+                && let Some(
+                    code @ (RESUME_PAUSED_BY_STORAGE
+                    | RESUME_DEADLINE_ELAPSED
+                    | RESUME_ATTACHMENTS_UNAVAILABLE),
+                ) = body["code"].as_str()
             {
                 return Err(Error::coded(502, code, message));
             }

@@ -87,6 +87,10 @@ pub enum TimelineContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         message_id: Option<String>,
+        /// The coding agent that acknowledged a steering message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        received_by: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         question_id: Option<String>,

@@ -681,6 +681,23 @@ pub struct ConfirmChatInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResolveChatDeliveryInput {
+    pub chat_id: ConversationId,
+    #[serde(deserialize_with = "uuid_string")]
+    #[schemars(with = "uuid::Uuid")]
+    pub message_id: String,
+    /// Queue a new copy, or dismiss the unresolved delivery without replay.
+    pub resend: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatDeliveryResolution {
+    pub resent_message_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ChatMessageReference {
     pub chat_id: ConversationId,
     #[serde(deserialize_with = "uuid_string")]

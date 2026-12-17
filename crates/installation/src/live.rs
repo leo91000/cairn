@@ -1409,6 +1409,7 @@ pub(crate) fn large_reference(mut entry: TimelineEntry) -> LargeTimelineReferenc
         TimelineContent::UserMessage {
             text,
             message_id,
+            received_by,
             question_id,
             sent_at,
             attachments,
@@ -1417,6 +1418,7 @@ pub(crate) fn large_reference(mut entry: TimelineEntry) -> LargeTimelineReferenc
             text.clear();
             *plan = false;
             *message_id = None;
+            *received_by = None;
             *question_id = None;
             *sent_at = 0;
             attachments.clear();

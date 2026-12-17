@@ -1943,6 +1943,19 @@ async fn remote_preparation_failures_stop_after_three_recoveries() {
         MAX_CONTROLLER_RECOVERIES
     );
     assert!(checkpoint.snapshot().await.settled().is_none());
+    let chat = run.clone();
+    let events = service
+        .store
+        .read(move |db| db.events_fixture(&chat, 0, 100))
+        .await
+        .unwrap();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "status" && e["text"] == error.message),
+        "{events:?}"
+    );
+    assert!(events.iter().all(|e| e["type"] != "error"));
     // The paid recovery is consumed by the replacement attempt. Its own
     // failure must settle at the ceiling even when a session exists.
     checkpoint
@@ -1969,6 +1982,12 @@ async fn remote_preparation_failures_stop_after_three_recoveries() {
         checkpoint.snapshot().await.controller_recoveries(),
         MAX_CONTROLLER_RECOVERIES
     );
+    let events = service
+        .store
+        .read(move |db| db.events_fixture(&run, 0, 100))
+        .await
+        .unwrap();
+    assert_eq!(events.iter().filter(|e| e["type"] == "error").count(), 1);
     service.shutdown.cancel();
 }
 

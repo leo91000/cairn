@@ -29,6 +29,7 @@ import { createChat } from '../../../../packages/contracts/generated/createChat'
 import { deleteChatMessage } from '../../../../packages/contracts/generated/deleteChatMessage'
 import { editChatMessage } from '../../../../packages/contracts/generated/editChatMessage'
 import { forkChat } from '../../../../packages/contracts/generated/forkChat'
+import { resolveChatDelivery } from '../../../../packages/contracts/generated/resolveChatDelivery'
 import { resumeChat } from '../../../../packages/contracts/generated/resumeChat'
 import { resumeChatWait } from '../../../../packages/contracts/generated/resumeChatWait'
 import { sendChatMessage } from '../../../../packages/contracts/generated/sendChatMessage'
@@ -56,6 +57,7 @@ import {
   chatDelivery,
   chatWaitNotice,
   failureReason,
+  optimisticMessage,
   restoredComposer,
   resumesOnSend as resumesOnSendFor,
   returnedMessages,
@@ -612,14 +614,18 @@ const connectionDescription = computed(() => currentInstallation.value
   ? `${currentInstallation.value.name} · ${currentInstallation.value.status} · ${routeLabel(state.transportRoute)}`
   : '')
 const outgoing = ref<ChatMessage | null>(null)
-const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value))
+const foregroundSubagent = computed(() => currentSubagents.value.some(agent =>
+  agent.subagent && !agent.subagent.background && !agent.subagent.delegation
+  && subagentState(agent, runActive.value, delegatedChats.value) === 'running',
+))
+const delivery = computed(() => chatDelivery(detail.value, timeline.value, outgoing.value, foregroundSubagent.value))
+const unconfirmed = computed(() => detail.value?.messages.filter(message => message.status === 'cancelled' && !message.returnedTo) ?? [])
 const pending = computed(() => delivery.value.queued)
 const responding = computed(() => active.value || delivery.value.sending.length > 0)
 // From the moment a message leaves, the agent is thinking about it, however its engine starts.
 const awaitingReply = computed(() => !quota.value && !suspended.value && delivery.value.sending.some(item => !item.held && !item.label))
-watch(timeline, (cards) => {
-  if (outgoing.value && cards.some(card => card.content.kind === 'userMessage' && card.content.messageId === outgoing.value?.id))
-    outgoing.value = null
+watch([timeline, () => detail.value?.messages], ([cards, messages]) => {
+  outgoing.value = optimisticMessage(outgoing.value, messages, cards)
 })
 const selectedAgent = computed(() => state.agents.find(agent => agent.id === (detail.value?.agentId || agentId.value)))
 const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, accessList.value) : '')
@@ -1472,6 +1478,18 @@ async function resumeQuota() {
     reportResumeDiagnostic({ stage: 'caught' })
     error.value = (e as Error).message
   }
+  finally { busy.value = false }
+}
+
+async function resolveDelivery(message: ChatMessage, resend: boolean) {
+  if (busy.value || readOnly.value || detail.value?.id !== message.chatId)
+    return
+  busy.value = true
+  error.value = ''
+  try {
+    await resolveChatDelivery(api, { chatId: message.chatId, messageId: message.id, resend })
+  }
+  catch (e) { error.value = (e as Error).message }
   finally { busy.value = false }
 }
 
@@ -2331,19 +2349,37 @@ function key(event: KeyboardEvent) {
                 Open Connections
               </RouterLink>
             </UiNotice>
-            <!-- Cancelled messages that were not returned, such as after an uncertain delivery: returned messages go to their author's composer instead. -->
-            <details v-if="detail?.messages.some(message => message.status === 'cancelled' && !message.returnedTo)" class="mb-3 rounded-lg border border-line p-3 text-xs">
-              <summary class="cursor-pointer text-muted">
-                Cancelled messages
+            <details v-if="unconfirmed.length" class="mb-3 max-h-[35dvh] overflow-y-auto rounded-lg border border-line p-3 text-xs">
+              <summary class="cursor-pointer font-semibold">
+                Delivery unconfirmed ({{ unconfirmed.length }})
               </summary>
-              <div v-for="message in detail.messages.filter(message => message.status === 'cancelled' && !message.returnedTo)" :key="message.id" class="mt-3">
-                <p class="whitespace-pre-wrap wrap-anywhere">
+              <p class="mt-2 text-muted">
+                The agent may already have read these messages. Resending queues another copy with its files. Dismiss hides the notice for everyone.
+              </p>
+              <div v-for="message in unconfirmed" :key="message.id" class="mt-3 border-t border-line pt-2">
+                <p v-if="message.text" class="whitespace-pre-wrap wrap-anywhere">
                   {{ message.text }}
                 </p>
                 <MessageAttachments v-if="message.attachments?.length" :attachments="message.attachments" class="mt-2 items-start!" />
-                <button v-if="!readOnly" class="mt-2 text-accent" @click="draft = message.text; textarea?.focus()">
-                  Copy to message
-                </button>
+                <div v-if="!readOnly" class="mt-2 flex gap-4">
+                  <button
+                    v-if="!message.questionId"
+                    type="button"
+                    class="text-accent"
+                    :disabled="busy"
+                    @click="resolveDelivery(message, true)"
+                  >
+                    Resend
+                  </button>
+                  <button
+                    type="button"
+                    class="text-muted"
+                    :disabled="busy"
+                    @click="resolveDelivery(message, false)"
+                  >
+                    Dismiss
+                  </button>
+                </div>
               </div>
             </details>
             <PlanBar v-if="currentPlan" :plan="currentPlan" />

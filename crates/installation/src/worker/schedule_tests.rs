@@ -2828,6 +2828,44 @@ async fn cancellation_interrupts_a_pending_scheduler_observation() {
 }
 
 #[tokio::test]
+async fn delayed_native_interruption_reports_progress_only_for_reserved_recovery() {
+    let (_root, service, _chat, run, _workspace) = fixture().await;
+    service
+        .store
+        .transaction(move |db| {
+            for reserved in [true, false] {
+                db.change_run(
+                    &run,
+                    crate::runs::RunChanges {
+                        status: Some(RunStatus::Queued),
+                        recovery_pending: Some(true),
+                        ..Default::default()
+                    },
+                )?;
+                let saved = RunCheckpoint::from_value(json!({
+                    "prepared": { "backend": "native", "isolated": true },
+                    "runnerId": "attempt", "terminalCode": 75, "controllerRecoveries": 3,
+                    "controllerRecoveryReservation": reserved.then_some("attempt"),
+                    "pendingNativeStartError": "Connection interrupted", "remainingMs": null,
+                }))?;
+                saved.store_in(db, &run)?;
+                assert_eq!(finish_recovery(db, &run, Some(&saved))?, reserved);
+                let events = db.events_fixture(&run, 0, 100)?;
+                let event = events
+                    .iter()
+                    .rev()
+                    .find(|e| e["text"] == "Connection interrupted")
+                    .unwrap();
+                assert_eq!(event["type"], if reserved { "status" } else { "error" });
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    service.shutdown.cancel();
+}
+
+#[tokio::test]
 async fn recovered_interruption_respects_controller_recovery_ceiling() {
     let (_root, service, chat, run, _workspace) = fixture().await;
     for recoveries in [2, 3] {

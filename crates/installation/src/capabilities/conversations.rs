@@ -51,6 +51,8 @@ crate::capabilities::operations! {
         "Send a message to a conversation. Supply a fresh UUID message.id; reuse it with identical content for safe retries, unless the message was cancelled or returned: send it again with a new id. By default message.mode is 'steer' to guide the running reply immediately. Set message.mode to 'queue' to wait for the next turn. If steering is unavailable (no running reply, preparation, pause, stop, compaction, unsupported provider or incompatible settings), Cairn queues the message and returns steeringFallback=true. Read mode for the saved route ('steer' or 'queue'). Delivery is asynchronous: status starts as 'queued' for either route. If the reply finishes first, pending input waits for a later turn. Plan approvals always require queue. Starts agent work with its configured permissions. After a failed or stopped turn that holds nothing, a new message starts the next turn; after a stop, send the message first, then call set_chat_paused(false). If the turn still holds a message (one the agent may have received, including steering or an answer claimed after Stop, an answer, or a rule's or agent's message from before it ended), the conversation is paused and set_chat_paused(false) replays that turn first, then sends what was written since. If Antigravity asks for a new message, unpausing continues the queue without replaying the refused turn. Ordinary messages a person wrote that a failed or stopped turn never delivered are cancelled and returned to them (returnedTo); others stay queued behind a pause.";
     "edit_chat_message", "run", EditChatMessageInput => ChatMessage,
         "Replace a queued message before delivery. Delivered or sending messages cannot be edited.";
+    "resolve_chat_delivery", "run", ResolveChatDeliveryInput => ChatDeliveryResolution,
+        "Resolve an unconfirmed delivery (cancelled without returnedTo) for the conversation. Only resend on explicit request: the agent may already have read it. resend=true queues a new ordinary message including attachments and settings, false dismisses the notice. Answers can only be dismissed. Repeating the same decision is safe. A paused queue stays paused.";
     "delete_chat_message", "run", ChatMessageReference => DeleteChatMessageOutput,
         "Remove a queued ordinary message before delivery, or a message a failed or stopped turn returned unsent (returnedTo), which only the person it was returned to can remove. Submitted questionnaire answers cannot be removed; send a new message to correct them.";
     "rename_chat", "manage", RenameChatInput => Chat,
@@ -267,6 +269,10 @@ impl ChatOperation {
             }
             "edit_chat_message" => {
                 let input: EditChatMessageInput = decode(input)?;
+                serde_json::to_value(input)?
+            }
+            "resolve_chat_delivery" => {
+                let input: ResolveChatDeliveryInput = decode(input)?;
                 serde_json::to_value(input)?
             }
             "delete_chat_message" => {

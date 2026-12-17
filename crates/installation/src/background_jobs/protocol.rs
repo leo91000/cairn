@@ -6,6 +6,10 @@ use super::{DiskRecovery, Outcome};
 
 pub(crate) const CONTROL_INTERRUPTED: &str = "environment_control_interrupted";
 pub(crate) const INVALID_CONTROL_FRAME: &str = "environment_invalid_control_frame";
+
+pub(crate) const RESUME_ATTACHMENTS_UNAVAILABLE: &str =
+    "environment_resume_attachments_unavailable";
+
 pub(crate) const RESUME_PAUSED_BY_STORAGE: &str = "environment_resume_paused_by_storage";
 pub(crate) const RESUME_WAITING_FOR_QUOTA: &str = "environment_resume_waiting_for_quota";
 pub(crate) const RESUME_DEADLINE_ELAPSED: &str = "environment_resume_deadline_elapsed";

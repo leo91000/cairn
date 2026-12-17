@@ -669,7 +669,19 @@ async fn record_failure_for_revision(
             if replay_refused {
                 patch.resume_available = Some(false);
             }
-            let kind = if shutdown.is_cancelled() || paused {
+            // A retry already reserved by this transaction is progress. Keep
+            // the diagnostic in the run log without ending the conversation
+            // with a failure card. A refusal or spent budget remains an error.
+            let retrying = recover_controller && status == RunStatus::Queued && !replay_refused;
+            if retrying {
+                let reason = if needs_fence {
+                    "Execution interrupted. Waiting for the previous process to stop before retrying."
+                } else {
+                    "Execution interrupted. Cairn will retry automatically."
+                };
+                patch.account_wait_reason = Some(Some(reason.into()));
+            }
+            let kind = if shutdown.is_cancelled() || paused || retrying {
                 EventKind::Status
             } else {
                 EventKind::Error

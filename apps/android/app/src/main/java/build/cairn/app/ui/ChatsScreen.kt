@@ -70,6 +70,7 @@ import build.cairn.contracts.EditChatMessageInput
 import build.cairn.contracts.ForkChatInput
 import build.cairn.contracts.PlanApproval
 import build.cairn.contracts.RenameChatInput
+import build.cairn.contracts.ResolveChatDeliveryInput
 import build.cairn.contracts.ResumeChatInput
 import build.cairn.contracts.ResumeChatWaitInput
 import build.cairn.contracts.ResumeExecutionSelection
@@ -83,6 +84,7 @@ import build.cairn.contracts.editChatMessage
 import build.cairn.contracts.forkChat
 import build.cairn.contracts.getChat
 import build.cairn.contracts.renameChat
+import build.cairn.contracts.resolveChatDelivery
 import build.cairn.contracts.resumeChat
 import build.cairn.contracts.resumeChatWait
 import build.cairn.contracts.sendChatMessage
@@ -243,7 +245,7 @@ internal fun ChatPage(
     var point by remember(id) { mutableStateOf<Long?>(null) }
     var forking by remember(id) { mutableStateOf(false) }
     var renaming by remember(id) { mutableStateOf(false) }
-    var cancelledExpanded by rememberSaveable(id) { mutableStateOf(false) }
+    var unconfirmedExpanded by rememberSaveable(id) { mutableStateOf(false) }
     BackHandler(selected && fullscreen) { fullscreen = false }
     var choosing by rememberSaveable(id) { mutableStateOf(false) }
     var details by rememberSaveable(id) { mutableStateOf(false) }
@@ -289,16 +291,7 @@ internal fun ChatPage(
     }
     DisposableEffect(draftKey) { onDispose { persistDraft() } }
     LaunchedEffect(chat?.messages, live.entries) {
-        outgoing?.let { pending ->
-            if (
-                chat?.messages.orEmpty().any { it.id == pending.id && it.status == "delivered" } ||
-                    live.entries.any {
-                        (it.content as? build.cairn.contracts.TimelineContent.A)?.messageId ==
-                            pending.id
-                    }
-            )
-                outgoing = null
-        }
+        outgoing = optimisticMessage(outgoing, chat?.messages.orEmpty(), live.entries)
     }
     val timelineKeys = remember(id) { TimelineKeys() }
     // A turn whose message went back to the composer is over: sending it again is the way on.
@@ -436,7 +429,18 @@ internal fun ChatPage(
         remember(timeline, requestPlan) {
             if (requestPlan == null) null else timeline.lastOrNull { it.plan != null }?.key
         }
-    val delivery = chatDelivery(chat, live.entries, outgoing)
+    val delivery =
+        chatDelivery(
+            chat,
+            live.entries,
+            outgoing,
+            foregroundSubagent =
+                currentSubagents.any {
+                    !it.background &&
+                        it.delegation == null &&
+                        it.state(active) == SubagentState.RUNNING
+                },
+        )
     // From the moment a message leaves, the agent is thinking about it, however its engine starts.
     val awaiting =
         quota == null &&
@@ -1565,31 +1569,59 @@ internal fun ChatPage(
                         if (chat != null && chat.environmentExpired) {
                             EnvironmentExpirationNotice(chat.environmentError)
                         }
-                        // Cancelled messages that were not returned, such as after an uncertain
-                        // delivery: returned messages go to their author's composer instead.
-                        val cancelled =
+                        val unconfirmed =
                             chat?.messages.orEmpty().filter {
                                 it.status == "cancelled" && it.returnedTo == null
                             }
-                        if (cancelled.isNotEmpty()) {
-                            TextButton({ cancelledExpanded = !cancelledExpanded }) {
-                                Text("Messages annulés (${cancelled.size})")
+                        if (unconfirmed.isNotEmpty()) {
+                            TextButton({ unconfirmedExpanded = !unconfirmedExpanded }) {
+                                Text("Livraison non confirmée (${unconfirmed.size})")
                             }
-                            if (cancelledExpanded)
+                            if (unconfirmedExpanded)
                                 Column(
                                     Modifier.heightIn(max = 200.dp)
                                         .verticalScroll(rememberScrollState())
+                                        .padding(horizontal = 12.dp)
                                 ) {
-                                    cancelled.forEach { message ->
-                                        Text(message.text)
+                                    Text(
+                                        "L’agent a peut-être déjà lu ces messages. Renvoyer ajoute une copie avec ses fichiers à la file. Ignorer masque l’avis pour tout le monde.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    for (message in unconfirmed) {
+                                        HorizontalDivider(Modifier.padding(vertical = 8.dp))
+                                        if (message.text.isNotBlank()) Text(message.text)
+                                        if (message.attachments.isNotEmpty())
+                                            MessageAttachments(
+                                                vm,
+                                                message.attachments,
+                                                alignment = Alignment.Start,
+                                            )
                                         if (!readOnly)
-                                            TextButton({
-                                                composer.setTextAndPlaceCursorAtEnd(message.text)
-                                                attachments =
-                                                    message.attachments.map { DraftAttachment(it) }
-                                                cancelledExpanded = false
-                                            }) {
-                                                Text("Copier dans le message")
+                                            Row {
+                                                fun resolve(resend: Boolean) {
+                                                    vm.perform {
+                                                        api.resolveChatDelivery(
+                                                            ResolveChatDeliveryInput(
+                                                                message.chatId,
+                                                                message.id,
+                                                                resend,
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                                if (message.questionId == null)
+                                                    TextButton(
+                                                        { resolve(true) },
+                                                        enabled = !state.busy,
+                                                    ) {
+                                                        Text("Renvoyer")
+                                                    }
+                                                TextButton(
+                                                    { resolve(false) },
+                                                    enabled = !state.busy,
+                                                ) {
+                                                    Text("Ignorer")
+                                                }
                                             }
                                     }
                                 }

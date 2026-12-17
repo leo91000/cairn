@@ -360,6 +360,7 @@ internal fun TimelineRow(
                 card.createdAt,
                 if (via.isNullOrBlank()) agent else "$agent · via $via",
                 planRequest = (card.content as? TimelineContent.A)?.plan == true,
+                receivedBy = (card.content as? TimelineContent.A)?.receivedBy,
                 itemId = (card.content as? TimelineContent.B)?.itemId.orEmpty(),
                 firstEvent = card.position,
                 lastEvent = card.source,
@@ -406,6 +407,7 @@ fun MessageRow(
     itemId: String = "",
     firstEvent: Long = 0,
     lastEvent: Long = firstEvent,
+    receivedBy: String? = null,
 ) {
     run {
         val time =
@@ -415,6 +417,9 @@ fun MessageRow(
                     androidx.compose.ui.platform.LocalConfiguration.current.locales[0],
                 )
                 .format(java.util.Date(createdAt))
+        val caption =
+            listOfNotNull("Plan".takeIf { planRequest }, receivedBy?.let { "Reçu par $it" }, time)
+                .joinToString(" · ")
         BoxWithConstraints(
             Modifier.fillMaxWidth(),
             contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart,
@@ -533,7 +538,7 @@ fun MessageRow(
                                 }
                             if (user)
                                 Text(
-                                    if (planRequest) "Plan · $time" else time,
+                                    caption,
                                     Modifier.align(Alignment.End),
                                     style = MaterialTheme.typography.labelSmall,
                                     color =
@@ -544,7 +549,7 @@ fun MessageRow(
                     }
                 else
                     Text(
-                        if (planRequest) "Plan · $time" else time,
+                        caption,
                         style = MaterialTheme.typography.labelSmall,
                         color =
                             if (planRequest) MaterialTheme.colorScheme.primary

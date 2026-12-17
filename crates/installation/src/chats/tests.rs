@@ -594,6 +594,53 @@ async fn a_failed_compaction_returns_nothing_and_holds_rule_messages() {
 }
 
 #[tokio::test]
+async fn dismissing_or_repeating_a_delivery_decision_does_not_direct_execution() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            let authority = json!({
+                "nativePrincipals": ["alice"],
+                "nativeAuthorityNodes": ["node"],
+                "nativeProvenanceUnknown": false,
+            });
+            let mut chat = authority.clone();
+            chat["id"] = "chat".into();
+            chat["agentId"] = "agent".into();
+            db.save_conversation_boundary(&chat)?;
+            let mut run = authority.clone();
+            run["chatId"] = "chat".into();
+            run["status"] = "failed".into();
+            run["snapshot"] = json!({ "agent": { "provider": "claude" } });
+            db.add_run_fixture(&run)?;
+
+            db.put_message(&json!({
+                "chatId": "chat", "id": "message", "text": "Hi",
+                "status": "cancelled", "createdAt": 100,
+            }))?;
+            for member in ["bob", "carol"] {
+                let origin = crate::native::policy::Origin::Human(member.into());
+                resolve_delivery(db, "chat", "message", false, &origin)?;
+                for boundary in [
+                    db.run("chat")?.unwrap(),
+                    db.conversation_boundary("chat")?.unwrap(),
+                ] {
+                    for key in [
+                        "nativePrincipals",
+                        "nativeAuthorityNodes",
+                        "nativeProvenanceUnknown",
+                    ] {
+                        assert_eq!(boundary[key], authority[key]);
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn uncertain_launches_and_answers_are_held_not_returned() {
     use crate::conversation_writers::{EntryWriter, record_message};
 

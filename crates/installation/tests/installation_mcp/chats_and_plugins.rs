@@ -520,6 +520,77 @@ async fn a_renamed_conversation_keeps_its_title_through_its_first_message() {
 }
 
 #[tokio::test]
+async fn both_mcp_endpoints_resolve_uncertain_delivery_once_without_losing_files() {
+    for internal in [false, true] {
+        let root = TempDir::new().unwrap();
+        let (s, client) = main_client(&root).await;
+        let invoke = client.caller(internal, &["read", "manage", "run"]);
+        let created = invoke("create_chat", json!({})).await;
+        let chat = result(&created)["id"].as_str().unwrap();
+        invoke("set_chat_paused", json!({"chatId":chat, "paused":true})).await;
+        let file = uuid::Uuid::new_v4();
+        let uploaded = invoke(
+            "upload_chat_attachment",
+            json!({
+                "chatId": chat, "attachmentId": file, "name":"only.txt", "data":"QQ==",
+            }),
+        )
+        .await;
+        let source = uuid::Uuid::new_v4();
+        let request =
+            json!({"chatId":chat, "message":{"id":source,"attachmentIds":[file],"mode":"queue"}});
+        let sent = invoke("send_chat_message", request.clone()).await;
+        assert_eq!(result(&sent)["attachments"][0], result(&uploaded).clone());
+        let resolve = json!({"chatId":chat, "messageId":source,"resend":true});
+        assert_eq!(
+            invoke("resolve_chat_delivery", resolve.clone()).await["result"]["isError"],
+            true
+        );
+        let mut uncertain = result(&sent).clone();
+        uncertain["status"] = "cancelled".into();
+        let ignore = uuid::Uuid::new_v4();
+        s.store
+            .transaction(move |db| {
+                db.put_message(&uncertain)?;
+                uncertain["id"] = ignore.to_string().into();
+                db.put_message(&uncertain)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let denied = public_call(&s, &["read"], "resolve_chat_delivery", resolve.clone()).await;
+        assert_eq!(denied["result"]["isError"], true);
+        let first = invoke("resolve_chat_delivery", resolve.clone()).await;
+        let retry = invoke("resolve_chat_delivery", resolve).await;
+        let new_id = &result(&first)["resentMessageId"];
+        assert!(new_id.is_string());
+        assert_ne!(new_id, &json!(source));
+        assert_eq!(result(&retry), result(&first));
+        let dismissed = invoke(
+            "resolve_chat_delivery",
+            json!({"chatId":chat,"messageId":ignore,"resend":false}),
+        )
+        .await;
+        assert!(result(&dismissed)["resentMessageId"].is_null());
+        let stale = invoke(
+            "resolve_chat_delivery",
+            json!({"chatId":chat,"messageId":ignore,"resend":true}),
+        )
+        .await;
+        assert_eq!(stale["result"]["isError"], true);
+        assert_eq!(
+            invoke("send_chat_message", request).await["result"]["isError"],
+            true
+        );
+        let detail = s.chat_detail(chat).await.unwrap();
+        assert_eq!(detail["paused"], true);
+        assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(&detail["messages"][0]["id"], new_id);
+        assert_eq!(detail["messages"][0]["attachments"][0]["id"], json!(file));
+    }
+}
+
+#[tokio::test]
 async fn both_mcp_endpoints_manage_chat_queues_and_lifecycle() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();

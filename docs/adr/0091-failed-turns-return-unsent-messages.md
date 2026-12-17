@@ -3,6 +3,16 @@
 Date: 2026-11-20. Updates the queue behaviour after a failed or stopped turn in
 ADR-0063, ADR-0065 and ADR-0067; the bounded automatic retry policy is unchanged.
 
+## Delivery uncertainty (2026-12-17)
+
+An unconfirmed delivery that cannot safely be replayed is stored as cancelled
+without a recipient. Clients show this separately from returned drafts. Anyone
+with permission to send in the conversation can dismiss the notice or explicitly
+queue one new copy of an ordinary message, including its files. The original
+remains in storage to reject duplicate submissions. Resolving the notice and
+queueing the copy commit together. The apps and both MCP interfaces share this
+decision. A questionnaire answer is never copied into an ordinary message.
+
 ## Context
 
 A turn that did not succeed paused its conversation. The message that started it
