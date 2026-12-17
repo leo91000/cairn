@@ -649,6 +649,10 @@ for (const size of [100, 1000, 10000]) {
   })
 }
 
+if (process.env.CAIRN_MEASURE_WEB === '1' && process.env.CAIRN_SCROLL_FPS && process.env.WAYLAND_DISPLAY) {
+  test.use({ launchOptions: { args: ['--ozone-platform=wayland', '--class=cairn-web-benchmark', '--wayland-app-id=cairn-web-benchmark'] } })
+}
+
 for (const width of [1440, 390]) {
   test(`transcript scroll at ${width}px`, async ({ page, workspace }, info) => {
     test.skip(process.env.CAIRN_MEASURE_WEB !== '1', 'Run with CAIRN_MEASURE_WEB=1 and one worker.')
@@ -692,7 +696,7 @@ for (const width of [1440, 390]) {
     }
 
     const before = await heap()
-    const metrics = await feed.evaluate(async (element, total) => {
+    const measure = (direction: 'up' | 'down' | 'idle') => feed.evaluate(async (element, { total, direction }) => {
       const frame = () => new Promise<number>(resolve => requestAnimationFrame(resolve))
       const replies = element.getElementsByClassName('activity-message')
       const frames: number[] = []
@@ -700,43 +704,63 @@ for (const width of [1440, 390]) {
       let previous = start
       let distance = 0
       let waitingMs = 0
-      while (previous - start < 60000) {
+      while (true) {
         const top = element.scrollTop
-        if (top < 1 && replies.length >= total)
-          break
         const count = replies.length
-        const delta = Math.min(180, top)
-        element.scrollTop = top - delta
-        distance += delta
+        const remaining = direction === 'up' ? top : element.scrollHeight - element.clientHeight - top
+        const complete = direction === 'idle' ? frames.length === 90 : remaining < 1 && count >= total
+        if (complete)
+          break
+        if (previous - start >= 60000)
+          throw new Error(`Incomplete scroll measurement for ${direction}`)
+
+        const delta = direction === 'idle' ? 0 : Math.min(180, Math.max(0, remaining))
+        if (delta) {
+          element.scrollTop = direction === 'up' ? top - delta : top + delta
+          distance += delta
+        }
+
         const now = await frame()
-        // Idle callbacks at the page boundary must not inflate scroll FPS.
-        // Include the frame that actually adds the older replies.
-        if (delta || replies.length !== count)
+        // Exclude stationary waits for history, keeping the frame that adds the page.
+        if (direction === 'idle' || delta || replies.length !== count)
           frames.push(now - previous)
         else
           waitingMs += now - previous
         previous = now
       }
 
+      if (!frames.length || (direction !== 'idle' && !distance))
+        throw new Error(`No samples for ${direction}`)
+
       frames.sort((a, b) => a - b)
       return {
         distance,
+        frames: frames.length,
         elapsedMs: previous - start,
         waitingMs,
         fps: frames.length * 1000 / (previous - start - waitingMs),
+        p50Ms: frames[Math.ceil(frames.length / 2) - 1],
         p95Ms: frames[Math.ceil(frames.length * 0.95) - 1],
         p99Ms: frames[Math.ceil(frames.length * 0.99) - 1],
         worstMs: frames.at(-1),
         over50Ms: frames.filter(ms => ms > 50).length,
         elements: element.getElementsByTagName('*').length,
       }
-    }, messages)
+    }, { total: messages, direction })
+
+    const idle = await measure('idle')
+    const metrics = await measure('up')
     const after = await heap()
     await session.detach()
-    expect(metrics.distance).toBeGreaterThan(0)
     await expect(replies).toHaveCount(messages)
     await expect(feed.getByTestId('agent-actions')).toHaveCount(messages)
     await expect(replies.first()).toContainText('Sample 0.')
+    await expect(replies.first()).toBeInViewport()
+    const down = await measure('down')
+    await expect(replies.last()).toBeInViewport()
+    await feed.evaluate((element) => {
+      element.scrollTop = 0
+    })
     await expect(replies.first()).toBeInViewport()
     await page.getByRole('button', { name: 'Latest messages' }).click()
     await expect(replies.last()).toBeInViewport()
@@ -745,9 +769,19 @@ for (const width of [1440, 390]) {
       initial,
       messages,
       heapBytes: { before, after },
+      idle,
+      down,
       ...metrics,
     })
     await writeFile(info.outputPath('scroll.json'), report)
     process.stdout.write(`${report}\n`)
+
+    if (process.env.CAIRN_SCROLL_FPS !== undefined) {
+      const target = Number(process.env.CAIRN_SCROLL_FPS)
+      expect(target).toBeGreaterThan(0)
+      expect(idle.fps, 'Check the monitor refresh rate and headed browser').toBeGreaterThanOrEqual(target)
+      expect(metrics.fps, 'Loading older messages').toBeGreaterThanOrEqual(target)
+      expect(down.fps, 'Returning to latest messages').toBeGreaterThanOrEqual(target)
+    }
   })
 }

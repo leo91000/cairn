@@ -265,6 +265,36 @@ async function openSavedConversation() {
   return { path, live, accept }
 }
 
+it('keeps the newest scroll checkpoint in memory until a quiet interval, with a bounded delay', async () => {
+  const { path, live } = await openSavedConversation()
+  const scope = await cacheScope('test-session')
+  const savedTop = () => peekHistory(scope, path.value)?.position?.top
+  vi.useFakeTimers()
+  try {
+    live.savePosition({ top: 50, follow: false })
+    vi.advanceTimersByTime(1950)
+    live.savePosition({ top: 90, follow: false })
+    vi.advanceTimersByTime(50)
+    expect(savedTop()).toBeUndefined()
+    live.savePosition({ top: 120, follow: false })
+    vi.advanceTimersByTime(199)
+    expect(savedTop()).toBeUndefined()
+    vi.advanceTimersByTime(1)
+    expect(savedTop()).toBe(120)
+
+    for (let top = 1; top <= 100; top++) {
+      live.savePosition({ top, follow: false })
+      expect(savedTop()).toBe(120)
+      vi.advanceTimersByTime(100)
+    }
+
+    expect(savedTop()).toBe(100)
+  }
+  finally {
+    vi.useRealTimers()
+  }
+})
+
 it('keeps the saved origin on an empty confirmation and resets it on navigation', async () => {
   const { path, live, accept } = await openSavedConversation()
   expect(live.synced.value).toBe(false)
