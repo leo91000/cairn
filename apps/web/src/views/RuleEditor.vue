@@ -22,10 +22,12 @@ import { api, ApiError, notify } from '../api'
 import ClockPreview from '../components/ClockPreview.vue'
 import Icon from '../components/Icon.vue'
 import Modal from '../components/Modal.vue'
+import RuleCodeInput from '../components/RuleCodeInput.vue'
 import SavedRuleCode from '../components/SavedRuleCode.vue'
 import UiAlert from '../components/UiAlert.vue'
 import UiButton from '../components/UiButton.vue'
 import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigation'
+import { highlight } from '../highlight-core'
 import { sameRuleDefinition } from '../hook-rules'
 import { ArrowLeft } from '../icons'
 import { rulePreview } from '../page-previews'
@@ -62,10 +64,11 @@ let generation = 0
 let timer: ReturnType<typeof setTimeout>
 
 const ready = computed(() => !!definition.value && definition.value.code === code.value && !checking.value && !problems.value.length && (!rule.value || rule.value.allowed.edit))
-const compiled = computed(() => {
+const compiledHtml = computed(() => {
   if (!definition.value)
     return ''
-  return JSON.stringify({ ...definition.value, code: undefined }, null, 2)
+  const json = JSON.stringify({ ...definition.value, code: undefined }, null, 2)
+  return highlight(json, 'json')
 })
 
 async function load() {
@@ -309,17 +312,7 @@ onBeforeUnmount(() => {
           <span class="font-mono font-semibold">rule.js</span>
           <span role="status" :class="ready ? 'text-success' : 'text-muted'">{{ checking ? 'Checking…' : ready ? 'Valid rule' : 'Needs attention' }}</span>
         </div>
-        <textarea
-          v-model="code"
-          aria-label="Rule code"
-          wrap="off"
-          autocomplete="off"
-          autocapitalize="off"
-          spellcheck="false"
-          class="min-h-56 w-full flex-1 resize-none rounded-none! border-0! bg-transparent! p-4! font-mono! text-sm! leading-6! text-ink [tab-size:2] focus-visible:outline-accent"
-          @keydown.ctrl.enter.prevent="check()"
-          @keydown.meta.enter.prevent="check()"
-        />
+        <RuleCodeInput v-model="code" @check="check()" />
         <div class="max-h-40 overflow-auto border-t border-line px-4 py-3 text-sm" aria-live="polite">
           <p v-if="rule && rule.definition.code == null" class="m-0! text-muted">
             {{ generatedSourceNotice }}
@@ -348,11 +341,11 @@ onBeforeUnmount(() => {
           :cron="definition.trigger.cron"
           :timezone="definition.trigger.timezone"
         />
-        <details v-if="compiled" class="rounded-xl border border-line p-3">
+        <details v-if="compiledHtml" class="rounded-xl border border-line p-3">
           <summary class="cursor-pointer font-semibold">
             Compiled rule
           </summary>
-          <pre class="mt-3 overflow-x-auto text-xs">{{ compiled }}</pre>
+          <pre class="mt-3 overflow-x-auto text-xs" v-html="compiledHtml" />
         </details>
         <details class="rounded-xl border border-line p-3" open>
           <summary class="cursor-pointer font-semibold">
