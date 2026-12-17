@@ -12,6 +12,7 @@ test('JavaScript produces a checked rule, runs on real events and reopens byte f
   const { agent, instanceId } = await rulesFixture(workspace)
   await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
   await signIn(page)
+  await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(new RegExp(agent.id))
   await expect(editor).toHaveValue(new RegExp(instanceId))
@@ -195,6 +196,7 @@ test('a stale agent or plugin selection cannot silently enable a fallback', asyn
   await rulesFixture(workspace)
   await page.goto(workspacePath('/rules/new?agent=missing&instance=stale'))
   await signIn(page)
+  await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/requested agent is unavailable/)
   expect(await editor.inputValue()).toContain('const agent = ""')
@@ -276,6 +278,7 @@ test('Clock rules can save decimals expanded by browser JSON serialization', asy
   const { agent } = await rulesFixture(workspace)
   await page.goto(workspacePath(`/rules/new?agent=${agent.id}`))
   await signIn(page)
+  await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await editor.fill(`return rule({
     name: "Small decimals",
@@ -310,6 +313,8 @@ test('the editor prevents lossy legacy integer conversions', async ({ page, work
   await expect(page.getByText(/outside JavaScript’s safe range/)).toBeVisible()
   await expect(page.getByRole('button', { name: 'Save version' })).toBeDisabled()
   await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveCount(0)
+  await page.getByRole('link', { name: 'Back to the rules', exact: true }).click()
+  await expect(page).toHaveURL(workspacePath(`/rules?rule=${original.id}`))
 })
 
 test('New conversation returns focus to an unsaved Rule field or opens the composer', async ({ page }) => {
@@ -375,6 +380,7 @@ test('retrying an uncommitted creation enables only the corrected rule', async (
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
   await signIn(page)
+  await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const starter = await editor.inputValue()
   const create = page.getByRole('button', { name: 'Create rule', exact: true })
@@ -405,6 +411,7 @@ test('a committed creation with an unavailable response keeps later edits for a 
   await useRelayForHttpMocks(page)
   await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
   await signIn(page)
+  await page.getByRole('button', { name: 'Use legacy builder' }).click()
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   const starter = await editor.inputValue()
   let unavailable = true
@@ -479,4 +486,28 @@ test('retrying a committed replacement recovers its version without a duplicate 
   await page.getByRole('button', { name: 'Save version', exact: true }).click()
   await expect(page.getByRole('heading', { name: 'Recovered replacement', exact: true })).toBeVisible()
   expect((await workspace.api(`/api/hook-rules/${rule.id}`)).version).toBe(2)
+})
+
+test('the default handler uses real event data and saves its settings separately', async ({ page, workspace }) => {
+  const { agent, instanceId } = await rulesFixture(workspace)
+  await page.goto(workspacePath(`/rules/new?agent=${agent.id}&instance=${instanceId}`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await expect(editor).toHaveValue(/await cairn.storeValue/)
+  await editor.fill('await cairn.sto')
+  await page.getByRole('button', { name: 'storeValue()', exact: true }).click()
+  await expect(editor).toHaveValue('await cairn.storeValue()')
+  await page.getByLabel('Name', { exact: true }).fill('Event handler')
+  const code = 'if (payload.channel === "support") await cairn.storeValue("sender", payload.author)'
+  await editor.fill(code)
+  await page.getByRole('button', { name: 'Create rule', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Event handler', exact: true })).toBeVisible()
+  const rule = (await workspace.api('/api/hook-rules')).rules.find((r: any) => r.name === 'Event handler')
+  const path = `/api/hook-rules/${rule.id}`
+  expect((await workspace.api(path)).definition).toMatchObject({ code, handler: { tools: [] }, steps: [] })
+  workspace.service.emitHook(instanceId, 'message', { channel: 'support', author: 'alice', content: 'check' }, 'handler')
+  await expect.poll(async () => (await workspace.api(`${path}/triggerings`)).triggerings[0]?.status, { timeout: 20000 }).toBe('completed')
+  await page.getByRole('button', { name: 'Edit', exact: true }).click()
+  await expect(editor).toHaveValue(code)
+  await expect(page.getByLabel('Name', { exact: true })).toHaveValue('Event handler')
 })

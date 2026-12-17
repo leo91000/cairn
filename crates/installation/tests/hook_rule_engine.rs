@@ -2535,3 +2535,278 @@ async fn large_unresolved_events_obey_the_per_rule_byte_budget() {
             .unwrap();
     assert_eq!(queued, 0);
 }
+
+#[tokio::test]
+async fn handler_runs_on_events_and_replays_completed_calls_through_a_wait() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = r#"
+        if (payload.author !== 'alice') return
+        if (performance.timeOrigin !== now || performance.now() !== 0) throw new Error('Unstable clock')
+        if (payload.result.id !== '9007199254740993') throw new Error('Rounded event ID')
+        for (const invalid of [
+            () => cairn.storeValue('sender', 'secret', null),
+            () => cairn.storeValue('sender', 'secret', payload.key),
+            () => cairn.startAgent({prompt:'never',key:'test',ifBound:'steer',deduplicationKey:null}),
+            () => cairn.storeValue('large', 9007199254740993),
+            () => cairn.storeValue('metric', JSON.rawJSON('1e400')),
+            () => cairn.storeValue('nested', { id: JSON.rawJSON('9007199254740993') }),
+        ]) {
+            let rejected = false
+            try { await invalid() } catch { rejected = true }
+            if (!rejected) throw new Error('Unsafe call')
+        }
+        for (const bad of [NaN, Infinity, -Infinity]) {
+            let rejected = false
+            try {
+                await cairn.startAgent({prompt:'never',key:'test',ifBound:'steer',deduplicationKey:bad})
+            } catch (error) {
+                rejected = error.message.includes('finite')
+            }
+            if (!rejected) throw new Error('Invalid argument accepted')
+        }
+        const send = async author => cairn.callTool(event.instanceId, 'grant_probe_post', {channel: payload.channel, author})
+        const reply = await send(payload.author)
+        for (const name of ['last', 'lastAgain']) {
+            await cairn.storeValue(name, {status:reply.status, previous:values.last ?? null})
+        }
+        await cairn.wait(1)
+        await send('after')
+    "#;
+    let definition = json!({
+        "name": "Handler",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [{ "instanceId": f.instance, "tool": "grant_probe_post" }] },
+        "code": source,
+        "steps": [],
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let mut invalid = definition.clone();
+    invalid["handler"]["startAgentId"] = json!(uuid::Uuid::new_v4());
+    let (_, validation) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "definition": invalid }),
+        )
+        .await;
+    assert_eq!(
+        validation["problems"][0]["path"], "/handler/startAgentId",
+        "{validation}"
+    );
+    let request = json!({ "definition": definition });
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (endpoint, bearer) in [
+        ("/mcp", reader.as_str()),
+        ("/mcp-installation", f.bearer.as_str()),
+    ] {
+        let response = f
+            .mcp(endpoint, bearer, "validate_hook_rule", request.clone())
+            .await;
+        assert_eq!(
+            hooks::mcp_result(&response)["definition"]["code"],
+            source,
+            "{response}"
+        );
+    }
+    let (status, saved) = f.post(OWNER, "/api/hook-rules", request).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+    support_message(&f, "ignored", "bob").await;
+    engine::tick(&f.s).await.unwrap();
+    assert_eq!(f.posts.load(Ordering::SeqCst), 0);
+    emit(
+        &f,
+        "accepted",
+        json!({
+            "channel": "support", "author": "alice", "result": { "id": 9_007_199_254_740_993_u64 },
+        }),
+    )
+    .await;
+    engine::tick(&f.s).await.unwrap();
+    let listed = history(&f, OWNER, rule).await;
+    let triggering = &listed["triggerings"][0];
+    assert_eq!(triggering["status"], "waiting", "{listed}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    engine::tick(&f.s).await.unwrap();
+    let detail = detail(&f, OWNER, triggering).await;
+    assert_eq!(detail["status"], "completed", "{detail}");
+    assert_eq!(detail["actions"], 5);
+    assert_eq!(
+        detail["steps"][2]["result"],
+        json!({ "status": 200, "previous": null })
+    );
+    assert_eq!(detail["steps"][4]["input"]["author"], "after");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = r#"
+        const options = {channel: 'support', author: payload.author}
+        await cairn.callTool(event.instanceId, 'grant_probe_post', options)
+        await cairn.callTool(event.instanceId, 'grant_probe_post', {...options, retry:true})
+        const started = await cairn.startAgent({prompt:'Hello', key:'support', author:payload.author})
+        await cairn.storeValue('started', started.started)
+        await cairn.callTool(event.instanceId, 'undeclared', {})
+    "#;
+    let mut definition = json!({
+        "name": "Handler",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [{ "instanceId": f.instance, "tool": "grant_probe_post" }] },
+        "code": source,
+        "steps": [],
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    support_message(&f, "retry", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    let listed = history(&f, OWNER, rule).await;
+    let triggering = &listed["triggerings"][0];
+    assert_eq!(triggering["status"], "retrying", "{listed}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 1);
+    f.marker("accept").await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    engine::tick(&f.s).await.unwrap();
+    let detail = detail(&f, OWNER, triggering).await;
+    assert_eq!(detail["status"], "failed", "{detail}");
+    assert_eq!(detail["steps"][1]["attempts"], 2, "{detail}");
+    assert_eq!(detail["steps"][3]["result"], true, "{detail}");
+    assert!(text(&detail, "error").contains("handler.tools"), "{detail}");
+    assert_eq!(f.posts.load(Ordering::SeqCst), 2);
+
+    definition["steps"] = json!([post("unexpected", &f, &json!({}))]);
+    assert_eq!(
+        f.post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    definition["steps"] = json!([]);
+    definition["code"] = json!("if (");
+    assert_eq!(
+        f.post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition })
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn handler_refuses_an_oversized_snapshot_without_blocking_the_next_event() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let definition = json!({
+        "name": "Snapshot budget",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": r#"
+            if (payload.author === 'deep') {
+                await cairn.storeValue('started', true)
+                await cairn.storeValue('deep', JSON.parse('['.repeat(125)+'1'+']'.repeat(125)))
+                return
+            }
+            if (payload.author === 'shrink') {
+                if (values.deep !== undefined) throw new Error('Deep value committed')
+                if (values.b3 !== undefined || values.b2.length !== 60000) throw new Error('Bad snapshot')
+                await cairn.storeValue('b2', 'small')
+                return
+            }
+            for (let i = 0; i < 5; i++)
+                await cairn.storeValue(payload.author + i, 'x'.repeat(60000))
+        "#,
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (status, saved) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({ "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let rule = text(&saved, "id");
+    for (author, expected, actions) in [
+        ("a", "completed", 5),
+        ("b", "failed", 3),
+        ("deep", "failed", 1),
+        ("shrink", "completed", 1),
+    ] {
+        support_message(&f, author, author).await;
+        engine::tick(&f.s).await.unwrap();
+        let listed = history(&f, OWNER, rule).await;
+        let latest = &listed["triggerings"][0];
+        assert_eq!(latest["status"], expected, "{listed}");
+        assert_eq!(latest["actions"], actions, "{listed}");
+        if expected == "failed" {
+            let failed = detail(&f, OWNER, latest).await;
+            let reason = if author == "deep" {
+                "nesting"
+            } else {
+                "replay journal"
+            };
+            assert!(text(&failed, "error").contains(reason));
+        }
+    }
+}
+
+#[tokio::test]
+async fn handler_conversion_checks_legacy_values_before_save() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 30).await;
+    let id = rule.clone();
+    f.s.store
+        .transaction(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_values VALUES(?1,'deep',?2,0)",
+                rusqlite::params![id, format!("{}1{}", "[".repeat(100), "]".repeat(100))],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let definition = json!({
+        "name": "Convert",
+        "trigger": { "type": "plugin", "instanceId": f.instance, "hook": "message" },
+        "executionAgentId": MAIN_AGENT_ID,
+        "handler": { "tools": [] },
+        "code": "await cairn.storeValue('ok', true)",
+        "limits": { "triggeringsPerHour": 30, "conversationsPerHour": 5 },
+    });
+    let (_, validation) = f
+        .post(
+            OWNER,
+            "/api/hook-rules/validate",
+            json!({ "ruleId": rule, "definition": definition }),
+        )
+        .await;
+    assert_eq!(
+        validation["problems"][0]["path"], "/handler",
+        "{validation}"
+    );
+    assert!(text(&validation["problems"][0], "message").contains("nesting"));
+}

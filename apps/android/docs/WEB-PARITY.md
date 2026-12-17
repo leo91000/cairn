@@ -552,7 +552,11 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `set_hook_rule_enabled` operation under their respective grants.
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
-Both apps edit JavaScript source and show the source and stored compiled steps
+Both editors default to an event handler with separate name, execution agent,
+trigger JSON and advanced settings (limits, description and allowed targets).
+Android accepts the execution agent ID from the reference, web offers a selector.
+Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls. Both
+editors retain the legacy builder option and show source and saved settings or steps
 for each saved version. Both highlight JavaScript in the editor and saved versions
 and color the compiled JSON. Web uses Highlight.js and a native textarea. Android
 uses color spans in Compose, treating template literals as a single string.

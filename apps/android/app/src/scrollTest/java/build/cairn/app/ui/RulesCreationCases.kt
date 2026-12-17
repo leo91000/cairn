@@ -29,6 +29,16 @@ abstract class RulesCreationCases {
     @get:Rule val compose = createComposeRule()
 
     @Test
+    fun completionStopsAtLineBreaks() {
+        val code = "await cairn.sto"
+        assertEquals("sto", completionPrefix(code, code.length))
+        for (ending in listOf("\n", "\r\n")) {
+            val nextLine = code + ending
+            assertNull(completionPrefix(nextLine, nextLine.length))
+        }
+    }
+
+    @Test
     fun agendaFiltersClockDatesWithoutHidingEventsOrOfferingBlockedSwitches() {
         val monday = java.time.LocalDate.of(2026, 12, 14)
         fun clock(name: String, date: java.time.LocalDate): JsonObject {
@@ -354,7 +364,8 @@ abstract class RulesCreationCases {
                         val path = request.requestUrl!!.encodedPath
                         if (path.endsWith("/hook-rules/validate")) {
                             val requestBody = wireJson.parseToJsonElement(request.body.readUtf8())
-                            val code = requestBody.text("code")
+                            val proposed = requestBody.obj("definition")
+                            val code = (proposed ?: requestBody).text("code")
                             // Once a one-shot has fired, a title-only edit requires the
                             // committed identity even before an uncertain POST is retried.
                             if (
@@ -372,6 +383,7 @@ abstract class RulesCreationCases {
                                     """{"problems":[{"path":"/limits/triggeringsPerHour","message":"Check hourly limit"}],"warnings":[]}"""
                                 )
                             val snapshot = buildJsonObject {
+                                if (proposed != null) put("handler", proposed.obj("handler")!!)
                                 put("code", code)
                                 put(
                                     "name",
@@ -475,7 +487,7 @@ abstract class RulesCreationCases {
                     compose.onAllNodesWithTag("rule-code").fetchSemanticsNodes().isNotEmpty()
                 }
                 editor.assertTextContains(
-                    if (replace) "Original" else MAIN_AGENT_ID,
+                    if (replace) "Original" else "await cairn.storeValue",
                     substring = true,
                 )
                 assertTrue(
@@ -499,7 +511,9 @@ abstract class RulesCreationCases {
                     }
                     save.assertIsNotEnabled()
                 }
-                val original = "return rule({ name: 'Original' })"
+                val original =
+                    if (replace) "return rule({ name: 'Original' })"
+                    else "await cairn.storeValue('name', 'Original')"
                 editor.performTextReplacement(original)
                 submit()
                 waitFor {
@@ -509,7 +523,7 @@ abstract class RulesCreationCases {
                         .isNotEmpty()
                 }
                 unavailable.set(false)
-                val latest = "return rule({ name: 'Latest draft' })"
+                val latest = "await cairn.storeValue('name', 'Latest draft')"
                 if (!replace) editor.performTextReplacement(latest)
                 if (restore) {
                     catalogUnavailable.set(true)
@@ -541,7 +555,7 @@ abstract class RulesCreationCases {
                         .performScrollTo()
                         .performClick()
                     compose
-                        .onNodeWithText("Voir la règle compilée enregistrée")
+                        .onNodeWithText("Paramètres enregistrés")
                         .performScrollTo()
                         .performClick()
                     compose

@@ -6,6 +6,7 @@
 package build.cairn.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -16,7 +17,9 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
@@ -90,7 +93,10 @@ internal fun SavedRuleSource(definition: JsonObject) {
 
     var expanded by remember(definition) { mutableStateOf(false) }
     TextButton(onClick = { expanded = !expanded }) {
-        Text(if (expanded) "Masquer la règle compilée" else "Voir la règle compilée enregistrée")
+        Text(
+            if (definition.obj("handler") != null) "Paramètres enregistrés"
+            else if (expanded) "Masquer la règle compilée" else "Voir la règle compilée enregistrée"
+        )
     }
     if (expanded) {
         RuleSourceView(remember(definition) { compiledSource(definition) })
@@ -220,6 +226,8 @@ fun RuleEditorScreen(
     LaunchedEffect(cacheScope) { withContext(Dispatchers.IO) { vm.ruleDrafts.sweep() } }
     var draft by retained.draft
     var original by retained.original
+    val handler = remember(draft) { RuleHandlerDraft.decode(draft) }
+    var checkedDraft by remember { mutableStateOf("") }
     var revision by rememberSaveable(cacheScope, ruleId) { mutableStateOf("") }
     var loadedVersion by rememberSaveable(cacheScope, ruleId) { mutableIntStateOf(0) }
     var conflict by remember(cacheScope, ruleId) { mutableStateOf<JsonObject?>(null) }
@@ -269,8 +277,11 @@ fun RuleEditorScreen(
             }
             if (original.isEmpty()) {
                 val source =
-                    if (rule == null) RuleSource(starterCode(loaded, agentFilter, instanceFilter))
-                    else ruleSource(rule.obj("definition")!!)
+                    if (rule == null)
+                        RuleSource(
+                            RuleHandlerDraft.create(loaded, agentFilter, instanceFilter).encode()
+                        )
+                    else editorSource(rule.obj("definition")!!)
                 if (source.problem != null) {
                     error = source.problem
                     return@LaunchedEffect
@@ -308,7 +319,8 @@ fun RuleEditorScreen(
                     "POST",
                     "/hook-rules/validate",
                     ruleObject(
-                        "code" to JsonPrimitive(source),
+                        if (handler == null) "code" to JsonPrimitive(source)
+                        else "definition" to handler.definition(),
                         "ruleId" to JsonPrimitive(targetRuleId.ifBlank { creationId }),
                     ),
                 )
@@ -318,8 +330,14 @@ fun RuleEditorScreen(
             warnings = result.list("warnings").map { it.text("message") }
             if (problems.isEmpty()) {
                 val snapshot = result.obj("definition")
-                check(snapshot.text("code") == source) { "Le serveur n’a pas validé ce code." }
+                check(
+                    snapshot.text("code") == (handler?.body ?: source) &&
+                        (snapshot.obj("handler") != null) == (handler != null)
+                ) {
+                    "Le serveur n’a pas validé ce code."
+                }
                 definition = snapshot
+                checkedDraft = source
                 checked = true
             }
             checking = false
@@ -333,14 +351,14 @@ fun RuleEditorScreen(
     val ready =
         checked &&
             problems.isEmpty() &&
-            definition?.text("code") == draft &&
+            checkedDraft == draft &&
             canEdit &&
             catalog != null &&
             !saving &&
             !loading
     fun save() {
         val submittedDefinition = definition ?: return
-        if (!ready || submittedDefinition.text("code") != draft || saving) return
+        if (!ready || checkedDraft != draft || saving) return
         val submittedDraft = draft
         saving = true
         error = ""
@@ -482,7 +500,7 @@ fun RuleEditorScreen(
                 if (comparingConflict) latest.obj("definition")?.let { SavedRuleSource(it) }
                 TextButton(
                     onClick = {
-                        val source = ruleSource(latest.obj("definition")!!)
+                        val source = editorSource(latest.obj("definition")!!)
                         if (source.problem != null) {
                             error = source.problem
                             return@TextButton
@@ -509,12 +527,93 @@ fun RuleEditorScreen(
                 }
             }
             if (original.isNotBlank() || draft.isNotEmpty()) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = {
-                        draft = it
+                if (handler != null) {
+                    fun update(next: RuleHandlerDraft) {
+                        draft = next.encode()
                         checked = false
-                    },
+                    }
+                    OutlinedTextField(
+                        handler.name,
+                        { update(handler.copy(name = it)) },
+                        label = { Text("Nom") },
+                        readOnly = !canEdit,
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        handler.agent,
+                        { update(handler.copy(agent = it)) },
+                        label = { Text("Identifiant de l’agent") },
+                        readOnly = !canEdit,
+                        singleLine = true,
+                    )
+                    OutlinedTextField(
+                        handler.trigger,
+                        { update(handler.copy(trigger = it)) },
+                        label = { Text("Déclencheur (JSON)") },
+                        readOnly = !canEdit,
+                        maxLines = 4,
+                    )
+                    var advanced by remember { mutableStateOf(false) }
+                    TextButton(onClick = { advanced = !advanced }) {
+                        Text("Description, limites et cibles autorisées")
+                    }
+                    if (advanced)
+                        OutlinedTextField(
+                            handler.options,
+                            { update(handler.copy(options = it)) },
+                            label = { Text("Paramètres (JSON)") },
+                            readOnly = !canEdit,
+                            maxLines = 10,
+                        )
+                    if (targetRuleId.isBlank() && original == draft && catalog != null && canEdit) {
+                        TextButton(
+                            onClick = {
+                                draft = starterCode(catalog!!, agentFilter, instanceFilter)
+                                original = draft
+                                checked = false
+                            }
+                        ) {
+                            Text("Utiliser l’ancien format")
+                        }
+                    }
+                }
+                val body = handler?.body ?: draft
+                var field by remember { mutableStateOf(TextFieldValue(body)) }
+                val current = if (field.text == body) field else TextFieldValue(body)
+
+                fun edit(next: TextFieldValue) {
+                    field = next
+                    if (next.text == body) return
+                    draft = handler?.copy(body = next.text)?.encode() ?: next.text
+                    checked = false
+                }
+                if (handler != null && canEdit && current.selection.collapsed) {
+                    val cursor = current.selection.start
+                    val prefix = completionPrefix(body, cursor)
+                    if (prefix != null) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                            for (name in handlerMethods) {
+                                if (name == prefix || !name.startsWith(prefix)) continue
+                                TextButton(
+                                    onClick = {
+                                        val start = cursor - prefix.length
+                                        val insertion =
+                                            if (body.getOrNull(cursor) == '(') name else "$name()"
+                                        val text = body.replaceRange(start, cursor, insertion)
+                                        edit(
+                                            TextFieldValue(text, TextRange(start + name.length + 1))
+                                        )
+                                    }
+                                ) {
+                                    Text("$name()")
+                                }
+                            }
+                        }
+                    }
+                }
+                OutlinedTextField(
+                    value = current,
+                    onValueChange = ::edit,
                     modifier = Modifier.fillMaxWidth().testTag("rule-code"),
                     label = { Text("Code JavaScript") },
                     visualTransformation = rememberRuleSyntax(),
@@ -549,7 +648,9 @@ fun RuleEditorScreen(
                     if (trigger.text("type") == "clock" && trigger.text("cron").isNotBlank()) {
                         ClockPreview(trigger.text("cron"), trigger.text("timezone"), vm.api)
                     }
-                    TextButton(onClick = { preview = !preview }) { Text("Règle compilée") }
+                    TextButton(onClick = { preview = !preview }) {
+                        Text(if (handler == null) "Règle compilée" else "Paramètres vérifiés")
+                    }
                     if (preview) RuleSourceView(remember(compiled) { compiledSource(compiled) })
                 }
             }
@@ -563,41 +664,59 @@ fun RuleEditorScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text("JavaScript", style = MaterialTheme.typography.titleLarge)
-                Text(
-                    "Le code construit la règle à la vérification et à l’enregistrement. La vérification ne lance aucune action. Utilisez cel('payload.champ') ou template() pour les données de l’événement."
-                )
-                RuleSourceView(
-                    """
-                    rule({ name, executionAgentId, trigger, steps, limits?, description? })
-                    action(id, actionObject, label)
-                    clock(cron, timezone)
-                    once(epochMs, timezone)
-                    plugin(instanceId, hook)
-                    conversation(hook)
-                    when(id, condition, thenSteps, elseSteps)
-                    all(...conditions)
-                    any(...conditions)
-                    not(condition)
-                    compare(left, operator, right?)
-                    authorIn(author, people)
-                    authorStartedConversation(author, key)
-                    conversationExists(key)
-                    authorQuota(author, limit, windowMinutes)
-                    ruleConversationWorking()
-                    forEach(id, items, itemName, steps)
-                    startAgent(id, agentId, prompt, options)
-                    callTool(id, instanceId, tool, input)
-                    steerConversation(id, key, message)
-                    cancelConversation(id, key)
-                    answerQuestion(id, key, answer)
-                    storeValue(id, name, value, key?)
-                    wait(id, seconds)
-                    cel(expression)
-                    template(text)
-                    literal(value)
-                    """
-                        .trimIndent()
-                )
+                if (handler != null) {
+                    Text(
+                        "Le code s’exécute pour chaque événement avec payload, event, values et now (millisecondes Unix). La vérification ne lance aucune action. Déclarez chaque outil avec instanceId et tool dans handler.tools. Utilisez handler.startAgentId et handler.projectId pour choisir la cible."
+                    )
+                    RuleSourceView(
+                        """
+                        await cairn.startAgent({ prompt, key?, author?, ifBound?, deduplicationKey? })
+                        await cairn.callTool(instanceId, tool, input)
+                        await cairn.storeValue(name, value, key?)
+                        await cairn.wait(seconds)
+                        await cairn.steerConversation(key, message)
+                        await cairn.cancelConversation(key)
+                        await cairn.answerQuestion(key, answer)
+                        """
+                            .trimIndent()
+                    )
+                } else {
+                    Text(
+                        "Le code construit la règle à la vérification et à l’enregistrement. La vérification ne lance aucune action. Utilisez cel('payload.champ') ou template() pour les données de l’événement."
+                    )
+                    RuleSourceView(
+                        """
+                        rule({ name, executionAgentId, trigger, steps, limits?, description? })
+                        action(id, actionObject, label)
+                        clock(cron, timezone)
+                        once(epochMs, timezone)
+                        plugin(instanceId, hook)
+                        conversation(hook)
+                        when(id, condition, thenSteps, elseSteps)
+                        all(...conditions)
+                        any(...conditions)
+                        not(condition)
+                        compare(left, operator, right?)
+                        authorIn(author, people)
+                        authorStartedConversation(author, key)
+                        conversationExists(key)
+                        authorQuota(author, limit, windowMinutes)
+                        ruleConversationWorking()
+                        forEach(id, items, itemName, steps)
+                        startAgent(id, agentId, prompt, options)
+                        callTool(id, instanceId, tool, input)
+                        steerConversation(id, key, message)
+                        cancelConversation(id, key)
+                        answerQuestion(id, key, answer)
+                        storeValue(id, name, value, key?)
+                        wait(id, seconds)
+                        cel(expression)
+                        template(text)
+                        literal(value)
+                        """
+                            .trimIndent()
+                    )
+                }
                 catalog?.let { loaded ->
                     Text("Agents", style = MaterialTheme.typography.titleMedium)
                     for (agent in loaded.agents) {

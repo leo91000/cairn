@@ -498,10 +498,11 @@ never through MCP or `cairn_installation`
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
 
 To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
-`validate_hook_rule` with `code` and optionally `ruleId` when editing. Check
+`validate_hook_rule` with `definition` including `handler: {tools: []}`, empty `steps`,
+settings and the async event body in `definition.code`. Include `ruleId` when editing. Check
 `problems` first. Only a valid program returns a `definition`. Inspect it and pass it unchanged to
-`create_hook_rule` or `replace_hook_rule`. Saving verifies the compiled result.
-Validation also accepts an existing `definition` instead of `code`.
+`create_hook_rule` or `replace_hook_rule`. Saving verifies syntax and targets.
+Top-level `code` alone selects the legacy definition builder.
 `list_hook_rule_versions` returns source and compiled steps in pages, newest first.
 Pass `nextCursor` as `cursor` until the response omits `nextCursor`. A single
 large version can exceed the 1 MiB tool result limit because MCP returns both

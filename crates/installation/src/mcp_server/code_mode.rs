@@ -61,7 +61,61 @@ impl Default for CodeMode {
     }
 }
 
+/// Keep exact large integer IDs across the JavaScript boundary. An unsafe
+/// number produced inside JS may already have rounded, so refuse that call.
+fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                rule_numbers(item, incoming)?;
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                rule_numbers(field, incoming)?;
+            }
+        }
+        Value::Number(number)
+            if number
+                .as_f64()
+                .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0) =>
+        {
+            if !incoming {
+                return Err(Error::bad(
+                    "Use a string for numbers outside JavaScript’s safe range.",
+                ));
+            }
+            *value = Value::String(number.to_string());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// A rule worker can only replay recorded calls or yield one proposed action.
+/// The manager never lends it an MCP authorization.
+pub(crate) struct RuleReplay<'a> {
+    pub history: std::collections::VecDeque<(&'a str, &'a Value)>,
+    pub next: Option<(String, Value, String)>,
+}
+
 impl CodeMode {
+    pub(crate) async fn plan_rule(
+        &self,
+        code: &str,
+        mut data: Value,
+        replay: &mut RuleReplay<'_>,
+    ) -> Result<()> {
+        rule_numbers(&mut data, true)?;
+        Box::pin(self.execute(None, code, data, &mut None, Some(replay))).await?;
+        if !replay.history.is_empty() {
+            return Err(Error::bad(
+                "The handler stopped before replaying its recorded calls.",
+            ));
+        }
+        Ok(())
+    }
+
     /// Tests run from a harness binary; production uses its current executable.
     #[doc(hidden)]
     pub fn use_worker(&self, executable: PathBuf) {
@@ -71,7 +125,7 @@ impl CodeMode {
     /// A compiler has no installation identity. Even an explicit cairn.call
     /// request cannot leave the worker through an authorized host operation.
     pub(crate) async fn compile_rule(&self, code: &str) -> Result<Value> {
-        match Box::pin(self.execute(None, code, Value::Null, &mut None)).await? {
+        match Box::pin(self.execute(None, code, Value::Null, &mut None, None)).await? {
             Completed::Value(value) => Ok(value),
             Completed::Truncated { .. } => Err(Error::bad("Compiled rule is too large.")),
         }
@@ -83,11 +137,20 @@ impl CodeMode {
         code: &str,
         data: Value,
         denied_scope: &mut Option<String>,
+        mut replay: Option<&mut RuleReplay<'_>>,
     ) -> Result<Completed> {
-        let _slot = self
-            .slots
-            .try_acquire()
-            .map_err(|_| Error::too_many_requests("Code workers are busy. Retry shortly."))?;
+        // Admitted events must not fail just because editors or MCP callers
+        // currently occupy the pool. At most PARALLEL handlers can queue here.
+        let _slot = if replay.is_some() {
+            self.slots
+                .acquire()
+                .await
+                .map_err(|_| Error::internal("Worker pool closed."))?
+        } else {
+            self.slots
+                .try_acquire()
+                .map_err(|_| Error::too_many_requests("Code workers are busy. Retry shortly."))?
+        };
         let executable = self
             .executable
             .lock()
@@ -136,7 +199,23 @@ impl CodeMode {
             let mut calls = 0;
             loop {
                 match read(&mut output).await? {
-                    Frame::Call { name, args } => {
+                    Frame::Call { name, mut args } => {
+                        if let Some(replay) = replay.as_mut() {
+                            rule_numbers(&mut args, false)?;
+                            let request = serde_json::to_vec(&(&name, &args))?;
+                            let digest = blake3::hash(&request).to_hex().to_string();
+                            let Some((expected, result)) = replay.history.pop_front() else {
+                                replay.next = Some((name, args, digest));
+                                return Ok(Completed::Value(Value::Null));
+                            };
+                            if digest != expected {
+                                return Err(Error::bad("A handler call changed during replay."));
+                            }
+                            let mut value = result.clone();
+                            rule_numbers(&mut value, true)?;
+                            write(&mut input, &Frame::Reply { value }).await?;
+                            continue;
+                        }
                         let Some((s, auth)) = host else {
                             return Err(Error::bad("Rule code cannot call the installation."));
                         };
@@ -321,6 +400,7 @@ pub(crate) async fn call(
                         text(&args, "code"),
                         args["input"].clone(),
                         &mut denied_scope,
+                        None,
                     )
                     .await
             }

@@ -297,14 +297,17 @@ fn snapshot(db: &Db<'_>, node: &ExecutionNode, mode: Mode) -> Result<ReviewSnaps
             continue;
         };
         let mut started = Vec::new();
-        crate::rules::validation::visit_actions(&version.definition.steps, &mut |action| {
-            if let cairn_contracts::RuleAction::StartAgent { agent_id, .. } = action {
-                let id = agent_id.to_string();
-                if agents.iter().any(|agent| agent.id == id) && !started.contains(&id) {
-                    started.push(id);
+        crate::rules::validation::visit_actions(
+            &crate::rules::validation::targets(&version.definition),
+            &mut |action| {
+                if let cairn_contracts::RuleAction::StartAgent { agent_id, .. } = action {
+                    let id = agent_id.to_string();
+                    if agents.iter().any(|agent| agent.id == id) && !started.contains(&id) {
+                        started.push(id);
+                    }
                 }
-            }
-        });
+            },
+        );
         for agent_id in started {
             tasks.push(ReviewTask {
                 id: rule.id.clone(),

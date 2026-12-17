@@ -313,7 +313,7 @@ const sources: Record<string, string> = {
           Version {{ version.version }}<span class="font-normal text-muted"> · {{ new Date(version.savedAt).toLocaleString() }} · saved {{ sources[version.source] }}{{ version.savedByAccountId === state.accountId ? ' by you' : '' }}</span>
         </p>
         <p class="m-0! mt-1! text-xs text-muted">
-          {{ version.definition.steps.length }} {{ version.definition.steps.length === 1 ? 'step' : 'steps' }}{{ version.nativeAuthority ? ' · may reach native agents' : '' }}
+          {{ version.definition.handler ? 'JavaScript' : `${version.definition.steps.length} ${version.definition.steps.length === 1 ? 'step' : 'steps'}` }}{{ version.nativeAuthority ? ' · may reach native agents' : '' }}
         </p>
         <RouterLink
           v-if="version.conversationId"

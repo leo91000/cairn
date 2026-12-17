@@ -2,6 +2,7 @@
 import type { AgentId } from './AgentId'
 import type { HookRuleLimits } from './HookRuleLimits'
 import type { HookRuleTrigger } from './HookRuleTrigger'
+import type { RuleHandler } from './RuleHandler'
 import type { RuleNode } from './RuleNode'
 
 /**
@@ -9,8 +10,12 @@ import type { RuleNode } from './RuleNode'
  */
 export interface HookRuleDefinition {
 /**
- * JavaScript that produced this definition. Only evaluated at validation and save.
+ * With handler, code is the async event body and steps must be empty.
  */
+  handler?: RuleHandler
+  /**
+   * Event JavaScript, or the legacy definition builder when handler is absent.
+   */
   code?: string
   name: string
   description: string

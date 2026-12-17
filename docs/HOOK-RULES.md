@@ -1,6 +1,6 @@
 # Hook rules
 
-A hook rule applies a tree of steps to each event of one hook
+A hook rule runs a JavaScript handler or a tree of steps for each event of one hook
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md), « Règles de hook »).
 A plugin declares hooks, tools and resources. A person writes JavaScript that
 builds a rule for Cairn to run. This guide describes the rule model, who may do
@@ -441,7 +441,70 @@ owner who authorized the client.
 
 ### Writing a rule in JavaScript
 
-Open **Rules → New rule** on web or Android. Replace the agent ID with one
+New rules run an async JavaScript function body for each event. Pick the name
+and execution agent separately. The trigger is JSON, for example
+`{"type":"clock","cron":"0 9 * * MON-FRI","timezone":"Europe/Paris"}`.
+The advanced settings contain description, hourly limits and a handler object.
+Checking parses the body without invoking it. Save checks syntax and targets again.
+Use the catalog to copy instance IDs and tool names into `handler.tools`.
+For a plugin message hook, a handler could read:
+
+```text
+if (payload.author.bot || !payload.content.startsWith('!cairn')) return
+
+const result = await cairn.startAgent({
+  prompt: payload.content,
+  key: `chat-${payload.threadId}`,
+  ifBound: 'steer',
+  deduplicationKey: event.id,
+})
+await cairn.storeValue('lastConversation', result.conversationId)
+```
+
+The handler receives `payload`, `event` (id, hook, instanceId, receivedAt),
+`values` (a snapshot of remembered rule values) and `now` (trigger time in Unix
+milliseconds). Use ordinary functions, loops and conditionals. Await each action
+in order. Return values from the body are ignored. The available calls are:
+
+- `cairn.startAgent({prompt, key?, author?, ifBound?, deduplicationKey?})` uses
+  the execution agent unless `handler.startAgentId` selects another agent.
+  Set `handler.projectId` to select a project. Permission checks and exposure
+  warnings conservatively assume the handler can launch that agent and steer by key.
+- `cairn.callTool(instanceId, tool, input)` requires a matching
+  `{instanceId, tool}` in `handler.tools` and the execution agent's grant.
+  The service checks the actual input against the plugin schema at dispatch.
+- `cairn.steerConversation(key, message)`, `cairn.cancelConversation(key)`,
+  `cairn.answerQuestion(key, answer)`, `cairn.storeValue(name, value, key?)`
+  and `cairn.wait(seconds)` use the action semantics above.
+
+The isolated worker starts afresh for each action. It receives completed results
+in order after Cairn matches the operation and arguments against the saved
+journal. A different call or a missing prior call fails the triggering. Waits and
+safe retries use the existing scheduler. An action failure stops the handler.
+Use deterministic code and JSON data. Large 64-bit integers in event data,
+remembered values and results arrive as exact decimal strings. Large floating-point
+inputs arrive as their JSON number text. Only the handler copy changes. Pass large IDs as
+strings. Cairn calls reject unsafe numbers, JSON.rawJSON wrappers and explicit
+null keys before dispatch. Date and
+Math.random are unavailable. The performance clock is fixed at the trigger time. Each pass has a three-second deadline and the
+worker's CPU and memory limits. Up to 500 calls, including 50 plugin calls
+(counting retries), are allowed per triggering. The initial values and request
+hashes must fit in the 512 KiB control state. Handler writes and conversions
+reserve 34,524 bytes for the full journal and cursor envelope. If the rule's
+remembered values (including keys) would exceed the remaining 489,764 bytes,
+Cairn refuses the write or conversion so future events can still run.
+Action arguments and remembered values must fit within 96 levels of JSON
+nesting. Large loops repeat their pure computation on each pass. Code is visible to rule readers. Keep secrets out.
+
+For HTTP and both MCP interfaces send `definition` to `validate_hook_rule`
+with `name`, `trigger`, `executionAgentId`, `limits`, `handler: {tools: []}`,
+`steps: []` and the JavaScript body in `code`. Save the returned definition.
+
+### Legacy JavaScript builders
+
+Existing builders keep their original semantics. To create one explicitly,
+select **Use legacy builder** before editing the new rule.
+Replace the agent ID with one
 from the reference panel. The catalog also lists available hook and tool IDs,
 payload fields and agent grants. For example, this rule records each run
 and asks an agent for a weekday summary unless its previous turn is still busy.

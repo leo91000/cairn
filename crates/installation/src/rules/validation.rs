@@ -70,13 +70,48 @@ impl Instances {
     }
 }
 
+/// Static action targets for access checks, grant indexes, native review and warnings.
+/// Handlers can direct a bound conversation and launch only their configured agent.
+pub(crate) fn targets(definition: &HookRuleDefinition) -> std::borrow::Cow<'_, [RuleNode]> {
+    let Some(handler) = &definition.handler else {
+        return std::borrow::Cow::Borrowed(&definition.steps);
+    };
+    let mut nodes = vec![RuleNode::Action {
+        id: "startAgent".into(),
+        label: String::new(),
+        action: RuleAction::StartAgent {
+            agent_id: handler
+                .start_agent_id
+                .unwrap_or(definition.execution_agent_id),
+            project_id: handler.project_id,
+            prompt: RuleValue::Literal { value: Value::Null },
+            key: None,
+            if_bound: Some(StartAgentIfBound::Steer),
+            author: None,
+            deduplication_key: None,
+        },
+    }];
+    for (index, tool) in handler.tools.iter().enumerate() {
+        nodes.push(RuleNode::Action {
+            id: format!("tool{index}"),
+            label: String::new(),
+            action: RuleAction::CallTool {
+                instance_id: tool.instance_id,
+                tool: tool.tool.clone(),
+                input: BTreeMap::new(),
+            },
+        });
+    }
+    std::borrow::Cow::Owned(nodes)
+}
+
 /// The instances whose manifest checking a definition needs.
 pub(crate) fn instance_ids(definition: &HookRuleDefinition) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     if let HookRuleTrigger::Plugin { instance_id, .. } = &definition.trigger {
         ids.insert(instance_id.to_string());
     }
-    visit_actions(&definition.steps, &mut |action| {
+    visit_actions(&targets(definition), &mut |action| {
         if let RuleAction::CallTool { instance_id, .. } = action {
             ids.insert(instance_id.to_string());
         }
@@ -196,6 +231,28 @@ impl Checker {
             }
         }
 
+        if let Some(handler) = &definition.handler {
+            if !definition.steps.is_empty()
+                || definition
+                    .code
+                    .as_deref()
+                    .is_none_or(|body| body.trim().is_empty() || body.len() > 320_000)
+            {
+                self.problem(
+                    "/code",
+                    "Provide a JavaScript handler up to 320 KB without steps.",
+                );
+            }
+            if handler.tools.len() > 50
+                || handler
+                    .tools
+                    .iter()
+                    .any(|entry| entry.tool.is_empty() || entry.tool.chars().count() > 200)
+            {
+                self.problem("/handler/tools", "Declare up to 50 named tools.");
+            }
+            return;
+        }
         if definition.steps.is_empty() {
             self.problem("/steps", "Add at least one step.");
         }
@@ -265,7 +322,21 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
     }
 
     let mut index = Vec::new();
-    actions_with_paths(&definition.steps, "/steps", &mut index);
+    let targets = targets(definition);
+    if definition.handler.is_some() {
+        for (i, node) in targets.iter().enumerate() {
+            if let RuleNode::Action { action, .. } = node {
+                let path = if i == 0 {
+                    "/handler".into()
+                } else {
+                    format!("/handler/tools/{}", i - 1)
+                };
+                index.push((path, action));
+            }
+        }
+    } else {
+        actions_with_paths(&targets, "/steps", &mut index);
+    }
     for (path, action) in index {
         match action {
             RuleAction::CallTool {
@@ -298,6 +369,13 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
                 project_id,
                 ..
             } => {
+                let agent_path = match &definition.handler {
+                    Some(handler) if handler.start_agent_id.is_some() => {
+                        "/handler/startAgentId".into()
+                    }
+                    Some(_) => "/executionAgentId".into(),
+                    None => format!("{path}/agentId"),
+                };
                 let id = agent_id.to_string();
                 uses.insert(Use {
                     kind: "startedAgent",
@@ -306,12 +384,12 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
                     name: String::new(),
                 });
                 let Some(profile) = db.agent(&id)? else {
-                    checker.problem(&format!("{path}/agentId"), "This agent no longer exists.");
+                    checker.problem(&agent_path, "This agent no longer exists.");
                     continue;
                 };
                 if !request.creator.uses_agent(db, &id)? {
                     checker.problem(
-                        &format!("{path}/agentId"),
+                        &agent_path,
                         "You don't have access to this agent. Ask the installation owner to give you access.",
                     );
                 }
@@ -321,7 +399,7 @@ pub(crate) fn check(db: &Db<'_>, request: &Request<'_>) -> Result<Checked> {
                 if let Err(error) =
                     crate::native::policy::authorize_origin(db, &snapshot, request.origin)
                 {
-                    checker.problem(&format!("{path}/agentId"), &error.message);
+                    checker.problem(&agent_path, &error.message);
                 }
                 if let Some(project) = project_id {
                     let project = project.to_string();
@@ -384,7 +462,7 @@ pub(crate) fn warnings(
     }
     let mut started = BTreeSet::new();
     let mut directs = false;
-    visit_actions(&definition.steps, &mut |action| {
+    visit_actions(&targets(definition), &mut |action| {
         if let RuleAction::StartAgent { agent_id, .. } = action {
             started.insert(agent_id.to_string());
         }
@@ -573,6 +651,10 @@ fn check_tool(
             "The execution agent does not hold this tool. The installation owner grants it on the agent's page.",
         );
     }
+    // Handler inputs only exist at dispatch, where call_tool checks the full schema.
+    if request.definition.handler.is_some() {
+        return Ok(());
+    }
     let schema = &declaration.input_schema;
     let properties = schema["properties"].as_object();
     let closed =
@@ -644,7 +726,7 @@ fn identifier(name: &str) -> bool {
 }
 
 /// A name the rule chooses: a value's name may start with a capital, an item's not.
-fn name(name: &str, capital: bool) -> bool {
+pub(super) fn name(name: &str, capital: bool) -> bool {
     let mut chars = name.chars();
     chars
         .next()

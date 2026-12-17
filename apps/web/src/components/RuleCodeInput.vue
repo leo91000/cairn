@@ -1,12 +1,49 @@
 <script setup lang="ts">
-import { computed, onUpdated, ref } from 'vue'
+import {
+  computed,
+  nextTick,
+  onUpdated,
+  ref,
+} from 'vue'
 import { highlight, highlightLimit } from '../highlight-core'
+import { handlerSignatures } from '../rule-code'
 
+const props = defineProps<{ handler: boolean }>()
 const emit = defineEmits<{ check: [] }>()
 const code = defineModel<string>({ required: true })
 const input = ref<HTMLTextAreaElement>()
 const mirror = ref<HTMLElement>()
 const composing = ref(false)
+
+const caret = ref(-1)
+const prefix = computed(() => {
+  if (!props.handler || composing.value || caret.value < 0 || /[\w$]/.test(code.value[caret.value] ?? ''))
+    return null
+  return /\bcairn\.([a-z]*)$/i.exec(code.value.slice(Math.max(0, caret.value - 32), caret.value))?.[1] ?? null
+})
+const completions = computed(() => prefix.value === null
+  ? []
+  : handlerSignatures
+      .map(signature => signature.slice('await cairn.'.length).split('(')[0])
+      .filter(name => name.startsWith(prefix.value ?? '') && name !== prefix.value))
+
+function updateCaret() {
+  const field = input.value
+  caret.value = field && field.selectionStart === field.selectionEnd ? field.selectionStart : -1
+}
+
+async function complete(name: string) {
+  if (prefix.value === null)
+    return
+  const start = caret.value - prefix.value.length
+  const suffix = code.value.slice(caret.value)
+  code.value = code.value.slice(0, start) + name + (suffix.startsWith('(') ? '' : '()') + suffix
+  const position = start + name.length + 1
+  caret.value = -1
+  await nextTick()
+  input.value?.focus()
+  input.value?.setSelectionRange(position, position)
+}
 
 // The native field owns selection, undo, IME and accessibility. During
 // composition the DOM may already contain text that v-model hasn't received.
@@ -37,6 +74,17 @@ onUpdated(syncScroll)
 </script>
 
 <template>
+  <div v-if="completions.length" class="flex flex-wrap gap-2 px-4 py-2">
+    <button
+      v-for="name in completions"
+      :key="name"
+      type="button"
+      class="rounded-lg bg-hover px-2 py-1 font-mono text-xs"
+      @click="complete(name)"
+    >
+      {{ name }}()
+    </button>
+  </div>
   <div class="relative min-h-56 flex-1 overflow-clip">
     <pre
       v-if="html"
@@ -55,6 +103,10 @@ onUpdated(syncScroll)
       spellcheck="false"
       class="absolute inset-0 size-full resize-none rounded-none! border-0! bg-transparent! caret-ink focus-visible:inset-focus-ring"
       :class="html ? 'text-transparent selection:text-ink forced-colors:text-ink' : 'text-ink'"
+      @input="updateCaret"
+      @click="updateCaret"
+      @keyup="updateCaret"
+      @select="updateCaret"
       @scroll="syncScroll"
       @compositionstart="composing = true"
       @compositionend="composing = false"

@@ -10,9 +10,11 @@ data class HookRuleDefinition(
     val code: String? = null,
     val description: String = "",
     val executionAgentId: String,
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val handler: RuleHandler? = null,
     val limits: HookRuleLimits,
     val name: String,
-    val steps: List<RuleNode>,
+    val steps: List<RuleNode> = listOf(),
     val trigger: HookRuleTrigger,
 ) {
     init {

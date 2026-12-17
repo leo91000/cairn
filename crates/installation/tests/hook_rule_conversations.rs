@@ -658,12 +658,20 @@ async fn author_predicates_and_quotas_read_the_creators_keys() {
 #[tokio::test]
 async fn conversation_values_are_shared_by_key_and_reach_cairn_hooks() {
     let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
     rule_on(
         &f,
         OWNER,
         plugin(&f),
         json!([
             start("start"),
+            action(
+                "large",
+                &json!({
+                    "type": "storeValue", "scope": "conversation", "key": key(), "name": "large",
+                    "value": { "type": "literal", "value": 1e30 },
+                })
+            ),
             action(
                 "note",
                 &json!({
@@ -675,6 +683,24 @@ async fn conversation_values_are_shared_by_key_and_reach_cairn_hooks() {
         limits(),
     )
     .await;
+    let numeric = remember_hook(&f, "replyReady", "large", "large", "payload.values.large").await;
+    let (status, handler) = f
+        .post(
+            OWNER,
+            "/api/hook-rules",
+            json!({
+                "definition": {
+                    "name": "Reply handler",
+                    "trigger": cairn("replyReady"),
+                    "executionAgentId": MAIN_AGENT_ID,
+                    "handler": { "tools": [] },
+                    "code": "await cairn.storeValue('large', payload.values.large)",
+                    "limits": limits(),
+                }
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{handler}");
     let reply = remember_hook(
         &f,
         "replyReady",
@@ -692,6 +718,11 @@ async fn conversation_values_are_shared_by_key_and_reach_cairn_hooks() {
     replied(&f, &run, &message, "done").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(values(&f, &reply).await["thread"], "support");
+    assert_eq!(values(&f, &numeric).await["large"], json!(1e30));
+    assert_eq!(
+        values(&f, text(&handler, "id")).await["large"],
+        json!(1e30).to_string()
+    );
 
     // They go with the conversation.
     f.s.store

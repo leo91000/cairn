@@ -24,7 +24,7 @@ const compiledHtml = computed(() => highlight(saved.value.json, 'json'))
     <pre v-else class="overflow-auto [tab-size:2]" v-html="sourceHtml" />
     <details v-if="definition.code != null">
       <summary class="cursor-pointer text-sm font-semibold">
-        Saved compiled rule
+        {{ definition.handler ? 'Saved settings' : 'Saved compiled rule' }}
       </summary>
       <p v-if="saved.unsafe" class="mt-3 text-sm text-muted">
         Large integers may be rounded in this view. For exact values, read the version through the structured API with a lossless JSON parser.
