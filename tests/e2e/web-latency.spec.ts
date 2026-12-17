@@ -651,12 +651,23 @@ for (const size of [100, 1000, 10000]) {
 
 test('scrolling refreshes timestamps after a time zone change without new messages', async ({ page, workspace }) => {
   const chat = await workspace.api('/api/chats', 'POST', {})
-  workspace.service.chatRun(chat.id, 'Time zone change')
+  const messageId = randomUUID()
+  await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: messageId, text: 'Time zone change' })
+  await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
   workspace.service.store.seedEvents(chat.id, Array.from({ length: 30 }, (_, i) => ({
     type: 'item.completed',
     text: `Time sample ${i}`,
     payload: { item: { id: `reply-${i}`, type: 'agent_message', text: `Time sample ${i}` } },
   })))
+  workspace.service.store.updateRun(chat.id, {
+    outcome: {
+      status: 'completed',
+      reason: 'Done',
+      evidence: [],
+      reportedAt: Date.now(),
+      messageId,
+    },
+  })
 
   const session = await page.context().newCDPSession(page)
   await session.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' })
@@ -665,16 +676,23 @@ test('scrolling refreshes timestamps after a time zone change without new messag
   const feed = page.locator('.activity-scroll')
   const time = feed.locator('.activity-message time').last()
   await expect(time).toBeInViewport()
+  const outcome = feed.getByRole('region', { name: 'Task outcome' })
+  await outcome.getByRole('button', { name: 'View details' }).click()
+  const reported = outcome.locator('time')
+  await expect(reported).toBeVisible()
   await feed.evaluate(element => element.scrollTop = element.clientHeight)
   await expect(page.getByRole('button', { name: 'Latest messages' })).toHaveCSS('opacity', '1')
   const previous = await time.getAttribute('title')
 
   await session.send('Emulation.setTimezoneOverride', { timezoneId: 'Europe/Paris' })
   const expected = await time.evaluate(element => new Date(element.getAttribute('datetime')!).toLocaleString())
+  const expectedReport = await reported.evaluate(element => new Date(element.getAttribute('datetime')!).toLocaleString())
   expect(expected).not.toBe(previous)
   await feed.evaluate(element => element.scrollTop = 0)
   await expect(feed.locator('.activity-message').first()).toBeInViewport()
   await expect(time).toHaveAttribute('title', expected)
+  await expect(reported).toHaveAttribute('title', expectedReport)
+  await expect(outcome.getByRole('button', { name: 'Hide details' })).toHaveAttribute('aria-expanded', 'true')
   await session.detach()
 })
 
