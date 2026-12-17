@@ -1649,6 +1649,9 @@ fn finish_recovery_in(
             // has already reserved a recovery. Apply the same distinction
             // here as for failures observed before the stop fence.
             let retrying = saved.has_controller_recovery_reservation()
+                && !matches!(saved.remaining_ms, Some(Some(i64::MIN..=0)))
+                && saved.supervision_error().is_none()
+                && !saved.antigravity_replay_refused(turn)
                 && saved.settled().is_none()
                 && !saved.provider_failed()
                 && !saved.native_replay_refused()

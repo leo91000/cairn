@@ -318,8 +318,9 @@ already have a decision, even if the client missed the notice. Both tools expose
 `resolve_chat_delivery({chatId, messageId, resend})` with run access. Use only
 on explicit instruction. The decision applies to everyone in the conversation.
 `false` dismisses the notice. `true` queues a fresh copy including the files and
-agent choices, leaving a paused queue paused. A questionnaire answer can only be
-dismissed. Repeating the same decision returns the original `resentMessageId`
+agent choices, leaving a paused queue paused. Questionnaire answers and plan
+approvals (`requiresPlanApproval`) can only be dismissed. Review the current plan
+and obtain fresh approval before submitting a new implementation request. Repeating the same decision returns the original `resentMessageId`
 (null for dismissal). A conflicting decision is refused.
 
 `edit_chat_message` replaces a queued message, and `delete_chat_message` withdraws

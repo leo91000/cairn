@@ -1590,6 +1590,10 @@ internal fun ChatPage(
                                     for (message in unconfirmed) {
                                         HorizontalDivider(Modifier.padding(vertical = 8.dp))
                                         if (message.text.isNotBlank()) Text(message.text)
+                                        if (message.requiresPlanApproval == true)
+                                            Text(
+                                                "Vérifiez le plan actuel avant de l’approuver à nouveau."
+                                            )
                                         if (message.attachments.isNotEmpty())
                                             MessageAttachments(
                                                 vm,
@@ -1609,7 +1613,10 @@ internal fun ChatPage(
                                                         )
                                                     }
                                                 }
-                                                if (message.questionId == null)
+                                                if (
+                                                    message.questionId == null &&
+                                                        message.requiresPlanApproval != true
+                                                )
                                                     TextButton(
                                                         { resolve(true) },
                                                         enabled = !state.busy,

@@ -685,6 +685,15 @@ fn changes_running_agent(message: &Message, run: &Value) -> Result<bool> {
         || (!message.speed.is_empty() && message.speed != running_speed))
 }
 
+// Older versions did not record which messages came from the Implement
+// buttons. Protect both historical prompts when no explicit marker exists.
+fn implementation_prompt(text: &str) -> bool {
+    matches!(
+        text,
+        "Implement the plan you proposed." | "Implémente le plan que tu as proposé."
+    )
+}
+
 fn retained_followup_key(message: &str) -> String {
     format!("retained-followup:{message}")
 }
@@ -1077,8 +1086,8 @@ pub(crate) fn send_with_delivery(
         }
         return Ok(serde_json::to_value(existing)?);
     }
-    if let Some(approval) = approval {
-        require_current_proposal(db, &chat, &messages, &values, &approval)?;
+    if let Some(approval) = &approval {
+        require_current_proposal(db, &chat, &messages, &values, approval)?;
     }
     require_sendable(db, &chat, &messages, &values.id)?;
     // Questionnaire answers continue an accepted plan turn even if the feature was disabled.
@@ -1135,6 +1144,15 @@ pub(crate) fn send_with_delivery(
     values.status = MessageStatus::Queued;
     values.created_at = created_at;
     let saved = db.save_message(&values)?;
+    // Only a marker survives. Never retain or reuse the transient approval.
+    // Mark manually written copies of the old button labels as ordinary too.
+    if approval.is_some() || implementation_prompt(&saved.text) {
+        db.set(
+            &format!("message-approval:{}", saved.id),
+            &Value::Bool(approval.is_some()),
+            None,
+        )?;
+    }
     if retired_followup && saved.mode == MessageMode::Steer {
         // Keep the submitted mode for idempotent retries while the queue retains
         // the original admission decision through later provider turns.
@@ -1179,6 +1197,11 @@ pub(crate) fn resolve_delivery(
     }
 
     let resent_message_id = if resend {
+        if source.requires_plan_approval {
+            return Err(Error::conflict(
+                "Review and approve the current plan again before implementing it.",
+            ));
+        }
         if source.question_id.is_some() {
             return Err(Error::conflict(
                 "A questionnaire answer cannot be resent as a message.",
@@ -1216,6 +1239,7 @@ fn withdraw(db: &Db<'_>, chat_id: &str, message: &Message) -> Result<Value> {
         ));
     }
     db.delete(&retained_followup_key(&message.id))?;
+    db.delete(&format!("message-approval:{}", message.id))?;
     db.0.execute(
         "DELETE FROM chat_messages WHERE chat_id=? AND id=?",
         rusqlite::params![chat_id, &message.id],

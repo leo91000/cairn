@@ -555,6 +555,7 @@ fn previous_answers(db: &Db<'_>, message: Option<&str>) -> Vec<PrivateAnswer> {
                     attachments: vec![],
                     plan: false,
                     returned_to: None,
+                    requires_plan_approval: false,
                 };
                 let raw: String = r.get(12)?;
                 Ok(PrivateAnswer {
@@ -630,6 +631,7 @@ impl StorageEntity for PrivateAnswer {
                 question_id: Some("question".into()),
                 plan: false,
                 returned_to: None,
+                requires_plan_approval: false,
             },
             answers: Some(answers.clone()),
         };

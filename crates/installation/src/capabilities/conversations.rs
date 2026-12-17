@@ -52,7 +52,7 @@ crate::capabilities::operations! {
     "edit_chat_message", "run", EditChatMessageInput => ChatMessage,
         "Replace a queued message before delivery. Delivered or sending messages cannot be edited.";
     "resolve_chat_delivery", "run", ResolveChatDeliveryInput => ChatDeliveryResolution,
-        "Resolve an unconfirmed delivery (cancelled without returnedTo) for the conversation. Only resend on explicit request: the agent may already have read it. resend=true queues a new ordinary message including attachments and settings, false dismisses the notice. Answers can only be dismissed. Repeating the same decision is safe. A paused queue stays paused.";
+        "Resolve an unconfirmed delivery (cancelled without returnedTo) for the conversation. Only resend on explicit request: the agent may already have read it. resend=true queues a new ordinary message including attachments and settings, false dismisses the notice. Answers and plan approvals can only be dismissed. Review the current plan before approving again. Repeating the same decision is safe. A paused queue stays paused.";
     "delete_chat_message", "run", ChatMessageReference => DeleteChatMessageOutput,
         "Remove a queued ordinary message before delivery, or a message a failed or stopped turn returned unsent (returnedTo), which only the person it was returned to can remove. Submitted questionnaire answers cannot be removed; send a new message to correct them.";
     "rename_chat", "manage", RenameChatInput => Chat,

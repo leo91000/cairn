@@ -140,6 +140,10 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub plan: bool,
+    /// Unconfirmed implementation approvals require a fresh review of the proposed plan.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub requires_plan_approval: bool,
     #[serde(default)]
     pub speed: String,
     #[serde(default)]

@@ -589,7 +589,10 @@ async fn both_mcp_endpoints_resolve_uncertain_delivery_once_without_losing_files
         let detail = s.chat_detail(chat).await.unwrap();
         assert_eq!(detail["paused"], true);
         assert_eq!(detail["messages"].as_array().unwrap().len(), 1);
-        let resolved = detail["resolvedDeliveryIds"].as_array().unwrap();
+        let view = invoke("get_chat", json!({ "chatId": chat })).await;
+        let resolved = result(&view)["chat"]["resolvedDeliveryIds"]
+            .as_array()
+            .unwrap();
         assert_eq!(resolved.len(), 2);
         assert!(resolved.contains(&json!(source)));
         assert!(resolved.contains(&json!(ignore)));

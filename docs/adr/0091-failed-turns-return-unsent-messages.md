@@ -11,7 +11,11 @@ with permission to send in the conversation can dismiss the notice or explicitly
 queue one new copy of an ordinary message, including its files. The original
 remains in storage to reject duplicate submissions. Resolving the notice and
 queueing the copy commit together. The apps and both MCP interfaces share this
-decision. A questionnaire answer is never copied into an ordinary message.
+decision. Questionnaire answers and implementation approvals are never copied into
+ordinary messages. Only the fact that a request was an approval survives, so
+resolving its notice cannot bypass the fresh proposal check of ADR-0080.
+Older messages lack that marker. Both original Implement button prompts are
+treated as approvals when the marker is missing.
 
 ## Context
 

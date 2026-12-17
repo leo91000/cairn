@@ -2361,9 +2361,12 @@ function key(event: KeyboardEvent) {
                   {{ message.text }}
                 </p>
                 <MessageAttachments v-if="message.attachments?.length" :attachments="message.attachments" class="mt-2 items-start!" />
+                <p v-if="message.requiresPlanApproval" class="mt-2 text-muted">
+                  Review the current plan before approving it again.
+                </p>
                 <div v-if="!readOnly" class="mt-2 flex gap-4">
                   <button
-                    v-if="!message.questionId"
+                    v-if="!message.questionId && !message.requiresPlanApproval"
                     type="button"
                     class="text-accent"
                     :disabled="busy"

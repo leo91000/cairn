@@ -2833,7 +2833,11 @@ async fn delayed_native_interruption_reports_progress_only_for_reserved_recovery
     service
         .store
         .transaction(move |db| {
-            for reserved in [true, false] {
+            for (reserved, remaining, retry) in [
+                (true, None, true),
+                (true, Some(0), false),
+                (false, None, false),
+            ] {
                 db.change_run(
                     &run,
                     crate::runs::RunChanges {
@@ -2846,17 +2850,17 @@ async fn delayed_native_interruption_reports_progress_only_for_reserved_recovery
                     "prepared": { "backend": "native", "isolated": true },
                     "runnerId": "attempt", "terminalCode": 75, "controllerRecoveries": 3,
                     "controllerRecoveryReservation": reserved.then_some("attempt"),
-                    "pendingNativeStartError": "Connection interrupted", "remainingMs": null,
+                    "pendingNativeStartError": "Connection interrupted", "remainingMs": remaining,
                 }))?;
                 saved.store_in(db, &run)?;
-                assert_eq!(finish_recovery(db, &run, Some(&saved))?, reserved);
+                assert_eq!(finish_recovery(db, &run, Some(&saved))?, retry);
                 let events = db.events_fixture(&run, 0, 100)?;
                 let event = events
                     .iter()
                     .rev()
                     .find(|e| e["text"] == "Connection interrupted")
                     .unwrap();
-                assert_eq!(event["type"], if reserved { "status" } else { "error" });
+                assert_eq!(event["type"], if retry { "status" } else { "error" });
             }
             Ok(())
         })

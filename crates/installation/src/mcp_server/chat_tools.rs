@@ -60,6 +60,7 @@ fn summary(chat: &Value) -> Result<Value> {
         "unread",
         "preview",
         "waitResume",
+        "resolvedDeliveryIds",
     ] {
         result[key] = chat[key].clone();
     }

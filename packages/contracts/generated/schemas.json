@@ -1837,6 +1837,10 @@
           "default": "",
           "type": "string"
         },
+        "requiresPlanApproval": {
+          "description": "Unconfirmed implementation approvals require a fresh review of the proposed plan.",
+          "type": "boolean"
+        },
         "returnedTo": {
           "description": "The person a failed or stopped turn returned this unsent message to. Only their\ncomposer restores it; messages from rules and agents are returned to nobody.",
           "type": [
