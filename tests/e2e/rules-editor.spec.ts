@@ -38,6 +38,7 @@ return rule({
   steps: [
     when("support", compare(cel("payload.channel"), "equals", channel), [
       storeValue("remember", "sender", cel("payload.author")),
+      storeValue("literal", "color", { __v_isRef: true, value: "red" }),
     ]),
   ],
 })`
@@ -53,6 +54,7 @@ return rule({
   const path = `/api/hook-rules/${entry.id}`
   const { code: saved, ...compiled } = (await workspace.api(path)).definition
   expect(saved).toBe(code)
+  expect(compiled.steps[0].then[1].action.value.value).toEqual({ __v_isRef: true, value: 'red' })
   await page.getByText('Saved compiled rule', { exact: true }).click()
   const snapshot = page.locator('details[open] > pre').filter({ hasText: 'payload.author' })
   await expect(snapshot).toBeVisible()

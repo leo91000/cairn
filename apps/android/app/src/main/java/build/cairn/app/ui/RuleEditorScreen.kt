@@ -87,23 +87,56 @@ internal fun SavedRuleSource(definition: JsonObject) {
         Text(if (expanded) "Masquer la règle compilée" else "Voir la règle compilée enregistrée")
     }
     if (expanded) {
-        RuleSourceView(
-            formatted.encodeToString(JsonObject.serializer(), JsonObject(definition - "code"))
-        )
+        RuleSourceView(remember(definition) { compiledSource(definition) })
+    }
+}
+
+// A 320 KB source fits in a UTF-16 clipboard transaction with headroom.
+private const val maxCopyCharacters = 320_000
+private const val pageCharacters = 16_000
+
+internal fun compiledSource(definition: JsonObject): String {
+    val snapshot = JsonObject(definition - "code")
+    val compact = snapshot.toString()
+    if (compact.length > pageCharacters) return compact
+    val pretty = formatted.encodeToString(JsonObject.serializer(), snapshot)
+    return if (pretty.length <= pageCharacters) pretty else compact
+}
+
+internal fun ruleTextPages(source: String): List<String> {
+    if (source.length <= pageCharacters) return listOf(source)
+    return buildList {
+        var start = 0
+        while (start < source.length) {
+            var end = minOf(start + pageCharacters, source.length)
+            if (end < source.length && source[end - 1].isHighSurrogate()) end--
+            add(source.substring(start, end))
+            start = end
+        }
     }
 }
 
 @Composable
 internal fun RuleSourceView(source: String) {
+    val pages = remember(source) { ruleTextPages(source) }
+    var page by remember(source) { mutableIntStateOf(0) }
+    if (pages.size > 1) {
+        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+            TextButton(onClick = { page-- }, enabled = page > 0) { Text("Précédent") }
+            Text("${page + 1} / ${pages.size}")
+            TextButton(onClick = { page++ }, enabled = page < pages.lastIndex) { Text("Suivant") }
+        }
+    }
     SelectionContainer {
         Text(
-            source,
+            pages[page],
             Modifier.fillMaxWidth(),
             fontFamily = FontFamily.Monospace,
             style = MaterialTheme.typography.bodySmall,
         )
     }
-    CopyButton("Copier le code", source, sensitive = true)
+    if (source.length <= maxCopyCharacters) CopyButton("Copier le code", source, sensitive = true)
+    else CopyButton("Copier cette page", pages[page], sensitive = true)
 }
 
 internal fun starterCode(catalog: HookRuleCatalog, agent: String, instance: String): String {
@@ -419,8 +452,11 @@ fun RuleEditorScreen(
             if (retained.problem.value.isNotBlank()) {
                 Text(retained.problem.value, color = MaterialTheme.colorScheme.error)
             }
-            if ((loadFailed || retained.problem.value.isNotBlank()) && draft.isNotEmpty())
-                CopyButton("Copier le brouillon", draft, sensitive = true)
+            if ((loadFailed || retained.problem.value.isNotBlank()) && draft.isNotEmpty()) {
+                if (draft.length <= maxCopyCharacters)
+                    CopyButton("Copier le brouillon", draft, sensitive = true)
+                else RuleSourceView(draft)
+            }
             conflict?.let { latest ->
                 Text(
                     "La version ${latest.text("version")} a été enregistrée pendant votre modification. Votre brouillon est conservé."
@@ -499,13 +535,7 @@ fun RuleEditorScreen(
                         ClockPreview(trigger.text("cron"), trigger.text("timezone"), vm.api)
                     }
                     TextButton(onClick = { preview = !preview }) { Text("Règle compilée") }
-                    if (preview)
-                        RuleSourceView(
-                            formatted.encodeToString(
-                                JsonObject.serializer(),
-                                JsonObject(compiled - "code"),
-                            )
-                        )
+                    if (preview) RuleSourceView(remember(compiled) { compiledSource(compiled) })
                 }
             }
         }

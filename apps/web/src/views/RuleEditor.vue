@@ -9,6 +9,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  shallowRef,
   watch,
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -37,9 +38,10 @@ import {
 const route = useRoute()
 const router = useRouter()
 const id = computed(() => typeof route.params.id === 'string' ? route.params.id : null)
-const catalog = ref<HookRuleCatalog | null>(null)
-const rule = ref<HookRule | null>(null)
-const definition = ref<HookRuleDefinition | null>(null)
+// Definitions contain arbitrary JSON, including keys Vue treats as ref metadata.
+const catalog = shallowRef<HookRuleCatalog | null>(null)
+const rule = shallowRef<HookRule | null>(null)
+const definition = shallowRef<HookRuleDefinition | null>(null)
 const problems = ref<HookRuleProblem[]>([])
 const warnings = ref<HookRuleWarning[]>([])
 const checking = ref(false)
@@ -48,8 +50,8 @@ const error = ref('')
 const code = ref('')
 const original = ref('')
 const creationId = crypto.randomUUID()
-const creationDefinition = ref<HookRuleDefinition | null>(null)
-const conflict = ref<HookRule | null>(null)
+const creationDefinition = shallowRef<HookRuleDefinition | null>(null)
+const conflict = shallowRef<HookRule | null>(null)
 const comparingConflict = ref(false)
 const validationError = ref('')
 const { pendingLeave, confirmLeave, resolveLeave } = useDiscardNavigation()

@@ -52,6 +52,28 @@ abstract class RulesEditorCases {
     }
 
     @Test
+    fun largeCompiledPreviewsStayCompactAndCopyOnePageForOversizedText() {
+        val values = List(8000) { 0 }.joinToString(",")
+        val steps = (1..6).joinToString(",") { """{"action":{"value":{"value":[$values]}}}""" }
+        val definition =
+            wireJson
+                .parseToJsonElement("""{"code":"return original()","steps":[$steps]}""")
+                .jsonObject
+        val compiled = compiledSource(definition)
+        assertEquals(JsonObject(definition - "code").toString(), compiled)
+        val text = "a".repeat(15_999) + "😀" + compiled.repeat(4)
+        val pages = ruleTextPages(text)
+        assertEquals(text, pages.joinToString(""))
+        assertTrue(pages.all { it.length <= 16_000 && !it.last().isHighSurrogate() })
+        compose.setContent {
+            CairnTheme { Column { RuleSourceView(text) } }
+        }
+        compose.onNodeWithText("Copier cette page").assertExists()
+        compose.onNodeWithText("Suivant").performClick()
+        compose.onNodeWithText(pages[1]).assertExists()
+    }
+
+    @Test
     fun largeListsUseCompactSourceAndStillEscapePrototypeKeys() {
         val values = List(8000) { 0 }.joinToString(",")
         val steps =

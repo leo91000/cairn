@@ -640,20 +640,26 @@ fun ExternalButton(label: String, url: String) {
 @Composable
 fun CopyButton(label: String, value: String, sensitive: Boolean = false) {
     val context = LocalContext.current
-    var copied by remember(value) { mutableStateOf(false) }
+    var text by remember(value, label) { mutableStateOf(label) }
     TextButton(
         onClick = {
-            val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
-            val clip = android.content.ClipData.newPlainText(label, value)
-            if (sensitive)
-                clip.description.extras =
-                    android.os.PersistableBundle().apply {
-                        putBoolean("android.content.extra.IS_SENSITIVE", true)
-                    }
-            clipboard.setPrimaryClip(clip)
-            copied = true
+            text =
+                try {
+                    val clipboard =
+                        context.getSystemService(android.content.ClipboardManager::class.java)
+                    val clip = android.content.ClipData.newPlainText(label, value)
+                    if (sensitive)
+                        clip.description.extras =
+                            android.os.PersistableBundle().apply {
+                                putBoolean("android.content.extra.IS_SENSITIVE", true)
+                            }
+                    clipboard.setPrimaryClip(clip)
+                    "Copié"
+                } catch (_: Exception) {
+                    "Échec de la copie · Réessayer"
+                }
         }
     ) {
-        Text(if (copied) "Copié" else label)
+        Text(text)
     }
 }

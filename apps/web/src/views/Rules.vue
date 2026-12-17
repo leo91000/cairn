@@ -10,6 +10,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  shallowRef,
   useId,
   useTemplateRef,
   watch,
@@ -39,7 +40,8 @@ const route = useRoute()
 const router = useRouter()
 const rules = ref<HookRuleSummary[]>([])
 const catalog = ref<HookRuleCatalog | null>(null)
-const shownRule = ref<HookRule | null>(null)
+// Preserve literal JSON keys in saved snapshots and version history.
+const shownRule = shallowRef<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
 const listConfirmed = ref(false)
@@ -50,7 +52,7 @@ const filter = ref<'all' | 'mine' | 'blocked'>('all')
 const wideQuery = window.matchMedia('(width > 1180px)')
 const wide = ref(wideQuery.matches)
 const tab = ref<'code' | 'history' | 'versions'>('code')
-const versions = ref<HookRuleVersion[] | null>(null)
+const versions = shallowRef<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
 const versionCursor = ref<string | null>(null)
 const loadingVersions = ref(false)

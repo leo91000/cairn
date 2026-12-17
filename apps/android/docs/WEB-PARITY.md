@@ -553,7 +553,9 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
 Both apps edit JavaScript source and show the source and stored compiled steps
-for each saved version. Readers can load older versions in pages.
+for each saved version. Readers can load older versions in pages. Android
+compacts large previews and pages long read-only text. Above 320,000 UTF-16
+code units the copy button copies only the displayed page.
 A rule opened from a plugin or agent uses that context in the starter code.
 Both show the helper reference, catalog, validation results, compiled definition
 and a preview of recurring Clock dates. Code is checked on the installation
