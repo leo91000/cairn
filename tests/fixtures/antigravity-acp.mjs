@@ -102,7 +102,17 @@ async function main() {
         }
 
         if (text.includes('fixture:hold-main-for-side')) {
-          await new Promise(resolve => setTimeout(resolve, 1500))
+          // Ending the main turn expires any side question still in progress.
+          const deadline = Date.now() + 20_000
+          while (!existsSync('acp-side-settled')) {
+            if (Date.now() >= deadline) {
+              process.stdin.destroy()
+              throw new Error('Timed out waiting for the side question to settle')
+            }
+
+            await delay(10)
+          }
+
           update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Main answer' } })
           respond({ stopReason: 'end_turn' })
           continue
