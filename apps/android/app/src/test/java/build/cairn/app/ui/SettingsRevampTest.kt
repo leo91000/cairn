@@ -306,8 +306,10 @@ class SettingsRevampTest {
                                     """{"packages":[],"capabilities":[],"connections":[]}"""
                                 path == "/api/installations/home/api/settings" ->
                                     """{"publicUrl":"https://cairn.example","mcpUrl":"https://cairn.example/mcp","protocol":"2025-03-26","version":"0.84.2","commit":"abc1234","home":"/data/cairn","workspaceRoots":["/repos"],"concurrency":4}"""
-                                path == "/api/installations/home/api/tokens" -> "[]"
-                                path == "/api/installations/home/api/audit" -> """{"entries":[]}"""
+                                path == "/api/installations/home/tokens" ->
+                                    """[{"id":"grant-1","label":"Assistant local","clientId":"personal"}]"""
+                                path == "/api/installations/home/api/audit" ->
+                                    """{"entries":[{"id":1,"createdAt":1,"action":"Accès accordé","detail":"Assistant"}]}"""
                                 path == "/api/installations/home/api/settings/task-storage" ->
                                     """{"maxDiskGiB":150,"revision":"rev-1"}"""
                                 path == "/api/installations/home/api/settings/chat-plan" ->
@@ -449,14 +451,18 @@ class SettingsRevampTest {
                 }
                 compose.onNodeWithTag("settings-search-input").performTextInput("jeton")
                 compose.onNodeWithText("Accès et assistants").performClick()
+                // The access screen loads the audit log after the grants.
                 compose.waitUntil(10000) {
-                    compose
-                        .onAllNodesWithText("Clients et jetons d’accès")
-                        .fetchSemanticsNodes()
-                        .isNotEmpty()
+                    vm.state.value.error != null ||
+                        compose
+                            .onAllNodesWithText("Accès accordé")
+                            .fetchSemanticsNodes()
+                            .isNotEmpty()
                 }
-                compose.onNodeWithText("Autoriser un assistant").assertIsDisplayed()
                 assertNull(vm.state.value.error)
+                compose.onNodeWithText("Autoriser un assistant").assertIsDisplayed()
+                compose.onNodeWithText("Clients et jetons d’accès").assertExists()
+                compose.onNodeWithText("Assistant local").assertExists()
             } finally {
                 runCatching { vm.api.closeStreams() }
                 runBlocking { preferences.setTheme("system") }
