@@ -479,9 +479,11 @@ in order. Return values from the body are ignored. The available calls are:
 
 Two awaited predicates return booleans. Use
 `if (await cairn.ruleConversationWorking()) return` to skip a scheduled run
-while a conversation started by this rule still has work.
+if a conversation started by this rule has work at the time of the check.
+Unlike the quick schedule, a JavaScript check does not reserve the next launch.
 `await cairn.valueEquals(name, expected)` compares a rule-scoped value with
-the expected JSON value at the start of the current planning pass. A missing
+the expected JSON value at the start of the current planning pass. It compares
+numbers as the handler sees them, including large IDs as strings. A missing
 value never matches, even for null. The original `values` snapshot stays fixed.
 For example, after storing `event.id` as `activeScan`, check
 `if (!await cairn.valueEquals('activeScan', event.id)) return` after a tool call

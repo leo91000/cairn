@@ -61,6 +61,30 @@ impl Default for CodeMode {
     }
 }
 
+fn exceeds_safe_range(number: &serde_json::Number) -> bool {
+    number
+        .as_f64()
+        .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0)
+}
+
+/// Compare a stored value with a checked JS argument in the representation
+/// visible to the handler. Legacy rules can store 1.0 or a large numeric ID.
+pub(crate) fn rule_value_equals(stored: &Value, expected: &Value) -> bool {
+    match (stored, expected) {
+        (Value::Number(n), Value::String(s)) if exceeds_safe_range(n) => n.to_string() == *s,
+        (Value::Number(a), Value::Number(b)) => !exceeds_safe_range(a) && a.as_f64() == b.as_f64(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| rule_value_equals(x, y))
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter()
+                    .all(|(k, v)| b.get(k).is_some_and(|other| rule_value_equals(v, other)))
+        }
+        _ => stored == expected,
+    }
+}
+
 /// Keep exact large integer IDs across the JavaScript boundary. An unsafe
 /// number produced inside JS may already have rounded, so refuse that call.
 fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
@@ -75,11 +99,7 @@ fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
                 rule_numbers(field, incoming)?;
             }
         }
-        Value::Number(number)
-            if number
-                .as_f64()
-                .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0) =>
-        {
+        Value::Number(number) if exceeds_safe_range(number) => {
             if !incoming {
                 return Err(Error::bad(
                     "Use a string for numbers outside JavaScript’s safe range.",

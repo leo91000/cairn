@@ -2699,6 +2699,42 @@ async fn handler_checks_the_current_rule_value_after_a_newer_event_takes_over() 
 }
 
 #[tokio::test]
+async fn handler_compares_converted_values_as_javascript_sees_them() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let mut remember = remember_seen();
+    remember["action"]["value"]["value"] = json!({ "ids": [9_007_199_254_740_993_u64, 1.0] });
+    let rule = rule(&f, OWNER, json!([remember]), 30).await;
+    support_message(&f, "builder", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+
+    let path = format!("/api/hook-rules/{rule}");
+    let (_, current) = f.get(OWNER, &path).await;
+    let mut definition = current["definition"].clone();
+    definition["steps"] = json!([]);
+    definition["handler"] = json!({ "tools": [] });
+    definition["code"] = json!(
+        r#"
+        if (!await cairn.valueEquals('seen', values.seen)) return
+        if (await cairn.valueEquals('seen', {ids: ['9007199254740992', 1]})) return
+        if (await cairn.valueEquals('seen', {ids: ['9007199254740993', '1']})) return
+        await cairn.storeValue('seen', true)
+    "#
+    );
+    let (status, edited) = f
+        .put(
+            OWNER,
+            &path,
+            json!({ "ruleId": rule, "revision": current["revision"], "definition": definition }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    support_message(&f, "handler", "alice").await;
+    engine::tick(&f.s).await.unwrap();
+    assert!(has_seen(&f, &rule).await);
+}
+
+#[tokio::test]
 async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
@@ -2707,7 +2743,7 @@ async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
         if (await cairn.valueEquals('started', true)) return
         await cairn.callTool(event.instanceId, 'grant_probe_post', options)
         if (await cairn.valueEquals('started', null)) return
-        await cairn.callTool(event.instanceId, 'grant_probe_post', {...options, retry:true})
+        await cairn.callTool(event.instanceId, 'grant_probe_post', {...options, retry:true, retryAfter:60})
         const started = await cairn.startAgent({prompt:'Hello', key:'support', author:payload.author})
         await cairn.storeValue('started', started.started)
         if (!await cairn.valueEquals('started', true)) return
@@ -2737,15 +2773,43 @@ async fn handler_retries_only_the_refused_call_and_enforces_declared_targets() {
     let triggering = &listed["triggerings"][0];
     assert_eq!(triggering["status"], "retrying", "{listed}");
     assert_eq!(f.posts.load(Ordering::SeqCst), 1);
-    f.marker("accept").await;
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+
+    // Drop the second triggering's pending digest, then resume both together.
+    support_message(&f, "incomplete", "alice").await;
     engine::tick(&f.s).await.unwrap();
+    let records = history(&f, OWNER, rule).await;
+    let incomplete = &records["triggerings"][0];
+    assert_ne!(incomplete["id"], triggering["id"]);
+    assert_eq!(incomplete["status"], "retrying", "{records}");
+    let id = text(incomplete, "id").to_owned();
+    f.s.store
+        .write(move |db| {
+            db.0.execute(
+            "UPDATE hook_rule_triggerings SET cursor=json_remove(cursor,'$.calls[#-1]') WHERE id=?",
+            [id],
+        )?;
+            db.0.execute(
+                "UPDATE hook_rule_triggerings SET next_at=0 WHERE status='retrying'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.marker("accept").await;
+    engine::tick(&f.s).await.unwrap();
+    let failed = detail(&f, OWNER, incomplete).await;
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        text(&failed, "error").contains("Incomplete handler journal"),
+        "{failed}"
+    );
     let detail = detail(&f, OWNER, triggering).await;
     assert_eq!(detail["status"], "failed", "{detail}");
     assert_eq!(detail["steps"][1]["attempts"], 2, "{detail}");
     assert_eq!(detail["steps"][3]["result"], true, "{detail}");
     assert!(text(&detail, "error").contains("handler.tools"), "{detail}");
-    assert_eq!(f.posts.load(Ordering::SeqCst), 2);
+    assert_eq!(f.posts.load(Ordering::SeqCst), 3);
 
     definition["steps"] = json!([post("unexpected", &f, &json!({}))]);
     assert_eq!(

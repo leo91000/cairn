@@ -1,7 +1,7 @@
 //! Rebuild JavaScript locals from the pinned event and journal. The worker exits
 //! at the first new call. Only the ordinary action executor may apply its effects.
 use super::*;
-use crate::mcp_server::code_mode::RuleReplay;
+use crate::mcp_server::code_mode::{RuleReplay, rule_value_equals};
 use cairn_contracts::{HookRuleDefinition, HookRuleTrigger, PluginInstanceId, RuleHandler};
 
 /// Missing options are distinct from explicit null, especially for keys
@@ -230,6 +230,12 @@ impl RuleReplay for Replay<'_> {
             return Ok(Some(result.clone()));
         }
 
+        // A retry must consume its own journal entry even when two adjacent
+        // requests are identical. Never infer it from the previous digest.
+        if self.triggering.pending.is_some() {
+            return Err(Error::bad("Incomplete handler journal."));
+        }
+
         let answer = match name.as_str() {
             "ruleConversationWorking" if args == json!({}) => {
                 let rule = self.triggering.rule_id.clone();
@@ -244,7 +250,9 @@ impl RuleReplay for Replay<'_> {
                 if !validation::name(&check.name, true) {
                     return Err(Error::bad("Invalid remembered value name."));
                 }
-                self.values.get(&check.name) == Some(&check.expected)
+                self.values
+                    .get(&check.name)
+                    .is_some_and(|v| rule_value_equals(v, &check.expected))
             }
             _ => {
                 self.next = Some((name, args, digest));
@@ -324,7 +332,6 @@ pub(super) async fn plan(
     if let Some(pending) = &triggering.pending {
         if pending.node_id != id
             || pending.position as usize != completed
-            || cursor.calls.last() != Some(&digest)
             || !matches!(action, RuleAction::CallTool { .. })
         {
             return Err(Error::bad("The pending tool call changed during replay."));
