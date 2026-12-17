@@ -6,7 +6,7 @@ pub struct Draft {
     pub message: Entity<TextareaState>,
     pub files: Vec<PathBuf>,
     pub plan: bool,
-    pub selection: Entity<InputState>,
+    pub selection: picker::Selection,
     pub pending: Option<Submission>,
 }
 
@@ -44,16 +44,19 @@ impl Draft {
         let message = cx.new(|cx| {
             TextareaState::new(w, cx)
                 .rows(3)
-                .placeholder("Message your agent…")
+                .placeholder("Message your agent… Type $ for skills")
         });
-        cx.subscribe(&message, |_, _, _: &InputEvent, c| c.notify())
-            .detach();
+        cx.subscribe(&message, |s, _, _: &InputEvent, c| {
+            s.suggest(c);
+            c.notify()
+        })
+        .detach();
         Self {
             message,
             files: vec![],
             plan: false,
             pending: None,
-            selection: input(w, cx, "Model, reasoning, speed, provider"),
+            selection: Default::default(),
         }
     }
 }
@@ -71,7 +74,11 @@ impl Cairn {
                 key.clone(),
                 text(&agent["name"]),
                 key == self.agent,
-                move |s, _, _| s.agent = key.clone(),
+                move |s, _, _| {
+                    s.suggestions = None;
+                    s.agent = key.clone();
+                    s.selection = Default::default();
+                },
             ));
         }
         let mut projects = row().child(button(
@@ -79,7 +86,10 @@ impl Cairn {
             "none",
             "No project",
             self.project.is_empty(),
-            |s, _, _| s.project.clear(),
+            |s, _, _| {
+                s.suggestions = None;
+                s.project.clear()
+            },
         ));
         for project in rows(&self.data["projects"]) {
             let key = text(&project["id"]).to_owned();
@@ -88,7 +98,10 @@ impl Cairn {
                 key.clone(),
                 text(&project["name"]),
                 key == self.project,
-                move |s, _, _| s.project = key.clone(),
+                move |s, _, _| {
+                    s.suggestions = None;
+                    s.project = key.clone()
+                },
             ))
         }
         card(cx)
@@ -150,15 +163,14 @@ impl Cairn {
         let Page::Chat(chat) = self.page.clone() else {
             return;
         };
-        let selection = self.selection.read(cx).value();
-        let mut parts = selection.split(',').map(str::trim);
+
         let body = json!({
             "text": message,
             "mode": mode,
-            "model": parts.next().unwrap_or_default(),
-            "reasoning": parts.next().unwrap_or_default(),
-            "speed": parts.next().unwrap_or_default(),
-            "provider": parts.next().unwrap_or_default(),
+            "model": self.selection.model,
+            "reasoning": self.selection.effort,
+            "speed": self.selection.speed,
+            "provider": self.selection.provider,
             "plan": self.plan,
         });
         let submission = Submission::prepare(self.pending.as_ref(), body, &self.files);
@@ -177,7 +189,10 @@ impl Cairn {
                     s.pending = None;
                     s.files.clear()
                 }
-                s.follow = true;
+                if !s.follow {
+                    s.follow = true;
+                    s.subscribe(w, c)
+                }
                 s.refresh(w, c, false);
             },
         );
@@ -266,7 +281,13 @@ impl Cairn {
             (
                 "markRead",
                 "Mark read",
-                json!({"items":[{"target":{"kind":"chat","chatId":chat},"finishedAt":info["readAt"].as_u64().or(info["finishedAt"].as_u64())}]}),
+                json!({
+                    "items": [{
+                        "target": {"kind":"chat","chatId":chat},
+                        "finishedAt":info["readAt"].as_u64().or(info["finishedAt"].as_u64()),
+                        "snoozedUntil":info["snoozedUntil"],
+                    }]
+                }),
             ),
         ] {
             let running = matches!(text(&info["status"]), "running" | "queued" | "waiting");
@@ -330,8 +351,9 @@ impl Cairn {
             "follow",
             if self.follow { "Following" } else { "Follow" },
             self.follow,
-            |s, _, _| {
+            |s, w, c| {
                 s.follow = !s.follow;
+                s.subscribe(w, c);
                 if s.follow {
                     s.scroll.scroll_to_bottom()
                 }
@@ -478,20 +500,32 @@ impl Cairn {
                     s.request(
                         w,
                         c,
-                        move |api| api.run(catalog::route("readChatHistory"), &input),
-                        |s, result, _, _| {
-                            let mut entries = rows(&result["entries"]).to_vec();
-                            entries.extend_from_slice(rows(&s.data["entries"]));
-                            s.data["entries"] = V::Array(entries);
+                        move |api| api.history(&input),
+                        |s, result, w, c| {
+                            if result["history"] != s.data["history"] {
+                                return;
+                            }
+                            for field in ["entries", "events"] {
+                                let mut seen = std::collections::HashSet::new();
+                                let mut merged = rows(&s.data[field]).to_vec();
+                                merged.extend_from_slice(rows(&result[field]));
+                                merged.retain(|entry| seen.insert(entry["id"].clone()));
+                                let order = if field == "entries" { "position" } else { "id" };
+                                merged.sort_by_key(|v| v[order].as_u64());
+                                s.data[field] = V::Array(merged);
+                            }
                             for key in ["hasOlder", "oldest"] {
                                 s.data[key] = result[key].clone()
                             }
                             s.follow = false;
+                            s.subscribe(w, c);
                         },
                     )
                 },
             ))
         }
+        let inventory = rows(&self.data["artifacts"]);
+        let mut displayed = std::collections::HashSet::new();
         for item in rows(&self.data["entries"]) {
             let content = &item["content"];
             let user = content["kind"] == "userMessage";
@@ -511,7 +545,11 @@ impl Cairn {
             let key = text(&item["id"]);
             let fork = json!({"chatId":chat,"eventId":item["source"],"requestId":id()});
             let mut controls = strip().gap_1();
+            let inline = files::references(&message, chat, inventory);
             let copy = message.clone();
+            let diagrams = media::diagrams(&message)
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
             controls = controls.child(action_icon(
                 cx,
                 format!("copy-{key}"),
@@ -564,6 +602,42 @@ impl Cairn {
                             }
                         }),
                     );
+            }
+            if !user {
+                for file in inline {
+                    if displayed.insert(text(&file["id"])) {
+                        block = block.child(self.file_card(chat, file, cx))
+                    }
+                }
+            }
+            for (index, source) in diagrams.into_iter().enumerate() {
+                let id = format!("diagram-{key}-{index}");
+                if let Some((current, image)) = &self.diagram
+                    && current == &id
+                {
+                    block = block.child(
+                        gpui_kit::img(image.clone())
+                            .object_fit(gpui_kit::ObjectFit::Contain)
+                            .w_full()
+                            .h(px(380.)),
+                    );
+                }
+                block = block.child(row().child(button(
+                    cx,
+                    id.clone(),
+                    "View diagram",
+                    false,
+                    move |s, w, c| {
+                        let id = id.clone();
+                        let source = source.clone();
+                        s.request(
+                            w,
+                            c,
+                            move |_| media::diagram(&source),
+                            move |s, image, _, _| s.diagram = Some((id, image)),
+                        )
+                    },
+                )));
             }
             block = block.child(
                 controls
@@ -665,8 +739,10 @@ impl Cairn {
                     .child(muted(cx, text(&question["answer"]))),
             )
         }
-        for file in rows(&self.data["artifacts"]) {
-            list = list.child(self.file_card(chat, file, cx))
+        for file in inventory {
+            if !displayed.contains(text(&file["id"])) {
+                list = list.child(self.file_card(chat, file, cx))
+            }
         }
         list
     }
@@ -711,8 +787,9 @@ impl Cairn {
             ))
         }
         if !self.follow {
-            header = header.child(button(cx, "resume-follow", "Follow", false, |s, _, _| {
+            header = header.child(button(cx, "resume-follow", "Follow", false, |s, w, c| {
                 s.follow = true;
+                s.subscribe(w, c);
                 s.scroll.scroll_to_bottom()
             }))
         }

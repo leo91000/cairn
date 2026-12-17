@@ -5,10 +5,17 @@ mod catalog;
 mod chat;
 mod composer;
 mod device;
+mod direct;
 mod fil;
 mod files;
 mod form;
+mod grants;
+mod live;
+mod media;
 mod origin;
+mod passkeys;
+mod picker;
+mod rules;
 mod shell;
 mod workspace;
 
@@ -150,9 +157,13 @@ impl Page {
 struct Cairn {
     api: Api,
     alerts: device::Alerts,
+    live: Option<live::Subscription>,
+    stream_version: u64,
     session: V,
     options: V,
     preview: Option<(String, files::Preview)>,
+    diagram: Option<(String, std::sync::Arc<gpui_kit::Image>)>,
+    ceremony: Option<passkeys::Ceremony>,
     challenge: String,
     page: Page,
     busy: bool,
@@ -175,7 +186,10 @@ struct Cairn {
     agent: String,
     project: String,
     plan: bool,
-    selection: Entity<InputState>,
+    selection: picker::Selection,
+    model_catalog: V,
+    picker_provider: String,
+    suggestions: Option<std::collections::BTreeMap<String, String>>,
     data: V,
     form: V,
     params: form::Form,
@@ -189,9 +203,10 @@ struct Cairn {
     filtering: bool,
     model_open: bool,
     choosing: bool,
-    recent_closed: bool,
+    closed_sections: [bool; 5],
     expanded: String,
     rule_filter: usize,
+    form_catalog: V,
 }
 
 impl Cairn {
@@ -224,9 +239,13 @@ impl Cairn {
         let this = Self {
             api,
             alerts: Default::default(),
+            live: None,
+            stream_version: 0,
             options: V::Null,
             preview: None,
+            diagram: None,
             session: V::Null,
+            ceremony: None,
             challenge: String::new(),
             page: Page::Login,
             busy: false,
@@ -253,7 +272,10 @@ impl Cairn {
             agent: String::new(),
             project: String::new(),
             plan: false,
-            selection: input(w, cx, "Model, reasoning, speed  ·  optional"),
+            selection: Default::default(),
+            model_catalog: V::Null,
+            picker_provider: String::new(),
+            suggestions: None,
             data: V::Null,
             form: V::Null,
             params: Default::default(),
@@ -267,9 +289,10 @@ impl Cairn {
             filtering: false,
             model_open: false,
             choosing: false,
-            recent_closed: false,
+            closed_sections: [false; 5],
             expanded: String::new(),
             rule_filter: 0,
+            form_catalog: V::Null,
         };
         Theme::sync_system_appearance(Some(w), cx);
 
@@ -279,7 +302,14 @@ impl Cairn {
     fn poll(w: &mut Window, cx: &mut Cx) {
         cx.observe_keystrokes(|s, event, w, cx| {
             let key = &event.keystroke;
-            if s.api.installation.is_empty() || !(key.modifiers.control || key.modifiers.platform) {
+            if (key.modifiers.control || key.modifiers.platform) && key.key == "q" {
+                cx.quit();
+                return;
+            }
+            if s.ceremony.is_some()
+                || s.api.installation.is_empty()
+                || !(key.modifiers.control || key.modifiers.platform)
+            {
                 return;
             }
             match key.key.as_str() {
@@ -310,32 +340,6 @@ impl Cairn {
         cx.observe_window_appearance(w, |s, w, c| {
             if s.appearance.is_none() {
                 Theme::sync_system_appearance(Some(w), c)
-            }
-        })
-        .detach();
-        cx.spawn_in(w, async move |view, cx| {
-            let mut tick = 0;
-            loop {
-                tick = (tick + 1) % 3;
-                cx.background_executor().timer(Duration::from_secs(5)).await;
-                if view
-                    .update_in(cx, |this, w, cx| {
-                        if tick == 0 {
-                            this.check_alerts(cx)
-                        }
-                        if !this.busy
-                            && !this.refreshing
-                            && (this.page == Page::Fil
-                                || (matches!(this.page, Page::Chat(_)) && this.follow))
-                            && this.error.is_empty()
-                        {
-                            this.refresh(w, cx, true)
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
-                }
             }
         })
         .detach();
@@ -372,6 +376,7 @@ impl Cairn {
                 match result {
                     Ok(value) => done(this, value, w, cx),
                     Err(message) => {
+                        this.ceremony = None;
                         if message.starts_with("401 ") && this.page != Page::Login {
                             this.reset(w, cx)
                         }
@@ -407,12 +412,15 @@ impl Cairn {
         self.agent.clear();
         self.project.clear();
         self.page = Page::Chat(key);
+        self.follow = true;
+        self.subscribe(w, cx);
         self.generation += 1;
         self.data = json!({"chat":reply});
         self.model_open = false;
+        self.suggestions = None;
+        self.model_catalog = V::Null;
         self.choosing = false;
         self.scroll = Default::default();
-        self.follow = true;
         if send {
             self.send("queue", w, cx)
         } else {
@@ -453,10 +461,13 @@ impl Cairn {
         self.status.clear();
         self.search.update(cx, |v, cx| v.set_value("", w, cx));
         self.model_open = false;
+        self.suggestions = None;
+        self.model_catalog = V::Null;
         self.choosing = false;
         self.expanded.clear();
         self.activity = false;
         self.preview = None;
+        self.diagram = None;
         self.result = V::Null;
         self.confirmed = false;
         if page != Page::Form {
@@ -467,12 +478,7 @@ impl Cairn {
         }
         self.page = page;
         self.refresh(w, cx, false);
-        if matches!(
-            self.page,
-            Page::Chat(_) | Page::New | Page::Section("Rules")
-        ) {
-            self.check_alerts(cx)
-        }
+        self.subscribe(w, cx);
     }
 
     fn refresh(&mut self, w: &mut Window, cx: &mut Cx, silent: bool) {
@@ -500,6 +506,11 @@ impl Cairn {
             _ => unreachable!(),
         };
         self.request(w, cx, fetch, move |this, data, w, cx| {
+            if matches!(this.page, Page::Chat(_) | Page::Fil)
+                && this.live.as_ref().is_some_and(|stream| stream.connected)
+            {
+                return;
+            }
             if this.page == Page::Fil {
                 this.chats = data;
                 return;
@@ -515,6 +526,8 @@ impl Cairn {
                     .iter()
                     .any(|i| i["id"] == this.api.installation)
                 {
+                    this.live = None;
+                    this.stream_version += 1;
                     this.api.installation.clear();
                     this.drafts.clear();
                     this.chats = V::Null;
@@ -582,8 +595,10 @@ impl Cairn {
 
     fn reset(&mut self, w: &mut Window, cx: &mut Cx) {
         let generation = self.generation + 1;
+        let version = self.stream_version + 1;
         *self = Self::new(Api::new(self.api.origin.clone()), w, cx);
         self.generation = generation;
+        self.stream_version = version;
         self.busy = false;
         self.load_options(w, cx);
     }
@@ -710,6 +725,15 @@ impl Cairn {
                 },
             ));
         if !verify {
+            if self.options["passkeys"] == true {
+                panel = panel.child(button(
+                    cx,
+                    "passkey",
+                    "Sign in with a security key",
+                    false,
+                    |s, w, c| s.passkey("login", w, c),
+                ))
+            }
             panel = panel.child(button(
                 cx,
                 "restore",
@@ -763,7 +787,8 @@ impl Cairn {
 }
 
 impl Render for Cairn {
-    fn render(&mut self, _: &mut Window, cx: &mut Cx) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
+        self.video_tick(w);
         let mut body = stack()
             .gap_0()
             .size_full()
@@ -792,6 +817,9 @@ impl Render for Cairn {
                     .child(self.status.clone())
                     .child(button(cx, "ok", "OK", false, |s, _, _| s.status.clear())),
             );
+        }
+        if let Some(ceremony) = &self.ceremony {
+            return body.child(self.prompt_key(ceremony, cx));
         }
         if self.page == Page::Login {
             return body.child(self.login(cx));
@@ -825,36 +853,60 @@ fn main() {
         std::process::exit(2)
     };
     let api = Api::new(origin);
-    gpui_kit::application()
+    let app = gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx: &mut App| {
-            cx.set_app_identity("build.cairn.desktop", "Cairn");
-            shell::fonts(cx);
-            gpui_kit::init(cx);
-            cx.on_window_closed(|cx, _| cx.quit()).detach();
-            let bounds = Bounds::centered(None, size(px(1220.), px(800.)), cx);
-            let options = WindowOptions {
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Cairn".into()),
-                    ..Default::default()
-                }),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("build.cairn.desktop".into()),
-                window_min_size: Some(size(px(820.), px(560.))),
-                ..Default::default()
-            };
-            let open = gpui_kit::open_window(options, cx, move |w, cx| {
-                cx.new(|cx| {
-                    Cairn::poll(w, cx);
-                    let mut view = Cairn::new(api, w, cx);
-                    view.load_options(w, cx);
-                    view
-                })
-            });
-            cx.spawn(async move |cx| {
-                open.await.expect("Could not open Cairn");
-                cx.update(|cx| cx.activate(true))
-            })
-            .detach();
+        .with_quit_mode(gpui_kit::QuitMode::Explicit);
+    app.on_reopen(device::reopen);
+    app.run(move |cx: &mut App| {
+        cx.set_app_identity("build.cairn.desktop", "Cairn");
+        shell::fonts(cx);
+        gpui_kit::init(cx);
+        device::install(cx);
+        open_window(cx, api, false);
+    })
+}
+
+fn open_window(cx: &mut App, api: Api, resume: bool) {
+    let bounds = Bounds::centered(None, size(px(1220.), px(800.)), cx);
+    let options = WindowOptions {
+        titlebar: Some(TitlebarOptions {
+            title: Some("Cairn".into()),
+            ..Default::default()
+        }),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        app_id: Some("build.cairn.desktop".into()),
+        window_min_size: Some(size(px(820.), px(560.))),
+        ..Default::default()
+    };
+    let open = gpui_kit::open_window(options, cx, move |w, cx| {
+        cx.new(|cx| {
+            Cairn::poll(w, cx);
+            let mut view = Cairn::new(api, w, cx);
+            device::on_close(w, cx);
+            if resume {
+                view.request(
+                    w,
+                    cx,
+                    |api| Ok((api.get("/account/session")?, api.get("/account/options")?)),
+                    |s, (session, options), w, c| {
+                        if session["authenticated"] == true {
+                            s.alerts.enabled = true;
+                            s.options = options;
+                            s.accept(session, w, c);
+                        } else {
+                            s.reset(w, c)
+                        }
+                    },
+                )
+            } else {
+                view.load_options(w, cx)
+            }
+            view
         })
+    });
+    cx.spawn(async move |cx| {
+        open.await.expect("Could not open Cairn");
+        cx.update(|cx| cx.activate(true))
+    })
+    .detach();
 }

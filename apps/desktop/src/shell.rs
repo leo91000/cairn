@@ -95,8 +95,13 @@ pub fn avatar(agent: &str, side: f32) -> Div {
         .unwrap_or('C')
         .to_uppercase()
         .to_string();
-    let palette = [0x5d6c2f, 0x705482, 0x326767, 0x9b5638, 0x35587d];
-    let index = agent.bytes().map(usize::from).sum::<usize>() % palette.len();
+    let palette = [
+        0x14365a, 0xd9542f, 0xb23f8c, 0x12806f, 0x8a5a12, 0x3f7fbf, 0x7a4fd1, 0x5e6b2e,
+    ];
+    let hash = agent.encode_utf16().fold(0_i32, |hash, c| {
+        hash.wrapping_mul(31).wrapping_add(i32::from(c))
+    });
+    let index = hash.rem_euclid(palette.len() as i32) as usize;
     strip()
         .justify_center()
         .size(px(side))
@@ -280,10 +285,13 @@ impl Cairn {
                                     .child(
                                         muted(
                                             cx,
-                                            if online {
-                                                "Online  ·  Relay"
-                                            } else {
-                                                "Offline"
+                                            match &self.live {
+                                                Some(live) if live.connected && live.direct => {
+                                                    "Online  ·  Direct"
+                                                }
+                                                Some(live) if live.connected => "Online  ·  Relay",
+                                                _ if online => "Connecting…",
+                                                _ => "Offline",
                                             },
                                         )
                                         .text_size(px(12.)),

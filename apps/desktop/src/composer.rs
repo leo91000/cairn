@@ -21,7 +21,7 @@ impl Cairn {
                     .text_size(px(12.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .on_click(cx.listener(|s, _, _, c| {
-                        s.model_open = !s.model_open;
+                        s.toggle_models(c);
                         c.notify()
                     }))
                     .child(icon("bot", 16.))
@@ -64,13 +64,10 @@ impl Cairn {
             .px_3()
             .py_2();
         if self.model_open {
-            content = content.child(
-                row()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.selection)))
-                    .child(button(cx, "plan", "Plan", self.plan, |s, _, _| {
-                        s.plan = !s.plan
-                    })),
-            )
+            content = content.child(self.model_choices(cx))
+        }
+        if self.suggestions.is_some() {
+            content = content.child(self.skill_choices(cx))
         }
         if !self.files.is_empty() {
             let mut files = row();
@@ -128,14 +125,15 @@ impl Cairn {
             .child(controls)
     }
 
-    fn model(&self, cx: &App) -> String {
-        let selection = self.selection.read(cx).value();
-        let value = selection.split(',').next().unwrap_or_default().trim();
-        let mut label = if value.is_empty() {
+    fn model(&self, _: &App) -> String {
+        let mut label = if self.selection.model.is_empty() {
             "Default model".to_owned()
         } else {
-            value.to_owned()
+            self.selection.model.clone()
         };
+        if !self.selection.effort.is_empty() {
+            label.push_str(&format!(" · {}", self.selection.effort))
+        }
         if self.plan {
             label.push_str(" · Plan")
         }
@@ -204,6 +202,8 @@ impl Cairn {
                                 format!("{existing}\n")
                             };
                             draft.set_value(format!("{prefix}{idea} "), w, c);
+                            let end = draft.value().len();
+                            draft.set_selected_range(end..end, c);
                             draft.focus(w, c);
                         })
                     })

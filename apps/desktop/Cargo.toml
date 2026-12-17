@@ -10,6 +10,24 @@ publish = false
 resolver = "3"
 
 [dependencies]
+image = { version = "0.25", default-features = false }
+async-channel = "2"
+async-trait = "0.1"
+bytes = "1"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+mermaid-rs-renderer = { version = "0.3.1", default-features = false }
+tempfile = "3"
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "macros",
+  "time",
+  "sync"
+] }
+authenticator = { version = "0.5", default-features = false, features = [ "crypto_rust" ] }
+sha2 = "0.10"
+base64 = "0.22"
+serde_cbor = "0.11"
 gpui-kit = "1"
 url = "2"
 open = "5"
@@ -25,3 +43,19 @@ uuid = { version = "1", features = [ "v4" ] }
 
 [profile.dev]
 debug = 0
+
+[dependencies.cairn-protocol]
+path = "../../crates/protocol"
+
+[dependencies.webrtc]
+path = "../../vendor/webrtc"
+default-features = false
+features = [
+  "runtime-tokio",
+  "crypto-aws-lc-rs"
+]
+
+[patch.crates-io]
+rtc = { path = "../../vendor/rtc" }
+rtc-sctp = { path = "../../vendor/rtc-sctp" }
+rtc-dtls = { path = "../../vendor/rtc-dtls" }

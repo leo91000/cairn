@@ -26,6 +26,7 @@ pub fn id() -> String {
 pub struct Api {
     pub origin: Url,
     client: Client,
+    pub http: reqwest::Client,
     cookies: std::sync::Arc<reqwest::cookie::Jar>,
     pub csrf: String,
     pub installation: String,
@@ -45,7 +46,7 @@ fn send(request: RequestBuilder) -> Result<Response> {
 
 fn decode(request: RequestBuilder) -> Result {
     let resp = send(request)?;
-    if resp.status() == 204 {
+    if resp.content_length() == Some(0) || resp.status() == 204 {
         return Ok(V::Null);
     }
     resp.json()
@@ -65,6 +66,14 @@ impl Api {
         Self {
             origin,
             client,
+            http: reqwest::Client::builder()
+                .cookie_provider(cookies.clone())
+                .redirect(Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(45))
+                .build()
+                .expect("Cannot initialize event stream"),
             cookies,
             csrf: String::new(),
             installation: String::new(),
@@ -177,12 +186,27 @@ impl Api {
         Ok(())
     }
 
-    pub fn preview(&self, path: &str) -> Result<crate::files::Preview> {
+    pub fn preview(&self, path: &str, kind: &str) -> Result<crate::files::Preview> {
         use crate::files::Preview;
         use gpui_kit::{Image, ImageFormat};
         use std::io::Read;
         const MAX: u64 = 10 * 1024 * 1024;
-        let reply = send(self.request("GET", path)?)?;
+        let reply = send(self.request("GET", path)?.timeout(Duration::from_secs(600)))?;
+        if matches!(kind, "audio" | "video" | "pdf") {
+            let mut file =
+                tempfile::NamedTempFile::new().map_err(|_| "Cannot create private preview file")?;
+            const LIMIT: u64 = 512 * 1024 * 1024;
+            let size = std::io::copy(&mut reply.take(LIMIT + 1), &mut file)
+                .map_err(|_| "Incomplete preview")?;
+            if size > LIMIT {
+                return Err("Save the file to open previews larger than 512 MiB.".into());
+            }
+            return if kind == "pdf" {
+                crate::media::Pdf::load(file.into(), 1).map(Preview::Pdf)
+            } else {
+                crate::media::Player::new(file).map(Preview::Player)
+            };
+        }
         let mime = reply
             .headers()
             .get("content-type")
@@ -228,28 +252,82 @@ impl Api {
         let mut page = self.get(&format!("{path}/opening"))?;
         if let Some(batches) = page["batches"].as_array_mut() {
             for batch in batches {
-                for reference in rows(&batch["largeEntries"]).to_vec() {
-                    let entry = self.large_card(&path, &reference["snapshot"])?;
-                    if let Some(entries) = batch["entries"].as_array_mut() {
-                        entries.push(json!({"kind":"upsert","entry":entry}));
-                    }
-                }
+                self.expand(&path, batch)?;
             }
         }
         opening_snapshot(&page)
     }
 
-    fn large_card(&self, path: &str, snapshot: &V) -> Result {
+    pub fn history(&self, input: &V) -> Result {
+        let mut page = self.run(crate::catalog::route("readChatHistory"), input)?;
+        if page["history"] != input["history"]
+            || (page["hasOlder"] == true && page["oldest"].as_u64() >= input["before"].as_u64())
+        {
+            return Err("Conversation changed. Refresh and retry.".into());
+        }
+        let path = format!(
+            "/chats/{}",
+            crate::catalog::segment(text(&input["chatId"]))?
+        );
+        self.expand_content(&path, &mut page, false)?;
+        Ok(page)
+    }
+
+    pub fn expand(&self, path: &str, batch: &mut V) -> Result<()> {
+        self.expand_content(path, batch, true)
+    }
+
+    fn expand_content(&self, path: &str, batch: &mut V, live: bool) -> Result<()> {
+        if let Some(events) = batch["events"].as_array_mut() {
+            for event in events {
+                if event["payload"]["_cairnEventContent"] == true {
+                    *event = self.large_content(path, event, true)?;
+                }
+            }
+        }
+        for reference in rows(&batch["largeEntries"]).to_vec() {
+            let entry = self.large_content(path, &reference["snapshot"], false)?;
+            if !batch["entries"].is_array() {
+                batch["entries"] = json!([])
+            }
+            batch["entries"].as_array_mut().unwrap().push(if live {
+                json!({"kind":"upsert","entry":entry})
+            } else {
+                entry
+            });
+        }
+        Ok(())
+    }
+
+    fn large_content(&self, path: &str, snapshot: &V, event: bool) -> Result {
         let mut data = String::new();
         let mut digest = V::Null;
         let mut total = V::Null;
         loop {
-            let part = self.post(
-                &format!("{path}/timeline-content"),
-                json!({"snapshot":snapshot,"offset":data.len(),"sha256":digest}),
-            )?;
+            let (endpoint, identity, body) = if event {
+                (
+                    "event-content",
+                    "eventId",
+                    json!({
+                        "chatId": snapshot["chatId"], "eventId": snapshot["id"],
+                        "offset": data.len(), "sha256": digest,
+                    }),
+                )
+            } else {
+                (
+                    "timeline-content",
+                    "entryId",
+                    json!({
+                        "snapshot": snapshot, "offset": data.len(), "sha256": digest,
+                    }),
+                )
+            };
+            let part = self.post(&format!("{path}/{endpoint}"), body)?;
             if part["chatId"] != snapshot["chatId"]
-                || part["entryId"] != snapshot["id"]
+                || part[identity] != snapshot["id"]
+                || !part["totalBytes"]
+                    .as_u64()
+                    .is_some_and(|size| size <= 256 * 1024 * 1024)
                 || part["offset"] != data.len()
                 || (!digest.is_null() && (digest != part["sha256"] || total != part["totalBytes"]))
             {
@@ -267,7 +345,15 @@ impl Api {
             }
         }
         let entry: V = serde_json::from_str(&data).map_err(|_| "Invalid timeline card")?;
-        for key in ["id", "chatId", "source", "position", "revision"] {
+        let keys: &[&str] = if event {
+            &["id", "chatId", "type", "createdAt"]
+        } else {
+            &["id", "chatId", "source", "position", "revision"]
+        };
+        if event && entry["payload"]["_cairnEventContent"] == true {
+            return Err("Invalid event content".into());
+        }
+        for &key in keys {
             if entry[key] != snapshot[key] {
                 return Err("Timeline card changed".into());
             }
@@ -282,43 +368,9 @@ fn opening_snapshot(page: &V) -> Result {
         return Err("Incomplete conversation".into());
     }
     let mut state = V::Null;
-    let mut cards = std::collections::BTreeMap::new();
-    let mut events = vec![];
-    for batch in batches {
-        if batch["reset"] == true {
-            cards.clear();
-            events.clear()
-        }
-        if batch["state"].is_object() {
-            state = batch["state"].clone()
-        }
-        events.extend_from_slice(rows(&batch["events"]));
-        for change in rows(&batch["entries"]) {
-            let card = &change["entry"];
-            if change["kind"] == "upsert" {
-                cards.insert(text(&card["id"]), card.clone());
-            } else if let Some(card) = cards.get_mut(text(&change["id"])) {
-                let updated = format!(
-                    "{}{}",
-                    text(&card["content"]["text"]),
-                    text(&change["text"])
-                );
-                card["content"]["text"] = updated.into();
-                for field in ["revision", "source", "updatedAt"] {
-                    card[field] = change[field].clone()
-                }
-            }
-        }
-        for field in ["history", "oldest", "hasOlder"] {
-            if !batch[field].is_null() {
-                state[field] = batch[field].clone()
-            }
-        }
+    for (index, batch) in batches.iter().enumerate() {
+        crate::live::apply(&mut state, batch.clone(), index == 0)
     }
-    let mut entries: Vec<_> = cards.into_values().collect();
-    entries.sort_by_key(|card| card["position"].as_u64());
-    state["entries"] = V::Array(entries);
-    state["events"] = V::Array(events);
     Ok(state)
 }
 

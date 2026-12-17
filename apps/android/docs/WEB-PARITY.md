@@ -1,5 +1,22 @@
 # Web, Android and GPUI desktop parity
 
+## Parité du bureau GPUI (2026-12-17)
+
+Le Fil et les conversations reçoivent les événements en continu. Le bureau
+essaie le canal WebRTC pendant la lecture par relais. Les écritures restent
+sur HTTPS. Le sélecteur de modèles et les suggestions de compétences utilisent
+les catalogues de l’installation. Les règles acceptent des étapes imbriquées
+et un gestionnaire JavaScript. Le bureau peut afficher les PDF, jouer les
+médias et rendre les diagrammes Mermaid dans la conversation.
+
+Les clés USB FIDO2 servent à la connexion, à la confirmation et à
+l’enregistrement. La fermeture de la fenêtre laisse un processus actif si
+les notifications sont activées. Quitter entièrement l’application les arrête.
+Sous Linux, les essais couvrent le flux direct et le relais, les suggestions,
+les droits d’un agent, la validation d’une règle, les médias et la réouverture
+depuis une notification D-Bus simulée. La validation matérielle FIDO2 et les
+autres systèmes de bureau restent à vérifier.
+
 ## Bureau GPUI (2026-12-17)
 
 Le Fil reste visible à gauche des conversations et des règles. Le premier

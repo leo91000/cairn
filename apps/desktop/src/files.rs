@@ -5,6 +5,32 @@ use std::sync::Arc;
 pub enum Preview {
     Image(Arc<Image>),
     Text(String),
+    Player(media::Player),
+    Pdf(media::Pdf),
+}
+
+// A message may name artifacts of this conversation only. Resolve references
+// against the loaded inventory; never use a message URL as an API endpoint.
+pub fn references<'a>(message: &str, chat: &str, inventory: &'a [V]) -> Vec<&'a V> {
+    let mut matched = Vec::new();
+    for token in message.split("](").skip(1) {
+        let Some((href, _)) = token.split_once(')') else {
+            continue;
+        };
+        let Some(id) = href
+            .strip_prefix("artifact:")
+            .or_else(|| href.strip_prefix(&format!("/api/chats/{chat}/artifacts/")))
+        else {
+            continue;
+        };
+        if let Some(file) = inventory
+            .iter()
+            .find(|f| f["chatId"] == chat && f["id"] == id)
+        {
+            matched.push(file);
+        }
+    }
+    matched
 }
 
 impl Cairn {
@@ -15,7 +41,7 @@ impl Cairn {
         let path = format!("/chats/{chat}/artifacts/{key}");
         let download = format!("{path}?download=1");
         let name = text(&file["name"]).to_owned();
-        let kind = text(&file["kind"]);
+        let kind = text(&file["kind"]).to_owned();
         let mut actions = row().child(button(
             cx,
             format!("save-{key}"),
@@ -23,8 +49,10 @@ impl Cairn {
             false,
             move |s, w, c| s.save(download.clone(), &name, w, c),
         ));
-        if matches!(kind, "image" | "markdown" | "code")
-            || text(&file["mediaType"]).starts_with("text/")
+        if matches!(
+            kind.as_str(),
+            "image" | "markdown" | "code" | "audio" | "video" | "pdf"
+        ) || text(&file["mediaType"]).starts_with("text/")
         {
             let path = path.clone();
             let id = key.clone();
@@ -36,10 +64,11 @@ impl Cairn {
                 move |s, w, c| {
                     let path = path.clone();
                     let id = id.clone();
+                    let kind = kind.clone();
                     s.request(
                         w,
                         c,
-                        move |api| api.preview(&path),
+                        move |api| api.preview(&path, &kind),
                         move |s, preview, _, _| s.preview = Some((id, preview)),
                     )
                 },
@@ -93,6 +122,8 @@ impl Cairn {
                         .h(px(340.)),
                 ),
                 Preview::Text(data) => block.child(data.clone()),
+                Preview::Player(p) => block.child(p.render(cx)),
+                Preview::Pdf(p) => block.child(p.render(&key, cx)),
             };
             block = block.child(button(
                 cx,
@@ -103,5 +134,21 @@ impl Cairn {
             ));
         }
         block
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_media_stays_with_its_conversation() {
+        let files = json!([{"id":"one","chatId":"room"},{"id":"two","chatId":"other"}]);
+        let found = references(
+            "![a](artifact:one) ![b](artifact:two) [c](/api/chats/other/artifacts/one)",
+            "room",
+            rows(&files),
+        );
+        assert_eq!(found, vec![&files[0]]);
     }
 }

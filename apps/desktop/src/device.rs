@@ -1,10 +1,10 @@
 use super::*;
 use std::collections::BTreeMap;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Alerts {
     pub enabled: bool,
-    pending: bool,
+
     installation: String,
     unread: BTreeMap<String, u64>,
 }
@@ -41,45 +41,15 @@ impl Alerts {
 }
 
 impl Cairn {
-    pub fn check_alerts(&mut self, cx: &mut Cx) {
-        if self.alerts.pending
-            || self.api.installation.is_empty()
-            || (!self.alerts.enabled
-                && !matches!(
-                    self.page,
-                    Page::New | Page::Chat(_) | Page::Section("Rules")
-                ))
-        {
-            return;
-        }
-        self.alerts.pending = true;
-        let api = self.api.clone();
-        let installation = api.installation.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { api.get("/chats") });
-        cx.spawn(async move |view, cx| {
-            let reply = task.await;
-            let _ = view.update(cx, |s, cx| {
-                s.alerts.pending = false;
-                if installation != s.api.installation {
-                    return;
-                }
-                let Ok(chats) = reply else { return };
-                let changed = s.alerts.enabled && s.alerts.changes(&installation, &chats);
-                s.chats = chats;
-                cx.notify();
-                if changed {
-                    cx.show_system_notification(gpui_kit::SystemNotification {
-                        tag: "cairn-unread".into(),
-                        title: "Cairn".into(),
-                        body: "New activity in your Fil".into(),
-                        actions: vec![],
-                    });
-                }
+    pub fn notify_changes(&mut self, cx: &mut Cx) {
+        if self.alerts.changes(&self.api.installation, &self.chats) {
+            cx.show_system_notification(gpui_kit::SystemNotification {
+                tag: "cairn-unread".into(),
+                title: "Cairn".into(),
+                body: "New activity in your Fil".into(),
+                actions: vec![],
             });
-        })
-        .detach();
+        }
     }
 
     pub fn remember(&mut self, _: &mut Window, cx: &mut Cx) {
@@ -133,6 +103,120 @@ impl Cairn {
         cx.delete_credentials(&self.api.keychain_id()).detach();
         cx.dismiss_system_notification("cairn-unread").detach();
     }
+}
+
+// An opted-in close retains the authenticated transport, never a hidden editor.
+// The OS notification offers both a route back and an explicit way to quit.
+pub struct Listener {
+    api: Api,
+    task: tokio::task::JoinHandle<()>,
+    _delivery: gpui_kit::Task<()>,
+}
+
+impl gpui_kit::Global for Listener {}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn background_notice(cx: &App, body: &'static str) {
+    cx.show_system_notification(gpui_kit::SystemNotification {
+        tag: "cairn-background".into(),
+        title: "Cairn".into(),
+        body: body.into(),
+        actions: vec![
+            gpui_kit::SystemNotificationAction {
+                id: "open".into(),
+                label: "Open Cairn".into(),
+            },
+            gpui_kit::SystemNotificationAction {
+                id: "quit".into(),
+                label: "Quit".into(),
+            },
+        ],
+    });
+}
+
+pub fn reopen(cx: &mut App) {
+    if cx.has_global::<Listener>() {
+        let listener = cx.remove_global::<Listener>();
+        cx.dismiss_system_notification("cairn-background").detach();
+        open_window(cx, listener.api.clone(), true);
+    } else {
+        cx.activate(true)
+    }
+}
+
+pub fn install(cx: &mut App) {
+    cx.on_window_closed(|cx, _| {
+        if cx.windows().is_empty() && !cx.has_global::<Listener>() {
+            cx.quit()
+        }
+    })
+    .detach();
+    cx.on_system_notification_response(|event, cx| {
+        if event.action_id.as_deref() == Some("quit") && cx.has_global::<Listener>() {
+            cx.remove_global::<Listener>();
+            cx.quit()
+        } else {
+            reopen(cx)
+        }
+    });
+}
+
+pub fn on_close(w: &mut Window, cx: &mut Cx) {
+    let view = cx.weak_entity();
+    w.on_window_should_close(cx, move |_, cx| {
+        let Some(view) = view.upgrade() else {
+            return true;
+        };
+        let s = view.read(cx);
+        if !s.alerts.enabled || s.api.installation.is_empty() || s.session["authenticated"] != true
+        {
+            return true;
+        }
+        let mut alerts = s.alerts.clone();
+        let mut chats = s.chats.clone();
+        let api = s.api.clone();
+        let installation = api.installation.clone();
+        let (tx, rx) = async_channel::bounded(4);
+        let subscription = api.clone();
+        let task = live::RUNTIME.spawn(async move {
+            let path = "/api/chats/stream?after=0&listPages=1";
+            while !tx.is_closed() {
+                if live::relay(&subscription, path, &tx).await.is_ok() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        let delivery = cx.spawn(async move |c| {
+            while let Ok(event) = rx.recv().await {
+                match event {
+                    live::Event::Expired | live::Event::Unavailable | live::Event::Upgrade => {
+                        c.update(|cx| cx.quit());
+                        break;
+                    }
+                    live::Event::Batch { mut batch, .. } => {
+                        live::update_list(&mut chats, &mut batch);
+                        if alerts.changes(&installation, &chats) {
+                            c.update(|cx| background_notice(cx, "New activity in your Fil"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+        cx.set_global(Listener {
+            api,
+            task,
+            _delivery: delivery,
+        });
+        background_notice(cx, "Listening for activity in the background");
+        true
+    })
 }
 
 #[cfg(test)]

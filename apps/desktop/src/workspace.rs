@@ -83,19 +83,20 @@ impl Cairn {
                 cx,
                 "bell",
                 "Notifications",
-                "Get notified about new activity while Cairn is open.",
+                "Keep listening after closing the window. Use Ctrl+Q to quit.",
                 if self.alerts.enabled {
                     "Turn off"
                 } else {
                     "Turn on"
                 },
-                |s, _, c| {
+                |s, w, c| {
                     if s.alerts.enabled {
                         s.alerts = Default::default();
-                        c.dismiss_system_notification("cairn-unread").detach()
+                        c.dismiss_system_notification("cairn-unread").detach();
+                        s.subscribe(w, c)
                     } else {
                         s.alerts.enabled = true;
-                        s.check_alerts(c)
+                        s.subscribe(w, c)
                     }
                 },
             ))
@@ -142,7 +143,7 @@ impl Cairn {
                         s.drafts.clear();
                         s.chats = V::Null;
                         s.clear_draft(w, c);
-                        s.selection.update(c, |v, c| v.set_value("", w, c));
+                        s.selection = Default::default();
                     }
                     s.page(Page::Fil, w, c)
                 },
@@ -204,6 +205,23 @@ impl Cairn {
 
         let mut actions = row();
         let mut groups = [row(), row(), row(), row()];
+        if self.options["passkeys"] == true {
+            actions = actions
+                .child(button(
+                    cx,
+                    "add-key",
+                    "Add USB passkey",
+                    false,
+                    |s, w, c| s.passkey("register", w, c),
+                ))
+                .child(button(
+                    cx,
+                    "reauth-key",
+                    "Confirm with security key",
+                    false,
+                    |s, w, c| s.passkey("reauth", w, c),
+                ));
+        }
         for provider in ["google", "github"] {
             if self.options[provider] == true {
                 actions = actions.child(button(
@@ -327,7 +345,23 @@ impl Cairn {
         self.form = operation;
         self.editor
             .update(cx, |v, cx| v.set_value(pretty(&body), w, cx));
-        self.page(Page::Form, w, cx)
+        self.page(Page::Form, w, cx);
+        self.form_catalog = V::Null;
+        if body["settings"]["access"].is_object() {
+            self.request(
+                w,
+                cx,
+                |api| grants::catalog(&api),
+                |s, catalog, _, _| s.form_catalog = catalog,
+            )
+        } else if body["definition"]["steps"].is_array() {
+            self.request(
+                w,
+                cx,
+                |api| api.get("/hook-rules/catalog"),
+                |s, reply, _, _| s.form_catalog = reply,
+            )
+        }
     }
 
     pub fn contract(&mut self, name: &str, context: V, w: &mut Window, cx: &mut Cx) {
@@ -348,7 +382,13 @@ impl Cairn {
             );
             return;
         }
-        self.edit(r.clone(), template(r, &context), w, cx)
+        let mut body = template(r, &context);
+        if name == "createHookRule" {
+            body["enabled"] = json!(false);
+            body["definition"]["executionAgentId"] =
+                catalog::schedule()["definition"]["executionAgentId"].clone();
+        }
+        self.edit(r.clone(), body, w, cx)
     }
 
     fn execute(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -406,14 +446,16 @@ impl Cairn {
                     }))
                     .child(heading(label(text(&self.form["name"])))),
             )
-            .child(muted(
-                cx,
-                format!(
-                    "{}   {}",
-                    text(&self.form["method"]),
-                    text(&self.form["path"])
-                ),
-            ));
+            .when(self.params.advanced, |panel| {
+                panel.child(muted(
+                    cx,
+                    format!(
+                        "{}   {}",
+                        text(&self.form["method"]),
+                        text(&self.form["path"])
+                    ),
+                ))
+            });
         let variants = catalog::variants(&self.form);
         if !variants.is_empty() {
             let mut choices = row();
@@ -436,7 +478,21 @@ impl Cairn {
                 ))
                 .child(Textarea::new(&self.editor));
         } else {
-            content = content.child(self.params.render(cx))
+            content = content.child(self.params.render(&self.form_catalog, cx))
+        }
+        if !self.params.advanced
+            && matches!(
+                text(&self.form["name"]),
+                "createHookRule" | "replaceHookRule"
+            )
+        {
+            content = content.child(row().child(button(
+                cx,
+                "validate",
+                "Validate rule",
+                false,
+                Self::validate_rule,
+            )));
         }
         content = content.child(row().child(button(
             cx,
