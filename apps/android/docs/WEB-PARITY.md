@@ -528,7 +528,7 @@ clickable model-picker control, which has no DOM text-target replacement.
 Model, reasoning and connection selection remain the same on both platforms;
 public MCP and `cairn_installation` operations and authorization are unchanged.
 
-## No-code hook rules (ADR-0075)
+## JavaScript hook rules (ADR-0075)
 
 Web and Android expose the same rules list, search, creator/stopped filters,
 agent and plugin entry points, rule detail, creator controls, owner emergency
@@ -552,110 +552,38 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 `set_hook_rule_enabled` operation under their respective grants.
 `RulesCreationCases`, `rules.spec.ts` and `hook_rules.rs` exercise these paths.
 
-Both editors build nested If/otherwise and For-each branches visually, move and
-remove steps, compose AND/OR conditions and native conversation predicates, pick
-people/resources by name, fill schema-driven tool fields and insert scoped
-variables into text or formulas.
-Root tool schemas composed with allOf/oneOf/anyOf expose their declared inputs
-on both apps. Branch-specific fields remain optional; conflicting field shapes
-use an explicit JSON value rather than choosing a branch's type. The plugin
-still validates the complete schema when the tool runs.
-People and resource choices use the rule's execution agent on both apps,
-including rules created by members with access to that agent. Changing the
-agent discards choices and names loaded under the previous resource source.
-Starting an agent can associate an optional external author using an event field
-or formula on both apps. The flow summary includes this author. Clearing an
-optional author or conversation key removes it; meaningful whitespace and numeric
-identifiers are kept. With a conversation key, both editors also choose what
-happens when the key is already bound (fail, or send the message to that
-conversation) and an optional deduplication key; the flow summary names both, and
-clearing the key clears them ([ADR-0095](../../../docs/adr/0095-start-or-steer-by-key-with-deduplication.md)).
-Agent/instance lists use the server filters, including rules
-that direct conversations bound by their creator’s keys. Confirmed state changes
-invalidate earlier polling responses on both apps.
-Both editors draw the rule on a full canvas: a new rule starts from an empty
-starting node that opens an event picker (grouped by plugin instance with the
-plugin's mark, searchable), then an agent picker when several agents hold the
-hook and whose rights to use is not settled yet, then the Clock's schedule (cron or date, time zone) when the Clock is chosen;
-the node then shows the event, its instance or schedule and the agent, and reopens
-the schedule. Description and limits move to a sheet. A new rule is not judged before its first save attempt
-(status Draft / Brouillon, no marks on its nodes), except in the editor of the step
-being edited, which lists that step's problems; saving too early shows a short message naming what is
-missing and shakes the node concerned, and an unnamed rule takes its event's
-title. Creating a rule shows three stones settling before its page opens. The web
-uses dialogs and English copy; Android uses Material bottom sheets and French
-copy, and keeps the rule name as a field above the canvas.
-The installation validates drafts and reports
-errors at their step. On compact web screens the title has its own row, which
-keeps the header height stable when validation changes from Checking to Ready.
-Android shows validation in its header. On the web, a check that
-answers while a button, field or other clickable control is pressed waits for
-the click that ends the press, for at most two seconds after it answers, so its
-status and messages do not move that control from under the pointer, as in the
-phone step sheet that grows upward when they appear. Android does not hold
-checks: its step sheet keeps a fixed height and starts at the top, so the step's
-fields stay in place, but the messages added below them move the « Terminer
-cette étape » button, and step cards behind the sheet gain a summary of the
-points to fix. Saving creates a version.
+Both apps edit JavaScript source and show the source and stored compiled steps
+for each saved version. Readers can load older versions in pages. Android
+compacts large previews and pages long read-only text. Above 320,000 UTF-16
+code units the copy button copies only the displayed page.
+A rule opened from a plugin or agent uses that context in the starter code.
+If the requested agent or hook is unavailable, the starter asks for a replacement.
+Both show the helper reference, catalog, validation results, compiled definition
+and a preview of recurring Clock dates. Code is checked on the installation
+after typing pauses. Only a successful check of the current draft enables save.
+The isolated worker can build conditions and actions but cannot invoke a tool.
+The service rechecks the exact definition and permissions before writing.
+Legacy versions open as JavaScript returning the stored definition. Both apps
+compact large definitions and block conversion of unsafe integers to prevent
+rounding. The installation refuses to convert a legacy double such as 1.0 to an
+integer because that changes its CEL type. For those rules and definitions that exceed the storage limits even
+after compaction, both editors direct the user to the structured API.
+The schedule shortcut and plugin template installer still create ordinary rules.
+
 A state-only revision change is refreshed while preserving the draft. A newer
 saved definition can be reviewed, adopted or explicitly replaced by the draft
-as the next version.
-An uncertain creation keeps its original identity and submitted definition. Edits
-made afterwards remain in the editor and can be saved as the recovered rule's
-next version, including after native recreation. A replacement whose response
-was lost is recovered as already saved when its definition matches the draft,
-without writing an identical extra version. Clearing an action label restores
-its default title. Removing a block with nested
-steps asks first. Both enforce the tree and condition-depth limits, counting
-negation as a separate level. History shows retry counts and the resume time on
-both platforms.
-Comparison values follow the selected field's number or boolean type. Both
-pickers expose the catalog's variables and formula functions, with signatures,
-descriptions and examples. Inserting a variable into a typed value produces a
-formula; insertion into an existing formula preserves its cursor and surrounding
-expression. Numeric and boolean membership lists retain their item types. Both
-editors preserve text templates while editing an untyped comparison and display
-fixed JSON strings with quotes, keeping their string type during edits. Switching
-to text or inserting a variable uses the decoded string on both platforms. Both
-retain incomplete JSON and numeric input as an invalid draft, including after a
-step is closed or recovered, and block saving until it is corrected. Nested list
-errors follow their item when an earlier item is removed. Both
-preserve JSON constants when switching a value to a formula and back; replacing
-a dynamic formula with a fixed value shows a notice to check the replacement.
-Nullable values, omitted nested properties and concrete values are shown separately;
-optional nested fields are explicitly added or removed. A union with multiple concrete
-types uses JSON to retain its exact type. Rendering never replaces null or omission
-with a visible false/default value. Both allow removing an unknown tool input after a plugin schema changes without
-resetting its other parameters. Both
-initialize a comparison from its first event field with the corresponding value
-type. Deeply nested object and list fields fall back to editable JSON, preserving
-their structure (after eight expanded levels on web and six on Android). Both
-editors preserve the agent selected at their entry point, require nonempty
-condition groups and omit waits inside loops. Validation and catalog-load
-failures offer retry.
+as the next version. Both rule editors reuse the same creation UUID with the
+latest checked draft, including after native recreation. If the first request
+committed, they show that saved version and its compiled steps before offering
+to save later edits as a new version. Otherwise they create only the latest
+draft. Both clients recognize a committed replacement after
+a lost response by comparing source and compiled steps with the saved version.
 
-If edit rights disappear while saving, both retain the unsaved definition for
-recovery. Android shows it read-only and offers a sensitive clipboard copy of
-the complete draft; web keeps its fields accessible for copying.
-
-Web uses an adjacent step inspector on wide screens and a sheet on phones.
-Android uses native Compose cards and bottom sheets, with a two-pane list on
-tablets. Android retains drafts across recreation with a short saved-state reference to
-an account/installation-scoped encrypted private snapshot, rather than putting
-the definition copies in Binder. Saving or explicitly discarding removes the
-snapshot; signing out clears retained rule drafts. Web confirms navigation or
-page exit while changes are unsaved. Existing history uses expandable data
-sections on both platforms; raw data appears only when inspecting an execution.
-
-
-Presentation differences: Android edits fixed waits in seconds; web offers an
-amount with seconds/minutes/hours/days. Android history uses an ordered list of
-executed steps and their data; web also overlays their status on the flow.
-Web versions add the native-authority and “by you” notes, and its hook picker
-previews payload fields; Android exposes event fields through the variable
-picker instead. Both resource pickers browse names; web retains a resolved-name
-chip after selection, while Android currently keeps the identifier in the input.
-
+If edit rights disappear, both retain the draft for copying. Android uses a
+short saved-state reference to an encrypted private snapshot scoped to the
+account and installation. Saving or explicitly discarding removes that snapshot.
+Web confirms navigation or page exit with unsaved edits. Both platforms show
+step results, retry counts and resume times in history.
 
 ## Search during workspace startup (2026-11-13)
 
@@ -1097,7 +1025,7 @@ The public MCP and built-in installation tool return the same inventory fields.
 | Claude Code engine status | Claude Code reports its own API retries (`engine.retry`), the subscription usage limit (`provider.limit`) and its warnings (`engine.notice`, CLI 2.1.283 and later). None is a failure or a Cairn wait. The conversation shows the latest retry as a neutral notice (web “Claude Code is retrying the request · attempt N/M” with reason, HTTP status and delay; Android « Claude Code relance la requête · tentative N/M ») until the agent's reply streams, a tool (a subagent among them) starts or the turn completes, when the run log marks it recovered (web “Recovered”, Android « Rétablie »); a retry Claude Code gave up on, or whose execution is stopped, interrupted, failed by the runner or replaced by a new attempt, leaves the conversation without being marked recovered; a limit warning, a limit covered by extra usage, or a limit that stops requests shows its window and reset time in the reader's time until the limit no longer applies, its reset time passes, or its execution ends or fails (a new attempt, perhaps on another account, reports its own); a limit that stops the turn fails it with `usage_limit_reached` and its reset, which the usage banner shows when the provider's wording gives none; warning and suggestion notices, and notices that stop the turn, show in the conversation, others only in the run log. A resumed Claude subagent keeps its row, steps and identity, reads “resumed” / « relancé », and shows its new report; resumed by a later execution, it shows as a new row of that execution, marked resumed. Public MCP and `cairn_installation` return the same events through `get_run`. These events exist only for Claude Code; Codex and OpenCode keep their own reconnect notices. | Web `engine-status.test.ts`, `subagents.test.ts`; Android `EngineStatusTest`, `SubagentsTest`, `EngineStatusViewsTest` / `EngineStatusDeviceTest`; backend `claude.rs` engine/limit/resumed-subagent fixtures, worker persistence and MCP `get_run` tests |
 | Agent plan | The plan Codex, Claude Code and OpenCode keep while they work (one `todo_list` item whatever its source) shows as a card where the agent first wrote it, kept current and folded once finished; each later change leaves a line naming the steps finished, started, added or dropped; while the agent follows the current request's plan, a bar above the composer shows its progress and the step in progress, and opens the whole plan with its explanation | `AgentPlanTest` mirrors `agent-plan.test.ts`; `PlanViewsTest`; browser plan journeys in `chats-waits-and-teams.spec.ts` |
 | Completion | Quiet task outcome below final reply, expandable reason/evidence, explicit blocked/input state, attribution; routine session rows hidden in chat; failures remain visible | Presentation/activity cases; device evidence expansion |
-| Creation retries | Agents and local projects retain the acquired ID before any refresh step. Creation forms keep one UUID and the original POST payload across an uncertain response; retries recover the created record before applying edited fields with PUT. Save, uncertain-creation, latest-changes, token and reload failures have distinct feedback (English on web, French on Android), agents included: a replayed agent creation whose follow-up update fails reads « Agent enregistré, mais les dernières modifications n’ont pas été enregistrées. Réessayez. » with the server's detail, and a failed workspace reload after an agent save reads « Agent enregistré, mais le rechargement a échoué. Réessayez. » (saving again only reloads) instead of being swallowed; an edit rejected on a resource opened for editing reads as a plain save failure. A failed save brings its message into view. Web scrolls the alert above the sticky actions. The native Material editor clears field focus on Save and returns to the message at the top after a failure, even when a retry repeats the same message. A plugin project import retains the selected item and stores the returned project before refresh. | Shared `ResourceSaveCases` (projects) and `AgentPageCases` (agents created on their page) on JVM/device; browser creation retry journeys; backend creation replay tests |
+| Creation retries | Agents and local projects retain the acquired ID before any refresh step. Agent and project creation forms keep one UUID and the original POST payload across an uncertain response; retries recover the created record before applying edited fields with PUT. Save, uncertain-creation, latest-changes, token and reload failures have distinct feedback (English on web, French on Android), agents included: a replayed agent creation whose follow-up update fails reads « Agent enregistré, mais les dernières modifications n’ont pas été enregistrées. Réessayez. » with the server's detail, and a failed workspace reload after an agent save reads « Agent enregistré, mais le rechargement a échoué. Réessayez. » (saving again only reloads) instead of being swallowed; an edit rejected on a resource opened for editing reads as a plain save failure. A failed save brings its message into view. Web scrolls the alert above the sticky actions. The native Material editor clears field focus on Save and returns to the message at the top after a failure, even when a retry repeats the same message. A plugin project import retains the selected item and stores the returned project before refresh. | Shared `ResourceSaveCases` (projects) and `AgentPageCases` (agents created on their page) on JVM/device; browser creation retry journeys; backend creation replay tests |
 | Automatic retry | Conversation and run detail count down the shared `Run.retry.nextAttemptAt` locally each second, rounding up and showing “Retrying now” at expiry. Antigravity model capacity and rate limits use the same bounded retry flow with the provider delay when available. Confirmed quota resets and Antigravity request refusals have distinct recovery notices in both clients. | `ConversationPresentationTest`, `RetryNoticeCases` JVM/device, web `run-retry.test.ts` and retry browser journey |
 | Conversation failures | Both clients show one failure notice per failure with the provider's reason. A repeated reason (also when the final failed status gives it again) adds no notice, nor does the adapter's generic “Conversation interrupted.” after a turn failure (after a mere error report it shows that the turn ended), and an adapter's report of a stop Cairn requested (“Conversation stopped.”, “Claude execution stopped.”, “OpenCode execution stopped.”) leaves only the cancelled or interrupted status; a final status with a reason not shown yet (a time limit, a stopped process) shows it as its detail. When Cairn schedules an automatic retry, the failure notice stops reading as an error (web's warning style, Android's neutral notice) and is titled “Temporary error — automatic retry N/M” on web and « Erreur temporaire — nouvelle tentative automatique N/M » on Android; the next attempt's notice with the same reason replaces it, ending as “The agent ran into an error after N automatic retries” / « L’agent a rencontré une erreur après N nouvelles tentatives automatiques ». If the run ends or is stopped during the wait, the notice reads as the failure again. An agent reply that only repeats the failure (Claude Code's API errors) folds into it. The countdown stays in the waiting notice, and the failed-run banner above the composer hides once its reason shows as a notice. A turn's reconnect attempts, with or without the provider's retry flag, share one connection notice showing the latest, which the failure ending the turn replaces; a connection notice hidden after work continued does not stand for later failures. Run diagnostics keep the final status, without repeating a reason already reported. | Web `activity.test.ts` and chat browser journeys; Android `TimelineTest`, `ConversationPresentationTest`, `RetryNoticeCases` JVM/device |
 | Runs | Conversation/result/files, history, fullscreen, stop/retry/resume, errors/account waiting, usage, snapshots, project source revision, workspace cleanup guard | Workspace journey; history/scroll regressions |
@@ -1567,13 +1495,7 @@ share the 1,000-item and 16 MiB event-data limits across unresolved admissions a
 active triggerings. The server grants one action at a time per rule and shares
 executor slots between rules after each action. There is no platform difference.
 
-Rule editor recovery on Android retains at most 32 encrypted snapshots for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. Web recovery uses the current editor session draft.
-
-Existing literal values in field/formula inputs display as constant expressions and become formulas when edited, preserving list types in imported loops and quotes in constant strings.
-
-Schema string inputs preserve their text selection when inserting a variable on both platforms, including nullable strings and strings entered as JSON under a free schema. Contact resource fields named sender offer the person picker on both apps.
-
-Rule literal inputs whose object schema declares no fields use a JSON object editor on both platforms; invalid JSON remains visible and is reported. List membership retains numeric/boolean element types, and author defaults prefer a declared person identifier.
+Rule editor recovery on Android retains at most 32 encrypted snapshots of up to 4 MiB each for seven days, swept on store creation and editor scope changes. Snapshot keys and authenticated encryption bind the account, installation and editor session. A failed load after Android recreation leaves the restored draft visible for copying, with a retry before saving. Web recovery uses the current editor session draft.
 
 ## Background job waits
 
@@ -1605,7 +1527,3 @@ Both move dialogs
 explain that a pending wait from an unfinished turn stays in the conversation.
 Public MCP and `cairn_installation` expose
 the same `resume_chat_wait` operation. No platform difference.
-
-### Rule graph editor
-
-Rules use connected nodes on web and Android. Conditions split into labelled Then/Otherwise (Alors/Sinon) paths that rejoin before the next step; loops have separate next-item and finished paths. Add controls sit on the connections. Selecting a node opens its properties in the desktop side panel or native/mobile sheet. Both clients provide zoom and fit-to-width, with horizontal panning for wide graphs; the editor retains one vertical scroll. Secondary move/delete actions use hover/focus controls on web and a native overflow menu on Android. This changes presentation only: both clients save the same rule tree through the existing rules APIs and installation tools.

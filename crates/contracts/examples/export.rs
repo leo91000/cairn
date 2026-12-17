@@ -489,6 +489,7 @@ fn main() {
         SetHookRuleEmergencyPauseInput,
         DuplicateHookRuleInput,
     );
+    export!(Deserialize, ListHookRuleVersionsInput);
     export!(Serialize, DeleteHookRuleOutput, ListHookRuleVersionsOutput);
     export!(Deserialize, ValidateHookRuleInput);
     export!(Serialize, ValidateHookRuleOutput);
@@ -514,7 +515,7 @@ fn main() {
         GET "/hook-rules/templates" => listHookRuleTemplates(ListHookRuleTemplatesInput) -> ListHookRuleTemplatesOutput, {"optionalQuery": ["instanceId"], "query": ["instanceId"]};
         POST "/hook-rules/templates/install" => installHookRuleTemplate(InstallHookRuleTemplateInput) -> InstallHookRuleTemplateOutput;
         GET "/hook-rules/{ruleId}" => getHookRule(HookRuleInput) -> HookRule;
-        GET "/hook-rules/{ruleId}/versions" => listHookRuleVersions(HookRuleInput) -> ListHookRuleVersionsOutput;
+        GET "/hook-rules/{ruleId}/versions" => listHookRuleVersions(ListHookRuleVersionsInput) -> ListHookRuleVersionsOutput, {"optionalQuery": ["cursor"], "query": ["cursor"]};
         GET "/hook-rules/{ruleId}/triggerings" => listHookRuleTriggerings(ListHookRuleTriggeringsInput) -> ListHookRuleTriggeringsOutput, {"optionalQuery": ["cursor"], "query": ["cursor"]};
         GET "/hook-rule-triggerings/{triggeringId}" => getHookRuleTriggering(HookRuleTriggeringInput) -> HookRuleTriggering;
         POST "/hook-rules" => createHookRule(CreateHookRuleInput) -> HookRule;

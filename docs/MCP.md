@@ -497,6 +497,45 @@ access. Giving or removing that access is owner-only from the web and Android ap
 never through MCP or `cairn_installation`
 ([ADR-0075](adr/0075-plugin-hooks-rules-and-scoped-grants.md)).
 
+To write a [JavaScript rule](HOOK-RULES.md#writing-a-rule-in-javascript), call
+`validate_hook_rule` with `code` and optionally `ruleId` when editing. Check
+`problems` first. Only a valid program returns a `definition`. Inspect it and pass it unchanged to
+`create_hook_rule` or `replace_hook_rule`. Saving verifies the compiled result.
+Validation also accepts an existing `definition` instead of `code`.
+`list_hook_rule_versions` returns source and compiled steps in pages, newest first.
+Pass `nextCursor` as `cursor` until the response omits `nextCursor`. A single
+large version can exceed the 1 MiB tool result limit because MCP returns both
+text and structured JSON. Project the page inside `execute` to retain the cursor
+and request only what you need. This function body returns names and versions.
+
+```text
+const { versions, nextCursor } = await cairn.call("list_hook_rule_versions", input)
+return { nextCursor, versions: versions.map(({ version, definition }) => ({
+  version, name: definition.name,
+})) }
+```
+
+For a large version, use `execute.input` to pass `ruleId`, the page’s starting
+`cursor` (omit on page one), `version` and an initial `offset` of zero. Return
+bounded slices so even escape-heavy strings fit. Keep the page and version
+fixed and pass each `nextOffset` back until it is null. A new version may move
+the first page. If that happens, locate the requested version again.
+
+```text
+const { ruleId, cursor, version, offset } = input
+const page = await cairn.call("list_hook_rule_versions", { ruleId, cursor })
+const saved = page.versions.find(entry => entry.version === version)
+if (!saved) throw new Error("Locate the version again")
+const text = saved.definition.code ?? JSON.stringify(saved.definition.steps)
+let end = Math.min(offset + 16000, text.length)
+if (end < text.length && /[\uD800-\uDBFF]/.test(text[end - 1])) end--
+const part = text.slice(offset, end)
+return { version, offset, part, nextOffset: end < text.length ? end : null }
+```
+
+For large writes, pass source or definitions as data in `execute.input`.
+Keep the function body short and return only the fields you need.
+
 Hook rules ([guide](HOOK-RULES.md)) use the same definitions as HTTP and
 `cairn_installation`. `list_hook_rules`, `get_hook_rule`, `list_hook_rule_versions`,
 `get_hook_rule_catalog`, `validate_hook_rule`, `list_hook_rule_triggerings` and

@@ -8,8 +8,8 @@ crate::capabilities::operations! {
         "List every hook rule of the installation with its state, optionally those that use an agent or a plugin instance. Every member sees every rule. For the agenda, group rules with blocks as stopped, sort unblocked clock triggers by nextRun (Unix milliseconds, when known), and show other unblocked triggers as events. Check allowed before enabling or disabling.";
     "get_hook_rule", "read", HookRuleInput => HookRule,
         "Read a hook rule: its hook, execution agent, tree of steps, limits, state and what the caller may do with it.";
-    "list_hook_rule_versions", "read", HookRuleInput => ListHookRuleVersionsOutput,
-        "List a rule's immutable versions, newest first, with who saved each one, from where, in which conversation and with which native authority.";
+    "list_hook_rule_versions", "read", ListHookRuleVersionsInput => ListHookRuleVersionsOutput,
+        "List a rule's immutable versions, newest first, with who saved each one, from where, in which conversation and with which native authority. Pass nextCursor as cursor to read older versions. For a very large single version, return nextCursor and just the fields you need from execute.";
     "list_hook_rule_triggerings", "read", ListHookRuleTriggeringsInput => ListHookRuleTriggeringsOutput,
         "List a rule's triggerings, newest first, with how many ended without any action in the last day. Every member sees their state; the event, actions and errors only its creator, the owner and members with access to its execution agent.";
     "get_hook_rule_triggering", "read", HookRuleTriggeringInput => HookRuleTriggering,
@@ -17,7 +17,7 @@ crate::capabilities::operations! {
     "get_hook_rule_catalog", "read", GetHookRuleCatalogInput => HookRuleCatalog,
         "What a rule may use: hooks with payload schemas, plugin tools with input schemas, action kinds, conditions, operators, Cairn CEL functions, variables, designatable agents and limits.";
     "validate_hook_rule", "read", ValidateHookRuleInput => ValidateHookRuleOutput,
-        "Check a rule definition as saving would, without writing: problems located by JSON Pointer, and warnings.";
+        "Validate without writing. Pass code (a JavaScript function body returning a rule) or definition. With code and no problems, pass the returned definition unchanged to create_hook_rule or replace_hook_rule. Example: return rule({name: 'Check', executionAgentId: 'AGENT_UUID', trigger: clock('0 9 * * *', 'UTC'), steps: [wait('pause', 1)]}). Use cel('payload.field') and template('Hello {{name}}') for event values. No installation calls.";
     "preview_schedule", "read", SchedulePreviewInput => SchedulePreviewOutput,
         "Preview the next scheduled occurrences of a 5-field cron expression in an IANA timezone.";
     "create_hook_rule", "manage", CreateHookRuleInput => HookRule,

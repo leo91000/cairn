@@ -6,6 +6,8 @@ import kotlinx.serialization.Serializable
 @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
 @Serializable
 data class ValidateHookRuleOutput(
+    @kotlinx.serialization.EncodeDefault(kotlinx.serialization.EncodeDefault.Mode.NEVER)
+    val definition: HookRuleDefinition? = null,
     val problems: List<HookRuleProblem>,
     val warnings: List<HookRuleWarning>,
 ) {

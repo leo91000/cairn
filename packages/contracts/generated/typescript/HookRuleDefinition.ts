@@ -8,6 +8,10 @@ import type { RuleNode } from './RuleNode'
  * Everything its creator writes. A saved definition becomes an immutable version.
  */
 export interface HookRuleDefinition {
+/**
+ * JavaScript that produced this definition. Only evaluated at validation and save.
+ */
+  code?: string
   name: string
   description: string
   trigger: HookRuleTrigger
@@ -17,4 +21,5 @@ export interface HookRuleDefinition {
   executionAgentId: AgentId
   steps: Array<RuleNode>
   limits: HookRuleLimits
+
 }

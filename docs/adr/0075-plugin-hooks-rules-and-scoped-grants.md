@@ -20,6 +20,16 @@ d’[ADR-0029](0029-sharing-whole-installations.md) ; précise
 [ADR-0073](0073-automatic-agent-placement.md) et
 [ADR-0064](0064-opt-in-installation-tools-for-agents.md).
 
+## Amendement du 17 décembre 2026
+
+L’édition des règles sur le Web et Android se fait en JavaScript. Cette décision
+remplace les passages sur l’édition sans code. Le service évalue le code isolément
+à la validation et à l’enregistrement, sans accès aux opérations de l’installation.
+Chaque version conserve le code et l’arbre validé. Seul cet arbre est exécuté
+lors d’un événement. Les droits, les budgets et les contrôles de provenance
+restent applicables. Les anciennes versions restent lisibles et exécutables.
+Voir le [guide](../HOOK-RULES.md#writing-a-rule-in-javascript).
+
 ## Constat
 
 Un plugin de bot comme Discord est aujourd’hui un front-end de conversation Cairn : il

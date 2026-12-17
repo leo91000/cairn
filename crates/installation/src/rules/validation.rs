@@ -26,7 +26,9 @@ pub(crate) const MAX_PROMPT_CHARS: usize = 50_000;
 // key, author and full-length briefs.
 pub(crate) const MAX_START_AGENT_INPUT: usize = MAX_PROMPT_CHARS * 6 + 4096;
 const MAX_CLOCK_DEFINITION: usize = 320_000;
-pub(crate) const MAX_RULE_WRITE_BYTES: usize = 340_000;
+// Browsers expand 1e-6 to 0.000001. Allow four extra bytes per five
+// compiled bytes plus the request envelope, without raising storage limits.
+pub(crate) const MAX_RULE_WRITE_BYTES: usize = 800_000;
 pub(crate) const MAX_WAIT_SECONDS: u32 = 7 * 86_400;
 pub(crate) const MAX_TRIGGERINGS_PER_HOUR: u32 = 600;
 pub(crate) const MAX_CONVERSATIONS_PER_HOUR: u32 = 100;
@@ -135,7 +137,23 @@ impl Checker {
         } else {
             MAX_DEFINITION
         };
-        if serde_json::to_vec(definition).map_or(true, |bytes| bytes.len() > definition_limit) {
+        // Preserve the execution budget independently of the source. The
+        // immutable version column holds up to 512 KiB including both.
+        let total = serde_json::to_vec(definition).map_or(usize::MAX, |bytes| bytes.len());
+        let compiled_size = if definition.code.is_some() {
+            let mut snapshot = definition.clone();
+            snapshot.code = None;
+            serde_json::to_vec(&snapshot).map_or(usize::MAX, |bytes| bytes.len())
+        } else {
+            total
+        };
+        if total > 524_288 {
+            self.problem(
+                "/code",
+                "Code and compiled rule together must fit in 512 KiB.",
+            );
+        }
+        if compiled_size > definition_limit {
             self.problem(
                 "",
                 &format!(

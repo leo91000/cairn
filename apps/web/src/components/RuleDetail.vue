@@ -32,8 +32,8 @@ import {
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
-import RuleFlow from './RuleFlow.vue'
 import RuleHistory from './RuleHistory.vue'
+import SavedRuleCode from './SavedRuleCode.vue'
 import UiButton from './UiButton.vue'
 import UiSegments from './UiSegments.vue'
 
@@ -43,13 +43,15 @@ const props = defineProps<{
   catalog: HookRuleCatalog | null
   versions: HookRuleVersion[] | null
   versionsError: string
+  hasOlderVersions: boolean
+  loadingVersions: boolean
   sheet?: boolean
   creatorName?: string
 }>()
-const emit = defineEmits<{ changed: [rule: HookRule | null], close: [] }>()
+const emit = defineEmits<{ changed: [rule: HookRule | null], close: [], olderVersions: [] }>()
 const router = useRouter()
 
-const tab = defineModel<'flow' | 'history' | 'versions'>('tab', { required: true })
+const tab = defineModel<'code' | 'history' | 'versions'>('tab', { required: true })
 const expandedVersions = defineModel<number[]>('expandedVersions', { required: true })
 const deleting = defineModel<boolean>('deleting', { required: true })
 const latestTriggering = ref('')
@@ -291,24 +293,14 @@ const sources: Record<string, string> = {
       v-model="tab"
       data-rule-detail-tabs
       label="Rule sections"
-      :options="[{ value: 'history', label: 'History', icon: History }, { value: 'flow', label: 'Flow' }, { value: 'versions', label: 'Versions' }]"
+      :options="[{ value: 'history', label: 'History', icon: History }, { value: 'code', label: 'Code' }, { value: 'versions', label: 'Versions' }]"
     />
     <RuleHistory
       v-if="tab === 'history'"
       :key="latestTriggering"
       :rule-id="rule.id"
-      :version="rule.version"
-      :definition="rule.definition"
-      :catalog="catalog"
-      :agent-name="agentName"
     />
-    <RuleFlow
-      v-else-if="tab === 'flow'"
-      :nodes="rule.definition.steps"
-      container="/steps"
-      :catalog="catalog"
-      :agent-name="agentName"
-    />
+    <SavedRuleCode v-else-if="tab === 'code'" :definition="rule.definition" class="rounded-xl border border-line bg-surface p-4 text-sm" />
     <section v-else class="grid gap-2" aria-label="Versions">
       <p v-if="versionsError" role="alert" class="m-0! text-sm text-danger">
         {{ versionsError }}
@@ -335,18 +327,16 @@ const sources: Record<string, string> = {
             class="cursor-pointer text-xs font-semibold text-muted"
             @click.prevent="toggleVersion(version.version)"
           >
-            {{ expandedVersions.includes(version.version) ? 'Hide this version’s flow' : 'View this version’s flow' }}
+            {{ expandedVersions.includes(version.version) ? 'Hide this version’s code' : 'View this version’s code' }}
           </summary>
           <div class="mt-3">
-            <RuleFlow
-              :nodes="version.definition.steps"
-              container="/steps"
-              :catalog="catalog"
-              :agent-name="agentName"
-            />
+            <SavedRuleCode v-if="expandedVersions.includes(version.version)" :definition="version.definition" class="text-xs" />
           </div>
         </details>
       </article>
+      <UiButton v-if="hasOlderVersions" :disabled="loadingVersions" @click="emit('olderVersions')">
+        Load older versions
+      </UiButton>
     </section>
 
     <Modal v-if="deleting" title="Delete this rule?" @close="deleting = false">

@@ -10,6 +10,7 @@ import {
   onBeforeUnmount,
   onMounted,
   ref,
+  shallowRef,
   useId,
   useTemplateRef,
   watch,
@@ -39,7 +40,8 @@ const route = useRoute()
 const router = useRouter()
 const rules = ref<HookRuleSummary[]>([])
 const catalog = ref<HookRuleCatalog | null>(null)
-const shownRule = ref<HookRule | null>(null)
+// Preserve literal JSON keys in saved snapshots and version history.
+const shownRule = shallowRef<HookRule | null>(null)
 const loading = ref(true)
 const error = ref('')
 const listConfirmed = ref(false)
@@ -49,9 +51,12 @@ const query = ref('')
 const filter = ref<'all' | 'mine' | 'blocked'>('all')
 const wideQuery = window.matchMedia('(width > 1180px)')
 const wide = ref(wideQuery.matches)
-const tab = ref<'flow' | 'history' | 'versions'>('flow')
-const versions = ref<HookRuleVersion[] | null>(null)
+const tab = ref<'code' | 'history' | 'versions'>('code')
+const versions = shallowRef<HookRuleVersion[] | null>(null)
 const versionsError = ref('')
+const versionCursor = ref<string | null>(null)
+const loadingVersions = ref(false)
+let versionRequest = 0
 const expandedVersions = ref<number[]>([])
 const deleting = ref(false)
 const ruleList = useTemplateRef<HTMLElement>('ruleList')
@@ -287,7 +292,7 @@ watch(listScope, () => {
 }, { immediate: true, flush: 'sync' })
 
 watch([selectedId, listScope], () => {
-  tab.value = 'flow'
+  tab.value = 'code'
   expandedVersions.value = []
   deleting.value = false
   autoSheetId.value = null
@@ -300,26 +305,44 @@ watch([detailId, listScope], () => {
   void loadShown()
 }, { immediate: true })
 
-watch([detailId, tab, listScope], async ([id, section], _previous, onCleanup) => {
+watch([detailId, tab, listScope], ([id, section], _previous, onCleanup) => {
   versions.value = null
+  versionCursor.value = null
   versionsError.value = ''
+  loadingVersions.value = false
   if (!id || section !== 'versions')
     return
 
-  let current = true
   onCleanup(() => {
-    current = false
+    versionRequest++
   })
+  void loadVersions()
+})
+
+async function loadVersions() {
+  const id = detailId.value
+  if (!id || loadingVersions.value)
+    return
+
+  const request = ++versionRequest
+  loadingVersions.value = true
+  versionsError.value = ''
   try {
-    const output = await listHookRuleVersions(api, { ruleId: id })
-    if (current)
-      versions.value = output.versions
+    const output = await listHookRuleVersions(api, { ruleId: id, cursor: versionCursor.value })
+    if (request !== versionRequest)
+      return
+    versions.value = [...(versions.value ?? []), ...output.versions]
+    versionCursor.value = output.nextCursor ?? null
   }
   catch (e) {
-    if (current)
+    if (request === versionRequest)
       versionsError.value = (e as Error).message
   }
-})
+  finally {
+    if (request === versionRequest)
+      loadingVersions.value = false
+  }
+}
 
 async function loadCatalog() {
   catalogLoading.value = true
@@ -474,7 +497,7 @@ onBeforeUnmount(() => {
           @toggle="toggle"
         />
         <template v-else-if="!loading">
-          <Empty :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : 'A rule answers an event without code: when a message arrives, call a tool or start an agent.'">
+          <Empty :title="rules.length ? 'No matching rules' : 'No rules yet'" :description="rules.length ? 'Change the search or the filters.' : 'Write a JavaScript rule to call a tool or start an agent when an event arrives.'">
             <UiButton v-if="!rules.length" :disabled="!catalog?.agents.length" @click="router.push(newRuleLocation)">
               <Icon :name="Plus" :size="16" />Create a rule
             </UiButton>
@@ -498,9 +521,12 @@ onBeforeUnmount(() => {
             :rule="shownRule"
             :versions="versions"
             :versions-error="versionsError"
+            :has-older-versions="!!versionCursor"
+            :loading-versions="loadingVersions"
             :catalog="catalog"
             :creator-name="creatorName(shownRule.creatorAccountId)"
             :sheet="!wide || hasAgenda"
+            @older-versions="loadVersions"
             @changed="changed"
             @close="closeSheet"
           />

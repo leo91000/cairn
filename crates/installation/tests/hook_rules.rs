@@ -96,6 +96,318 @@ async fn create(f: &Fixture, account: &str, definition: Value) -> (StatusCode, V
     .await
 }
 
+#[tokio::test]
+async fn javascript_is_compiled_without_authority_and_only_the_reviewed_steps_can_be_saved() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = format!(
+        r#"// Preserve comments and reusable JavaScript.
+const remember = field => storeValue("remember", field, cel("payload.author"))
+return rule({{
+  name: "Remember the sender",
+  trigger: plugin("{}", "message"),
+  executionAgentId: "{MAIN_AGENT_ID}",
+  steps: [when("guard", all(not(ruleConversationWorking()), compare(cel("payload.author"), "present")), [remember("lastAuthor")])],
+}})"#,
+        f.instance
+    );
+    let path = "/api/hook-rules/validate";
+    let (status, checked) = f.post(OWNER, path, json!({ "code": source })).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["problems"], json!([]), "{checked}");
+    let snapshot = &checked["definition"];
+    assert_eq!(snapshot["code"], source);
+    assert_eq!(
+        snapshot["steps"][0]["then"][0]["action"]["name"],
+        "lastAuthor"
+    );
+
+    // A generated client cannot decode out-of-range values as HookRuleLimits.
+    let invalid = source.replace(
+        "name:",
+        "limits: { triggeringsPerHour: 0, conversationsPerHour: 10 }, name:",
+    );
+    let (status, invalid_result) = f.post(OWNER, path, json!({ "code": invalid })).await;
+    assert_eq!(status, StatusCode::OK, "{invalid_result}");
+    assert_eq!(
+        invalid_result["problems"][0]["path"],
+        "/limits/triggeringsPerHour"
+    );
+    assert!(invalid_result.get("definition").is_none());
+
+    for (value, message) in [
+        ("1 / 0", "finite"),
+        ("{ nested: [NaN] }", "finite"),
+        ("new Number(Infinity)", "finite"),
+        ("[undefined]", "JSON values"),
+    ] {
+        let code = source.replace(r#"cel("payload.author")"#, value);
+        let (status, error) = f.post(OWNER, path, json!({ "code": code })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    let code = source.replace(r#"cel("payload.author")"#, "[null, 1.25]");
+    let (status, result) = f.post(OWNER, path, json!({ "code": code })).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["definition"]["steps"][0]["then"][0]["action"]["value"]["value"],
+        json!([null, 1.25])
+    );
+
+    let raw_number = |number: &str| {
+        source.replace(
+            r#"cel("payload.author")"#,
+            &format!("JSON.rawJSON('{number}')"),
+        )
+    };
+    for number in ["1.0", "9007199254740993"] {
+        let (status, error) = f
+            .post(OWNER, path, json!({ "code": raw_number(number) }))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("numeric types"), "{error}");
+    }
+
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (endpoint, bearer) in [
+        ("/mcp", reader.as_str()),
+        ("/mcp-installation", f.bearer.as_str()),
+    ] {
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "validate_hook_rule",
+                json!({ "code": source }),
+            )
+            .await;
+        assert_eq!(mcp_result(&response)["definition"], *snapshot, "{response}");
+
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "validate_hook_rule",
+                json!({ "code": invalid }),
+            )
+            .await;
+        assert_eq!(*mcp_result(&response), invalid_result, "{response}");
+
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "validate_hook_rule",
+                json!({ "code": raw_number("1.0") }),
+            )
+            .await;
+        assert_eq!(response["result"]["isError"], true, "{response}");
+        assert!(response.to_string().contains("numeric types"), "{response}");
+    }
+
+    let mut altered = snapshot.clone();
+    altered["name"] = "Misleading preview".into();
+    let (status, error) = create(&f, OWNER, altered).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    let (status, error) = f
+        .post(
+            OWNER,
+            path,
+            json!({
+                "code": "return await cairn.call('list_hook_rules')"
+            }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(error.to_string().contains("cannot call"), "{error}");
+    for input in [
+        json!({ "code": "return rule({" }),
+        json!({ "code": source, "definition": snapshot }),
+        json!({ "code": "return null" }),
+        json!({}),
+    ] {
+        let (status, error) = f.post(OWNER, path, input).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    }
+
+    let request = json!({ "creationId": uuid::Uuid::new_v4(), "definition": snapshot });
+    let (status, saved) = f.post(OWNER, "/api/hook-rules", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let id = text(&saved, "id");
+    let (_, versions) = f
+        .get(OWNER, &format!("/api/hook-rules/{id}/versions"))
+        .await;
+    assert_eq!(versions["versions"][0]["definition"], *snapshot);
+
+    // A lost response must be recoverable even after a worker failure.
+    f.s.code_mode.use_worker("/missing-rule-worker".into());
+    let (status, replayed) = f.post(OWNER, "/api/hook-rules", request).await;
+    assert_eq!(status, StatusCode::OK, "{replayed}");
+    assert_eq!(replayed["id"], saved["id"]);
+    assert_eq!(replayed["revision"], saved["revision"]);
+    let mut update = json!({ "ruleId": id, "revision": "stale", "definition": snapshot });
+    let url = format!("/api/hook-rules/{id}");
+    let (status, _) = f.put(OWNER, &url, update.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    update["revision"] = saved["revision"].clone();
+    assert!(!f.put(OWNER, &url, update).await.0.is_success());
+    assert!(!create(&f, OWNER, snapshot.clone()).await.0.is_success());
+}
+
+#[tokio::test]
+async fn checked_literals_fit_the_save_and_mcp_envelopes() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let source = |depth: usize| {
+        format!(
+            r#"let v = 1
+for (let i = 0; i < {depth}; i++) v = [v]
+return rule({{
+  name: "Nested values",
+  trigger: clock("0 9 * * *"),
+  executionAgentId: "{MAIN_AGENT_ID}",
+  steps: [storeValue("save", "n", v)],
+}})"#
+        )
+    };
+    let path = "/api/hook-rules/validate";
+    // The definition, steps, node, action and literal enclose the value.
+    for depth in [92, 122] {
+        let (status, error) = f.post(OWNER, path, json!({ "code": source(depth) })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert!(error.to_string().contains("96 levels"), "{error}");
+    }
+    let input = json!({ "code": source(91) });
+    let (status, checked) = f.post(OWNER, path, input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    let response = f
+        .mcp("/mcp-installation", &f.bearer, "validate_hook_rule", input)
+        .await;
+    assert_eq!(mcp_result(&response)["definition"], checked["definition"]);
+    let (status, saved) = create(&f, OWNER, checked["definition"].clone()).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["definition"], checked["definition"]);
+}
+
+#[tokio::test]
+async fn legacy_float_literals_cannot_silently_change_cel_type() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let mut legacy = definition(&f, MAIN_AGENT_ID);
+    let literal = r#"{"type":"literal","value":[1.0]}"#;
+    legacy["steps"][0]["then"][1]["action"]["value"] = serde_json::from_str(literal).unwrap();
+    let (status, rule) = create(&f, OWNER, legacy.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = &rule["id"];
+    let path = format!("/api/hook-rules/{}", text(&rule, "id"));
+    legacy["name"] = "New title".into();
+    let source = format!("return rule({legacy})");
+    let validate = "/api/hook-rules/validate";
+    let (status, result) = f
+        .post(OWNER, validate, json!({ "code": source, "ruleId": id }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text(&result["problems"][0], "message").contains("CEL type"));
+    assert!(result.get("definition").is_none());
+
+    // Bypassing the editor or validating without a target must not bypass
+    // the conversion guard in the write transaction.
+    let (_, compiled) = f.post(OWNER, validate, json!({ "code": source })).await;
+    assert_eq!(
+        compiled["definition"]["steps"][0]["then"][1]["action"]["value"]["value"][0],
+        1
+    );
+    let mut input = json!({
+        "ruleId": id,
+        "revision": rule["revision"],
+        "definition": compiled["definition"],
+    });
+    let (status, error) = f.put(OWNER, &path, input.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.to_string().contains("CEL type"));
+    input["definition"] = legacy;
+    let (status, saved) = f.put(OWNER, &path, input).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(saved["definition"]["steps"][0]["then"][1]["action"]["value"]["value"][0].is_f64());
+}
+
+#[tokio::test]
+async fn large_version_histories_page_across_http_and_both_mcp_surfaces() {
+    let f = granted().await;
+    f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
+    let mut definition = definition(&f, MAIN_AGENT_ID);
+    let code = format!("//{}\nreturn rule({definition})", "\\".repeat(70_000));
+    let (status, checked) = f
+        .post(OWNER, "/api/hook-rules/validate", json!({ "code": code }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    definition = checked["definition"].clone();
+    let (status, mut rule) = create(&f, OWNER, definition.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = rule["id"].clone();
+    let path = format!("/api/hook-rules/{}", text(&rule, "id"));
+    for n in 2..=4 {
+        definition["code"] = format!("// version {n}\n{code}").into();
+        let (status, saved) = f
+            .put(
+                OWNER,
+                &path,
+                json!({
+                    "ruleId": id,
+                    "revision": rule["revision"],
+                    "definition": definition,
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        rule = saved;
+    }
+
+    let path = format!("{path}/versions");
+    let (status, first) = f.get(OWNER, &path).await;
+    assert_eq!(status, StatusCode::OK);
+    let cursor = text(&first, "nextCursor");
+    let (status, last) = f.get(OWNER, &format!("{path}?cursor={cursor}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(last.get("nextCursor").is_none());
+    let numbers: Vec<_> = [&first, &last]
+        .into_iter()
+        .flat_map(|page| page["versions"].as_array().unwrap())
+        .map(|v| v["version"].as_u64().unwrap())
+        .collect();
+    assert_eq!(numbers, [4, 3, 2, 1]);
+
+    let reader = common::relay_fixture::grant(&f.s, &["read"]).await;
+    for (endpoint, bearer) in [
+        ("/mcp", reader.as_str()),
+        ("/mcp-installation", f.bearer.as_str()),
+    ] {
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "list_hook_rule_versions",
+                json!({ "ruleId": id }),
+            )
+            .await;
+        let page = mcp_result(&response);
+        assert_eq!(page, &first);
+        let response = f
+            .mcp(
+                endpoint,
+                bearer,
+                "list_hook_rule_versions",
+                json!({ "ruleId": id, "cursor": page["nextCursor"] }),
+            )
+            .await;
+        assert_eq!(mcp_result(&response), &last);
+    }
+    assert_eq!(
+        f.get(OWNER, &format!("{path}?cursor=bad")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+}
+
 fn kinds(rule: &Value) -> Vec<&str> {
     rule["blocks"]
         .as_array()

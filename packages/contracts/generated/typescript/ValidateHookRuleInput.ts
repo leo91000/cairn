@@ -7,6 +7,10 @@ export interface ValidateHookRuleInput {
  * The rule being edited, if any.
  */
   ruleId?: HookRuleId | null
-  definition: HookRuleDefinition
+  /**
+   * Provide code or an existing definition, never both.
+   */
+  code?: string
+  definition?: HookRuleDefinition
 
 }
