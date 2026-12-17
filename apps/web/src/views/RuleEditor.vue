@@ -42,6 +42,7 @@ const id = computed(() => typeof route.params.id === 'string' ? route.params.id 
 // Definitions contain arbitrary JSON, including keys Vue treats as ref metadata.
 const catalog = shallowRef<HookRuleCatalog | null>(null)
 const rule = shallowRef<HookRule | null>(null)
+const targetRuleId = computed(() => rule.value?.id ?? id.value)
 const definition = shallowRef<HookRuleDefinition | null>(null)
 const problems = ref<HookRuleProblem[]>([])
 const warnings = ref<HookRuleWarning[]>([])
@@ -120,7 +121,7 @@ function check(delay = 0) {
 
   timer = setTimeout(async () => {
     try {
-      const result = await validateHookRule(api, { ruleId: id.value, code: source })
+      const result = await validateHookRule(api, { ruleId: targetRuleId.value, code: source })
       if (request !== generation)
         return
       warnings.value = result.warnings
@@ -142,7 +143,7 @@ function check(delay = 0) {
   }, delay)
 }
 
-watch(code, () => check(450), { flush: 'sync' })
+watch([code, targetRuleId], () => check(450), { flush: 'sync' })
 
 async function save() {
   if (!definition.value || saving.value || !ready.value)

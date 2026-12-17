@@ -287,7 +287,10 @@ test('a committed creation with an unavailable response keeps later edits for a 
   expect((await workspace.api(`/api/hook-rules/${createdId}`)).definition.name).toBe('First definition')
   await editor.fill(starter.replace('My rule', 'Latest draft'))
   unavailable = false
+  const recoveredCheck = page.waitForRequest(request =>
+    request.url().endsWith('/api/hook-rules/validate') && request.postDataJSON()?.ruleId === createdId)
   await page.getByRole('button', { name: 'Create rule', exact: true }).click()
+  expect((await recoveredCheck).postDataJSON().code).toContain('Latest draft')
   await expect(editor).toHaveValue(/Latest draft/)
   await expect(page.getByText('Your save succeeded. Your later edits are preserved', { exact: false })).toBeVisible()
   expect((await workspace.api('/api/hook-rules')).rules.filter((rule: any) => !before.has(rule.id))).toHaveLength(1)
