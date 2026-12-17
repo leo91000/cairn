@@ -33,6 +33,7 @@ import {
   Minimize2,
   NotebookPen,
 } from '../icons'
+import { messageTimeContext } from '../message-times'
 import { questionAnswerText } from '../question-answer'
 import { exclusiveSuspensionLabel } from '../run-status'
 import { backgroundWait, waitingStep, workingStep } from '../signal'
@@ -1164,7 +1165,7 @@ defineExpose({
               <p v-if="trimmed" class="activity-retention text-2xs text-muted leading-[1.8]">
                 Showing the latest {{ events.length.toLocaleString() }} events. {{ trimmed.toLocaleString() }} earlier events are outside this view.
               </p>
-              <ActivityRows v-slot="{ messageTimes }">
+              <ActivityRows v-slot="{ messageTimes }" :time-context="messageTimeContext()">
                 <template v-for="entry in entries" :key="entryKey(entry)">
                   <div v-if="entry.kind === 'deliverables'" class="my-3">
                     <ArtifactRail :items="entry.files" @open="artifactViewer = $event.id" />

@@ -4,18 +4,24 @@ interface MessageTime {
   label: string
 }
 
+function messageClock() {
+  return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+}
+
+export function messageTimeContext(clock = messageClock()) {
+  return JSON.stringify(clock.resolvedOptions())
+}
+
 /** One reader's timestamps, retained only while its messages remain in the rendered history. */
 export class MessageTimes {
   private context = ''
-  private clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
+  private clock = messageClock()
   private previous = new Map<number, MessageTime>()
   private current = new Map<number, MessageTime>()
 
   beginRender() {
-    // Check once per parent render, just as the old Date calls picked up the current
-    // browser locale and zone on every render. Include calendar, numbering and hour cycle.
-    this.clock = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' })
-    const context = JSON.stringify(this.clock.resolvedOptions())
+    this.clock = messageClock()
+    const context = messageTimeContext(this.clock)
     this.previous = context === this.context ? this.current : new Map()
     this.current = new Map()
     this.context = context

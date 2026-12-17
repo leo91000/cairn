@@ -649,6 +649,35 @@ for (const size of [100, 1000, 10000]) {
   })
 }
 
+test('scrolling refreshes timestamps after a time zone change without new messages', async ({ page, workspace }) => {
+  const chat = await workspace.api('/api/chats', 'POST', {})
+  workspace.service.chatRun(chat.id, 'Time zone change')
+  workspace.service.store.seedEvents(chat.id, Array.from({ length: 30 }, (_, i) => ({
+    type: 'item.completed',
+    text: `Time sample ${i}`,
+    payload: { item: { id: `reply-${i}`, type: 'agent_message', text: `Time sample ${i}` } },
+  })))
+
+  const session = await page.context().newCDPSession(page)
+  await session.send('Emulation.setTimezoneOverride', { timezoneId: 'UTC' })
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await signIn(page)
+  const feed = page.locator('.activity-scroll')
+  const time = feed.locator('.activity-message time').last()
+  await expect(time).toBeInViewport()
+  await feed.evaluate(element => element.scrollTop = element.clientHeight)
+  await expect(page.getByRole('button', { name: 'Latest messages' })).toHaveCSS('opacity', '1')
+  const previous = await time.getAttribute('title')
+
+  await session.send('Emulation.setTimezoneOverride', { timezoneId: 'Europe/Paris' })
+  const expected = await time.evaluate(element => new Date(element.getAttribute('datetime')!).toLocaleString())
+  expect(expected).not.toBe(previous)
+  await feed.evaluate(element => element.scrollTop = 0)
+  await expect(feed.locator('.activity-message').first()).toBeInViewport()
+  await expect(time).toHaveAttribute('title', expected)
+  await session.detach()
+})
+
 if (process.env.CAIRN_MEASURE_WEB === '1' && process.env.CAIRN_SCROLL_FPS && process.env.WAYLAND_DISPLAY) {
   test.use({ launchOptions: { args: ['--ozone-platform=wayland', '--class=cairn-web-benchmark', '--wayland-app-id=cairn-web-benchmark'] } })
 }

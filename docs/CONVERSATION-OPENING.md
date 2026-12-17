@@ -199,8 +199,10 @@ web latency matrix at 100, 1,000 and 10,000 conversations for opening or renderi
 - The conversation opens from its stream alone; there is no finite compatibility read.
 - The history cache keeps serialized entries in memory (no re-serialization of every entry
   on each save) and evicts through an IndexedDB index of ages and sizes instead of reading
-  every saved conversation. Saving while output streams happens at most every 2 seconds, and
-  when the page is hidden.
+  every saved conversation. Streaming updates schedule a save after two seconds.
+  While reading older messages, scrolling can defer serialization until 200 ms
+  of quiet or ten seconds from scheduling, whichever comes first. Hiding the
+  page, leaving the conversation and disposing the reader still flush immediately.
 - A single sent image reserves its box from the recorded size; older uploads still size
   themselves when they load.
 
