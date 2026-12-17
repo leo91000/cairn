@@ -212,6 +212,35 @@ test('browser history between Rule editors keeps the draft or focuses the earlie
   await expect(page.getByRole('heading', { name: 'Earlier rule', exact: true })).toBeFocused()
 })
 
+test('retrying an uncommitted creation enables only the corrected rule', async ({ page, workspace }) => {
+  const fixture = await rulesFixture(workspace)
+  await useRelayForHttpMocks(page)
+  await page.goto(workspacePath(`/rules/new?agent=${fixture.agent.id}`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  const starter = await editor.inputValue()
+  const create = page.getByRole('button', { name: 'Create rule', exact: true })
+  const ids: string[] = []
+  await page.route('**/api/hook-rules', async (route) => {
+    if (route.request().method() !== 'POST')
+      return route.continue()
+    ids.push(route.request().postDataJSON().creationId)
+    if (ids.length === 1)
+      return route.fulfill({ status: 502, json: { error: 'Worker unavailable' } })
+    return route.continue()
+  })
+  await editor.fill(starter.replace('My rule', 'Stale draft'))
+  await create.click()
+  await expect(page.getByRole('alert').filter({ hasText: 'Worker unavailable' })).toBeVisible()
+  await editor.fill(starter.replace('My rule', 'Corrected draft'))
+  await create.click()
+  await expect(page.getByRole('heading', { name: 'Corrected draft', exact: true })).toBeVisible()
+  expect(ids).toEqual([ids[0], ids[0]])
+  const saved = await workspace.api(`/api/hook-rules/${ids[0]}`)
+  expect(saved.version).toBe(1)
+  expect(saved.definition.name).toBe('Corrected draft')
+})
+
 test('a committed creation with an unavailable response keeps later edits for a new version', async ({ page, workspace }) => {
   const fixture = await rulesFixture(workspace)
   const before = new Set((await workspace.api('/api/hook-rules')).rules.map((rule: any) => rule.id))

@@ -7,8 +7,6 @@ import androidx.compose.runtime.saveable.SaverScope
 import androidx.test.core.app.ApplicationProvider
 import java.io.File
 import java.util.UUID
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.put
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -39,7 +37,7 @@ abstract class RuleDraftStoreCases {
     @Test
     fun largeEditorStateKeepsOnlyAKeyInItsBundleAndRestoresCold() {
         val text = "x".repeat(120_000)
-        val state = RuleDraftState(text, text, text)
+        val state = RuleDraftState(text, text)
         val store = RuleDraftStore(root)
         val saver = store.saver("account-a/installation", "editor")
         val token = with(saver) { saverScope.save(state) }!!
@@ -55,28 +53,21 @@ abstract class RuleDraftStoreCases {
             RuleDraftStore(root).saver("account-a/installation", "editor").restore(token)!!
         assertEquals(text, restored.draft.value)
         assertEquals(text, restored.original.value)
-        assertEquals(text, restored.creation.value)
         assertEquals("", restored.problem.value)
         assertFalse(root.listFiles()!!.isEmpty())
     }
 
     @Test
-    fun uncertainCreationRestoresAnEscapedProgramAfterProcessDeath() {
+    fun escapedProgramsRestoreAfterProcessDeath() {
         val array = List(70_000) { "\"a\"" }.joinToString(",")
         val source = "//[$array]\nreturn rule({name:'Clock'})"
-        val creation = buildJsonObject {
-            put("code", source)
-            put("name", "Clock")
-        }
-            .toString()
-        val state = RuleDraftState(source, "original", creation)
+        val state = RuleDraftState(source, source)
         val saver = RuleDraftStore(root).saver("account", "editor")
         val token = with(saver) { saverScope.save(state) }!!
         val restored = RuleDraftStore(root).saver("account", "editor").restore(token)!!
         assertEquals("", restored.problem.value)
         assertEquals(source, restored.draft.value)
-        assertEquals(creation, restored.creation.value)
-        assertEquals("original", restored.original.value)
+        assertEquals(source, restored.original.value)
     }
 
     @Test

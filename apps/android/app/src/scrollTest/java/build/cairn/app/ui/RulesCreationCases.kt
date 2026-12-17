@@ -265,7 +265,13 @@ abstract class RulesCreationCases {
 
     @Test fun aRecoveredCreationKeepsItsIdentityAcrossRecreation() = recoverCreation(true)
 
-    @Test fun aKnownCreationRejectionAllowsCorrectingTheDraft() = recoverCreation(false, true)
+    @Test
+    fun aKnownCreationRejectionAllowsCorrectingTheDraft() =
+        recoverCreation(false, rejectionStatus = 400)
+
+    @Test
+    fun anUnavailableWorkerDoesNotEnableTheStaleDraft() =
+        recoverCreation(false, rejectionStatus = 502)
 
     @Test
     fun aLostReplacementResponseDoesNotWriteAnotherVersion() =
@@ -286,13 +292,14 @@ abstract class RulesCreationCases {
 
     private fun recoverCreation(
         restore: Boolean,
-        reject: Boolean = false,
+        rejectionStatus: Int? = null,
         replace: Boolean = false,
     ) {
         val id = "da2dd0ad-91ce-4566-b426-77c03628f59e"
         val unavailable = AtomicBoolean(true)
         val catalogUnavailable = AtomicBoolean(false)
 
+        val reject = rejectionStatus != null
         val failureMessage =
             if (reject) "Creation rejected"
             else if (replace) "Uncertain replacement" else "Uncertain creation"
@@ -363,7 +370,7 @@ abstract class RulesCreationCases {
                             if (!unavailable.get() || !reject)
                                 stored.compareAndSet(null, record(body.obj("definition")!!, 1))
                             return if (unavailable.get())
-                                json("""{"error":"$failureMessage"}""", if (reject) 400 else 503)
+                                json("""{"error":"$failureMessage"}""", rejectionStatus ?: 503)
                             else json(stored.get().toString())
                         }
                         if (path.endsWith("/hook-rules/$id")) {
@@ -503,7 +510,22 @@ abstract class RulesCreationCases {
                             .fetchSemanticsNodes()
                             .isNotEmpty()
                     }
+                    compose
+                        .onNodeWithText("Voir la version enregistrée")
+                        .performScrollTo()
+                        .performClick()
+                    compose
+                        .onNodeWithText("Voir la règle compilée enregistrée")
+                        .performScrollTo()
+                        .performClick()
+                    compose
+                        .onNodeWithText("\"name\": \"Original\"", substring = true)
+                        .performScrollTo()
+                        .assertIsDisplayed()
                     compose.onNodeWithText(next).performScrollTo().performClick()
+                }
+                waitFor { closed.get() }
+                if (!replace) {
                     assertEquals(
                         1,
                         writes
@@ -512,13 +534,13 @@ abstract class RulesCreationCases {
                             .distinct()
                             .size,
                     )
-                    assertTrue(
+                    assertEquals(
+                        listOf(original, latest),
                         writes
                             .filter { it.first == "POST" }
-                            .all { it.second.obj("definition").text("code") == original }
+                            .map { it.second.obj("definition").text("code") },
                     )
                 }
-                waitFor { closed.get() }
                 assertEquals(if (reject) 1 else 2, stored.get()!!["version"]!!.jsonPrimitive.int)
                 assertEquals(
                     if (replace) original else latest,

@@ -51,7 +51,6 @@ const error = ref('')
 const code = ref('')
 const original = ref('')
 const creationId = crypto.randomUUID()
-const creationDefinition = shallowRef<HookRuleDefinition | null>(null)
 const conflict = shallowRef<HookRule | null>(null)
 const comparingConflict = ref(false)
 const validationError = ref('')
@@ -181,15 +180,9 @@ async function save() {
       }
     }
     else {
-      creationDefinition.value ??= submitted
-      try {
-        saved = await createHookRule(api, { creationId, definition: creationDefinition.value, enabled: true })
-      }
-      catch (cause) {
-        if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500 && cause.status !== 408)
-          creationDefinition.value = null
-        throw cause
-      }
+      // The ID recovers an earlier commit. If nothing was created, only
+      // the currently checked draft should be enabled.
+      saved = await createHookRule(api, { creationId, definition: submitted, enabled: true })
     }
 
     rulePreview.clear()

@@ -19,10 +19,9 @@ import javax.crypto.spec.GCMParameterSpec
 import kotlinx.serialization.json.*
 
 /** Large editor text lives outside Binder; saved state contains only its scoped key. */
-class RuleDraftState(draft: String = "", original: String = "", creation: String = "") {
+class RuleDraftState(draft: String = "", original: String = "") {
     val draft = mutableStateOf(draft)
     val original = mutableStateOf(original)
-    val creation = mutableStateOf(creation)
     val problem = mutableStateOf("")
     internal var closed = false
     internal var epoch = 0L
@@ -40,9 +39,8 @@ class RuleDraftStore(
             ) = size > 8
         }
     private var generation = 0L
-    // Two 320 KB sources plus a 512 KiB creation snapshot can coexist when
-    // the response is lost. JSON escapes the creation string a second time.
-    private val maxCharacters = 2 * 320_000 + 524_288
+    // Draft and original may each contain 320 KB before JSON escaping.
+    private val maxCharacters = 2 * 320_000
     private val maxBytes = 4 * 1024 * 1024
     private val maxSnapshots = 32
     private val maxAgeMillis = 7L * 24 * 60 * 60 * 1000
@@ -112,18 +110,13 @@ class RuleDraftStore(
             return null
         memory[key] = value
         try {
-            check(
-                value.draft.value.length +
-                    value.original.value.length +
-                    value.creation.value.length <= maxCharacters
-            ) {
+            check(value.draft.value.length + value.original.value.length <= maxCharacters) {
                 "Draft snapshot is too large."
             }
             val bytes = buildJsonObject {
                 put("version", 1)
                 put("draft", value.draft.value)
                 put("original", value.original.value)
-                put("creation", value.creation.value)
             }
                 .toString()
                 .toByteArray()
@@ -179,7 +172,7 @@ class RuleDraftStore(
                 fun text(name: String) =
                     (body[name] as? JsonPrimitive)?.takeIf { it.isString }?.content
                         ?: throw IOException("Invalid draft snapshot.")
-                RuleDraftState(text("draft"), text("original"), text("creation"))
+                RuleDraftState(text("draft"), text("original"))
             } catch (_: Exception) {
                 RuleDraftState().apply {
                     problem.value =

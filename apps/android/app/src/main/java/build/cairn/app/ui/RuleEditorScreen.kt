@@ -206,7 +206,6 @@ fun RuleEditorScreen(
     var conflict by remember(cacheScope, ruleId) { mutableStateOf<JsonObject?>(null) }
     var comparingConflict by remember { mutableStateOf(false) }
     var recoveredRuleId by rememberSaveable(cacheScope, ruleId) { mutableStateOf("") }
-    var creationDefinition by retained.creation
     val targetRuleId = ruleId.ifBlank { recoveredRuleId }
     val creationId = rememberSaveable(cacheScope, ruleId) { java.util.UUID.randomUUID().toString() }
     var catalog by remember(cacheScope, ruleId) { mutableStateOf<HookRuleCatalog?>(null) }
@@ -329,25 +328,17 @@ fun RuleEditorScreen(
         scope.launch {
             try {
                 suspend fun persist(): JsonObject =
-                    if (targetRuleId.isBlank()) {
-                        if (creationDefinition.isBlank())
-                            creationDefinition = submittedDefinition.toString()
-                        try {
-                            vm.api.send(
-                                "POST",
-                                "/hook-rules",
-                                ruleObject(
-                                    "creationId" to JsonPrimitive(creationId),
-                                    "definition" to wireJson.parseToJsonElement(creationDefinition),
-                                    "enabled" to JsonPrimitive(true),
-                                ),
-                            )
-                        } catch (cause: ApiException) {
-                            if (cause.status in 400..499 && cause.status != 408)
-                                creationDefinition = ""
-                            throw cause
-                        }
-                    } else
+                    if (targetRuleId.isBlank())
+                        vm.api.send(
+                            "POST",
+                            "/hook-rules",
+                            ruleObject(
+                                "creationId" to JsonPrimitive(creationId),
+                                "definition" to submittedDefinition,
+                                "enabled" to JsonPrimitive(true),
+                            ),
+                        )
+                    else
                         vm.api.send(
                             "PUT",
                             "/hook-rules/${segment(targetRuleId)}",
@@ -469,8 +460,7 @@ fun RuleEditorScreen(
                 TextButton(onClick = { comparingConflict = !comparingConflict }) {
                     Text("Voir la version enregistrée")
                 }
-                if (comparingConflict)
-                    latest.obj("definition")?.let { RuleSourceView(displayRuleSource(it)) }
+                if (comparingConflict) latest.obj("definition")?.let { SavedRuleSource(it) }
                 TextButton(
                     onClick = {
                         val source = ruleSource(latest.obj("definition")!!)
