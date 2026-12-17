@@ -40,6 +40,8 @@ import { clearSubagentSteps } from './subagent-steps'
 const SLOW_UPDATE = 1000
 /** Saving serializes the whole conversation: streaming output saves at most this often. */
 const SAVE_DELAY = 2000
+const SCROLL_QUIET_MS = 200
+const MAX_SAVE_DELAY = 10000
 
 /** Saved conversations belong to the signed-in session of an installation. */
 export function cacheSession() {
@@ -245,21 +247,37 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
   let generation = 0
   let persist: (() => void) | undefined
   let saveTimer: ReturnType<typeof setTimeout> | undefined
+  let lastScroll = -Infinity
   let slowTimer: ReturnType<typeof setTimeout> | undefined
 
   function scheduleSave() {
     if (saveTimer !== undefined)
       return
-    saveTimer = setTimeout(() => {
+    // A long timeline can take several frames to serialize. Wait for a
+    // pause in scrolling, with a deadline even for a continuous gesture.
+    // Navigation, hiding the page and disposal still flush immediately.
+    const deadline = performance.now() + MAX_SAVE_DELAY
+
+    function save() {
+      const delay = Math.min(lastScroll + SCROLL_QUIET_MS, deadline) - performance.now()
+      if (delay > 0) {
+        saveTimer = setTimeout(save, Math.ceil(delay))
+        return
+      }
+
       saveTimer = undefined
       persist?.()
-    }, SAVE_DELAY)
+    }
+
+    saveTimer = setTimeout(save, SAVE_DELAY)
   }
 
   function savePosition(value: ReadingPosition, key?: string) {
     if (key && key !== path())
       return
     position = value
+    if (!value.follow)
+      lastScroll = performance.now()
     scheduleSave()
   }
 
@@ -511,6 +529,7 @@ export function useLiveRun(path: () => string | undefined, options: LiveRunOptio
     connection?.close()
     clearTimeout(saveTimer)
     saveTimer = undefined
+    lastScroll = -Infinity
     persist = undefined
     fetchOlder = undefined
     unfold = undefined
