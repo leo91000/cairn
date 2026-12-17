@@ -1819,6 +1819,15 @@ async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
                 }]),
             );
         }
+
+        if event["sideQuestionId"] == "side-1"
+            && matches!(
+                text(event, "type"),
+                "chat.side.failed" | "chat.side.answered"
+            )
+        {
+            std::fs::write(root.path().join("acp-side-settled"), "").unwrap();
+        }
     })
     .await;
 
@@ -1826,9 +1835,16 @@ async fn acp_side_question_rejects_a_partial_answer_with_stderr_failure() {
     let failure = events
         .iter()
         .find(|e| e["type"] == "chat.side.failed")
-        .unwrap();
+        .unwrap_or_else(|| panic!("no side failure: {events:?}"));
     assert_eq!(failure["sideQuestionId"], "side-1");
-    assert!(text(failure, "error").contains("could not answer"));
+    assert!(
+        text(failure, "error").contains("could not answer"),
+        "{failure}"
+    );
+    assert_eq!(
+        completed(&events, "agent_message")[0]["text"],
+        "Main answer"
+    );
     assert!(
         !events
             .iter()
