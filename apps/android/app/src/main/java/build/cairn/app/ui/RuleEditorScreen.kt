@@ -6,6 +6,7 @@
 package build.cairn.app.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -15,7 +16,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
@@ -566,12 +569,43 @@ fun RuleEditorScreen(
                         }
                     }
                 }
+                val body = handler?.body ?: draft
+                var field by remember { mutableStateOf(TextFieldValue(body)) }
+                val current = if (field.text == body) field else TextFieldValue(body)
+
+                fun edit(next: TextFieldValue) {
+                    field = next
+                    if (next.text == body) return
+                    draft = handler?.copy(body = next.text)?.encode() ?: next.text
+                    checked = false
+                }
+                if (handler != null && canEdit && current.selection.collapsed) {
+                    val cursor = current.selection.start
+                    val prefix = completionPrefix(body, cursor)
+                    if (prefix != null) {
+                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                            for (name in handlerMethods) {
+                                if (name == prefix || !name.startsWith(prefix)) continue
+                                TextButton(
+                                    onClick = {
+                                        val start = cursor - prefix.length
+                                        val insertion =
+                                            if (body.getOrNull(cursor) == '(') name else "$name()"
+                                        val text = body.replaceRange(start, cursor, insertion)
+                                        edit(
+                                            TextFieldValue(text, TextRange(start + name.length + 1))
+                                        )
+                                    }
+                                ) {
+                                    Text("$name()")
+                                }
+                            }
+                        }
+                    }
+                }
                 OutlinedTextField(
-                    value = handler?.body ?: draft,
-                    onValueChange = {
-                        draft = handler?.copy(body = it)?.encode() ?: it
-                        checked = false
-                    },
+                    value = current,
+                    onValueChange = ::edit,
                     modifier = Modifier.fillMaxWidth().testTag("rule-code"),
                     label = { Text("Code JavaScript") },
                     readOnly = !canEdit,

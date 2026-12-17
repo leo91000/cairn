@@ -6,6 +6,7 @@ import type { HookRuleProblem } from '../../../../packages/contracts/generated/t
 import type { HookRuleWarning } from '../../../../packages/contracts/generated/typescript/HookRuleWarning'
 import {
   computed,
+  nextTick,
   onBeforeUnmount,
   onMounted,
   ref,
@@ -58,6 +59,37 @@ const original = ref('')
 const fields = ref<ReturnType<typeof handlerFields> | null>(null)
 const draft = computed(() => JSON.stringify([fields.value, code.value]))
 const dirty = computed(() => !!original.value && draft.value !== original.value)
+
+const editor = ref<HTMLTextAreaElement>()
+const caret = ref(-1)
+const prefix = computed(() => {
+  if (!fields.value || caret.value < 0 || /[\w$]/.test(code.value[caret.value] ?? ''))
+    return null
+  return /\bcairn\.([a-z]*)$/i.exec(code.value.slice(Math.max(0, caret.value - 32), caret.value))?.[1] ?? null
+})
+const completions = computed(() => prefix.value === null
+  ? []
+  : handlerSignatures
+      .map(signature => signature.slice('await cairn.'.length).split('(')[0])
+      .filter(name => name.startsWith(prefix.value ?? '') && name !== prefix.value))
+
+function updateCaret() {
+  const field = editor.value
+  caret.value = field && field.selectionStart === field.selectionEnd ? field.selectionStart : -1
+}
+
+async function complete(name: string) {
+  if (prefix.value === null)
+    return
+  const start = caret.value - prefix.value.length
+  const suffix = code.value.slice(caret.value)
+  code.value = code.value.slice(0, start) + name + (suffix.startsWith('(') ? '' : '()') + suffix
+  const position = start + name.length + 1
+  caret.value = -1
+  await nextTick()
+  editor.value?.focus()
+  editor.value?.setSelectionRange(position, position)
+}
 
 function legacyBuilder() {
   if (!catalog.value || rule.value || draft.value !== original.value)
@@ -357,7 +389,19 @@ onBeforeUnmount(() => {
             />
           </details>
         </div>
+        <div v-if="completions.length" class="flex flex-wrap gap-2 px-4 py-2">
+          <button
+            v-for="name in completions"
+            :key="name"
+            type="button"
+            class="rounded-lg bg-hover px-2 py-1 font-mono text-xs"
+            @click="complete(name)"
+          >
+            {{ name }}()
+          </button>
+        </div>
         <textarea
+          ref="editor"
           v-model="code"
           aria-label="Rule code"
           wrap="off"
@@ -365,6 +409,10 @@ onBeforeUnmount(() => {
           autocapitalize="off"
           spellcheck="false"
           class="min-h-56 w-full flex-1 resize-none rounded-none! border-0! bg-transparent! p-4! font-mono! text-sm! leading-6! text-ink [tab-size:2] focus-visible:outline-accent"
+          @input="updateCaret"
+          @click="updateCaret"
+          @keyup="updateCaret"
+          @select="updateCaret"
           @keydown.ctrl.enter.prevent="check()"
           @keydown.meta.enter.prevent="check()"
         />
@@ -381,7 +429,7 @@ onBeforeUnmount(() => {
           <p v-for="warning in warnings" :key="warning.message" class="m-0!">
             {{ warning.message }}
           </p>
-          <span v-if="ready" class="text-muted">{{ definition?.name }} · {{ catalog.agents.find(a => a.agentId === definition?.executionAgentId)?.name }} · {{ definition?.steps.length }} top-level {{ definition?.steps.length === 1 ? 'step' : 'steps' }}</span>
+          <span v-if="ready" class="text-muted">{{ definition?.name }} · {{ catalog.agents.find(a => a.agentId === definition?.executionAgentId)?.name }} · {{ fields ? 'Event handler' : `${definition?.steps.length} top-level ${definition?.steps.length === 1 ? 'step' : 'steps'}` }}</span>
         </div>
       </section>
       <aside class="min-w-0 space-y-3 pb-5 text-sm lg:overflow-auto">

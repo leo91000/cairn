@@ -2543,6 +2543,17 @@ async fn handler_runs_on_events_and_replays_completed_calls_through_a_wait() {
     let source = r#"
         if (payload.author !== 'alice') return
         if (performance.timeOrigin !== now || performance.now() !== 0) throw new Error('Unstable clock')
+        if (payload.result.id !== '9007199254740993') throw new Error('Rounded event ID')
+        for (const invalid of [
+            () => cairn.storeValue('sender', 'secret', null),
+            () => cairn.storeValue('sender', 'secret', payload.key),
+            () => cairn.startAgent({prompt:'never',key:'test',ifBound:'steer',deduplicationKey:null}),
+            () => cairn.storeValue('large', 9007199254740993),
+        ]) {
+            let rejected = false
+            try { await invalid() } catch { rejected = true }
+            if (!rejected) throw new Error('Unsafe call')
+        }
         for (const bad of [NaN, Infinity, -Infinity]) {
             let rejected = false
             try {
@@ -2604,7 +2615,14 @@ async fn handler_runs_on_events_and_replays_completed_calls_through_a_wait() {
     support_message(&f, "ignored", "bob").await;
     engine::tick(&f.s).await.unwrap();
     assert_eq!(f.posts.load(Ordering::SeqCst), 0);
-    support_message(&f, "accepted", "alice").await;
+    emit(
+        &f,
+        "accepted",
+        json!({
+            "channel": "support", "author": "alice", "result": { "id": 9_007_199_254_740_993_u64 },
+        }),
+    )
+    .await;
     engine::tick(&f.s).await.unwrap();
     let listed = history(&f, OWNER, rule).await;
     let triggering = &listed["triggerings"][0];

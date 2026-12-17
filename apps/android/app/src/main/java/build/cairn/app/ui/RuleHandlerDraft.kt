@@ -88,3 +88,21 @@ internal data class RuleHandlerDraft(
 internal fun editorSource(definition: JsonObject): RuleSource =
     if (definition.obj("handler") == null) ruleSource(definition)
     else RuleSource(RuleHandlerDraft.from(definition).encode())
+
+internal val handlerMethods =
+    listOf(
+        "startAgent",
+        "callTool",
+        "storeValue",
+        "wait",
+        "steerConversation",
+        "answerQuestion",
+        "cancelConversation",
+    )
+private val methodPrefix = Regex("""\bcairn\.([A-Za-z]*)$""")
+
+internal fun completionPrefix(body: String, cursor: Int): String? {
+    val next = body.getOrNull(cursor)
+    if (next != null && (next.isLetterOrDigit() || next == '_' || next == '$')) return null
+    return methodPrefix.find(body.substring(maxOf(0, cursor - 32), cursor))?.groupValues?.get(1)
+}

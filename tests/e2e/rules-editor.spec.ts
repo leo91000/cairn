@@ -367,6 +367,9 @@ test('the default handler uses real event data and saves its settings separately
   await signIn(page)
   const editor = page.getByRole('textbox', { name: 'Rule code' })
   await expect(editor).toHaveValue(/await cairn.storeValue/)
+  await editor.fill('await cairn.sto')
+  await page.getByRole('button', { name: 'storeValue()', exact: true }).click()
+  await expect(editor).toHaveValue('await cairn.storeValue()')
   await page.getByLabel('Name', { exact: true }).fill('Event handler')
   const code = 'if (payload.channel === "support") await cairn.storeValue("sender", payload.author)'
   await editor.fill(code)

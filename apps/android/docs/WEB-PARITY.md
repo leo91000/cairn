@@ -555,7 +555,7 @@ schedule details in the rule. Public MCP and `cairn_installation` use the shared
 Both editors default to an event handler with separate name, execution agent,
 trigger JSON and advanced settings (limits, description and allowed targets).
 Android accepts the execution agent ID from the reference, web offers a selector.
-The body can use payload, event, values, now and awaited cairn calls. Both
+Type `cairn.` for method completions in either editor. The body can use payload, event, values, now and awaited cairn calls. Both
 editors retain the legacy builder option and show source and saved settings or steps
 for each saved version. Readers can load older versions in pages. Android
 compacts large previews and pages long read-only text. Above 320,000 UTF-16

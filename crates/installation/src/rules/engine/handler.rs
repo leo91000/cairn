@@ -5,6 +5,16 @@ use crate::mcp_server::code_mode::RuleReplay;
 use cairn_contracts::{HookRuleDefinition, HookRuleTrigger, PluginInstanceId, RuleHandler};
 use std::collections::VecDeque;
 
+/// Missing options are distinct from explicit null, especially for keys
+/// that select the value scope or the delivery deduplication policy.
+fn supplied<'de, D, T>(deserializer: D) -> std::result::Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(
     rename_all = "camelCase",
@@ -19,9 +29,12 @@ enum HandlerRequest {
     },
     StartAgent {
         prompt: String,
+        #[serde(default, deserialize_with = "supplied")]
         key: Option<String>,
         author: Option<Json>,
+        #[serde(default, deserialize_with = "supplied")]
         if_bound: Option<StartAgentIfBound>,
+        #[serde(default, deserialize_with = "supplied")]
         deduplication_key: Option<Json>,
     },
     SteerConversation {
@@ -38,6 +51,7 @@ enum HandlerRequest {
     StoreValue {
         name: String,
         value: Json,
+        #[serde(default, deserialize_with = "supplied")]
         key: Option<String>,
     },
     Wait {
@@ -111,7 +125,7 @@ fn action(
                 key: bound.map(key).transpose()?,
                 if_bound,
                 author: author.map(literal),
-                deduplication_key: deduplication_key.map(literal),
+                deduplication_key: deduplication_key.map(literal), // explicit null fails deduplication_key() in the planner
             }
         }
         HandlerRequest::SteerConversation {

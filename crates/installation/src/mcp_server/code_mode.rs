@@ -61,6 +61,37 @@ impl Default for CodeMode {
     }
 }
 
+/// Keep exact large integer IDs across the JavaScript boundary. An unsafe
+/// number produced inside JS may already have rounded, so refuse that call.
+fn rule_numbers(value: &mut Value, incoming: bool) -> Result<()> {
+    match value {
+        Value::Array(values) => {
+            for item in values {
+                rule_numbers(item, incoming)?;
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                rule_numbers(field, incoming)?;
+            }
+        }
+        Value::Number(number)
+            if number
+                .as_f64()
+                .is_some_and(|n| n.abs() > 9_007_199_254_740_991.0) =>
+        {
+            if !incoming || number.is_f64() {
+                return Err(Error::bad(
+                    "Use a string for numbers outside JavaScript’s safe range.",
+                ));
+            }
+            *value = Value::String(number.to_string());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// A rule worker can only replay recorded calls or yield one proposed action.
 /// The manager never lends it an MCP authorization.
 pub(crate) struct RuleReplay<'a> {
@@ -72,9 +103,10 @@ impl CodeMode {
     pub(crate) async fn plan_rule(
         &self,
         code: &str,
-        data: Value,
+        mut data: Value,
         replay: &mut RuleReplay<'_>,
     ) -> Result<()> {
+        rule_numbers(&mut data, true)?;
         Box::pin(self.execute(None, code, data, &mut None, Some(replay))).await?;
         if !replay.history.is_empty() {
             return Err(Error::bad(
@@ -167,8 +199,9 @@ impl CodeMode {
             let mut calls = 0;
             loop {
                 match read(&mut output).await? {
-                    Frame::Call { name, args } => {
+                    Frame::Call { name, mut args } => {
                         if let Some(replay) = replay.as_mut() {
+                            rule_numbers(&mut args, false)?;
                             let request = serde_json::to_vec(&(&name, &args))?;
                             let digest = blake3::hash(&request).to_hex().to_string();
                             let Some((expected, result)) = replay.history.pop_front() else {
@@ -178,13 +211,9 @@ impl CodeMode {
                             if digest != expected {
                                 return Err(Error::bad("A handler call changed during replay."));
                             }
-                            write(
-                                &mut input,
-                                &Frame::Reply {
-                                    value: result.clone(),
-                                },
-                            )
-                            .await?;
+                            let mut value = result.clone();
+                            rule_numbers(&mut value, true)?;
+                            write(&mut input, &Frame::Reply { value }).await?;
                             continue;
                         }
                         let Some((s, auth)) = host else {

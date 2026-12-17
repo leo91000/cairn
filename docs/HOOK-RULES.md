@@ -481,7 +481,9 @@ The isolated worker starts afresh for each action. It receives completed results
 in order after Cairn matches the operation and arguments against the saved
 journal. A different call or a missing prior call fails the triggering. Waits and
 safe retries use the existing scheduler. An action failure stops the handler.
-Use deterministic code, JSON data and strings for large identifiers. Date and
+Use deterministic code and JSON data. Large 64-bit integers in event data,
+remembered values and results arrive as exact decimal strings. Pass large IDs as
+strings. Unsafe numbers and explicit null keys are rejected before dispatch. Date and
 Math.random are unavailable. The performance clock is fixed at the trigger time. Each pass has a three-second deadline and the
 worker's CPU and memory limits. Up to 500 calls, including 50 plugin calls
 (counting retries), are allowed per triggering. The initial values and request
