@@ -457,14 +457,29 @@ async fn delegated_proofs(s: &Service, chats: Vec<String>) -> Result<Vec<Authori
     Ok(proofs)
 }
 
-async fn reservation_proofs(s: &Service, record: &Reservation) -> Result<Vec<Authority>> {
+fn acknowledged_expiry(confirmed: &Value, id: &str, epoch: Option<u64>) -> Option<i64> {
+    if confirmed["id"] != id
+        || epoch.is_none()
+        || confirmed["epoch"].as_u64() != epoch
+        || confirmed["state"] != "acquired"
+    {
+        return None;
+    }
+    confirmed["expiresAt"].as_i64()
+}
+
+async fn reservation_proofs(
+    s: &Service,
+    record: &Reservation,
+    deadline: i64,
+) -> Result<Vec<Authority>> {
     if record.state == ExclusiveState::Releasing {
         return Ok(Vec::new());
     }
     let chats = std::iter::once(record.owner_chat_id.clone())
         .chain(record.input.member_chat_ids.iter().map(ToString::to_string))
         .collect();
-    let remaining = (record.expires_at.unwrap_or(record.wait_until) - now()).clamp(0, 40_000);
+    let remaining = deadline.saturating_sub(now()).clamp(0, 40_000);
     tokio::time::timeout(
         Duration::from_millis(remaining as u64),
         delegated_proofs(s, chats),
@@ -542,7 +557,8 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
     let Some(candidate) = pending else {
         return Ok(());
     };
-    let proofs = reservation_proofs(s, &candidate).await;
+    let deadline = candidate.expires_at.unwrap_or(candidate.wait_until);
+    let proofs = reservation_proofs(s, &candidate, deadline).await;
     let pending = s
         .store
         .transaction(move |db| {
@@ -637,7 +653,13 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             }
         }
     };
-    let proofs = reservation_proofs(s, &record).await;
+    // Only the matching controller acknowledgement can extend the budget for
+    // this lookup. A requested renewal alone never grants additional time.
+    let expiry = acknowledged_expiry(&response["reservation"], request_id, record.epoch);
+    let proofs = match expiry {
+        Some(until) if !releasing => reservation_proofs(s, &record, until).await,
+        _ => Ok(Vec::new()),
+    };
     let request_id = request_id.to_owned();
     s.store
         .transaction(move |db| {
@@ -651,15 +673,9 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
             let confirmed = &response["reservation"];
             if releasing && confirmed.is_null() {
                 current.state = ExclusiveState::Released;
-            } else if !releasing
-                && confirmed["id"] == current.id
-                && confirmed["epoch"].as_u64() == current.epoch
-                && confirmed["state"] == "acquired"
-            {
+            } else if !releasing && let Some(until) = expiry {
                 current.state = if current.state != ExclusiveState::Releasing
-                    && confirmed["expiresAt"]
-                        .as_i64()
-                        .is_some_and(|until| until > now())
+                    && until > now()
                     && covered(db, &proofs)
                     && valid_record(db, &current)?
                 {
@@ -670,7 +686,7 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                 if current.acquired_at.is_none() {
                     current.acquired_at = Some(now());
                 }
-                current.expires_at = confirmed["expiresAt"].as_i64();
+                current.expires_at = Some(until);
                 let attempts: HashSet<&str> = confirmed["pausedAttemptIds"]
                     .as_array()
                     .into_iter()
@@ -698,6 +714,9 @@ async fn reconcile_node(s: &Service, node_id: &str) -> Result<()> {
                         )?;
                     }
                 }
+            }
+            if !releasing && expiry.is_none() {
+                current.state = ExclusiveState::Releasing;
             }
             if terminal(&current) {
                 clear_suspensions(db, &current)?;
@@ -829,6 +848,22 @@ mod tests {
     use super::*;
     use crate::plugin_grant_fixture::{Fixture, contribution};
     use std::sync::atomic::Ordering;
+
+    #[test]
+    fn only_a_matching_acquisition_acknowledgement_extends_the_proof_deadline() {
+        let renewed = now() + 300_000;
+        let mut ack = json!({
+            "id": "reservation", "epoch": 5, "state": "acquired", "expiresAt": renewed,
+        });
+        assert_eq!(
+            acknowledged_expiry(&ack, "reservation", Some(5)),
+            Some(renewed)
+        );
+        assert_eq!(acknowledged_expiry(&ack, "other", Some(5)), None);
+        assert_eq!(acknowledged_expiry(&ack, "reservation", Some(4)), None);
+        ack["state"] = "acquiring".into();
+        assert_eq!(acknowledged_expiry(&ack, "reservation", Some(5)), None);
+    }
 
     #[tokio::test]
     async fn reservation_checks_live_resource_ancestry_and_fences_changed_grants() {

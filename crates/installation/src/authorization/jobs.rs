@@ -109,7 +109,25 @@ impl Profile {
     }
 }
 
+// A descendant may start fresh work while an ancestor remains stopped.
+// Only cancellation of a different turn or a new stop revokes that work.
+#[derive(PartialEq)]
+struct CancelledTurn {
+    message: Value,
+    requested_at: Value,
+}
+
+fn cancelled_turn(run: &Value) -> Option<CancelledTurn> {
+    (!run["cancelRequestedAt"].is_null() || run["status"] == RunStatus::Cancelled).then(|| {
+        CancelledTurn {
+            message: crate::waits::execution_id(run).clone(),
+            requested_at: run["cancelRequestedAt"].clone(),
+        }
+    })
+}
+
 struct Requester {
+    prior_stop: Option<CancelledTurn>,
     chat: Conversation,
     run_id: String,
     profile: Profile,
@@ -148,9 +166,12 @@ impl Accepted {
 
     pub(crate) async fn capture(s: &Service, bearer: &str) -> Result<Arc<Self>> {
         let bearer = bearer.to_owned();
+        // Register on the writer before a concurrent stop can commit and
+        // signal its jobs. The remote proof is still checked outside the lock.
+        let jobs = s.accepted_jobs.clone();
         let job = s
             .store
-            .read(move |db| {
+            .transaction(move |db| {
                 // Capture only from a currently valid request, before its bearer expires.
                 let run = crate::installation_mcp::authorize_in(db, &bearer)?;
                 let run_id = text(&run, "chatId").to_owned();
@@ -158,7 +179,9 @@ impl Accepted {
                 let requesters = crate::delegation::tree::ancestors(db, &run_id)?
                     .into_iter()
                     .map(|parent| {
+                        let run = required(db.run(&parent.id)?, "Requesting run removed")?;
                         Ok(Requester {
+                            prior_stop: cancelled_turn(&run),
                             profile: Profile::capture(db, &parent.agent_id)?,
                             run_id: parent.id.clone(),
                             chat: parent,
@@ -178,7 +201,7 @@ impl Accepted {
                 .into_iter()
                 .map(|field| (field, run[field].clone()))
                 .collect();
-                Ok(Arc::new(Self {
+                let job = Arc::new(Self {
                     run_id,
                     agent,
                     profile,
@@ -186,10 +209,11 @@ impl Accepted {
                     requesters,
                     native,
                     stop: CancellationToken::new(),
-                }))
+                });
+                jobs.register(&job);
+                Ok(job)
             })
             .await?;
-        s.accepted_jobs.register(&job);
         job.recheck(s).await?;
         Ok(job)
     }
@@ -251,8 +275,8 @@ impl Accepted {
                 || parent_chat.created_at != parent.chat.created_at
                 || parent_chat.requested_by != parent.chat.requested_by
                 || parent_chat.agent_id != parent.profile.id
-                || !parent_run["cancelRequestedAt"].is_null()
-                || parent_run["status"] == RunStatus::Cancelled
+                || cancelled_turn(&parent_run)
+                    .is_some_and(|stop| Some(&stop) != parent.prior_stop.as_ref())
             {
                 return Err(revoked());
             }
@@ -452,6 +476,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(job.recheck().await.unwrap_err().status, 403);
+        f.s.shutdown.cancel();
+    }
+
+    #[tokio::test]
+    async fn a_prior_requester_stop_does_not_revoke_a_freshly_accepted_job() {
+        let (f, bearer) = Fixture::delegated_manager().await;
+        f.s.worker
+            .stop_chat_live(&f.s, &f.run, Authorization::default())
+            .await
+            .unwrap();
+        let run = crate::installation_mcp::authorize(&f.s, &bearer)
+            .await
+            .unwrap();
+        let child = text(&run, "chatId").to_owned();
+        let root = f.run.clone();
+        // Model a resumed middle task with a fresh child under a stopped root.
+        f.s.store
+            .transaction(move |db| {
+                let middle = db.lineage(&child)?.unwrap().chat_id;
+                db.save_lineage(
+                    &middle,
+                    Some(&cairn_contracts::ConversationRequester {
+                        chat_id: root,
+                        request_id: None,
+                    }),
+                )
+            })
+            .await
+            .unwrap();
+        crate::installation_mcp::authorize(&f.s, &bearer)
+            .await
+            .unwrap();
+        let job = Accepted::capture(&f.s, &bearer).await.unwrap();
+        complete(&f, &run).await;
+        job.recheck(&f.s).await.unwrap();
+
+        f.s.worker
+            .stop_chat_live(&f.s, &f.run, Authorization::default())
+            .await
+            .unwrap();
+        assert_eq!(job.recheck(&f.s).await.unwrap_err().status, 403);
         f.s.shutdown.cancel();
     }
 
