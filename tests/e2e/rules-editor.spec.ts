@@ -74,6 +74,17 @@ return rule({
   expect(JSON.parse(await original.locator('details details pre').textContent() ?? '')).toEqual(compiled)
 })
 
+test('a stale agent or plugin selection cannot silently enable a fallback', async ({ page, workspace }) => {
+  await rulesFixture(workspace)
+  await page.goto(workspacePath('/rules/new?agent=missing&instance=stale'))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await expect(editor).toHaveValue(/requested agent is unavailable/)
+  expect(await editor.inputValue()).toContain('const agent = ""')
+  expect(await editor.inputValue()).toContain('plugin("stale", "")')
+  await expect(page.getByRole('button', { name: 'Create rule', exact: true })).toBeDisabled()
+})
+
 test('loads older versions by cursor without replacing newer versions', async ({ page, workspace }) => {
   const { definition } = await rulesFixture(workspace)
   const rule = await workspace.api('/api/hook-rules', 'POST', { definition, enabled: false })
@@ -281,11 +292,17 @@ test('a committed creation with an unavailable response keeps later edits for a 
       return route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Creation response unavailable' }) })
     return route.fulfill({ response })
   })
-  await editor.fill(starter.replace('My rule', 'First definition'))
+  const at = Date.now() + 10_000
+  const once = starter.replace('clock("0 9 * * *", "UTC")', `once(${at})`)
+  await editor.fill(once.replace('My rule', 'First definition'))
   await page.getByRole('button', { name: 'Create rule', exact: true }).click()
   await expect(page.getByRole('alert').filter({ hasText: 'Creation response unavailable' })).toBeVisible()
-  expect((await workspace.api(`/api/hook-rules/${createdId}`)).definition.name).toBe('First definition')
-  await editor.fill(starter.replace('My rule', 'Latest draft'))
+  const first = await workspace.api(`/api/hook-rules/${createdId}`)
+  expect(first.definition.name).toBe('First definition')
+  expect(first.definition.trigger.at).toBe(at)
+  await expect.poll(() => Date.now(), { timeout: 15_000 }).toBeGreaterThan(at)
+  await editor.fill(once.replace('My rule', 'Latest draft'))
+  await expect(page.getByRole('button', { name: 'Create rule', exact: true })).toBeEnabled()
   unavailable = false
   const recoveredCheck = page.waitForRequest(request =>
     request.url().endsWith('/api/hook-rules/validate') && request.postDataJSON()?.ruleId === createdId)

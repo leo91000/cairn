@@ -153,13 +153,24 @@ internal fun starterCode(catalog: HookRuleCatalog, agent: String, instance: Stri
                 (selected == null || selected in it.agentIds)
         }
     val agents = requested?.agentIds ?: catalog.agents.map { it.agentId }
-    val id = selected ?: agents.singleOrNull().orEmpty()
+    val id = if (agent.isBlank()) agents.singleOrNull().orEmpty() else selected.orEmpty()
     val trigger =
         requested?.let {
             val hook = wireJson.encodeToJsonElement(it.trigger).text("hook")
             "plugin(${JsonPrimitive(instance)}, ${JsonPrimitive(hook)})"
-        } ?: """clock("0 9 * * *", "UTC")"""
-    val hint = if (id.isBlank()) "// Copiez un identifiant depuis Agents.\n" else ""
+        }
+            ?: if (instance.isNotBlank()) """plugin(${JsonPrimitive(instance)}, "")"""
+            else """clock("0 9 * * *", "UTC")"""
+    val hint = buildString {
+        if (id.isBlank()) {
+            if (agent.isNotBlank()) appendLine("// L’agent demandé est indisponible.")
+            appendLine("// Copiez un identifiant depuis Agents.")
+        }
+        if (instance.isNotBlank() && requested == null)
+            appendLine(
+                "// Aucun événement de plugin correspondant. Choisissez un déclencheur dans la référence."
+            )
+    }
     return hint +
         """
         const agent = ${JsonPrimitive(id)}
@@ -290,7 +301,7 @@ fun RuleEditorScreen(
                     "/hook-rules/validate",
                     ruleObject(
                         "code" to JsonPrimitive(source),
-                        "ruleId" to targetRuleId.takeIf { it.isNotBlank() }?.let(::JsonPrimitive),
+                        "ruleId" to JsonPrimitive(targetRuleId.ifBlank { creationId }),
                     ),
                 )
             if (source != draft) return@LaunchedEffect

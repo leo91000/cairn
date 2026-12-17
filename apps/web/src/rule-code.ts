@@ -70,11 +70,19 @@ export function starterCode(catalog: HookRuleCatalog, agent: unknown, instance: 
   const hook = catalog.hooks.find(({ trigger, agentIds }) =>
     trigger.type === 'plugin' && trigger.instanceId === instance && (!agentId || agentIds.includes(agentId)))
   const agents = hook?.agentIds ?? catalog.agents.map(entry => entry.agentId)
-  const selected = agentId ?? (agents.length === 1 ? agents[0] : '')
+  const missingAgent = !!agent && !agentId
+  const selected = agentId ?? (!missingAgent && agents.length === 1 ? agents[0] : '')
   const trigger = hook?.trigger.type === 'plugin'
     ? `plugin(${JSON.stringify(hook.trigger.instanceId)}, ${JSON.stringify(hook.trigger.hook)})`
-    : 'clock("0 9 * * *", "UTC")'
-  return `${selected ? '' : '// Copy an agent ID from Agents below.\n'}const agent = ${JSON.stringify(selected)}
+    : typeof instance === 'string' && instance
+      ? `plugin(${JSON.stringify(instance)}, "")`
+      : 'clock("0 9 * * *", "UTC")'
+  const hints = []
+  if (!selected)
+    hints.push(missingAgent ? 'The requested agent is unavailable. Choose an ID from Agents below.' : 'Copy an agent ID from Agents below.')
+  if (instance && !hook)
+    hints.push('No matching plugin hook. Choose a trigger from the reference below.')
+  return `${hints.map(line => `// ${line}\n`).join('')}const agent = ${JSON.stringify(selected)}
 
 return rule({
   name: "My rule",

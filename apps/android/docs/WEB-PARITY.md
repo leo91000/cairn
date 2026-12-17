@@ -557,6 +557,7 @@ for each saved version. Readers can load older versions in pages. Android
 compacts large previews and pages long read-only text. Above 320,000 UTF-16
 code units the copy button copies only the displayed page.
 A rule opened from a plugin or agent uses that context in the starter code.
+If the requested agent or hook is unavailable, the starter asks for a replacement.
 Both show the helper reference, catalog, validation results, compiled definition
 and a preview of recurring Clock dates. Code is checked on the installation
 after typing pauses. Only a successful check of the current draft enables save.

@@ -12,6 +12,7 @@ import build.cairn.app.data.*
 import build.cairn.contracts.HookRuleCatalog
 import build.cairn.contracts.HookRuleLimits
 import build.cairn.contracts.HookRuleTrigger
+import build.cairn.contracts.RuleCatalogAgent
 import build.cairn.contracts.RuleCatalogLimits
 import build.cairn.contracts.RuleCatalogTool
 import java.util.concurrent.CopyOnWriteArrayList
@@ -261,6 +262,18 @@ abstract class RulesCreationCases {
         }
     }
 
+    @Test
+    fun aMissingAgentOrPluginRequiresAnExplicitChoice() {
+        val catalog =
+            rootSchemaCatalog()
+                .copy(agents = listOf(RuleCatalogAgent(MAIN_AGENT_ID, "Other", false)))
+        assertTrue(starterCode(catalog, "", "").contains(MAIN_AGENT_ID))
+        val starter = starterCode(catalog, "missing", "stale")
+        assertFalse(starter.contains(MAIN_AGENT_ID))
+        assertTrue(starter.contains("indisponible"))
+        assertTrue(starter.contains("""plugin("stale", "")"""))
+    }
+
     @Test fun aLostCreationResponseKeepsTheLaterDraft() = recoverCreation(false)
 
     @Test fun aRecoveredCreationKeepsItsIdentityAcrossRecreation() = recoverCreation(true)
@@ -311,7 +324,7 @@ abstract class RulesCreationCases {
         val triggerTitle = "Reply ready"
 
         fun record(definition: JsonObject, version: Int) = buildJsonObject {
-            put("id", id)
+            put("id", if (replace) id else writes.first().second.text("creationId"))
             put("revision", "revision-$version")
             put("version", version)
             put("definition", definition)
@@ -340,8 +353,18 @@ abstract class RulesCreationCases {
                     override fun dispatch(request: RecordedRequest): MockResponse {
                         val path = request.requestUrl!!.encodedPath
                         if (path.endsWith("/hook-rules/validate")) {
-                            val code =
-                                wireJson.parseToJsonElement(request.body.readUtf8()).text("code")
+                            val requestBody = wireJson.parseToJsonElement(request.body.readUtf8())
+                            val code = requestBody.text("code")
+                            // Once a one-shot has fired, a title-only edit requires the
+                            // committed identity even before an uncertain POST is retried.
+                            if (
+                                !replace &&
+                                    stored.get() != null &&
+                                    requestBody.text("ruleId") != stored.get().text("id")
+                            )
+                                return json(
+                                    """{"problems":[{"path":"/trigger/at","message":"Choose a future date and time."}],"warnings":[]}"""
+                                )
                             if (code == "invalid")
                                 return json("""{"error":"Invalid JavaScript"}""", 400)
                             if (code == "bad limits")
@@ -373,7 +396,7 @@ abstract class RulesCreationCases {
                                 json("""{"error":"$failureMessage"}""", rejectionStatus ?: 503)
                             else json(stored.get().toString())
                         }
-                        if (path.endsWith("/hook-rules/$id")) {
+                        if (path.endsWith("/hook-rules/${stored.get().text("id")}")) {
                             if (request.method == "PUT") {
                                 val body =
                                     wireJson.parseToJsonElement(request.body.readUtf8()).jsonObject

@@ -121,7 +121,7 @@ function check(delay = 0) {
 
   timer = setTimeout(async () => {
     try {
-      const result = await validateHookRule(api, { ruleId: targetRuleId.value, code: source })
+      const result = await validateHookRule(api, { ruleId: targetRuleId.value ?? creationId, code: source })
       if (request !== generation)
         return
       warnings.value = result.warnings
