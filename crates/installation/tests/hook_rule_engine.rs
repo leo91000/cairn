@@ -2702,11 +2702,20 @@ async fn handler_checks_the_current_rule_value_after_a_newer_event_takes_over() 
 async fn handler_compares_converted_values_as_javascript_sees_them() {
     let f = granted().await;
     f.s.code_mode.use_worker(env!("CARGO_BIN_EXE_cairn").into());
-    let mut remember = remember_seen();
-    remember["action"]["value"]["value"] = json!({ "ids": [9_007_199_254_740_993_u64, 1.0] });
-    let rule = rule(&f, OWNER, json!([remember]), 30).await;
-    support_message(&f, "builder", "alice").await;
-    engine::tick(&f.s).await.unwrap();
+    let rule = rule(&f, OWNER, json!([remember_seen()]), 30).await;
+    // Seed state separately. Lossy numeric literals in the old definition
+    // would correctly block conversion before the handler could read them.
+    let id = rule.clone();
+    f.s.store
+        .write(move |db| {
+            db.0.execute(
+                "INSERT INTO hook_rule_values VALUES(?1,'seen',?2,0)",
+                rusqlite::params![id, r#"{"ids":[9007199254740993,1.0]}"#],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
 
     let path = format!("/api/hook-rules/{rule}");
     let (_, current) = f.get(OWNER, &path).await;
