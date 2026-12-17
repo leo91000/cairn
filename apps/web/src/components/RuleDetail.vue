@@ -29,7 +29,7 @@ import {
   X,
   Zap,
 } from '../icons'
-import { ruleCode } from '../rule-code'
+import { displayRuleCode } from '../rule-code'
 import AgentAvatar from './AgentAvatar.vue'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -298,7 +298,7 @@ const sources: Record<string, string> = {
       :key="latestTriggering"
       :rule-id="rule.id"
     />
-    <pre v-else-if="tab === 'code'" class="min-w-0 overflow-auto rounded-xl border border-line bg-surface p-4 text-sm">{{ ruleCode(rule.definition) }}</pre>
+    <pre v-else-if="tab === 'code'" class="min-w-0 overflow-auto rounded-xl border border-line bg-surface p-4 text-sm">{{ displayRuleCode(rule.definition) }}</pre>
     <section v-else class="grid gap-2" aria-label="Versions">
       <p v-if="versionsError" role="alert" class="m-0! text-sm text-danger">
         {{ versionsError }}
@@ -328,7 +328,7 @@ const sources: Record<string, string> = {
             {{ expandedVersions.includes(version.version) ? 'Hide this version’s code' : 'View this version’s code' }}
           </summary>
           <div class="mt-3">
-            <pre class="overflow-auto text-xs">{{ ruleCode(version.definition) }}</pre>
+            <pre class="overflow-auto text-xs">{{ displayRuleCode(version.definition) }}</pre>
           </div>
         </details>
       </article>

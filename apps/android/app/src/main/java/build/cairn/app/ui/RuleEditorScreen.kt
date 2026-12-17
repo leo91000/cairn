@@ -28,13 +28,40 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
 
 private val formatted = Json { prettyPrint = true }
+private const val unsafeIntegerMessage =
+    "Cette règle contient un entier que JavaScript risque d’arrondir. Modifiez la définition d’origine avec l’API pour conserver sa valeur."
 
-internal fun ruleSource(definition: JsonObject): String {
+private fun JsonElement.hasUnsafeInteger(): Boolean =
+    when (this) {
+        is JsonObject -> values.any { it.hasUnsafeInteger() }
+        is JsonArray -> any { it.hasUnsafeInteger() }
+        is JsonPrimitive ->
+            !isString && doubleOrNull?.let { kotlin.math.abs(it) > 9007199254740991.0 } == true
+    }
+
+private val prototypeKey = Regex("""([{,]\s*)"__proto__":""")
+
+private fun wrapRule(json: String): String =
+    "return rule(" + prototypeKey.replace(json) { it.groupValues[1] + "[\"__proto__\"]:" } + ")"
+
+internal fun ruleSource(definition: JsonObject): String? {
     val source = definition.text("code")
     if (source.isNotEmpty()) return source
-    val json = formatted.encodeToString(JsonObject.serializer(), definition)
-    return "return rule(" + json.replace("\"__proto__\":", "[\"__proto__\"]:") + ")"
+    if (definition.hasUnsafeInteger()) return null
+    val pretty = wrapRule(formatted.encodeToString(JsonObject.serializer(), definition))
+    if (
+        pretty.toByteArray().size > 320_000 ||
+            JsonObject(definition + ("code" to JsonPrimitive(pretty)))
+                .toString()
+                .toByteArray()
+                .size > 524_288
+    )
+        return wrapRule(definition.toString())
+    return pretty
 }
+
+internal fun displayRuleSource(definition: JsonObject): String =
+    ruleSource(definition) ?: "$unsafeIntegerMessage\n\n$definition"
 
 @Composable
 internal fun RuleSourceView(source: String) {
@@ -152,10 +179,15 @@ fun RuleEditorScreen(
             }
             canEdit = rule == null || rule.allowed("edit")
             if (original.isEmpty()) {
-                draft =
-                    rule?.obj("definition")?.let(::ruleSource)
-                        ?: starterCode(loaded, agentFilter, instanceFilter)
-                original = draft
+                val source =
+                    if (rule == null) starterCode(loaded, agentFilter, instanceFilter)
+                    else ruleSource(rule.obj("definition")!!)
+                if (source == null) {
+                    error = unsafeIntegerMessage
+                    return@LaunchedEffect
+                }
+                draft = source
+                original = source
                 revision = rule?.text("revision").orEmpty()
                 loadedVersion = rule?.text("version")?.toIntOrNull() ?: 0
             }
@@ -354,10 +386,15 @@ fun RuleEditorScreen(
                     Text("Voir la version enregistrée")
                 }
                 if (comparingConflict)
-                    latest.obj("definition")?.let { RuleSourceView(ruleSource(it)) }
+                    latest.obj("definition")?.let { RuleSourceView(displayRuleSource(it)) }
                 TextButton(
                     onClick = {
-                        draft = ruleSource(latest.obj("definition")!!)
+                        val source = ruleSource(latest.obj("definition")!!)
+                        if (source == null) {
+                            error = unsafeIntegerMessage
+                            return@TextButton
+                        }
+                        draft = source
                         original = draft
                         revision = latest.text("revision")
                         loadedVersion = latest.text("version").toIntOrNull() ?: 0

@@ -2,7 +2,7 @@ import type { HookRuleDefinition } from '../../../packages/contracts/generated/t
 import type { RuleNode } from '../../../packages/contracts/generated/typescript/RuleNode'
 import { expect, it } from 'vitest'
 import { sameRuleDefinition } from '../src/hook-rules'
-import { ruleCode } from '../src/rule-code'
+import { displayRuleCode, ruleCode } from '../src/rule-code'
 import { scheduledTimestamp } from '../src/schedule-time'
 
 const action: RuleNode = {
@@ -61,6 +61,41 @@ it('preserves typed literals and computed keys when editing a legacy version', (
   expect(code).toContain('"missing": null')
   expect(code).toContain('"équipe {{name}}"')
   expect(ruleCode(JSON.parse('{"__proto__": true}'))).toContain('["__proto__"]: true')
+})
+
+it('compacts legacy code when its escaped source and steps would exceed the version limit', () => {
+  const snapshot: HookRuleDefinition = {
+    ...definition(),
+    trigger: { type: 'clock', cron: '0 9 * * *', timezone: 'UTC' },
+    steps: [
+      { type: 'action', id: 's', action: { type: 'startAgent', agentId: 'a', prompt: { type: 'literal', value: '😀'.repeat(50000) } } },
+      {
+        type: 'action',
+        id: 't',
+        action: {
+          type: 'storeValue',
+          scope: 'rule',
+          name: 'data',
+          value: { type: 'literal', value: Array.from({ length: 7700 }).fill(0) },
+        },
+      },
+    ],
+  }
+  const bytes = (text: string) => new TextEncoder().encode(text).length
+  const pretty = `return rule(${JSON.stringify(snapshot, null, 2)})`
+  expect(bytes(pretty)).toBeLessThan(320_000)
+  expect(bytes(JSON.stringify({ ...snapshot, code: pretty }))).toBeGreaterThan(524_288)
+  const code = ruleCode(snapshot)
+  expect(code).toBe(`return rule(${JSON.stringify(snapshot)})`)
+  expect(bytes(JSON.stringify({ ...snapshot, code }))).toBeLessThan(524_288)
+})
+
+it('rejects unsafe legacy integers even when JSON parsing already rounded them', () => {
+  const snapshot = JSON.parse('{"steps":[{"value":9007199254740993}]}')
+  expect(ruleCode(snapshot)).toBeNull()
+  expect(displayRuleCode(snapshot)).not.toContain('9007199254740992')
+  expect(ruleCode(JSON.parse('{"steps":[{"value":"9007199254740993"}]}'))).toContain('"9007199254740993"')
+  expect(ruleCode({ ...snapshot, code: 'return original()' })).toBe('return original()')
 })
 
 it('accepts a one-time Clock date at the end of year 9999', () => {

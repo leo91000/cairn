@@ -559,7 +559,9 @@ and a preview of recurring Clock dates. Code is checked on the installation
 after typing pauses. Only a successful check of the current draft enables save.
 The isolated worker can build conditions and actions but cannot invoke a tool.
 The service rechecks the exact definition and permissions before writing.
-Legacy versions open as JavaScript returning the stored definition.
+Legacy versions open as JavaScript returning the stored definition. Both apps
+compact large definitions and block conversion of unsafe integers to prevent
+rounding. The structured API remains available for these rules.
 The schedule shortcut and plugin template installer still create ordinary rules.
 
 A state-only revision change is refreshed while preserving the draft. A newer

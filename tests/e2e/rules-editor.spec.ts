@@ -68,6 +68,50 @@ test('legacy rules remain editable without losing nested typed values', async ({
   expect(saved.limits).toEqual(original.definition.limits)
 })
 
+test('large legacy lists compile and save without changing their values', async ({ page, workspace }) => {
+  const { definition } = await rulesFixture(workspace)
+  const steps = [1, 2, 3].map(id => ({
+    type: 'action',
+    id: `remember${id}`,
+    action: {
+      type: 'storeValue',
+      scope: 'rule',
+      name: `list${id}`,
+      value: { type: 'literal', value: { ['__proto__']: Array.from({ length: 8000 }).fill(0) } },
+    },
+  }))
+  const original = await workspace.api('/api/hook-rules', 'POST', { definition: { ...definition, steps }, enabled: false })
+  await page.goto(workspacePath(`/rules/${original.id}/edit`))
+  await signIn(page)
+  const editor = page.getByRole('textbox', { name: 'Rule code' })
+  await expect(editor).toHaveValue(/^return rule\(/)
+  expect(await editor.inputValue()).toContain('["__proto__"]')
+  await page.getByRole('button', { name: 'Save version', exact: true }).click()
+  const path = `/api/hook-rules/${original.id}`
+  await expect.poll(async () => (await workspace.api(path)).version).toBe(2)
+  expect((await workspace.api(path)).definition.steps).toEqual(steps)
+})
+
+test('the editor prevents lossy legacy integer conversions', async ({ page, workspace }) => {
+  const { definition } = await rulesFixture(workspace)
+  const steps = [{
+    type: 'action',
+    id: 'remember',
+    action: {
+      type: 'storeValue',
+      scope: 'rule',
+      name: 'old',
+      value: { type: 'literal', value: Number.MAX_SAFE_INTEGER + 1 },
+    },
+  }]
+  const original = await workspace.api('/api/hook-rules', 'POST', { definition: { ...definition, steps }, enabled: false })
+  await page.goto(workspacePath(`/rules/${original.id}/edit`))
+  await signIn(page)
+  await expect(page.getByText(/outside JavaScript’s safe range/)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Save version' })).toBeDisabled()
+  await expect(page.getByRole('textbox', { name: 'Rule code' })).toHaveCount(0)
+})
+
 test('New conversation returns focus to an unsaved Rule field or opens the composer', async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 844 })
   await page.goto(workspacePath('/rules/new'))

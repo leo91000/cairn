@@ -500,7 +500,10 @@ The immutable version contains both source and validated steps. Events and
 retries execute only those steps under the creator’s existing permissions,
 approval rules and budgets. Older versions, quick schedules and plugin
 templates remain usable. When a version has no source, the editor wraps its
-existing definition in `return rule(...)`. Saving creates a new version.
+existing definition in `return rule(...)`, using compact JSON for large lists.
+If an older definition contains an integer outside JavaScript’s safe range,
+use the structured API with a client that preserves large integers. Both editors
+block conversion to prevent rounding. Saving creates a new version.
 
 ### Agents with installation access
 

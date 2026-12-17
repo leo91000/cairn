@@ -630,7 +630,7 @@ internal fun RuleDetailPanel(
             }
         }
         when (tab) {
-            "code" -> RuleSourceView(ruleSource(JsonObject(definition)))
+            "code" -> RuleSourceView(displayRuleSource(JsonObject(definition)))
             "history" -> key(latestTriggering) { RuleHistoryPanel(vm, id, openConversation) }
             "versions" -> RuleVersionsPanel(vm, id, openConversation)
         }
@@ -711,7 +711,7 @@ private fun RuleVersionsPanel(
                         }
                     version.obj("definition")?.let {
                         Text(it.text("name"))
-                        RuleSourceView(ruleSource(it))
+                        RuleSourceView(displayRuleSource(it))
                     }
                 }
             }

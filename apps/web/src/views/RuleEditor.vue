@@ -27,7 +27,13 @@ import { guardEditorNavigation, useDiscardNavigation } from '../discard-navigati
 import { sameRuleDefinition } from '../hook-rules'
 import { ArrowLeft } from '../icons'
 import { rulePreview } from '../page-previews'
-import { ruleCode, signatures, starterCode } from '../rule-code'
+import {
+  displayRuleCode,
+  ruleCode,
+  signatures,
+  starterCode,
+  unsafeIntegerMessage,
+} from '../rule-code'
 
 const route = useRoute()
 const router = useRouter()
@@ -81,10 +87,16 @@ async function load() {
       return
     }
 
-    code.value = loadedRule
+    const source = loadedRule
       ? ruleCode(loadedRule.definition)
       : starterCode(loadedCatalog, route.query.agent, route.query.instance)
-    original.value = code.value
+    if (source == null) {
+      error.value = unsafeIntegerMessage
+      return
+    }
+
+    code.value = source
+    original.value = source
   }
   catch (cause) {
     error.value = (cause as Error).message
@@ -204,8 +216,14 @@ async function save() {
 function useLatest() {
   if (!conflict.value)
     return
+  const source = ruleCode(conflict.value.definition)
+  if (source == null) {
+    error.value = unsafeIntegerMessage
+    return
+  }
+
   rule.value = conflict.value
-  code.value = ruleCode(conflict.value.definition)
+  code.value = source
   original.value = code.value
   error.value = ''
   conflict.value = null
@@ -258,7 +276,7 @@ onBeforeUnmount(() => {
         </h1>
         <span class="text-xs text-muted">{{ rule ? `Version ${rule.version}` : 'JavaScript' }}{{ code !== original ? ' · Unsaved' : '' }}</span>
       </div>
-      <UiButton v-if="catalog" :disabled="saving || checking" @click="check()">
+      <UiButton v-if="original" :disabled="saving || checking" @click="check()">
         Check
       </UiButton>
       <UiButton variant="primary" :disabled="!ready || saving || !!conflict" @click="save">
@@ -285,9 +303,9 @@ onBeforeUnmount(() => {
           Save my draft as the next version
         </UiButton>
       </div>
-      <pre v-if="comparingConflict" class="overflow-x-auto text-xs">{{ ruleCode(conflict.definition) }}</pre>
+      <pre v-if="comparingConflict" class="overflow-x-auto text-xs">{{ displayRuleCode(conflict.definition) }}</pre>
     </section>
-    <div v-if="catalog && (rule || catalog.agents.length)" class="grid min-h-0 flex-1 gap-4 overflow-auto lg:grid-cols-[minmax(0,1fr)_20rem]">
+    <div v-if="catalog && original" class="grid min-h-0 flex-1 gap-4 overflow-auto lg:grid-cols-[minmax(0,1fr)_20rem]">
       <section class="flex min-h-[24rem] min-w-0 flex-col overflow-hidden rounded-2xl border border-line bg-raised">
         <div class="flex items-center justify-between gap-2 border-b border-line px-4 py-3 text-xs">
           <span class="font-mono font-semibold">rule.js</span>

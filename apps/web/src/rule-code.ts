@@ -1,12 +1,47 @@
 import type { HookRuleCatalog } from '../../../packages/contracts/generated/typescript/HookRuleCatalog'
 import type { HookRuleDefinition } from '../../../packages/contracts/generated/typescript/HookRuleDefinition'
 
+export const unsafeIntegerMessage = 'This rule contains an integer outside JavaScript’s safe range. To avoid rounding it, edit the original definition through the API.'
+
+function unsafeInteger(value: unknown) {
+  return typeof value === 'number' && Number.isInteger(value) && !Number.isSafeInteger(value)
+}
+
+function wrap(json: string) {
+  // Object initializers need a computed key for __proto__. Only touch keys,
+  // including when the JSON has no newlines or indentation.
+  return `return rule(${json.replace(/([{,]\s*)"__proto__":/g, '$1["__proto__"]:')})`
+}
+
 export function ruleCode(definition: HookRuleDefinition) {
   if (definition.code != null)
     return definition.code
-  // In object initializers __proto__ is special unless it is a computed key.
-  const source = JSON.stringify(definition, null, 2).replace(/^(\s*)"__proto__":/gm, '$1["__proto__"]:')
-  return `return rule(${source})`
+
+  // JSON.parse may already have rounded an integer sent by the installation.
+  let unsafe = false
+  const pretty = JSON.stringify(definition, (_, value) => {
+    unsafe ||= unsafeInteger(value)
+    return value
+  }, 2)
+  if (unsafe)
+    return null
+
+  const source = wrap(pretty)
+  const encoder = new TextEncoder()
+  if (encoder.encode(source).length > 320_000
+    || encoder.encode(JSON.stringify({ ...definition, code: source })).length > 524_288) {
+    return wrap(JSON.stringify(definition))
+  }
+
+  return source
+}
+
+export function displayRuleCode(definition: HookRuleDefinition) {
+  const code = ruleCode(definition)
+  if (code != null)
+    return code
+  const json = JSON.stringify(definition, (_, value) => unsafeInteger(value) ? '[unsafe integer]' : value, 2)
+  return `${unsafeIntegerMessage}\n\n${json}`
 }
 
 export function starterCode(catalog: HookRuleCatalog, agent: unknown, instance: unknown) {
