@@ -734,10 +734,22 @@ class ConversationPresentationTest {
     @Test
     fun `a message resolved on another device does not reappear after reconnect`() {
         for (status in listOf("queued", "sending")) {
-            val pending = optimisticMessage(first, listOf(first.copy(status = status)))
+            val pending =
+                optimisticMessage(
+                    first,
+                    Chat(id = "chat", messages = listOf(first.copy(status = status))),
+                )
             assertEquals(null, pending)
             assertTrue(chatDelivery(Chat(id = "chat"), emptyList(), pending).sending.isEmpty())
         }
+    }
+
+    @Test
+    fun `a reconnect that missed every row retires only resolved sends`() {
+        val chat = Chat(id = "chat", resolvedDeliveryIds = listOf(first.id))
+        assertEquals(second, optimisticMessage(second, chat))
+        assertEquals(null, optimisticMessage(first, chat))
+        assertTrue(chatDelivery(chat, emptyList(), first).sending.isEmpty())
     }
 
     @Test
@@ -767,7 +779,14 @@ class ConversationPresentationTest {
                 .isEmpty()
         )
         assertTrue(
-            chatWaitNotice(execution.copy(status = "queued", nodeState = "waiting-for-node"))!!
+            chatWaitNotice(
+                    execution.copy(
+                        status = "queued",
+                        nodeState = "waiting-for-node",
+                        recoveryPending = true,
+                        accountWaitReason = "Waiting for the previous VM to stop.",
+                    )
+                )!!
                 .message
                 .contains("automatiquement")
         )

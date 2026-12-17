@@ -113,4 +113,8 @@ export interface Chat {
   sideQuestions: Array<ChatSideQuestion>
   execution: import('../../contracts').ConversationExecution | null
   messages: Array<ChatMessage>
+  /**
+   * Retire local sends even when a client missed the whole unconfirmed delivery.
+   */
+  resolvedDeliveryIds?: Array<string>
 }

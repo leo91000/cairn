@@ -210,7 +210,13 @@ abstract class ImagePasteCases {
                 field.performTextInput("Brouillon")
                 compose.onNodeWithText("Livraison non confirmée (1)").performClick()
                 compose.onNodeWithText("Renvoyer").performScrollTo().performClick()
-                compose.waitUntil(10000) { resolutions.isNotEmpty() && !vm.state.value.busy }
+                // Read semantics to advance Robolectric's UI loop while the
+                // request completes, just as the normal-send case does below.
+                compose.waitUntil(10000) {
+                    compose.onAllNodesWithText("Renvoyer").fetchSemanticsNodes().isNotEmpty() &&
+                        resolutions.isNotEmpty() &&
+                        !vm.state.value.busy
+                }
                 assertEquals(JsonPrimitive(true), resolutions.single()["resend"])
                 assertTrue(sent.isEmpty())
                 field.assertTextContains("Brouillon")

@@ -223,13 +223,6 @@ fn decode_enum(r: &rusqlite::Row<'_>, i: usize) -> rusqlite::Result<Option<Conve
 
 const NATIVE_START_RESERVE: &str = "conversation-retention:native-start-reserve";
 
-#[derive(Clone, Copy)]
-enum MessageView {
-    Stored,
-    Detail,
-    Undelivered,
-}
-
 impl Db<'_> {
     pub fn conversation_retention(&self) -> Result<cairn_contracts::ConversationRetention> {
         let (days, starts): (Option<u32>, Option<String>) = self
@@ -431,22 +424,28 @@ impl Db<'_> {
     }
 
     pub fn conversation_messages(&self, chat: &str) -> Result<Vec<Message>> {
-        self.load_messages(chat, None, MessageView::Stored)
+        self.load_messages(chat, None, false)
     }
 
     pub fn conversation_message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
-        Ok(self
-            .load_messages(chat, Some(id), MessageView::Stored)?
-            .pop())
+        Ok(self.load_messages(chat, Some(id), false)?.pop())
     }
 
-    pub(crate) fn visible_messages(&self, chat: &str, undelivered: bool) -> Result<Vec<Value>> {
-        let view = if undelivered {
-            MessageView::Undelivered
-        } else {
-            MessageView::Detail
-        };
-        self.load_messages(chat, None, view)?
+    pub(crate) fn resolved_delivery_ids(
+        &self,
+        chat: &str,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let mut query = self.0.prepare_cached(
+            "SELECT id FROM chat_messages WHERE chat_id=?1 AND status='cancelled'
+             AND EXISTS (SELECT 1 FROM kv WHERE key='delivery-resolved:'||chat_messages.id)",
+        )?;
+        Ok(query
+            .query_map([chat], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn undelivered_messages(&self, chat: &str) -> Result<Vec<Value>> {
+        self.load_messages(chat, None, true)?
             .into_iter()
             .map(|message| Ok(serde_json::to_value(message)?))
             .collect()
@@ -456,16 +455,9 @@ impl Db<'_> {
         &self,
         chat: &str,
         message: Option<&str>,
-        view: MessageView,
+        undelivered: bool,
     ) -> Result<Vec<Message>> {
         self.read_consistent(|db| {
-            // Hide resolved notices from clients, retaining the original UUID
-            // and provenance in storage for duplicate detection and recovery.
-            let visible = match view {
-                MessageView::Stored => "",
-                _ => "AND (status!='cancelled' OR NOT EXISTS (SELECT 1 FROM kv WHERE key='delivery-resolved:'||chat_messages.id))",
-            };
-            let undelivered = matches!(view, MessageView::Undelivered);
             let filter = if message.is_some() {
                 "chat_id=?1 AND id=?2"
             } else if undelivered {
@@ -474,7 +466,7 @@ impl Db<'_> {
                 "chat_id=?1 AND ?2 IS NULL"
             };
             // A message a failed or stopped turn returned names the person it went back to.
-            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} {visible} ORDER BY created_at,rowid"))?;
+            let mut statement = db.0.prepare_cached(&format!("SELECT id,chat_id,revision,text,provider,model,reasoning,speed,mode,status,created_at,question_id,NULL,plan,CASE WHEN status='cancelled' THEN (SELECT json_extract(data,'$') FROM kv WHERE key='message-returned:'||chat_messages.id) END FROM chat_messages WHERE {filter} ORDER BY created_at,rowid"))?;
             let rows = statement
                 .query_map(params![chat, message], |r| {
                     Ok((

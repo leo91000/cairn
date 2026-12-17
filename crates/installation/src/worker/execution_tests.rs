@@ -1956,6 +1956,15 @@ async fn remote_preparation_failures_stop_after_three_recoveries() {
         "{events:?}"
     );
     assert!(events.iter().all(|e| e["type"] != "error"));
+    // The node is absent. An unsuccessful fence must preserve the promise
+    // of a reserved retry while the manager waits to regain contact.
+    assert!(!fence(&service, &checkpoint).await.unwrap());
+    let pending = service.store.run_state(&run).await.unwrap();
+    assert!(pending.recovery_pending);
+    assert_eq!(
+        pending.account_wait_reason.as_deref(),
+        Some(super::super::schedule::RETRY_AFTER_STOP),
+    );
     // The paid recovery is consumed by the replacement attempt. Its own
     // failure must settle at the ceiling even when a session exists.
     checkpoint

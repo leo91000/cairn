@@ -20,7 +20,7 @@ export function scheduledWakeup(chat: ChatDetail | null | undefined) {
 
 export function chatWaitNotice(run: ConversationExecution | null | undefined) {
   const reason = run?.status === 'queued' ? run.accountWaitReason?.trim() : ''
-  if (!reason && run?.status === 'queued' && run.nodeState === 'waiting-for-node')
+  if (run?.status === 'queued' && run.nodeState === 'waiting-for-node' && (!reason || (run.recoveryPending && !run.accountRequired)))
     return { account: null, message: 'Waiting for an available execution node. Cairn will retry automatically when access returns.' }
   if (!reason)
     return null
@@ -37,8 +37,9 @@ export function chatWaitNotice(run: ConversationExecution | null | undefined) {
  * Another device can resolve it without us ever seeing the cancelled row.
  * Keep a delivered-only handoff until its transcript card catches up.
  */
-export function optimisticMessage(outgoing: ChatMessage | null, messages: ChatMessage[] = [], cards: TimelineEntry[] = []) {
-  if (!outgoing || messages.some(message => message.id === outgoing.id && message.status !== 'delivered')
+export function optimisticMessage(outgoing: ChatMessage | null, chat: ChatDetail | null, cards: TimelineEntry[] = []) {
+  if (!outgoing || chat?.resolvedDeliveryIds?.includes(outgoing.id)
+    || chat?.messages.some(message => message.id === outgoing.id && message.status !== 'delivered')
     || cards.some(card => card.content.kind === 'userMessage' && card.content.messageId === outgoing.id)) {
     return null
   }
@@ -50,7 +51,7 @@ export function optimisticMessage(outgoing: ChatMessage | null, messages: ChatMe
 export function chatDelivery(chat: ChatDetail | null, cards: TimelineEntry[], outgoing: ChatMessage | null = null, foregroundSubagent = false) {
   const acknowledged = new Set(cards.flatMap(card => card.content.kind === 'userMessage' && card.content.messageId ? [card.content.messageId] : []))
   const messages = (chat?.messages ?? []).filter(message => message.status === 'queued' || message.status === 'sending')
-  const optimistic = optimisticMessage(outgoing, chat?.messages)
+  const optimistic = optimisticMessage(outgoing, chat)
   if (optimistic)
     messages.push(optimistic)
 

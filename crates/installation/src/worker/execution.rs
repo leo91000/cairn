@@ -675,7 +675,7 @@ async fn record_failure_for_revision(
             let retrying = recover_controller && status == RunStatus::Queued && !replay_refused;
             if retrying {
                 let reason = if needs_fence {
-                    "Execution interrupted. Waiting for the previous process to stop before retrying."
+                    super::schedule::RETRY_AFTER_STOP
                 } else {
                     "Execution interrupted. Cairn will retry automatically."
                 };
@@ -808,17 +808,10 @@ async fn fence(s: &Service, checkpoint: &Checkpoint) -> Result<bool> {
         recovery_pending: Some(true),
         finished_at: (!preserves_success).then_some(None),
         account_wait_reason: Some(Some(
-            (if current
+            current
                 .account_wait_reason
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with(super::schedule::CAPACITY_WAIT_REASON)
-            {
-                current.account_wait_reason.as_deref().unwrap_or_default()
-            } else {
-                VM_STOP_WAIT_REASON
-            })
-            .to_owned(),
+                .filter(|reason| super::schedule::preserve_recovery_notice(reason))
+                .unwrap_or_else(|| VM_STOP_WAIT_REASON.to_owned()),
         )),
         ..Default::default()
     };

@@ -1362,6 +1362,16 @@
           ],
           "default": null
         },
+        "resolvedDeliveryIds": {
+          "description": "Retire local sends even when a client missed the whole unconfirmed delivery.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "revision": {
           "default": "",
           "type": "string"

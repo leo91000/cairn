@@ -161,10 +161,18 @@ describe('chat delivery presentation', () => {
   it('does not re-add a send resolved on another device while disconnected', () => {
     for (const status of ['queued', 'sending'] as const) {
       const outgoing = message('s')
-      const pending = optimisticMessage(outgoing, [message('s', { status })])
+      const pending = optimisticMessage(outgoing, chat([message('s', { status })], running))
       expect(pending).toBeNull()
       expect(chatDelivery(chat([], running), [], pending).sending).toEqual([])
     }
+  })
+  it('retires a local send even when reconnect skips every intermediate row', () => {
+    const outgoing = message('s')
+    const snapshot = chat([], running)
+    expect(optimisticMessage(outgoing, snapshot)).toBe(outgoing)
+    const resolved = { ...snapshot, resolvedDeliveryIds: [outgoing.id] }
+    expect(optimisticMessage(outgoing, resolved)).toBeNull()
+    expect(chatDelivery(resolved, [], outgoing).sending).toEqual([])
   })
   it('explains a pending steer until the agent acknowledges it', () => {
     const steer = message('s', { mode: 'steer', status: 'sending' })
@@ -172,7 +180,9 @@ describe('chat delivery presentation', () => {
     expect(chatDelivery(detail, []).sending[0].label).toBe('Waiting for Claude Code')
     expect(chatDelivery(detail, [], null, true).sending[0].label).toContain('subagent')
     expect(chatDelivery(detail, [{ content: { kind: 'userMessage', messageId: 's' } } as TimelineEntry]).sending).toEqual([])
-    expect(chatWaitNotice({ ...detail.execution!, status: 'queued', nodeState: 'waiting-for-node' })?.message).toContain('automatically')
+    const offline = { ...detail.execution!, status: 'queued', nodeState: 'waiting-for-node' } as const
+    expect(chatWaitNotice(offline)?.message).toContain('automatically')
+    expect(chatWaitNotice({ ...offline, recoveryPending: true, accountWaitReason: 'Waiting for the previous VM to stop.' })?.message).toContain('automatically')
   })
   it('does not present paused messages as an ongoing send', () => {
     const detail = chat([message('next')], null, true)

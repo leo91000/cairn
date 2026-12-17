@@ -399,6 +399,7 @@ fn conversation_view_with_run(
         questions: Vec::new(),
         side_questions: Vec::new(),
         messages: Vec::new(),
+        resolved_delivery_ids: None,
         execution: None,
     };
     side_questions::view(db, &mut view, run)?;
@@ -596,7 +597,19 @@ fn detail_messages(db: &Db<'_>, id: &str, undelivered: bool) -> Result<Value> {
     }
     result["questions"] = serde_json::to_value(questions(db, id)?)?;
     result["sideQuestions"] = serde_json::to_value(side_questions::side_questions(db, id)?)?;
-    result["messages"] = db.visible_messages(id, undelivered)?.into();
+    let mut messages = if undelivered {
+        db.undelivered_messages(id)?
+    } else {
+        db.messages(id)?
+    };
+    // A reconnect can skip the entire queued -> cancelled -> resolved sequence.
+    // Send only the original IDs so another client can retire its local copies.
+    let resolved = db.resolved_delivery_ids(id)?;
+    if !resolved.is_empty() {
+        messages.retain(|message| !resolved.contains(text(message, "id")));
+        result["resolvedDeliveryIds"] = serde_json::to_value(resolved)?;
+    }
+    result["messages"] = messages.into();
     result["execution"] = run.unwrap_or(Value::Null);
     Ok(result)
 }

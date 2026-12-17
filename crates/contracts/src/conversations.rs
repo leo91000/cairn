@@ -450,6 +450,10 @@ pub struct Chat {
     pub execution: Option<ConversationExecution>,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
+    /// Retire local sends even when a client missed the whole unconfirmed delivery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_delivery_ids: Option<Vec<String>>,
 }
 
 fn idle() -> ConversationStatus {

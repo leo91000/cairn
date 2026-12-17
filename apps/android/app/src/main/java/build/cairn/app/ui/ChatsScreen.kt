@@ -290,8 +290,8 @@ internal fun ChatPage(
         persistDraft()
     }
     DisposableEffect(draftKey) { onDispose { persistDraft() } }
-    LaunchedEffect(chat?.messages, live.entries) {
-        outgoing = optimisticMessage(outgoing, chat?.messages.orEmpty(), live.entries)
+    LaunchedEffect(chat?.messages, chat?.resolvedDeliveryIds, live.entries) {
+        outgoing = optimisticMessage(outgoing, chat, live.entries)
     }
     val timelineKeys = remember(id) { TimelineKeys() }
     // A turn whose message went back to the composer is over: sending it again is the way on.

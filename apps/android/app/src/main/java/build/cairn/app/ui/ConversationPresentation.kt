@@ -52,7 +52,11 @@ internal fun chatWaitNotice(
     retryNotice(execution, now)?.let {
         return ChatWaitNotice(it)
     }
-    if (execution.nodeState == "waiting-for-node" && execution.accountWaitReason.isNullOrBlank())
+    if (
+        execution.nodeState == "waiting-for-node" &&
+            (execution.accountWaitReason.isNullOrBlank() ||
+                (execution.recoveryPending && execution.accountRequired == null))
+    )
         return ChatWaitNotice(
             "En attente d’une machine disponible. Cairn réessaiera automatiquement dès que l’accès sera rétabli."
         )
@@ -176,10 +180,11 @@ internal fun ChatWaitingNotice(
  */
 internal fun optimisticMessage(
     outgoing: ChatMessage?,
-    messages: List<ChatMessage>,
+    chat: Chat?,
     cards: List<TimelineCard> = emptyList(),
 ): ChatMessage? = outgoing?.takeUnless { pending ->
-    messages.any { it.id == pending.id } ||
+    pending.id in chat?.resolvedDeliveryIds.orEmpty() ||
+        chat?.messages.orEmpty().any { it.id == pending.id } ||
         cards.any {
             (it.content as? build.cairn.contracts.TimelineContent.A)?.messageId == pending.id
         }
@@ -198,7 +203,7 @@ internal fun chatDelivery(
             .toSet()
     val messages =
         chat?.messages.orEmpty().filter { it.status in setOf("queued", "sending") }.toMutableList()
-    optimisticMessage(outgoing, chat?.messages.orEmpty())?.let { messages.add(it) }
+    optimisticMessage(outgoing, chat)?.let { messages.add(it) }
     val active = chat?.execution?.active == true
     // A scheduled wait resumes the task before queued follow-ups start, unless a person queued one:
     // that one replaces the wait once the turn ends. After a turn that failed

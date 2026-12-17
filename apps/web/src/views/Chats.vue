@@ -624,8 +624,8 @@ const pending = computed(() => delivery.value.queued)
 const responding = computed(() => active.value || delivery.value.sending.length > 0)
 // From the moment a message leaves, the agent is thinking about it, however its engine starts.
 const awaitingReply = computed(() => !quota.value && !suspended.value && delivery.value.sending.some(item => !item.held && !item.label))
-watch([timeline, () => detail.value?.messages], ([cards, messages]) => {
-  outgoing.value = optimisticMessage(outgoing.value, messages, cards)
+watch([timeline, detail], ([cards, chat]) => {
+  outgoing.value = optimisticMessage(outgoing.value, chat, cards)
 })
 const selectedAgent = computed(() => state.agents.find(agent => agent.id === (detail.value?.agentId || agentId.value)))
 const readOnlyText = computed(() => detail.value ? readOnlyNotice({ ...detail.value, agentName: detail.value.agentName || selectedAgent.value?.name || '' }, accessList.value) : '')

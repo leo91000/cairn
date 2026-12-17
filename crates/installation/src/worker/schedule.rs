@@ -27,6 +27,14 @@ use tokio_util::sync::CancellationToken;
 const MAINTENANCE_INTERVAL_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 86_400_000;
 const RECOVERY_WAIT_REASON: &str = "Waiting for the previous execution to stop before recovery.";
+
+pub(super) const RETRY_AFTER_STOP: &str =
+    "Execution interrupted. Cairn will retry automatically once the previous process stops.";
+
+pub(super) fn preserve_recovery_notice(reason: &str) -> bool {
+    reason.starts_with(CAPACITY_WAIT_REASON) || reason == RETRY_AFTER_STOP
+}
+
 /// Starts the reason of a run that stays queued until a node has room for it.
 pub(super) const CAPACITY_WAIT_REASON: &str = "Waiting for capacity.";
 
@@ -533,7 +541,7 @@ async fn recover_or_wait(s: &Service, run: &Value) -> Result<bool> {
         return Ok(ready);
     }
     if run["accountWaitReason"] != RECOVERY_WAIT_REASON
-        && !text(run, "accountWaitReason").starts_with(CAPACITY_WAIT_REASON)
+        && !preserve_recovery_notice(text(run, "accountWaitReason"))
     {
         let patch = crate::runs::RunChanges {
             account_wait_reason: Some(Some((RECOVERY_WAIT_REASON).to_owned())),
