@@ -99,6 +99,9 @@ fn terminal(record: &Reservation) -> bool {
 }
 
 fn authorize_run(db: &Db<'_>, run: &Value, node_id: &str) -> Result<String> {
+    // The owner and every member must still be authorized when a queued
+    // request advances, including after the controller acknowledges it.
+    crate::delegation::authorize_run(db, run)?;
     let denied = || Error::forbidden("Exclusive node access is unavailable or was revoked.");
     let node = db.node_boundary(node_id)?.ok_or_else(denied)?;
     let agent_id = super::run_agent(run);

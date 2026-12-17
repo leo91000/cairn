@@ -65,9 +65,15 @@ impl Worker {
         id: &str,
         authorize: crate::authorization::Authorization,
     ) -> Result<Value> {
-        authorize.recheck().await?;
-        let active = self.active.lock().await;
-        authorize.recheck().await?;
+        // Live delegation checks may contact a plugin. Never hold the global
+        // worker lock during that lookup. Refresh again if we had to wait.
+        let active = loop {
+            authorize.recheck().await?;
+            if let Ok(active) = self.active.try_lock() {
+                break active;
+            }
+            drop(self.active.lock().await);
+        };
         let executing: std::collections::HashSet<_> = active.keys().cloned().collect();
         let id = id.to_owned();
         let (chat, stopped) = s
@@ -891,6 +897,33 @@ use crate::run_fixture::DbRunFixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_rechecks_remote_authority_outside_the_worker_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Service::new(crate::common::config(root.path()))
+            .await
+            .unwrap();
+        let chat = service.chat_create(json!({})).await.unwrap();
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = checks.clone();
+        let authority = crate::capabilities::plugin_packages::Authority::default()
+            .with_recheck_guard(move |s| {
+                let checks = observed.clone();
+                Box::pin(async move {
+                    assert!(s.worker.active.try_lock().is_ok());
+                    checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                })
+            });
+        let authorization = crate::authorization::Authorization::live(&service, authority);
+        service
+            .worker
+            .stop_chat_live(&service, text(&chat, "id"), authorization)
+            .await
+            .unwrap();
+        assert!(checks.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    }
 
     #[tokio::test]
     async fn a_resume_response_keeps_the_accepted_stop_snapshot_after_the_wait_is_consumed() {
