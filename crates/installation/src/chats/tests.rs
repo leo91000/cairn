@@ -498,7 +498,7 @@ async fn a_failed_turn_returns_what_it_never_delivered() {
                 &crate::native::policy::Origin::Human("alice".into()),
             )
             .unwrap_err();
-            assert!(retried.message.contains("cancelled"), "{}", retried.message);
+            assert!(retried.message.contains("returned unsent"), "{}", retried.message);
 
             // The composer that restores a returned message withdraws it and its mark.
             edit_as(db, "chat", "turn", None, &crate::native::policy::Origin::Human("alice".into()))?;

@@ -578,9 +578,13 @@ async fn both_mcp_endpoints_resolve_uncertain_delivery_once_without_losing_files
         )
         .await;
         assert_eq!(stale["result"]["isError"], true);
-        assert_eq!(
-            invoke("send_chat_message", request).await["result"]["isError"],
-            true
+        let duplicate = invoke("send_chat_message", request).await;
+        assert_eq!(duplicate["result"]["isError"], true);
+        let advice = duplicate["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(advice.contains("Do not retry with a new ID"), "{advice}");
+        assert!(
+            advice.contains("resolve_chat_delivery only on explicit request"),
+            "{advice}"
         );
         let detail = s.chat_detail(chat).await.unwrap();
         assert_eq!(detail["paused"], true);

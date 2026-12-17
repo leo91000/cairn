@@ -1068,9 +1068,12 @@ pub(crate) fn send_with_delivery(
         // A retry must not report a message that went back to its author, or was withdrawn,
         // as accepted (ADR-0091).
         if existing.status == MessageStatus::Cancelled {
-            return Err(Error::conflict(
-                "This message was cancelled. Send it again as a new message.",
-            ));
+            let reason = if existing.returned_to.is_some() {
+                "This message was cancelled and returned unsent. Its author can send the draft as a new message."
+            } else {
+                "Delivery was unconfirmed. Do not retry with a new ID. Check the conversation. Use resolve_chat_delivery only on explicit request if the notice is still open."
+            };
+            return Err(Error::conflict(reason));
         }
         return Ok(serde_json::to_value(existing)?);
     }

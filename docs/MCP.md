@@ -312,7 +312,9 @@ ordinary list offsets should be restarted when records change while paging.
 
 A pending steer can wait for a foreground tool or subagent. Its timeline card
 includes `receivedBy` when the coding agent acknowledges delivery. A cancelled
-message with no `returnedTo` has unconfirmed delivery. Both tools expose
+message with no `returnedTo` has unconfirmed delivery. Never retry that message
+with a new ID. Check `get_chat` first. The original IDs in `resolvedDeliveryIds`
+already have a decision, even if the client missed the notice. Both tools expose
 `resolve_chat_delivery({chatId, messageId, resend})` with run access. Use only
 on explicit instruction. The decision applies to everyone in the conversation.
 `false` dismisses the notice. `true` queues a fresh copy including the files and
