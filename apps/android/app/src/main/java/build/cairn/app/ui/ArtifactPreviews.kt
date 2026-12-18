@@ -138,12 +138,16 @@ internal fun imageDocument(bytes: ByteArray, mediaType: String): String {
 
 /** Renders untrusted HTML without JavaScript, network, file or content access. */
 @Composable
-internal fun InertWebPage(html: String, description: String, modifier: Modifier = Modifier) {
+internal fun InertWebPage(
+    html: String,
+    description: String,
+    layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
+) {
     key(html) {
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
             Column(
-                modifier.fillMaxSize(),
+                Modifier.fillMaxSize(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
@@ -151,51 +155,54 @@ internal fun InertWebPage(html: String, description: String, modifier: Modifier 
                 TextButton(onClick = { interrupted = false }) { Text("Réessayer") }
             }
         } else
-            AndroidView(
-                factory = { context ->
-                    WebView(context).apply {
-                        // WRAP_CONTENT makes WebView use a zero CSS viewport height, collapsing
-                        // vh-sized images.
-                        layoutParams =
-                            ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                        contentDescription = description
-                        settings.javaScriptEnabled = false
-                        settings.blockNetworkLoads = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        webViewClient =
-                            object : WebViewClient() {
-                                // Every WebView sharing the dead renderer must acknowledge the
-                                // loss. Removing AndroidView triggers onRelease, never reuse it.
-                                override fun onRenderProcessGone(
-                                    view: WebView,
-                                    detail: RenderProcessGoneDetail,
-                                ): Boolean {
-                                    interrupted = true
-                                    return true
+            layout { modifier ->
+                AndroidView(
+                    factory = { context ->
+                        WebView(context).apply {
+                            // WRAP_CONTENT makes WebView use a zero CSS viewport height, collapsing
+                            // vh-sized images.
+                            layoutParams =
+                                ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                            contentDescription = description
+                            settings.javaScriptEnabled = false
+                            settings.blockNetworkLoads = true
+                            settings.allowFileAccess = false
+                            settings.allowContentAccess = false
+                            webViewClient =
+                                object : WebViewClient() {
+                                    // Every WebView sharing the dead renderer must acknowledge the
+                                    // loss. Removing AndroidView triggers onRelease, never reuse
+                                    // it.
+                                    override fun onRenderProcessGone(
+                                        view: WebView,
+                                        detail: RenderProcessGoneDetail,
+                                    ): Boolean {
+                                        interrupted = true
+                                        return true
+                                    }
+
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView,
+                                        request: WebResourceRequest,
+                                    ) = true
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView,
+                                        request: WebResourceRequest,
+                                    ): WebResourceResponse? =
+                                        if (request.url.scheme == "data") null
+                                        else WebResourceResponse("text/plain", "utf-8", null)
                                 }
-
-                                override fun shouldOverrideUrlLoading(
-                                    view: WebView,
-                                    request: WebResourceRequest,
-                                ) = true
-
-                                override fun shouldInterceptRequest(
-                                    view: WebView,
-                                    request: WebResourceRequest,
-                                ): WebResourceResponse? =
-                                    if (request.url.scheme == "data") null
-                                    else WebResourceResponse("text/plain", "utf-8", null)
-                            }
-                        loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
-                    }
-                },
-                onRelease = { it.destroy() },
-                modifier = modifier.fillMaxSize(),
-            )
+                            loadDataWithBaseURL(null, html, "text/html", "utf-8", null)
+                        }
+                    },
+                    onRelease = { it.destroy() },
+                    modifier = modifier.fillMaxSize(),
+                )
+            }
     }
 }
 

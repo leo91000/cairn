@@ -813,8 +813,8 @@ internal fun FileContent(
                         Text("Image trop volumineuse pour un aperçu. Enregistrez-la pour l’ouvrir.")
                     }
                 else
-                    ZoomableImage(active, zoomChanged, actions = actions) { modifier ->
-                        InertWebPage(it, name, modifier)
+                    InertWebPage(it, name) { image ->
+                        ZoomableImage(active, zoomChanged, actions = actions, content = image)
                     }
             }
         }

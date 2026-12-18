@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import {
+  computed,
+  onBeforeUnmount,
+  onMounted,
+  ref,
+} from 'vue'
 import { Minus, Plus, Scan } from '../icons'
 import { iconButton } from '../ui'
 import Icon from './Icon.vue'
@@ -14,6 +19,8 @@ const emit = defineEmits<{
 const stage = ref<HTMLElement>()
 const image = ref<HTMLImageElement>()
 const scale = ref(1)
+const actualSize = ref(1)
+const maximum = computed(() => Math.max(8, actualSize.value))
 const x = ref(0)
 const y = ref(0)
 
@@ -27,7 +34,7 @@ function zoom(to: number, anchorX = 0, anchorY = 0, dx = 0, dy = 0) {
   if (!stage.value || !image.value)
     return
 
-  const next = Math.max(1, Math.min(8, to))
+  const next = Math.max(1, Math.min(maximum.value, to))
   const ratio = next / scale.value
   scale.value = next
   x.value = bound(anchorX + (x.value - anchorX) * ratio + dx, image.value.offsetWidth, stage.value.clientWidth)
@@ -132,7 +139,18 @@ function cancel() {
   start = undefined
 }
 
-const observer = new ResizeObserver(() => zoom(scale.value))
+function measure() {
+  const img = image.value
+  if (!img || !img.naturalWidth || !img.offsetWidth)
+    return
+
+  // Zoom percentages are relative to fit. A wide screenshot may need more
+  // than 8× to display one source pixel per CSS pixel on a phone.
+  actualSize.value = Math.max(1, img.naturalWidth / img.offsetWidth)
+  zoom(scale.value)
+}
+
+const observer = new ResizeObserver(measure)
 onMounted(() => {
   observer.observe(stage.value!)
   observer.observe(image.value!)
@@ -164,6 +182,7 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
         draggable="false"
         class="max-h-full max-w-full rounded-sm phone:rounded-none"
         :style="{ transform: `translate(${x}px,${y}px) scale(${scale})` }"
+        @load="measure"
         @error="emit('error')"
       >
     </div>
@@ -179,11 +198,19 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
       <output class="w-16 text-center text-sm tabular-nums" aria-label="Image zoom">{{ Math.round(scale * 100) }}%</output>
       <button
         :class="iconButton"
-        :disabled="scale >= 8"
+        :disabled="scale >= maximum"
         aria-label="Zoom in"
         @click="zoom(scale * 1.5)"
       >
         <Icon :name="Plus" />
+      </button>
+      <button
+        :class="iconButton"
+        aria-label="Actual size"
+        title="Actual size"
+        @click="zoom(actualSize)"
+      >
+        1:1
       </button>
       <button
         :class="iconButton"

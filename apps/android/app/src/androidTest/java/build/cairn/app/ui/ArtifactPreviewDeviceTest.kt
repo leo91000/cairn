@@ -265,6 +265,34 @@ class ArtifactPreviewDeviceTest {
         }
         compose.waitUntil(15000) { screenContains(Color.GREEN) }
 
+        interruptRendererAndRetry()
+        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+    }
+
+    @Test
+    @SdkSuppress(minSdkVersion = 29)
+    fun interruptedVectorPreviewCanBeRetriedByTouch() {
+        val file = File(compose.activity.cacheDir, "interrupted.svg")
+        file.writeText(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><rect width="160" height="160" fill="red"/></svg>"""
+        )
+        try {
+            compose.setContent {
+                FileContent(file, file.name, "image/svg+xml", "image", true, {})
+            }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput { doubleClick() }
+            compose.onNodeWithText("250 %").assertExists()
+            interruptRendererAndRetry()
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            compose.onNodeWithText("100 %").assertExists()
+        } finally {
+            file.delete()
+        }
+    }
+
+    @androidx.annotation.RequiresApi(29)
+    private fun interruptRendererAndRetry() {
         fun findWebView(view: View): WebView? {
             if (view is WebView) return view
             if (view is ViewGroup)
@@ -282,8 +310,7 @@ class ArtifactPreviewDeviceTest {
         compose.waitUntil(15000) {
             compose.onAllNodesWithText("Aperçu interrompu").fetchSemanticsNodes().isNotEmpty()
         }
-        compose.onNodeWithText("Réessayer").performClick()
-        compose.waitUntil(15000) { screenContains(Color.GREEN) }
+        compose.onNodeWithText("Réessayer").performTouchInput { click() }
     }
 
     @Test

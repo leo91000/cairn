@@ -42,6 +42,7 @@ const props = defineProps<{ items: Deliverable[], initial?: string, conversation
 const emit = defineEmits<{ close: [] }>()
 const ArtifactPdf = defineAsyncComponent(() => import('./ArtifactPdf.vue'))
 const dialog = ref<HTMLDialogElement>()
+const viewer = ref<HTMLElement>()
 const selected = ref(props.initial ?? '')
 const current = computed(() => props.items.find(item => item.id === selected.value))
 const latest = computed(() => latestArtifacts(props.items))
@@ -198,6 +199,19 @@ function dismiss() {
     emit('close')
 }
 
+// Removing the gallery or hiding its toolbar can leave keyboard focus on the
+// document body. Keep shortcuts inside this dialog without interrupting inputs.
+watch([selected, full, immersive], () => {
+  if (full.value || immersive.value || document.activeElement === document.body)
+    viewer.value?.focus({ preventScroll: true })
+}, { flush: 'post' })
+
+function imageFailed() {
+  immersive.value = false
+  full.value = false
+  error.value = 'Image preview unavailable. Download the original to open it.'
+}
+
 function shortcut(event: KeyboardEvent) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !current.value || pending.value)
     return
@@ -233,7 +247,7 @@ onBeforeUnmount(() => {
       @cancel.prevent="dismiss"
       @keydown="shortcut"
     >
-      <div class="flex h-full min-h-0 flex-col">
+      <div ref="viewer" tabindex="-1" class="flex h-full min-h-0 flex-col outline-none">
         <header v-show="!immersive && !full" class="flex min-w-0 shrink-0 items-center gap-3 px-6 py-3 phone:flex-wrap phone:gap-1 phone:px-2 phone:py-2">
           <button
             v-if="current"
@@ -414,7 +428,7 @@ onBeforeUnmount(() => {
               @navigate="navigate"
               @toggle="full ? full = false : immersive = !immersive"
               @close="emit('close')"
-              @error="error = 'Image preview unavailable. Download the original to open it.'"
+              @error="imageFailed"
             />
             <div v-else-if="current.kind === 'video' || current.kind === 'audio'" class="flex size-full items-center justify-center">
               <video

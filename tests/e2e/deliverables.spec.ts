@@ -242,7 +242,7 @@ test('structured documents preview as tables, formatted data, inert pages, and v
     '</body></html>',
   ].join('')))
   await publish('Run summary', 'summary.json', 'code', encode('{"status":"ready","checks":[1,2]}'))
-  await publish('Architecture', 'architecture.svg', 'image', encode('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"><rect width="320" height="160" fill="#2f855a"/></svg>'))
+  await publish('Architecture', 'architecture.svg', 'image', encode('<svg xmlns="http://www.w3.org/2000/svg" width="4096" height="2048"><rect width="4096" height="2048" fill="#2f855a"/></svg>'))
   await publish('Animated walkthrough', 'animated.gif', 'image', await readFile('tests/fixtures/artifacts/animated.gif'))
   let tracked = false
   await page.context().route('https://example.test/**', (route) => {
@@ -288,11 +288,25 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Architecture', exact: true }).click()
   const vector = viewer.getByRole('img', { name: 'Architecture', exact: true })
-  await expect.poll(() => vector.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(320)
+  await expect.poll(() => vector.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(4096)
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-svg.png') })
 
-  await page.setViewportSize({ width: 390, height: 844 })
+  // The gallery tile and the fullscreen button lose focus when they disappear.
   const zoom = viewer.getByLabel('Image zoom')
+  await page.keyboard.press('+')
+  await expect(zoom).toHaveText('150%')
+  await viewer.getByRole('button', { name: 'Fullscreen preview' }).click()
+  await expect(viewer.getByRole('button', { name: 'Exit fullscreen' })).toBeVisible()
+  await page.keyboard.press('0')
+  await page.keyboard.press('Escape')
+  await expect(zoom).toHaveText('100%')
+  await expect(zoom).toBeVisible()
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  await viewer.getByRole('button', { name: 'Actual size' }).click()
+  await expect.poll(async () => Math.round((await vector.boundingBox())!.width)).toBe(4096)
+  await viewer.getByRole('button', { name: 'Fit image' }).click()
+
   if (browserName === 'chromium') {
     const session = await page.context().newCDPSession(page)
     const points = (distance: number) => [
@@ -324,6 +338,13 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await expect.poll(() => animation.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(64)
   const firstFrame = await animation.screenshot()
   await expect.poll(async () => !(await animation.screenshot()).equals(firstFrame)).toBe(true)
+
+  await animation.click()
+  await expect(zoom).toBeHidden()
+  await animation.dispatchEvent('error')
+  await expect(viewer.getByRole('alert')).toContainText('Image preview unavailable')
+  await expect(viewer.getByRole('link', { name: 'Download original' })).toBeVisible()
+  await expect(viewer.getByRole('button', { name: 'Close viewer' })).toBeVisible()
 })
 
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
