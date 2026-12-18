@@ -171,7 +171,7 @@ abstract class NodePlacementCases {
             compose.onNodeWithText("Atelier").performScrollTo().performClick()
             compose.onNode(hasText("Slots occupés") and hasText("3")).assertExists()
             compose.onNode(hasText("Slots libres") and hasText("0 / 2")).assertExists()
-            compose.onNodeWithText("Dernier rapport connu", substring = true).assertExists()
+            compose.onNodeWithText("Aucune mesure récente", substring = true).assertExists()
             compose.onNodeWithText("6 Gio / 8 Gio").assertExists()
         }
     }

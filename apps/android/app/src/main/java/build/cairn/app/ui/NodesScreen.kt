@@ -178,7 +178,7 @@ fun NodesScreen(
                             // Active work can exceed the current runtime pool.
                             CapacityLine("Slots occupés", node.occupiedSlots.toString())
                             Text(
-                                "Dernier rapport connu. Cette machine ne répond plus.",
+                                "Aucune mesure récente. Les valeurs d’utilisation affichées peuvent être anciennes.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

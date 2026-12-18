@@ -16,7 +16,8 @@
   display: none;
 }
 
-@container machines (width <= 660px) {
+/* The fixed columns, gaps and padding take 34.75rem. Leave room for the health badge. */
+@container machines (width <= 43rem) {
   .node-grid-heading, .node-no-usage, .node-slots, .node-agent-extra {
     display: none;
   }
@@ -47,7 +48,7 @@
   }
 }
 
-@container machines (width <= 400px) {
+@container machines (width <= 25rem) {
   .node-agents {
     flex-wrap: wrap;
     row-gap: 0.25rem;
