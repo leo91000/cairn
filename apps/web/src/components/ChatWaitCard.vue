@@ -325,7 +325,7 @@ const tones: Record<string, string> = {
           class="text-accent"
         />
         <span class="min-w-0 flex-1">
-          <span class="block truncate text-sm font-bold text-ink">{{ focus }}</span>
+          <span class="block text-sm font-bold text-ink" :class="showDetails ? 'wrap-anywhere' : 'truncate'">{{ focus }}</span>
           <span class="block text-xs wrap-anywhere" :class="problem || polled?.lastError ? 'text-danger' : 'text-muted'">{{ summary }}</span>
         </span>
         <Icon
