@@ -31,17 +31,21 @@ function bound(offset: number, imageSize: number, viewport: number) {
   return Math.max(-edge, Math.min(edge, offset))
 }
 
+function transform() {
+  return { scale: scale.value, x: x.value, y: y.value }
+}
+
 // The anchor stays under the cursor or the midpoint of the two fingers.
-function zoom(to: number, anchorX = 0, anchorY = 0, dx = 0, dy = 0) {
+function zoom(to: number, anchorX = 0, anchorY = 0, dx = 0, dy = 0, from = transform()) {
   if (!stage.value || !image.value)
     return
 
   const next = Math.max(1, Math.min(maximum.value, to))
-  const ratio = next / scale.value
+  const ratio = next / from.scale
   scale.value = next
   const viewport = stage.value.getBoundingClientRect()
-  x.value = bound(anchorX + (x.value - anchorX) * ratio + dx, fittedWidth, viewport.width)
-  y.value = bound(anchorY + (y.value - anchorY) * ratio + dy, fittedHeight, viewport.height)
+  x.value = bound(anchorX + (from.x - anchorX) * ratio + dx, fittedWidth, viewport.width)
+  y.value = bound(anchorY + (from.y - anchorY) * ratio + dy, fittedHeight, viewport.height)
 }
 
 function wheel(event: WheelEvent) {
@@ -61,6 +65,30 @@ let moved = false
 let tap: PointerEvent | undefined
 let timer: number | undefined
 
+// Browsers deliver one pointer at a time. Deriving each frame from the
+// original pair avoids accumulating rounding or clamping between the events.
+function pair() {
+  if (pointers.size !== 2)
+    return
+  const [a, b] = pointers.values()
+  if (!a || !b)
+    return
+  const [ax, ay] = relative(a)
+  const [bx, by] = relative(b)
+  return {
+    distance: Math.hypot(ax - bx, ay - by),
+    cx: (ax + bx) / 2,
+    cy: (ay + by) / 2,
+  }
+}
+
+function pinchStart() {
+  const initial = pair()
+  return initial?.distance ? { ...initial, from: transform() } : undefined
+}
+
+let pinch: ReturnType<typeof pinchStart>
+
 function cancelTap() {
   window.clearTimeout(timer)
   tap = undefined
@@ -72,6 +100,7 @@ function down(event: PointerEvent) {
 
   stage.value!.setPointerCapture(event.pointerId)
   pointers.set(event.pointerId, event)
+  pinch = pinchStart()
   start = pointers.size === 1 ? event : undefined
   moved = false
   if (!start)
@@ -96,18 +125,26 @@ function move(event: PointerEvent) {
     return
   }
 
-  if (pointers.size === 2) {
-    const other = [...pointers.values()].find(p => p.pointerId !== event.pointerId)!
-    const distance = (p: PointerEvent) => Math.hypot(other.clientX - p.clientX, other.clientY - p.clientY)
-    const [ax, ay] = relative(last)
-    const [bx, by] = relative(other)
-    if (distance(last))
-      zoom(scale.value * distance(event) / distance(last), (ax + bx) / 2, (ay + by) / 2, dx / 2, dy / 2)
+  const current = pair()
+  if (current && pinch) {
+    const {
+      distance,
+      cx,
+      cy,
+      from,
+    } = pinch
+    zoom(from.scale * current.distance / distance, cx, cy, current.cx - cx, current.cy - cy, from)
+  }
+  else {
+    pinch = pinchStart()
   }
 }
 
 function up(event: PointerEvent) {
-  if (!pointers.delete(event.pointerId) || !start)
+  if (!pointers.delete(event.pointerId))
+    return
+  pinch = pinchStart()
+  if (!start)
     return
 
   const dx = event.clientX - start.clientX
@@ -139,6 +176,7 @@ function up(event: PointerEvent) {
 function cancel() {
   cancelTap()
   pointers.clear()
+  pinch = undefined
   start = undefined
 }
 

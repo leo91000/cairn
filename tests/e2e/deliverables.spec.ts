@@ -349,10 +349,15 @@ test('structured documents preview as tables, formatted data, inert pages, and v
 
   if (browserName === 'chromium') {
     const session = await page.context().newCDPSession(page)
-    const points = (distance: number) => [
-      { x: 195 - distance, y: 360, id: 1 },
-      { x: 195 + distance, y: 360, id: 2 },
+    const points = (distance: number, center = 195) => [
+      { x: center - distance, y: 360, id: 1 },
+      { x: center + distance, y: 360, id: 2 },
     ]
+    // An asymmetric inward pinch must stay at fit even if the right pointer moves first.
+    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(50, 150) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(35, 105) })
+    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await expect(zoom).toHaveText('100%')
     await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: points(40) })
     await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: points(100) })
     await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
@@ -391,6 +396,15 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await expect.poll(() => animation.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(64)
   const firstFrame = await animation.screenshot()
   await expect.poll(async () => !(await animation.screenshot()).equals(firstFrame)).toBe(true)
+
+  const thumb = viewer.getByRole('button', { name: 'View Animated walkthrough', exact: true })
+  await thumb.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect(thumb).not.toHaveAttribute('aria-current', 'true')
+  await expect(viewer.locator('footer [aria-current=true]')).toBeFocused()
+  await page.keyboard.press('ArrowLeft')
+  await expect(thumb).toBeFocused()
+  await expect(animation).toBeVisible()
 
   await animation.click()
   await expect(zoom).toBeHidden()

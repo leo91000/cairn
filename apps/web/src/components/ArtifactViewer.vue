@@ -100,7 +100,10 @@ const immersive = ref(false)
 const strip = ref<HTMLElement>()
 
 function revealCurrent() {
-  strip.value?.querySelector('[aria-current=true]')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const thumbnail = strip.value?.querySelector<HTMLButtonElement>('[aria-current=true]')
+  if (strip.value?.contains(document.activeElement))
+    thumbnail?.focus({ preventScroll: true })
+  thumbnail?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 
 watch(position, revealCurrent, { flush: 'post' })
