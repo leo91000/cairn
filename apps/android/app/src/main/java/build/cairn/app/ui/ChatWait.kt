@@ -252,9 +252,11 @@ internal fun waitMembers(
         wakeup?.conditionJson?.takeIf { waitGroupMode(it) != null }?.get("conditions").asArray()
             ?: final?.map { it.asObject()?.get("condition") ?: JsonNull }
             ?: return emptyList()
+    // Converting the typed progress list encodes every result, including job receipts.
+    val progressByIndex = wakeup?.membersJson
     return conditions.mapIndexed { index, element ->
         val condition = element.asObject()
-        val progress = wakeup?.membersJson?.getOrNull(index).asObject()
+        val progress = progressByIndex?.getOrNull(index).asObject()
         val recorded = progress?.get("observation").asObject()
         val recordedJob =
             retired &&
