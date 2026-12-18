@@ -123,42 +123,51 @@ internal fun MachineCard(
             Modifier.fillMaxWidth().then(toggle).padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        node.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold,
-                    )
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val stacked = maxWidth.value / LocalDensity.current.fontScale < 240
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (stacked) NodeHealthPill(health)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        val tint = if (admin) signal.warning else colors.onSurfaceVariant
-                        Icon(
-                            if (native) CairnIcons.Terminal else CairnIcons.Server,
-                            null,
-                            Modifier.size(15.dp),
-                            tint,
-                        )
-                        Text(
-                            if (node.local) "Runner du master · $runtime" else runtime,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = tint,
-                        )
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                node.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                val tint = if (admin) signal.warning else colors.onSurfaceVariant
+                                Icon(
+                                    if (native) CairnIcons.Terminal else CairnIcons.Server,
+                                    null,
+                                    Modifier.size(15.dp),
+                                    tint,
+                                )
+                                Text(
+                                    if (node.local) "Runner du master · $runtime" else runtime,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tint,
+                                )
+                            }
+                        }
+                        if (!stacked) NodeHealthPill(health)
+                        if (!node.revoked)
+                            Icon(
+                                if (expanded) CairnIcons.Up else CairnIcons.Down,
+                                null,
+                                Modifier.size(18.dp),
+                                colors.onSurfaceVariant,
+                            )
                     }
                 }
-                NodeHealthPill(health)
-                if (!node.revoked)
-                    Icon(
-                        if (expanded) CairnIcons.Up else CairnIcons.Down,
-                        null,
-                        Modifier.size(18.dp),
-                        colors.onSurfaceVariant,
-                    )
             }
 
             if (node.revoked) {

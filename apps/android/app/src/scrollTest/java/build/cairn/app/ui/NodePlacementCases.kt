@@ -6,14 +6,19 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.InputMethodManager
 import android.view.inspector.WindowInspector
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsAnimationCompat
@@ -128,6 +133,38 @@ abstract class NodePlacementCases {
             assertTrue(kept)
             assertTrue(revoked)
         }
+    }
+
+    @Test
+    fun largeTextKeepsTheRunnerLabelClearOfTheHealthBadge() {
+        val node =
+            wireJson.decodeFromString<ExecutionNode>(
+                nodeWireFixture(
+                    """{"id":"$LOCAL_NODE_ID","name":"Serveur local","status":"local","local":true,"executionReady":true}"""
+                )
+            )
+        compose.setContent {
+            CompositionLocalProvider(
+                LocalDensity provides Density(LocalDensity.current.density, 2f)
+            ) {
+                CairnTheme {
+                    // A 320 dp phone with the page's 20 dp margins.
+                    Box(Modifier.width(280.dp)) {
+                        MachineCard(node, nodeHealth(node), live = true) {}
+                    }
+                }
+            }
+        }
+        val badge =
+            compose
+                .onNodeWithText("À configurer", useUnmergedTree = true)
+                .getUnclippedBoundsInRoot()
+        val runtime =
+            compose
+                .onNodeWithText("Runner du master · VM Firecracker", useUnmergedTree = true)
+                .getUnclippedBoundsInRoot()
+        assertTrue(runtime.top >= badge.bottom)
+        assertTrue(runtime.right - runtime.left >= 180.dp)
     }
 
     @Test
