@@ -318,7 +318,8 @@ async function main() {
     }
 
     if (url.pathname === '/api/session/active') {
-      json(200, { data: {} })
+      const active = Object.values(sessions).filter(session => session.interrupting)
+      json(200, { data: Object.fromEntries(active.map(session => [session.id, {}])) })
       return
     }
 
@@ -423,6 +424,20 @@ async function main() {
     }
 
     if (route[2] === '/interrupt' && config.fixtureAbortError) {
+      if (['DelayedInterruption', 'StillActive', 'NoTerminal'].includes(config.fixtureAbortError)) {
+        session.interrupting = config.fixtureAbortError !== 'NoTerminal'
+        json(200, { interrupted: true })
+        if (config.fixtureAbortError === 'DelayedInterruption') {
+          await new Promise(resolve => setTimeout(resolve, 125))
+          session.messages.push({ type: 'idle', outcome: 'interrupted' })
+          session.interrupting = false
+          await persist()
+          emit('session.execution.interrupted', { sessionID: session.id })
+        }
+
+        return
+      }
+
       const interrupted = config.fixtureAbortError === 'MessageAbortedError'
       const error = interrupted ? undefined : { type: config.fixtureAbortError, message: 'Interrupted' }
       session.messages.push({ type: 'idle', outcome: interrupted ? 'interrupted' : 'failed', error })

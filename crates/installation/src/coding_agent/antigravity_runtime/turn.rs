@@ -62,6 +62,8 @@ struct Receipt {
     #[serde(default)]
     acp: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    compact_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     last_submission_acp: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_acp_admission: Option<String>,
@@ -135,6 +137,13 @@ impl Receipt {
         atomic_write(Path::new(text(plan, "output")), self.answer.as_bytes()).await
     }
 
+    fn completion(&self) -> Value {
+        json!({
+            "type": "turn.completed",
+            "antigravityCompactSession": self.compact_session,
+        })
+    }
+
     async fn replay(&self, plan: &Value, events: &mpsc::Sender<Value>) -> Result<()> {
         self.replay_deliveries(events).await?;
         self.write_answer(plan).await?;
@@ -148,7 +157,7 @@ impl Receipt {
             )
             .await?;
         }
-        emit(events, json!({ "type": "turn.completed" })).await
+        emit(events, self.completion()).await
     }
 }
 
@@ -1256,13 +1265,17 @@ impl Turn<'_> {
 
     async fn complete(&mut self) -> Result<()> {
         self.sides.expire().await?;
+        self.receipt.compact_session = match &self.transport {
+            Transport::Acp(session) if session.compact_available => Some(session.id.clone()),
+            _ => None,
+        };
         self.receipt.complete = true;
         self.receipt.completed_attempt = self.plan["attemptId"].as_str().map(str::to_owned);
         self.receipt.save(&self.receipt_path).await?;
         if matches!(self.transport, Transport::Acp(_)) {
             // ACP has already emitted the final answer and deliveries live.
             self.receipt.write_answer(self.plan).await?;
-            emit(&self.events, json!({ "type": "turn.completed" })).await
+            emit(&self.events, self.receipt.completion()).await
         } else {
             self.receipt.replay(self.plan, &self.events).await
         }
@@ -1418,7 +1431,14 @@ async fn compact(
         atomic_write(Path::new(text(plan, "output")), b"").await?;
         item["status"] = "completed".into();
         emit(events, json!({ "type": "item.completed", "item": item })).await?;
-        emit(events, json!({ "type": "turn.completed" })).await
+        emit(
+            events,
+            json!({
+                "type": "turn.completed",
+                "antigravityCompactSession": session.compact_available.then_some(id),
+            }),
+        )
+        .await
     }
     .await;
 

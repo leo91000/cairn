@@ -4468,6 +4468,11 @@ async fn native_acp_compacts_context_without_delivering_a_message() {
     let (result, events) = run(&s, first.clone()).await;
     result.unwrap();
     let id = thread(&events);
+    let completed_turn = events
+        .iter()
+        .find(|e| e["type"] == "turn.completed")
+        .unwrap();
+    assert_eq!(completed_turn["antigravityCompactSession"], id);
     first["sessionId"] = id.clone().into();
 
     // Disk compaction skips fresh sessions even with an explicit ID and exit 0.

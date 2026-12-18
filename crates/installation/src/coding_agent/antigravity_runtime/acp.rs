@@ -162,6 +162,7 @@ fn compact_stop_tool(step: &mut Value) {
 pub(super) struct Session {
     client: Client<ChildStdin>,
     pub id: String,
+    pub compact_available: bool,
     pending: Option<Prompt>,
     next_step: i64,
     stderr: Arc<WorkerStderr>,
@@ -354,17 +355,18 @@ impl Session {
         let cwd = Path::new(text(plan, "cwd"));
         // The private native MCP configuration preserves enabledTools as well
         // as headers. No MCP servers are sent over ACP.
-        let mut compact_available = None;
+        // session/new can advertise its commands before returning the new ID.
+        let mut advertised = None;
         let opened = if mode == Mode::Side {
             client.fork_or_resume_copy(cwd, previous).await
         } else {
             let saved = (!previous.is_empty()).then_some(previous);
             client
                 .open(cwd, saved, json!([]), |event| {
-                    if mode == Mode::Compact
-                        && let Some(supported) = offers_compaction(&event, previous)
+                    if let Message::Update { session_id, .. } = &event
+                        && let Some(supported) = offers_compaction(&event, session_id)
                     {
-                        compact_available = Some(supported);
+                        advertised = Some((session_id.clone(), supported));
                     }
                 })
                 .await
@@ -379,7 +381,61 @@ impl Session {
             _ => error,
         })?;
         let id = turn::conversation_id(text(&session, "sessionId"))?.to_owned();
-        if mode == Mode::Compact {
+        let mut compact_available = advertised
+            .filter(|(owner, _)| owner == &id)
+            .map(|(_, supported)| supported);
+        let mut observe_commands = |event| {
+            if let Some(supported) = offers_compaction(&event, &id) {
+                compact_available = Some(supported);
+            }
+        };
+        let model = text(plan, "antigravityModel");
+        if !super::valid_slug(model) {
+            return Err(Error::bad("Choose an Antigravity model."));
+        }
+        let model_unavailable = || {
+            Error::conflict(
+                "The Antigravity ACP session does not offer the requested model or reasoning level.",
+            )
+        };
+        if let Some(models) = session["models"]["availableModels"].as_array()
+            && !models.is_empty()
+            && !models.iter().any(|entry| entry["modelId"] == model)
+        {
+            return Err(model_unavailable());
+        }
+        if model != text(&session["models"], "currentModelId") {
+            client
+                .call_observing(
+                    "session/set_model",
+                    json!({ "sessionId": id, "modelId": model }),
+                    &mut observe_commands,
+                )
+                .await
+                .map_err(|error| {
+                    if error.code.as_deref() == Some(crate::run_output::NATIVE_DISK_FAILURE_CODE) {
+                        error
+                    } else {
+                        model_unavailable()
+                    }
+                })?;
+        }
+        let compacting = mode == Mode::Compact;
+        let mode = if mode == Mode::Plan {
+            "plan"
+        } else {
+            "default"
+        };
+        if mode != text(&session["modes"], "currentModeId") {
+            client
+                .call_observing(
+                    "session/set_mode",
+                    json!({ "sessionId": id, "modeId": mode }),
+                    &mut observe_commands,
+                )
+                .await?;
+        }
+        if compacting {
             // agy can advertise commands immediately before or after resume.
             // Never send a slash command as ordinary model input on old nodes.
             let supported = tokio::time::timeout(Duration::from_secs(5), async {
@@ -402,52 +458,10 @@ impl Session {
                 ));
             }
         }
-        let model = text(plan, "antigravityModel");
-        if !super::valid_slug(model) {
-            return Err(Error::bad("Choose an Antigravity model."));
-        }
-        let model_unavailable = || {
-            Error::conflict(
-                "The Antigravity ACP session does not offer the requested model or reasoning level.",
-            )
-        };
-        if let Some(models) = session["models"]["availableModels"].as_array()
-            && !models.is_empty()
-            && !models.iter().any(|entry| entry["modelId"] == model)
-        {
-            return Err(model_unavailable());
-        }
-        if model != text(&session["models"], "currentModelId") {
-            client
-                .call(
-                    "session/set_model",
-                    json!({ "sessionId": id, "modelId": model }),
-                )
-                .await
-                .map_err(|error| {
-                    if error.code.as_deref() == Some(crate::run_output::NATIVE_DISK_FAILURE_CODE) {
-                        error
-                    } else {
-                        model_unavailable()
-                    }
-                })?;
-        }
-        let mode = if mode == Mode::Plan {
-            "plan"
-        } else {
-            "default"
-        };
-        if mode != text(&session["modes"], "currentModeId") {
-            client
-                .call(
-                    "session/set_mode",
-                    json!({ "sessionId": id, "modeId": mode }),
-                )
-                .await?;
-        }
         Ok(Self {
             client,
             id,
+            compact_available: compact_available == Some(true),
             pending: None,
             next_step: 0,
             stderr,
@@ -684,6 +698,9 @@ impl Session {
     }
 
     pub async fn events(&mut self, message: Message) -> Result<Vec<Event>> {
+        if let Some(supported) = offers_compaction(&message, &self.id) {
+            self.compact_available = supported;
+        }
         match message {
             Message::Request { id, method, params } => {
                 self.client.respond(id, method, params).await?;

@@ -90,7 +90,10 @@ it is not queued, acknowledged or added to the transcript.
     Code answers after the command's result. The execution waits for it, up to five seconds,
     so the run shows the compacted estimate. A report requested before a later measured
     response is ignored, as it describes the older context.
-  - Antigravity resumes the saved session with tools disabled and sends the native
+  - Antigravity offers compaction only when the last successful turn observed
+    the ACP command in that exact session. Older sessions without that observation
+    need another ordinary turn on a supporting CLI. The adapter checks again
+    when reopening the saved session with tools disabled and sends the native
     `/compact` command only if ACP advertises it. On 1.6.0, success returns
     `end_turn` and positive output tokens with no assistant message or error.
     The next request begins with a context summary. Restrictions requiring

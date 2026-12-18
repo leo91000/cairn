@@ -744,15 +744,17 @@ async fn chat_compaction_matches_public_mcp_and_installation_tools() {
             .unwrap();
         let (target, _) = active_run(&s, &agent).await;
         let run_id = target["chatId"].as_str().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
         s.store
             .change_run(
                 run_id,
                 cairn_installation::runs::RunChanges {
                     status: Some(cairn_installation::run_status::RunStatus::Succeeded),
-                    session_id: Some(Some("native-session".into())),
+                    session_id: Some(Some(session.clone())),
                     summary: Some("Last reply".into()),
                     finished_at: Some(Some(500)),
                     boundary: Some(json!({
+                        "antigravityCompactSession": (provider == "antigravity").then_some(&session),
                         "contextUsage": {
                             "contextTokens": 150_000,
                             "contextWindow": 200_000,

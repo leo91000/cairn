@@ -285,7 +285,16 @@ impl<W: AsyncWrite + Unpin> Client<W> {
     }
 
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        self.call_with_events(method, params, SETUP_TIMEOUT, |_| {})
+        self.call_observing(method, params, |_| {}).await
+    }
+
+    pub async fn call_observing(
+        &mut self,
+        method: &str,
+        params: Value,
+        on_event: impl FnMut(Message) + Send,
+    ) -> Result<Value> {
+        self.call_with_events(method, params, SETUP_TIMEOUT, on_event)
             .await?
             .map_err(|error| method_failure(method, &error))
     }

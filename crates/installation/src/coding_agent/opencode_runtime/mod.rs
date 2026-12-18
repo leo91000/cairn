@@ -33,6 +33,8 @@ use tokio::{
 /// native test before validation (scripts/release/cli-updates.mjs).
 pub const MINIMUM: &str = "2.6.4";
 const LIMIT: usize = 16_000_000;
+// V1 reads config/opencode/AGENTS.md on rollback alongside its own system prompt.
+const CONFIG_DIR: &str = "config-v2/opencode";
 
 const API_PROVIDERS: &[&str] = &[
     "opencode",
@@ -82,7 +84,7 @@ pub fn isolate(env: &mut Environment, home: &Path) {
     );
     env.insert(
         "OPENCODE_CONFIG_DIR".into(),
-        home.join("config/opencode").to_string_lossy().into_owned(),
+        home.join(CONFIG_DIR).to_string_lossy().into_owned(),
     );
 }
 
@@ -93,7 +95,7 @@ fn environment(config: &Config, home: &Path) -> Environment {
     isolate(&mut env, home);
     for (variable, directory) in [
         ("XDG_DATA_HOME", "data"),
-        ("XDG_CONFIG_HOME", "config"),
+        ("XDG_CONFIG_HOME", "config-v2"),
         ("XDG_CACHE_HOME", "cache"),
         ("XDG_STATE_HOME", "state"),
     ] {

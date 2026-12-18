@@ -1935,6 +1935,45 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
 }
 
 #[tokio::test]
+async fn antigravity_compaction_requires_this_sessions_advertisement() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "agentId": "agent",
+                "nativeProvenanceUnknown": false,
+            }))?;
+            let session = id();
+            db.add_run_fixture(&json!({
+                "chatId": "chat",
+                "createdAt": 0,
+                "status": "succeeded",
+                "sessionId": session,
+                "snapshot": { "agent": { "provider": "antigravity" } },
+            }))?;
+            for observed in [None, Some(id()), Some(session.clone())] {
+                db.update_run_boundary("chat", &json!({ "antigravityCompactSession": observed }))?;
+                let available = observed.as_ref() == Some(&session);
+                let state = view(db, chat(db, "chat")?)?["compaction"].clone();
+                assert_eq!(state["supported"], available);
+                assert_eq!(state["available"], available);
+                let card = db.active_conversation_runs()?.remove("chat").unwrap();
+                assert_eq!(antigravity_offers_compaction(&card), available);
+                if !available {
+                    let err =
+                        compact(db, "chat", &crate::native::policy::Origin::default()).unwrap_err();
+                    assert_eq!(err.message, state["reason"]);
+                }
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn antigravity_compaction_respects_frozen_terminal_restrictions() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();
@@ -1945,11 +1984,13 @@ async fn antigravity_compaction_respects_frozen_terminal_restrictions() {
                 "agentId": "agent",
                 "nativeProvenanceUnknown": false,
             }))?;
+            let session = id();
             db.add_run_fixture(&json!({
                 "chatId": "chat",
                 "createdAt": 0,
                 "status": "succeeded",
-                "sessionId": id(),
+                "sessionId": session,
+                "antigravityCompactSession": session,
                 "snapshot": {
                     "agent": { "provider": "antigravity" },
                     "nativeConfiguration": {

@@ -308,7 +308,7 @@ struct Turn<'a> {
     finished_items: HashSet<String>,
     wire_counter: u64,
     resumed_prompt: Option<String>,
-    abort_confirmed: bool,
+    interrupt_requested: bool,
     started: bool,
     settling: bool,
 }
@@ -471,7 +471,18 @@ impl Turn<'_> {
                 "OpenCode lost contact with background work during restart. Check the workspace and send a new message before repeating any actions.",
             ));
         }
-        let messages = self.messages().await?;
+        // An enqueued item cannot also be in the transcript. In particular,
+        // never search years of history for a first prompt still in the inbox.
+        let messages = if self
+            .receipt
+            .submissions
+            .iter()
+            .all(|(_, wire)| queued.contains(wire))
+        {
+            Vec::new()
+        } else {
+            self.messages().await?
+        };
         let mut received = HashSet::new();
         for row in messages.iter().filter(|row| row["type"] == "user") {
             self.observe_user(row)?;
@@ -796,7 +807,7 @@ impl Turn<'_> {
                 emit(&self.events, json!({ "type": "turn.started" })).await?;
             }
             "session.execution.succeeded" => return self.settle_when_idle().await,
-            "session.execution.interrupted" if !self.abort_confirmed => {
+            "session.execution.interrupted" if !self.interrupt_requested => {
                 return Err(Error::bad_gateway("OpenCode execution stopped."));
             }
             "session.execution.failed" => {
@@ -933,11 +944,20 @@ impl Turn<'_> {
             let messages = page["data"]
                 .as_array_mut()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
-            let reached_start = self
-                .receipt
-                .submissions
-                .first()
-                .is_some_and(|(_, wire)| messages.iter().any(|row| row["id"] == wire.as_str()));
+            // The first POST may never have reached OpenCode. Transcript
+            // order is newest first, so stop once we reach earlier input.
+            let reached_start = messages.iter().any(|row| {
+                self.receipt
+                    .submissions
+                    .first()
+                    .is_some_and(|(_, wire)| row["id"] == wire.as_str())
+                    || (row["type"] == "user"
+                        && self
+                            .receipt
+                            .submitted_at
+                            .zip(row["time"]["created"].as_i64())
+                            .is_some_and(|(submitted, created)| created < submitted))
+            });
             let empty = messages.is_empty();
             for row in messages.iter_mut() {
                 if let Some(fields) = row.as_object_mut() {
@@ -975,7 +995,7 @@ impl Turn<'_> {
                 .iter()
                 .position(|row| row["id"] == wire.as_str() && row["type"] == "user")
         };
-        if self.abort_confirmed && current.and_then(position).is_none() {
+        if self.interrupt_requested && current.and_then(position).is_none() {
             return Err(Error::bad_gateway("OpenCode execution stopped."));
         }
 
@@ -1012,6 +1032,15 @@ impl Turn<'_> {
                 return Err(native_error(error, self.plan["backend"] == "native"));
             }
             if terminal.is_some_and(|idle| idle["outcome"] == "interrupted") {
+                if self.interrupt_requested
+                    && current == Some(wire)
+                    && latest_work.first().is_some_and(|row| row["type"] == "idle")
+                {
+                    return Err(crate::coding_agent::stopped(
+                        502,
+                        "OpenCode execution stopped.",
+                    ));
+                }
                 return Ok(false);
             }
             if latest_work.len() < turn.len() && (terminal.is_none() || latest.is_none()) {
@@ -1192,13 +1221,17 @@ async fn execute(
     }
     // V2 prompts carry user text and files only. Load managed instructions
     // through the isolated global instruction file on every server start.
-    let directory = home.join("config/opencode");
+    let instructions = text(&plan, "instructions").as_bytes();
+    // OpenCode silently drops larger guidance files. Never start a turn
+    // without the managed instructions that were frozen for it.
+    if instructions.len() > 512 * 1024 {
+        return Err(Error::bad(
+            "OpenCode instructions exceed 512 KiB. Shorten agent instructions or remove skills before retrying.",
+        ));
+    }
+    let directory = home.join(super::CONFIG_DIR);
     crate::skills::private_dir(&directory).await?;
-    atomic_write(
-        &directory.join("AGENTS.md"),
-        text(&plan, "instructions").as_bytes(),
-    )
-    .await?;
+    atomic_write(&directory.join("AGENTS.md"), instructions).await?;
     let server = tokio::select! {
         result = crate::performance::wait(
             "opencode_startup",
@@ -1274,7 +1307,7 @@ async fn execute(
         finished_items: HashSet::new(),
         wire_counter: 0,
         resumed_prompt: None,
-        abort_confirmed: false,
+        interrupt_requested: false,
         started: false,
         settling: false,
     };
@@ -1302,17 +1335,22 @@ async fn execute(
                 }
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
-                turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
-                if turn.abort_confirmed && turn.settle_when_idle().await? {
-                    return turn.complete().await;
+                turn.interrupt_requested = matches!(confirmed, Ok(Ok(true)));
+                // The HTTP reply only acknowledges the request. The outer
+                // cancellation deadline bounds this drain. Only an idle,
+                // durably interrupted submission can certify a pause.
+                loop {
+                    if turn.drain_for_pause(&mut stream).await? {
+                        return turn.complete().await;
+                    }
+                    if !turn.interrupt_requested {
+                        return Err(Error::bad_gateway("OpenCode execution stopped."));
+                    }
+                    if turn.settle_when_idle().await? {
+                        return turn.complete().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
                 }
-                if turn.drain_for_pause(&mut stream).await? {
-                    return turn.complete().await;
-                }
-                if !turn.abort_confirmed {
-                    return Err(Error::bad_gateway("OpenCode execution stopped."));
-                }
-                return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
             }
             _ = timer.tick() => {
                 turn.poll_inbox().await?;

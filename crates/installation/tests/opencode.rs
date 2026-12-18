@@ -390,6 +390,68 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
 }
 
 #[tokio::test]
+async fn missing_or_queued_first_prompt_recovers_beyond_the_turn_history_limit() {
+    for queued in [true, false] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let mut input = plan(&root, "New prompt");
+        input["opencodeConfig"] = json!({ "fixtureStopAfterEnqueue": true });
+        let (result, events) = run(&s, input.clone()).await;
+        assert!(result.unwrap_err().message.contains("503"));
+        let session = events
+            .iter()
+            .find(|e| e["type"] == "thread.started")
+            .unwrap()["thread_id"]
+            .clone();
+        let path = Provider::Opencode
+            .driver()
+            .home(&s, "protocol-test")
+            .join("data/opencode/fixture-sessions.json");
+        let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let saved = &mut history[session.as_str().unwrap()];
+        let original_id = saved["pending"]["id"].clone();
+        if !queued {
+            saved["pending"] = Value::Null;
+        }
+        saved["messages"] = Value::Array(
+            (0..2100)
+                .map(|i| {
+                    json!({
+                        "id": format!("msg_old{i}"),
+                        "type": "user",
+                        "time": { "created": i },
+                    })
+                })
+                .collect(),
+        );
+        std::fs::write(&path, history.to_string()).unwrap();
+        input["sessionId"] = session.clone();
+        input["execution"]["recovery"] = true.into();
+        input["opencodeConfig"] = json!({});
+        run(&s, input).await.0.unwrap();
+        let history: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let messages = history[session.as_str().unwrap()]["messages"]
+            .as_array()
+            .unwrap();
+        assert_eq!(messages[2100]["id"], original_id);
+        assert_eq!(messages.len(), 2103);
+    }
+}
+
+#[tokio::test]
+async fn oversized_managed_instructions_fail_before_native_admission() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "Keep all instructions");
+    input["instructions"] = "é".repeat(256 * 1024 + 1).into();
+    let (result, events) = run(&s, input).await;
+    assert!(result.unwrap_err().message.contains("512 KiB"));
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
 async fn a_new_turn_discards_withdrawn_steering_before_waking_the_native_session() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -502,7 +564,7 @@ async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
                 "status": "running",
                 "sessionID": session,
                 "time": { "started": receipt["submittedAt"] },
-            })
+            });
         }
         "queued" => saved["pending"] = notice,
         "promoted" => messages.push(notice),
@@ -961,6 +1023,9 @@ async fn cancellation_stops_a_busy_native_turn() {
         ("APIError", false),
         ("MessageAbortedError", true),
         ("APIError", true),
+        ("DelayedInterruption", true),
+        ("StillActive", true),
+        ("NoTerminal", true),
     ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
@@ -1004,7 +1069,8 @@ async fn cancellation_stops_a_busy_native_turn() {
         assert_eq!(
             stopped.code.as_deref()
                 == Some(cairn_installation::background_jobs::environment::ADAPTER_STOPPED),
-            error == "MessageAbortedError"
+            matches!(error, "MessageAbortedError" | "DelayedInterruption"),
+            "{error}: {stopped:?}"
         );
     }
 }
@@ -1099,6 +1165,8 @@ async fn legacy_turn(
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", home)
         .env("XDG_DATA_HOME", home.join("data"))
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("OPENCODE_CONFIG_DIR", home.join("config/opencode"))
         .env("OPENCODE_SERVER_PASSWORD", &password)
         .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
         .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
@@ -1143,6 +1211,7 @@ async fn legacy_turn(
         format!("/session/{session}/message"),
         json!({
             "model": { "providerID": "fixture", "modelID": "fixture-model" },
+            "system": "Current legacy instructions.",
             "parts": [{ "type": "text", "text": prompt }],
         }),
     )
@@ -1456,6 +1525,8 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
             messages.contains("Reply with the local model result")
                 && messages.contains("Native OpenCode local model passed.")
                 && messages.contains("Rollback prompt.")
+                && messages.contains("Current legacy instructions.")
+                && !messages.contains("Managed instruction for native test.")
         }));
     }
     if let Ok(binary) = std::env::var("OPENCODE_NATIVE_RESUME_BIN") {

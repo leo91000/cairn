@@ -101,6 +101,12 @@ A shell launcher removes inline model and MCP configuration and listener
 passwords before running the configured shell (Bash by default), including
 for newly created and resumed subagents. OpenCode still requires YOLO access.
 
+OpenCode v2 managed instructions live under `config-v2/opencode`, separate
+from the older CLI's configuration directory. The adapter rejects instructions
+over 512 KiB before inference because the CLI silently skips larger files.
+A pause requires a durable interruption marker after native work becomes idle.
+An HTTP acknowledgement alone leaves the pause unconfirmed.
+
 ### Session upgrades and rollback
 
 Keep the entire private OpenCode run directory when moving a conversation,
