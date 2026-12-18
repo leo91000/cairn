@@ -240,6 +240,9 @@ class ArtifactPreviewDeviceTest {
             compose.waitUntil(15000) {
                 screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2
             }
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput { swipeLeft() }
+            compose.waitForIdle()
+            assertTrue(screenColorCount(Color.RED, Color.BLUE) > originalPixels * 2)
             compose.onNodeWithContentDescription("Ajuster à l’écran").performClick()
             compose.onNodeWithTag("artifact-image-gestures").performTouchInput {
                 pinch(

@@ -789,18 +789,18 @@ internal fun FileContent(
     val extension = name.substringAfterLast('.', "").lowercase()
     when {
         mime == "image/svg+xml" || (mime == "image/gif" && active) -> {
-            var document by remember(current) { mutableStateOf<String?>(null) }
+            var document by remember(current) { mutableStateOf<EmbeddedImage?>(null) }
             LaunchedEffect(current) {
                 document =
                     withContext(Dispatchers.IO) {
                         val limit = if (mime == "image/gif") 20L else 4L
                         if (current.length() <= limit * 1024 * 1024)
-                            imageDocument(current.readBytes(), mime)
-                        else ""
+                            embeddedImage(current.readBytes(), mime)
+                        else EmbeddedImage("", null)
                     }
             }
-            document?.let {
-                if (it.isEmpty() && mime == "image/gif")
+            document?.let { preview ->
+                if (preview.html.isEmpty() && mime == "image/gif")
                     Column(Modifier.fillMaxSize()) {
                         Box(Modifier.weight(1f)) {
                             NativeImage(current, name, active, zoomChanged, actions)
@@ -812,19 +812,26 @@ internal fun FileContent(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                else if (it.isEmpty())
+                else if (preview.html.isEmpty())
                     Page {
                         Text("Image trop volumineuse pour un aperçu. Enregistrez-la pour l’ouvrir.")
                     }
                 else
                     InertWebPage(
-                        it,
+                        preview.html,
                         name,
                         onInterrupted = {
                             if (actions?.immersive == true) actions.toggle()
                         },
                     ) { image ->
-                        ZoomableImage(active, zoomChanged, actions = actions, content = image)
+                        ZoomableImage(
+                            active,
+                            zoomChanged,
+                            preview.aspect,
+                            actions,
+                            preview.cssWidth,
+                            image,
+                        )
                     }
             }
         }

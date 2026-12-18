@@ -1,6 +1,8 @@
 package build.cairn.app.ui
 
+import android.graphics.BitmapFactory
 import android.util.Base64
+import android.util.Xml
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -25,11 +27,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.center
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
@@ -37,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.toSize
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlin.math.roundToInt
+import org.xmlpull.v1.XmlPullParser
 
 internal data class TablePreview(
     val rows: List<List<String>>,
@@ -127,13 +132,61 @@ internal fun DelimitedTable(table: TablePreview) {
         )
 }
 
+// A WebView fills the viewport, but its centered image may be much smaller.
+// GIFs retain their intrinsic CSS size. SVGs scale to fit and need only a ratio.
+internal data class EmbeddedImage(val html: String, val aspect: Float?, val cssWidth: Float? = null)
+
+internal fun embeddedImage(bytes: ByteArray, mediaType: String): EmbeddedImage {
+    val html = imageDocument(bytes, mediaType)
+    if (mediaType == "image/gif") {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return EmbeddedImage(html, null)
+        val width = bounds.outWidth.toFloat()
+        return EmbeddedImage(html, width / bounds.outHeight, width)
+    }
+
+    return EmbeddedImage(html, svgAspect(bytes))
+}
+
+private fun svgAspect(bytes: ByteArray): Float? {
+    // Read only root geometry. The WebView still receives the original bytes as an image.
+    val root = Xml.newPullParser()
+    try {
+        root.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+        root.setInput(bytes.inputStream(), null)
+        if (root.nextTag() != XmlPullParser.START_TAG || root.name != "svg") return null
+    } catch (_: org.xmlpull.v1.XmlPullParserException) {
+        return null
+    } catch (_: java.io.IOException) {
+        return null
+    }
+
+    fun dimension(name: String) =
+        root.getAttributeValue(null, name)?.trim()?.removeSuffix("px")?.toFloatOrNull()
+    fun ratio(width: Float?, height: Float?): Float? {
+        if (width == null || height == null || width <= 0 || height <= 0) return null
+        return (width / height).takeIf { it.isFinite() && it > 0 }
+    }
+    ratio(dimension("width"), dimension("height"))?.let {
+        return it
+    }
+    val viewBox =
+        root.getAttributeValue(null, "viewBox")?.trim()?.split(Regex("[,\\s]+"), limit = 5)
+    if (viewBox?.size != 4) return null
+    return ratio(viewBox[2].toFloatOrNull(), viewBox[3].toFloatOrNull())
+}
+
 /** Displays SVG or animated GIF bytes as an image, without interpreting them as HTML. */
 internal fun imageDocument(bytes: ByteArray, mediaType: String): String {
     require(mediaType in listOf("image/svg+xml", "image/gif"))
     val data = Base64.encodeToString(bytes, Base64.NO_WRAP)
+    val fit =
+        if (mediaType == "image/svg+xml") "width:100%;height:100vh;object-fit:contain"
+        else "max-width:100%;max-height:100vh"
     return "<!doctype html><meta name=\"viewport\" content=\"width=device-width\">" +
         "<body style=\"margin:0;display:grid;place-items:center;min-height:100vh\">" +
-        "<img alt=\"\" style=\"max-width:100%;max-height:100vh\" src=\"data:$mediaType;base64,$data\">"
+        "<img alt=\"\" style=\"$fit\" src=\"data:$mediaType;base64,$data\">"
 }
 
 // Keep each text layout small, including when a minifier emits a single long line.
@@ -227,21 +280,33 @@ internal fun ZoomableImage(
     zoomChanged: (Boolean) -> Unit,
     aspect: Float? = null,
     actions: ImageActions? = null,
+    cssWidth: Float? = null,
     content: @Composable (Modifier) -> Unit,
 ) {
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
+    val density = LocalDensity.current.density
 
     fun adjust(target: Float, focus: Offset = Offset.Unspecified, pan: Offset = Offset.Zero) {
         val next = target.coerceIn(1f, 8f)
         val size = viewport.toSize()
         val anchor = if (focus.isSpecified) focus - size.center else Offset.Zero
         val shifted = anchor + (offset - anchor) * (next / scale) + pan
-        val width = aspect?.let { minOf(size.width, size.height * it) } ?: size.width
-        val height = aspect?.let { minOf(size.height, size.width / it) } ?: size.height
-        val maxX = ((width * next - size.width) / 2).coerceAtLeast(0f)
-        val maxY = ((height * next - size.height) / 2).coerceAtLeast(0f)
+        val fitted =
+            if (aspect != null) {
+                val width =
+                    minOf(size.width, size.height * aspect, cssWidth?.times(density) ?: size.width)
+                Size(width, width / aspect)
+            } else null
+
+        // For an SVG without usable geometry, keep its center inside the viewport.
+        fun edge(length: Float?, available: Float): Float =
+            if (length != null) ((length * next - available) / 2).coerceAtLeast(0f)
+            else available * minOf(next - 1f, 1f) / 2
+
+        val maxX = edge(fitted?.width, size.width)
+        val maxY = edge(fitted?.height, size.height)
         offset = Offset(shifted.x.coerceIn(-maxX, maxX), shifted.y.coerceIn(-maxY, maxY))
         scale = next
     }

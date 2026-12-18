@@ -111,6 +111,19 @@ class ArtifactPreviewsTest {
     }
 
     @Test
+    fun embeddedImageGeometryMatchesThePreview() {
+        val bytes = javaClass.getResourceAsStream("/animated.gif")!!.use { it.readBytes() }
+        val gif = embeddedImage(bytes, "image/gif")
+        assertEquals(64f, gif.cssWidth)
+        assertEquals(1f, gif.aspect)
+        fun vector(root: String) = embeddedImage(root.toByteArray(), "image/svg+xml").aspect
+        assertEquals(2f, vector("""<svg width="320px" height="160"/>"""))
+        assertEquals(0.5f, vector("""<svg viewBox="0, 0, 100, 200"/>"""))
+        assertNull(vector("""<svg viewBox="0 0 0 0"/>"""))
+        assertNull(vector("unreadable"))
+    }
+
+    @Test
     fun tablesShowEveryCell() {
         compose.setContent {
             DelimitedTable(parseDelimited("Region,Revenue\nNorth,\"1,200\"\n", ','))

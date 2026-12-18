@@ -229,12 +229,19 @@ function shortcut(event: KeyboardEvent) {
   if ((event.target as Element).closest('input, textarea, select, video, audio, [role="combobox"], [role="listbox"]'))
     return
 
-  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight')
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    const target = event.target as HTMLElement
+    if (latest.value.length < 2 || (target.scrollWidth > target.clientWidth && getComputedStyle(target).overflowX === 'auto'))
+      return
     navigate(event.key === 'ArrowRight' ? 1 : -1)
-  else if (image.value && ['+', '=', '-', '0'].includes(event.key))
+  }
+  else if (image.value && ['+', '=', '-', '0'].includes(event.key)) {
     image.value.adjust(event.key === '0' ? 0 : event.key === '-' ? 1 / 1.5 : 1.5)
-  else
+  }
+  else {
     return
+  }
+
   event.preventDefault()
 }
 
@@ -396,6 +403,14 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </Modal>
+        <p
+          v-if="state.toast"
+          role="status"
+          aria-live="polite"
+          class="m-0! shrink-0 border-y border-line px-5 py-2 text-xs text-muted"
+        >
+          {{ state.toast }}
+        </p>
         <ArtifactSharing v-if="current && sharing && !full && !immersive" :key="current.id" :item="current" />
         <div
           :key="current?.id"
@@ -489,7 +504,13 @@ onBeforeUnmount(() => {
             <article v-else-if="current.kind === 'markdown'" class="mx-auto max-w-3xl rounded-xl bg-surface p-8 phone:p-4">
               <Markdown :content="content" :resolve-artifact="resolveDocumentImage" />
             </article>
-            <div v-else-if="table && !source" class="max-h-full overflow-auto rounded-lg border border-line bg-surface">
+            <div
+              v-else-if="table && !source"
+              tabindex="0"
+              role="region"
+              aria-label="Table preview"
+              class="max-h-full overflow-auto rounded-lg border border-line bg-surface"
+            >
               <table class="min-w-full border-collapse text-xs" :aria-label="current.title">
                 <thead v-if="table.rows.length" class="sticky top-0 bg-surface">
                   <tr>

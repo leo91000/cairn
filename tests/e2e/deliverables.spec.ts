@@ -268,6 +268,12 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await expect(table.getByRole('row').nth(1).getByRole('cell')).toHaveText(['North', '1,200', 'Steady, "strong"'])
   await expect(table.getByRole('row').nth(2).getByRole('cell').nth(2)).toHaveText('New\nstores')
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-csv-table.png') })
+  const tablePane = viewer.getByRole('region', { name: 'Table preview' })
+  await table.evaluate(element => element.style.minWidth = '2200px')
+  await tablePane.focus()
+  await page.keyboard.press('ArrowRight')
+  await expect.poll(() => tablePane.evaluate(element => element.scrollLeft)).toBeGreaterThan(0)
+  await expect(table).toBeVisible()
   await viewer.getByRole('button', { name: 'Source', exact: true }).click()
   await expect(viewer.locator('pre')).toContainText('North,"1,200"')
   await expect(table).toBeHidden()
@@ -290,11 +296,21 @@ test('structured documents preview as tables, formatted data, inert pages, and v
 
   await page.evaluate(() => {
     Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: async (value: string) => { document.body.dataset.copied = value } },
+      value: {
+        writeText: async (value: string) => {
+          if (document.body.dataset.copied)
+            throw new DOMException('Denied', 'NotAllowedError')
+          document.body.dataset.copied = value
+        },
+      },
     })
   })
   await viewer.getByRole('button', { name: 'Copy source' }).click()
   await expect(page.locator('body')).toHaveAttribute('data-copied', /<h1>Launch ready<\/h1>/)
+
+  await expect(viewer.getByRole('status')).toHaveText('Source copied.')
+  await viewer.getByRole('button', { name: 'Copy source' }).click()
+  await expect(viewer.getByRole('status')).toContainText('Could not copy the source')
 
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Run summary', exact: true }).click()
