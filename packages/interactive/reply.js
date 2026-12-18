@@ -1464,6 +1464,12 @@ export default (function interactive(input) {
     }
   }
 
+  function validCell(column, value) {
+    if (column.type === 'number')
+      return number(value) && value >= (column.min ?? -1e12) && value <= (column.max ?? 1e12)
+    return !column.required || !!value?.trim()
+  }
+
   function gridChanges(state, rowKeys, columns, out) {
     const changes = new Map()
     out.review = []
@@ -1480,9 +1486,7 @@ export default (function interactive(input) {
         applied.add(key)
         const raw = string(change.value, 200, true)
         const value = column.type === 'number' ? (/^-?\d+(?:[.,]\d+)?$/.test(raw) ? Number(raw.replace(',', '.')) : null) : raw
-        const valid = column.type === 'number'
-          ? number(value) && value >= (column.min ?? -1e12) && value <= (column.max ?? 1e12)
-          : !column.required || !!raw.trim()
+        const valid = validCell(column, value)
         if (pending) {
           if (!valid)
             issue(`Check ${change.row} · ${column.label}`)
@@ -1572,6 +1576,8 @@ export default (function interactive(input) {
               path = `${location}.columns[${j}].formula`
             const initial = evaluate(column.formula === undefined ? cell : column.formula, column.type)
             const value = changes.has(key) ? changes.get(key) : initial
+            if (column.editable && !validCell(column, value))
+              issue(`Check ${row.id} · ${column.label}`)
             rowScope[column.id] = { value, type: column.type }
             const review = out.review.find(change => change.row === row.id && change.column === column.id)
             if (review)
@@ -2513,6 +2519,8 @@ export default (function interactive(input) {
     if (typeof request.text === 'string')
       return JSON.stringify(parts(request.text))
     path = 'source'
+    if (typeof request.source === 'string')
+      request.source = request.source.replace(/\r\n/g, '\n')
     const doc = parse(request.source, limits.source)
     check(record(doc), 'provide a document')
     summary = string(doc.summary, 500, false, 'summary')

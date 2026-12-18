@@ -211,3 +211,65 @@ describe('agent repair locations and handoff', () => {
     }]).error).toContain('nodes[0].events[1].bad')
   })
 })
+
+describe('snapshot handoff integrity', () => {
+  it('uses the same revision in direct and embedded previews', () => {
+    const source = JSON.stringify(examples[1], null, 2).replaceAll('\n', '\r\n')
+    const text = `\`\`\`cairn-ui\n${source}\n\`\`\``
+    const { parts } = JSON.parse(interactive(JSON.stringify({ text })))
+    const report = raw => JSON.parse(interactive(JSON.stringify({ source: raw })))
+    expect(report(parts[0].source).review).toEqual(report(source).review)
+    expect(report(source).valid).toBe(true)
+  })
+
+  it('rejects invalid effective cells until corrected, even after input changes', () => {
+    const nodes = [
+      {
+        kind: 'number',
+        id: 'n',
+        label: 'Count',
+        min: 0,
+        max: 30,
+        value: 5,
+      },
+      {
+        kind: 'table',
+        id: 't',
+        label: 'Order',
+        source: 'Example',
+        columns: [
+          {
+            id: 'name',
+            type: 'string',
+            label: 'Name',
+            editable: true,
+            required: true,
+          },
+          {
+            id: 'cost',
+            type: 'number',
+            label: 'Price',
+            editable: true,
+            min: 1,
+            max: 10,
+          },
+        ],
+        rows: [{ id: 'a', cells: ['', ['get', 'n']] }],
+      },
+    ]
+    const doc = {
+      version: 1,
+      id: 'validation',
+      summary: 'Sample',
+      nodes,
+    }
+    expect(run(doc).valid).toBe(false)
+    const name = { row: 'a', column: 'name', value: 'Apple' }
+    expect(run(doc, { t: { committed: [name] } }).valid).toBe(true)
+    const result = run(doc, { n: 20, t: { committed: [name] } })
+    expect(result.draft).toBe('')
+    expect(result.errors.t).toContain('Price')
+    const cost = { row: 'a', column: 'cost', value: '7' }
+    expect(run(doc, { n: 20, t: { committed: [name, cost] } }).valid).toBe(true)
+  })
+})
