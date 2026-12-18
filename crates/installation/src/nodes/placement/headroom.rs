@@ -436,6 +436,20 @@ mod tests {
                 );
                 assert_eq!(request.sized_resources(&node, Some(&pressure)).unwrap().disk_mi_b, expected);
             }
+            let source = tempfile::tempdir()?;
+            let project = source.path().join("workspace");
+            std::fs::create_dir(&project)?;
+            std::fs::File::create(project.join("large"))?.set_len(5 * gib)?;
+            let bound = crate::nodes::workspace::prepared_seed_bound(source.path(), &project, 0)?;
+            let mut vm = node.clone();
+            vm["capabilities"]["backend"] = "firecracker".into();
+            for (expired, native_size, vm_size) in [(true, 16384, 32768), (false, 4096, 4096)] {
+                let run = json!({"environmentExpired":expired, "resources":{"diskMiB":4096}});
+                let mut request = super::super::Request::new(&run, &Value::Null, &Value::Null);
+                request.preparation = super::super::PreparationProof::Measured(bound);
+                assert_eq!(request.sized_resources(&node, Some(&pressure)).unwrap().disk_mi_b, native_size);
+                assert_eq!(request.sized_resources(&vm, None).unwrap().disk_mi_b, vm_size);
+            }
             assert_eq!(select(db, &node, &attempts, 2, &excluded)?, None);
             assert_eq!(select(db, &node, &attempts, 3, &excluded)?, None, "no live native authority");
             let mut agent = db.agent(MAIN_AGENT_ID)?.unwrap();

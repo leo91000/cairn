@@ -265,8 +265,11 @@ impl<'a> Request<'a> {
     }
 
     fn prior_disk_mib(&self) -> Option<u64> {
-        // A fenced first attempt left no disk or grant to preserve.
-        if self.checkpoint["nativePreparationRefusedNode"].is_string() {
+        // Neither a retired environment nor a fenced first attempt has a
+        // live grant to preserve, even if the previous placement is recorded.
+        if self.run["environmentExpired"] == true
+            || self.checkpoint["nativePreparationRefusedNode"].is_string()
+        {
             return None;
         }
         self.run["resources"]["diskMiB"]

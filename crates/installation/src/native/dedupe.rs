@@ -280,13 +280,16 @@ impl Listing {
     fn next_entry(&mut self) -> Option<(libc::c_long, &OsStr, u8)> {
         // The name is valid until the next readdir or closedir, both of
         // which need exclusive access to this listing.
-        let entry = unsafe { libc::readdir(self.0).as_ref()? };
-        let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) };
-        Some((
-            unsafe { libc::telldir(self.0) },
-            OsStr::from_bytes(name.to_bytes()),
-            entry.d_type,
-        ))
+        let entry = unsafe { libc::readdir(self.0) };
+        if entry.is_null() {
+            return None;
+        }
+        // Directory records are variable length. Only the fixed fields and
+        // NUL-terminated name are present, never borrow a full libc::dirent.
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast()) };
+        let kind = unsafe { (*entry).d_type };
+        let cookie = unsafe { libc::telldir(self.0) };
+        Some((cookie, OsStr::from_bytes(name.to_bytes()), kind))
     }
 }
 
@@ -395,8 +398,11 @@ fn share(
         reserved3: u32,
     }
     let range = offset..offset + length;
-    let before = workspace::exclusive_extents(dst, range.clone(), check)?;
-    if before == 0 {
+    let before = workspace::extent_usage(dst, range.clone(), check)?;
+    if before.exclusive == 0
+        || !before.fully_written
+        || !workspace::extent_usage(src, range.clone(), check)?.fully_written
+    {
         return Ok(Some(0));
     }
     let mut req = Request {
@@ -416,8 +422,16 @@ fn share(
     }
     // The ioctl committed. Finish accounting for this bounded range even if
     // the foreground deadline expired while the kernel compared the data.
-    let after = workspace::exclusive_extents(dst, range, &|| Ok(()))?;
-    Ok(Some(before.saturating_sub(after).min(req.bytes)))
+    let after = workspace::extent_usage(dst, range, &|| Ok(()))?;
+    if !after.fully_written {
+        return Ok(Some(0));
+    }
+    Ok(Some(
+        before
+            .exclusive
+            .saturating_sub(after.exclusive)
+            .min(req.bytes),
+    ))
 }
 
 #[cfg(test)]
@@ -561,12 +575,53 @@ mod tests {
         dst.sync_all().unwrap();
         let src = File::open(path(one)).unwrap();
         let deadline = || {
-            if workspace::exclusive_extents(&dst, 0..MIB, &|| Ok(()))? == 0 {
+            if workspace::extent_usage(&dst, 0..MIB, &|| Ok(()))?.exclusive == 0 {
                 return Err(Error::timeout(BUSY));
             }
             Ok(())
         };
         assert_eq!(share(&src, &dst, 0, MIB, &deadline).unwrap(), Some(MIB));
         assert!(deadline().is_err());
+
+        // Beyond-EOF allocation can mask a hole in the block count.
+        let dense = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path(one))
+            .unwrap();
+        for file in [&dense, &dst] {
+            file.set_len(0).unwrap();
+            std::os::unix::fs::FileExt::write_all_at(file, &vec![0; data.len()], 0).unwrap();
+            file.sync_all().unwrap();
+        }
+        let half = 512 * 1024;
+        for (flags, offset) in [(libc::FALLOC_FL_PUNCH_HOLE, 0), (0, 2 * half)] {
+            assert_eq!(
+                unsafe {
+                    libc::fallocate(
+                        dst.as_raw_fd(),
+                        flags | libc::FALLOC_FL_KEEP_SIZE,
+                        offset,
+                        half,
+                    )
+                },
+                0
+            );
+        }
+        dst.sync_all().unwrap();
+        assert!(regular(&dst.metadata().unwrap()));
+        assert!(
+            !workspace::extent_usage(&dst, 0..MIB, &|| Ok(()))
+                .unwrap()
+                .fully_written
+        );
+        assert_eq!(share(&dense, &dst, 0, MIB, &|| Ok(())).unwrap(), Some(0));
+        assert_eq!(share(&dst, &dense, 0, MIB, &|| Ok(())).unwrap(), Some(0));
+        assert_eq!(
+            workspace::extent_usage(&dense, 0..MIB, &|| Ok(()))
+                .unwrap()
+                .exclusive,
+            MIB
+        );
     }
 }

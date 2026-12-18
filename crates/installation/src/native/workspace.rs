@@ -331,17 +331,23 @@ pub(super) fn reclaimable_workload_bytes(
     Ok(bytes)
 }
 
-pub(super) fn exclusive_extents(
+pub(super) struct ExtentUsage {
+    pub exclusive: u64,
+    pub fully_written: bool,
+}
+
+pub(super) fn extent_usage(
     file: &std::fs::File,
     range: std::ops::Range<u64>,
     check: &impl Fn() -> Result<()>,
-) -> Result<u64> {
+) -> Result<ExtentUsage> {
     use std::os::fd::AsRawFd;
 
     const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
     const EXTENTS: usize = 32;
     const LAST: u32 = 0x01;
     const UNWRITTEN: u32 = 0x800;
+    const SHARED: u32 = 0x2000;
     #[derive(Clone, Copy, Default)]
     #[repr(C)]
     struct Extent {
@@ -366,6 +372,7 @@ pub(super) fn exclusive_extents(
     // Open the pinned regular inode, never the mutable path supplied by the agent.
     let data = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
     let mut start = range.start;
+    let mut written_end = start;
     let mut total = 0u64;
     while start < range.end {
         check()?;
@@ -389,9 +396,16 @@ pub(super) fn exclusive_extents(
             break;
         };
         for extent in extents {
-            // Unknown, shared, inline and delayed extents do not attest freed space.
-            if extent.flags & !(LAST | UNWRITTEN) == 0 && extent.physical != 0 {
-                let end = extent.logical.saturating_add(extent.len).min(range.end);
+            if extent.physical == 0 {
+                continue;
+            }
+            let end = extent.logical.saturating_add(extent.len).min(range.end);
+            // Sharing requires contiguous, written data on both inodes.
+            if extent.logical <= written_end && extent.flags & !(LAST | SHARED) == 0 {
+                written_end = written_end.max(end);
+            }
+            // Reclaimable allocation can include unwritten private blocks.
+            if extent.flags & !(LAST | UNWRITTEN) == 0 {
                 total = total.saturating_add(end.saturating_sub(extent.logical.max(start)));
             }
         }
@@ -401,7 +415,10 @@ pub(super) fn exclusive_extents(
         }
         start = end;
     }
-    Ok(total)
+    Ok(ExtentUsage {
+        exclusive: total,
+        fully_written: written_end == range.end,
+    })
 }
 
 fn measure_with_seen(
@@ -508,7 +525,9 @@ fn measure_with_seen(
                     metadata.len().min(allocated)
                 }
                 Measurement::Reclaimable if metadata.nlink() == 1 && allocated > 0 => {
-                    exclusive_extents(&file, 0..u64::MAX, check)?.min(allocated)
+                    extent_usage(&file, 0..u64::MAX, check)?
+                        .exclusive
+                        .min(allocated)
                 }
                 Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
             };

@@ -55,7 +55,7 @@ reading before reserves and pending staging are deducted.
 
 On verified reflink pools a low priority pass runs at most every 30 minutes
 for up to ten minutes. It compares retained build outputs and dependency caches
-between conversations on the same node. It skips links, sparse files and files
+between conversations on the same node. It skips links, sparse or unwritten ranges and files
 outside 64 KiB to 512 MiB. Names and lengths select candidates. Only the kernel
 can share identical ranges, with private writes afterwards. The pass yields to
 foreground work and cancels for focused reclamation measurements. During the
