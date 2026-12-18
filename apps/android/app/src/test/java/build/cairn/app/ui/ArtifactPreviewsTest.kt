@@ -118,6 +118,10 @@ class ArtifactPreviewsTest {
         assertEquals(1f, gif.aspect)
         fun vector(root: String) = embeddedImage(root.toByteArray(), "image/svg+xml").aspect
         assertEquals(2f, vector("""<svg width="320px" height="160"/>"""))
+        assertEquals(10f, vector("""<svg width="100mm" height="10mm"/>""")!!, 0.0001f)
+        for (inch in listOf("1in", "2.54cm", "25.4mm", "101.6Q", "72pt", "6pc")) {
+            assertEquals(inch, 2f, vector("""<svg width="$inch" height="48px"/>""")!!, 0.0001f)
+        }
         assertEquals(0.5f, vector("""<svg viewBox="0, 0, 100, 200"/>"""))
         assertNull(vector("""<svg viewBox="0 0 400 100" preserveAspectRatio="none"/>"""))
         assertEquals(

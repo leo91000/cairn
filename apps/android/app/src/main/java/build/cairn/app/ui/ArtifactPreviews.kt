@@ -163,8 +163,26 @@ private fun svgAspect(bytes: ByteArray): Float? {
         return null
     }
 
-    fun dimension(name: String) =
-        root.getAttributeValue(null, name)?.trim()?.removeSuffix("px")?.toFloatOrNull()
+    // SVG absolute lengths use CSS pixels, independent of the screen density.
+    fun dimension(name: String): Float? {
+        val value = root.getAttributeValue(null, name)?.trim() ?: return null
+        val unit = value.takeLastWhile { it.isLetter() }
+        val pixelsPerUnit =
+            when (unit.lowercase()) {
+                "",
+                "px" -> 1f
+                "in" -> 96f
+                "cm" -> 96f / 2.54f
+                "mm" -> 96f / 25.4f
+                "q" -> 96f / 101.6f
+                "pt" -> 96f / 72f
+                "pc" -> 16f
+                else -> return null
+            }
+        val length = value.dropLast(unit.length).toFloatOrNull() ?: return null
+        return length * pixelsPerUnit
+    }
+
     fun ratio(width: Float?, height: Float?): Float? {
         if (width == null || height == null || width <= 0 || height <= 0) return null
         return (width / height).takeIf { it.isFinite() && it > 0 }
