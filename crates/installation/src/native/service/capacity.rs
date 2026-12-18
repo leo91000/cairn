@@ -40,26 +40,53 @@ impl Controller {
         job: &str,
         outcome: &Outcome,
     ) -> Option<Outcome> {
+        self.check_job_with(id, job, outcome, |run| async move {
+            self.disk_recovery_sample(&run, 0, 1)
+                .await
+                .map_or(Pressure::ProbeUnavailable, |sample| {
+                    sample.observation.pressure
+                })
+        })
+        .await
+    }
+
+    pub(super) async fn check_job_with<F: Future<Output = Pressure> + Send>(
+        &self,
+        id: &str,
+        job: &str,
+        outcome: &Outcome,
+        mut measure: impl FnMut(String) -> F + Send,
+    ) -> Option<Outcome> {
         let receipt = super::super::disk_recovery::failed_job(outcome)?;
-        let run = {
+        let (run, probe) = {
             let mut capacity = self.capacity.lock().await;
-            let Some(run) = capacity.unchecked_job_run(id, job) else {
+            let Some(probe) = capacity.job_probe(id, job) else {
                 return capacity.disk_failure_job(id, job);
             };
-            run
+            probe
         };
-        // The helper's logs and legacy diskError flag both come from arbitrary
-        // command output. Only a fresh measurement can start job recovery.
-        let pressure = self
-            .disk_recovery_sample(&run, 0, 1)
-            .await
-            .map_or(Pressure::ProbeUnavailable, |sample| {
-                sample.observation.pressure
-            });
-        self.capacity
-            .lock()
-            .await
-            .record_job_pressure(id, job, receipt, pressure)
+        // Coalesce JobChanged and JobStatus. The job registry bounds this cache.
+        // Keep the first decision even when it rules out recovery, so later disk
+        // use cannot reclassify an old failure. Never hold the capacity lock over I/O.
+        probe.get_or_init(|| async {
+            for delay in [0, 50, 150] {
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+                match measure(run.clone()).await {
+                    Pressure::ProbeUnavailable | Pressure::Unconfirmed => continue,
+                    Pressure::Available { quota_reached: false } => return,
+                    Pressure::PoolFull | Pressure::Available { quota_reached: true } => {
+                        tracing::info!(attempt = id, job_id = job, exit_code = ?receipt.exit_code,
+                            "Native job failed while workspace or pool capacity was exhausted");
+                        self.capacity.lock().await.record_disk_failure(id, Some((job, receipt)));
+                        return;
+                    }
+                }
+            }
+            tracing::debug!(attempt = id, job_id = job, "Native job capacity could not be verified");
+        }).await;
+        self.capacity.lock().await.disk_failure_job(id, job)
     }
 
     pub(super) async fn verify_resume_quota(
@@ -260,6 +287,7 @@ impl Controller {
         plan: &Value,
         workspace: u64,
         temporary: u64,
+        quota_exhausted: bool,
     ) -> Result<u64> {
         let run = text(plan, "runId");
         let mounted = self.mounted.lock().await.get(run).cloned();
@@ -282,7 +310,7 @@ impl Controller {
         let (allowance, notice, recovery, configured) = {
             let mut capacity = self.capacity.lock().await;
             let (allowance, notice) = capacity
-                .observe(id, workspace, temporary, filesystem)
+                .observe(id, workspace, temporary, filesystem, quota_exhausted)
                 .unwrap_or((self.disk_budget(plan), None));
             let recovery = pressure.and_then(|sample| capacity.observe_disk_recovery(id, sample));
             (allowance, notice, recovery, capacity.configured)

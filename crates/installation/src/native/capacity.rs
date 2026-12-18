@@ -27,7 +27,7 @@ pub(super) struct Allowance {
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
     recovery: Recovery,
-    checked_jobs: HashSet<String>,
+    job_probes: HashMap<String, Arc<tokio::sync::OnceCell<()>>>,
     recovery_requested: bool,
     process_exited: bool,
     recovery_notice: Option<Arc<Value>>,
@@ -394,7 +394,7 @@ impl Capacity {
                 notice: None,
                 last_notice_at: 0,
                 recovery: Recovery::default(),
-                checked_jobs: HashSet::new(),
+                job_probes: HashMap::new(),
                 recovery_requested: false,
                 process_exited: false,
                 recovery_notice: None,
@@ -469,6 +469,7 @@ impl Capacity {
         workspace: u64,
         temporary: u64,
         filesystem: u64,
+        quota_exhausted: bool,
     ) -> Option<(u64, Option<Value>)> {
         let attempt = self.attempts.get_mut(id)?;
         if !self.configured {
@@ -477,7 +478,9 @@ impl Capacity {
             return Some((attempt.bytes, None));
         }
         let used = workspace.saturating_add(temporary);
-        let pressure = used >= attempt.bytes.saturating_mul(4) / 5
+        // Empty files can exhaust project inodes even with most bytes free.
+        let pressure = quota_exhausted
+            || used >= attempt.bytes.saturating_mul(4) / 5
             || workspace >= filesystem.saturating_mul(4) / 5;
         let at_task_limit = attempt.bytes >= self.max_task_bytes;
         if !at_task_limit && attempt.reason == "task-limit" {
@@ -489,7 +492,7 @@ impl Capacity {
         } else if pressure && filesystem >= attempt.bytes {
             attempt.requested = true;
         }
-        let tier = if used >= attempt.bytes.saturating_mul(9) / 10 {
+        let tier = if quota_exhausted || used >= attempt.bytes.saturating_mul(9) / 10 {
             2
         } else if pressure {
             1
@@ -531,9 +534,14 @@ impl Capacity {
                 }
                 _ => "Cairn is checking shared capacity for automatic growth.".into(),
             };
+            let exhausted = if quota_exhausted {
+                "The workspace reached a file or block quota. "
+            } else {
+                ""
+            };
             let message = format!(
                 "Cairn runtime disk notice (operational information, not a new user request or authorization). \
-                Workspace: {:.2} GiB; managed /tmp: {:.2} GiB; combined allowance: {:.2} GiB. {outcome} \
+                Workspace: {:.2} GiB; managed /tmp: {:.2} GiB; combined allowance: {:.2} GiB. {exhausted}{outcome} \
                 Moving files between the workspace and /tmp does not reduce this allowance's usage. \
                 Avoid large copies while space is low; reclaim only confirmed regenerable build output or your own obsolete temporary files. \
                 Preserve source edits, sessions, credentials and unrecognized data.",
@@ -617,43 +625,14 @@ impl Capacity {
         }
     }
 
-    pub fn unchecked_job_run(&self, id: &str, job: &str) -> Option<String> {
-        let attempt = self.attempts.get(id)?;
-        (!attempt.checked_jobs.contains(job)).then(|| attempt.run.clone())
-    }
-
-    pub fn record_job_pressure(
+    pub fn job_probe(
         &mut self,
         id: &str,
         job: &str,
-        receipt: &Receipt,
-        pressure: disk_recovery::Pressure,
-    ) -> Option<Outcome> {
-        use disk_recovery::Pressure;
-
-        // JobChanged and JobStatus can race. Keep the first decision, including
-        // a negative one, so later disk use cannot reclassify an old failure.
-        if !self
-            .attempts
-            .get_mut(id)?
-            .checked_jobs
-            .insert(job.to_owned())
-        {
-            return self.disk_failure_job(id, job);
-        }
-        if !matches!(
-            pressure,
-            Pressure::PoolFull
-                | Pressure::Available {
-                    quota_reached: true
-                }
-        ) {
-            return None;
-        }
-        tracing::info!(attempt = id, job_id = job, exit_code = ?receipt.exit_code,
-            "Native job failed while workspace or pool capacity was exhausted");
-        self.record_disk_failure(id, Some((job, receipt)));
-        self.disk_failure_job(id, job)
+    ) -> Option<(String, Arc<tokio::sync::OnceCell<()>>)> {
+        let attempt = self.attempts.get_mut(id)?;
+        let probe = attempt.job_probes.entry(job.to_owned()).or_default();
+        Some((attempt.run.clone(), probe.clone()))
     }
 
     pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
@@ -1093,40 +1072,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_jobs_only_enter_recovery_on_measured_pressure_at_completion() {
-        use disk_recovery::Pressure;
-        let mut capacity = Capacity::default();
+    fn measured_quota_exhaustion_requests_growth_even_at_low_byte_usage() {
+        let mut capacity = Capacity {
+            configured: true,
+            max_task_bytes: 64 << 30,
+            ..Capacity::default()
+        };
         capacity.register("attempt", "run", 32 << 30);
-        let mut receipt = disk_recovery::failed_receipt();
-        let room = Pressure::Available {
-            quota_reached: false,
-        };
-        assert!(
+        let sample = |capacity: &mut Capacity, exhausted| {
             capacity
-                .record_job_pressure("attempt", "first", &receipt, room)
-                .is_none()
-        );
-        assert!(capacity.unchecked_job_run("attempt", "first").is_none());
-        assert!(
-            capacity
-                .record_job_pressure("attempt", "first", &receipt, Pressure::PoolFull)
-                .is_none()
-        );
-        assert!(!capacity.disk_recovery_pending("attempt"));
-
-        receipt.log_tail.clear();
-        let full = Pressure::Available {
-            quota_reached: true,
+                .observe("attempt", 4096, 0, 32 << 30, exhausted)
+                .unwrap()
+                .1
         };
-        for (job, pressure) in [("second", full), ("third", Pressure::PoolFull)] {
-            assert!(matches!(
-                capacity.record_job_pressure("attempt", job, &receipt, pressure),
-                Some(Outcome::Finished {
-                    disk_recovery: Some(crate::background_jobs::DiskRecovery::Pending),
-                    ..
-                })
-            ));
-        }
+        assert!(sample(&mut capacity, false).is_none());
+        assert!(!capacity.attempts["attempt"].requests_ordinary_growth());
+        let notice = sample(&mut capacity, true).unwrap();
+        assert!(
+            notice["text"]
+                .as_str()
+                .unwrap()
+                .contains("file or block quota")
+        );
+        assert!(capacity.attempts["attempt"].requests_ordinary_growth());
+        assert!(sample(&mut capacity, true).is_none());
     }
 
     #[test]
@@ -1656,7 +1625,7 @@ mod tests {
         // Before the installation's growth reply, nothing is announced.
         assert!(
             capacity
-                .observe("attempt", 91 * MIB, 0, 100 * MIB)
+                .observe("attempt", 91 * MIB, 0, 100 * MIB, false)
                 .unwrap()
                 .1
                 .is_none()
@@ -1664,7 +1633,7 @@ mod tests {
         capacity.apply(&json!({ "grants": [] }), 100 * MIB);
         assert!(
             capacity
-                .observe("attempt", 81 * MIB, 0, 100 * MIB)
+                .observe("attempt", 81 * MIB, 0, 100 * MIB, false)
                 .unwrap()
                 .1
                 .is_some()
@@ -1672,7 +1641,7 @@ mod tests {
         for used in [79, 81, 79, 81] {
             assert!(
                 capacity
-                    .observe("attempt", used * MIB, 0, 100 * MIB)
+                    .observe("attempt", used * MIB, 0, 100 * MIB, false)
                     .unwrap()
                     .1
                     .is_none()
@@ -1680,7 +1649,7 @@ mod tests {
         }
         assert!(
             capacity
-                .observe("attempt", 91 * MIB, 0, 100 * MIB)
+                .observe("attempt", 91 * MIB, 0, 100 * MIB, false)
                 .unwrap()
                 .1
                 .is_some()
@@ -1688,7 +1657,7 @@ mod tests {
         capacity.attempts.get_mut("attempt").unwrap().last_notice_at -= 60_001;
         assert!(
             capacity
-                .observe("attempt", 70 * MIB, 0, 100 * MIB)
+                .observe("attempt", 70 * MIB, 0, 100 * MIB, false)
                 .unwrap()
                 .1
                 .is_some()
@@ -1703,7 +1672,7 @@ mod tests {
             capacity.register("attempt", "run", allowance);
             capacity.configured = true;
             let (_, notice) = capacity
-                .observe("attempt", allowance * 4 / 5, gib, allowance)
+                .observe("attempt", allowance * 4 / 5, gib, allowance, false)
                 .unwrap();
             let text = notice.unwrap()["text"].as_str().unwrap().to_owned();
             assert!(text.contains("150 GiB"), "{text}");
@@ -1712,7 +1681,7 @@ mod tests {
             assert!(!capacity.attempts["attempt"].requested);
             assert!(
                 capacity
-                    .observe("attempt", allowance * 4 / 5, gib, allowance)
+                    .observe("attempt", allowance * 4 / 5, gib, allowance, false)
                     .unwrap()
                     .1
                     .is_none()
@@ -1735,7 +1704,7 @@ mod tests {
             1024 * gib,
         );
         let (_, notice) = capacity
-            .observe("attempt", 125 * gib, 0, 152 * gib)
+            .observe("attempt", 125 * gib, 0, 152 * gib, false)
             .unwrap();
         assert!(
             notice.unwrap()["text"]
@@ -1754,7 +1723,7 @@ mod tests {
         capacity.register("attempt", "run", 150 * gib);
         capacity.configured = true;
         let (_, notice) = capacity
-            .observe("attempt", 125 * gib, 0, 150 * gib)
+            .observe("attempt", 125 * gib, 0, 150 * gib, false)
             .unwrap();
         assert!(
             notice.unwrap()["text"]
@@ -1767,7 +1736,7 @@ mod tests {
             1024 * gib,
         );
         let (_, notice) = capacity
-            .observe("attempt", 125 * gib, 0, 150 * gib)
+            .observe("attempt", 125 * gib, 0, 150 * gib, false)
             .unwrap();
         assert!(
             notice.unwrap()["text"]
@@ -1781,7 +1750,7 @@ mod tests {
             1024 * gib,
         );
         let (_, notice) = capacity
-            .observe("attempt", 125 * gib, 0, 150 * gib)
+            .observe("attempt", 125 * gib, 0, 150 * gib, false)
             .unwrap();
         assert!(
             !notice.unwrap()["text"]
@@ -1809,7 +1778,7 @@ mod tests {
         capacity.apply(&reply, 1024 * gib);
         assert_eq!(capacity.attempts["attempt"].bytes, 152 * gib);
         let (_, notice) = capacity
-            .observe("attempt", 125 * gib, 0, 152 * gib)
+            .observe("attempt", 125 * gib, 0, 152 * gib, false)
             .unwrap();
         assert!(!capacity.attempts["attempt"].requested);
         assert!(
@@ -1822,7 +1791,7 @@ mod tests {
         assert_eq!(capacity.attempts["attempt"].bytes, 152 * gib);
         assert!(
             capacity
-                .observe("attempt", 125 * gib, 0, 152 * gib)
+                .observe("attempt", 125 * gib, 0, 152 * gib, false)
                 .unwrap()
                 .1
                 .is_none()
@@ -1866,7 +1835,7 @@ mod tests {
         capacity.register("attempt", "run", 32 * gib);
         capacity.configured = true;
         let (_, notice) = capacity
-            .observe("attempt", 24 * gib, 5 * gib, 32 * gib)
+            .observe("attempt", 24 * gib, 5 * gib, 32 * gib, false)
             .unwrap();
         let notice = notice.unwrap();
         assert_eq!(notice["operationalNotice"], true);
@@ -1874,20 +1843,22 @@ mod tests {
         assert!(capacity.attempts["attempt"].requested);
         assert!(
             capacity
-                .observe("attempt", 24 * gib, 5 * gib, 32 * gib)
+                .observe("attempt", 24 * gib, 5 * gib, 32 * gib, false)
                 .unwrap()
                 .1
                 .is_none()
         );
         capacity.apply(&json!({ "grants": [{ "attemptId": "attempt", "allowanceMiB": 40960, "reason": "granted" }] }), 100 * gib);
-        capacity.observe("attempt", 29 * gib, 0, 32 * gib).unwrap();
+        capacity
+            .observe("attempt", 29 * gib, 0, 32 * gib, false)
+            .unwrap();
         assert!(
             !capacity.attempts["attempt"].requested,
             "An unapplied grant must not compound every heartbeat"
         );
         assert_eq!(
             capacity
-                .observe("attempt", 24 * gib, 5 * gib, 40 * gib)
+                .observe("attempt", 24 * gib, 5 * gib, 40 * gib, false)
                 .unwrap()
                 .0,
             40 * gib
