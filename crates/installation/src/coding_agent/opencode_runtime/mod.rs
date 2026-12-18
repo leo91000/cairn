@@ -1,5 +1,6 @@
-//! OpenCode's native HTTP session protocol, as of 1.19. Each execution gets a private
+//! OpenCode's native HTTP session protocol, as of 2.6.4. Each execution gets a private
 //! server, state, and credentials; engine and model-provider identifiers stay separate.
+mod history;
 mod turn;
 
 pub use turn::run;
@@ -30,7 +31,7 @@ use tokio::{
 /// The oldest release whose HTTP session protocol this adapter speaks. Each image
 /// build installs OpenCode's latest release, which CI runs through this adapter's
 /// native test before validation (scripts/release/cli-updates.mjs).
-pub const MINIMUM: &str = "1.19.0";
+pub const MINIMUM: &str = "2.6.4";
 const LIMIT: usize = 16_000_000;
 
 const API_PROVIDERS: &[&str] = &[
@@ -166,15 +167,38 @@ impl Server {
             "TMPDIR".into(),
             home.join("tmp").to_string_lossy().into_owned(),
         );
+        env.insert("OPENCODE_PASSWORD".into(), password.clone());
+        // Also protect the listener if a runner still has a V1 binary.
         env.insert("OPENCODE_SERVER_PASSWORD".into(), password.clone());
-        env.insert("OPENCODE_SERVER_USERNAME".into(), "cairn".into());
-        env.insert("OPENCODE_CONFIG_CONTENT".into(), native.to_string());
+        let database = if native["model"].is_string() {
+            history::prepare(home).await?
+        } else {
+            history::DATABASE.to_owned()
+        };
+        env.insert("OPENCODE_DB".into(), database);
+        env.insert("OPENCODE_DISABLE_CLAUDE_CODE".into(), "true".into());
+
+        // V2 no longer reads OPENCODE_AUTH_CONTENT. Inline options avoid writing
+        // credentials to the session database and keep Go and Zen keys distinct.
+        let mut settings = native.clone();
+        // Local MCP processes inherit the server environment unless overridden.
+        for mcp in settings
+            .get_mut("mcp")
+            .and_then(Value::as_object_mut)
+            .into_iter()
+            .flat_map(|servers| servers.values_mut())
+        {
+            if mcp["type"] == "local" {
+                mcp["environment"]["OPENCODE_CONFIG_CONTENT"] = "{}".into();
+                mcp["environment"]["OPENCODE_PASSWORD"] = "".into();
+                mcp["environment"]["OPENCODE_SERVER_PASSWORD"] = "".into();
+            }
+        }
         if let Some(credential) = credentials {
             if let Some(auth) = credential["auth"].as_object() {
-                env.insert(
-                    "OPENCODE_AUTH_CONTENT".into(),
-                    Value::Object(auth.clone()).to_string(),
-                );
+                for (provider, entry) in auth {
+                    settings["provider"][provider]["options"]["apiKey"] = entry["key"].clone();
+                }
             } else {
                 let provider = text(credential, "modelProvider");
                 let key = text(credential, "key");
@@ -183,20 +207,19 @@ impl Server {
                         "OpenCode account authentication is unavailable.",
                     ));
                 }
-                let mut auth = serde_json::Map::new();
-                auth.insert(
-                    provider.into(),
-                    json!({
-                        "type": "api",
-                        "key": key,
-                    }),
-                );
-                env.insert(
-                    "OPENCODE_AUTH_CONTENT".into(),
-                    Value::Object(auth).to_string(),
-                );
+                settings["provider"][provider]["options"]["apiKey"] = key.into();
             }
         }
+        // OpenCode expands variables before parsing JSON, even in literal secrets.
+        let content = settings
+            .to_string()
+            .replace("{env:", r"\u007benv:")
+            .replace("{file:", r"\u007bfile:");
+        env.insert("OPENCODE_CONFIG_CONTENT".into(), content);
+        let level = native["logLevel"]
+            .as_str()
+            .unwrap_or("error")
+            .to_ascii_lowercase();
         let args = [
             "serve",
             "--hostname",
@@ -204,7 +227,7 @@ impl Server {
             "--port",
             "0",
             "--log-level",
-            native["logLevel"].as_str().unwrap_or("ERROR"),
+            &level,
         ]
         .map(str::to_owned);
         let mut cmd = command(&config.opencode_bin, &args, &env, Some(cwd));
@@ -259,17 +282,28 @@ impl Server {
         server.drains.push(tokio::spawn(async move {
             let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await;
         }));
-        let health = server.get("/global/health").await?;
+        let health = server.get("/api/info").await?;
         if !supported_version(health["version"].as_str().unwrap_or_default()) {
             return Err(Error::bad(format!(
-                "This integration requires OpenCode {MINIMUM} or newer. Update OPENCODE_BIN or the runner image."
+                "This integration requires OpenCode v2 ({MINIMUM} or newer). Update OPENCODE_BIN or the runner image."
             )));
         }
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                let status = server.get("/api/experimental/migration/v1").await?;
+                match text(&status, "status") {
+                    "completed" => return Ok(()),
+                    "running" | "required" => tokio::time::sleep(Duration::from_millis(100)).await,
+                    _ => return Err(Error::conflict("OpenCode could not import the saved session. The original state was preserved.")),
+                }
+            }
+        }).await.map_err(|_| Error::gateway_timeout("OpenCode session migration timed out."))??;
         Ok(server)
     }
 
     fn http_client() -> Result<reqwest::Client> {
         reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
             .build()
@@ -282,12 +316,10 @@ impl Server {
         method: Method,
         path: &str,
     ) -> Result<reqwest::RequestBuilder> {
-        let mut url = self.url.join(path).map_err(Error::internal)?;
-        url.query_pairs_mut()
-            .append_pair("directory", &self.directory);
+        let url = self.url.join(path).map_err(Error::internal)?;
         Ok(client
             .request(method, url)
-            .basic_auth("cairn", Some(&self.password)))
+            .basic_auth("opencode", Some(&self.password)))
     }
 
     async fn response(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
@@ -322,7 +354,7 @@ impl Server {
         // Health and event subscription fail locally. A model-facing response
         // can quote an upstream disk error or report a separate rejection.
         if self.disk_failure.is_some()
-            && matches!(path, "/global/health" | "/event")
+            && matches!(path, "/api/info" | "/api/event")
             && response.status().is_server_error()
             && response_reports_disk_failure(response).await
         {
@@ -353,13 +385,36 @@ impl Server {
             .map_err(|_| Error::bad_gateway("OpenCode returned an invalid session response."))
     }
 
+    // Catalog endpoints return snapshots, including during plugin startup.
+    async fn catalog(&self, path: &str, connected: &[String]) -> Result<Value> {
+        let start = Instant::now();
+        loop {
+            let response = self.get(path).await?;
+            let rows = response["data"]
+                .as_array()
+                .ok_or_else(|| Error::bad_gateway("Invalid OpenCode catalog."))?;
+            let ready = !rows.is_empty()
+                && connected.iter().all(|provider| {
+                    rows.iter()
+                        .any(|row| row["providerID"] == provider.as_str())
+                });
+            if ready {
+                return Ok(response);
+            }
+            if start.elapsed() >= Duration::from_secs(5) {
+                return Err(Error::bad_gateway("OpenCode catalog unavailable."));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     pub(super) async fn post(&self, path: &str, body: &Value) -> Result<()> {
         self.response(Method::POST, path, Some(body)).await?;
         Ok(())
     }
 
     pub(super) async fn abort(&self, session: &str) -> Result<bool> {
-        let path = format!("/session/{session}/abort");
+        let path = format!("/api/session/{session}/interrupt");
         let response = self
             .response(Method::POST, &path, Some(&serde_json::json!({})))
             .await?;
@@ -367,13 +422,17 @@ impl Server {
             .bytes_stream()
             .map(|chunk| chunk.map_err(std::io::Error::other));
         let body = read_bounded(tokio_util::io::StreamReader::new(stream), 32).await?;
-        Ok(serde_json::from_slice::<bool>(&body).unwrap_or(false))
+        Ok(serde_json::from_slice::<Value>(&body).unwrap_or_default()["interrupted"] == true)
     }
 
-    pub(super) async fn create(&self) -> Result<Value> {
+    pub(super) async fn create(&self, model: &Value) -> Result<Value> {
         let started_at = Instant::now();
         let response = self
-            .response(Method::POST, "/session", Some(&json!({})))
+            .response(
+                Method::POST,
+                "/api/session",
+                Some(&json!({ "location": { "directory": self.directory }, "model": model })),
+            )
             .await?;
         let Ok(bytes) = response.bytes().await else {
             let error = Error::bad_gateway("OpenCode session creation failed.");
@@ -395,7 +454,7 @@ impl Server {
         // The HTTP/1 pool can report the event connection idle while its response
         // is still streaming. A prompt queued behind that stream can never start.
         let stream_client = Self::http_client()?;
-        let request = self.request(&stream_client, Method::GET, "/event")?;
+        let request = self.request(&stream_client, Method::GET, "/api/event")?;
         let Ok(response) = request.send().await else {
             let error = Error::bad_gateway("OpenCode event stream is unavailable.");
             return Err(
@@ -405,7 +464,7 @@ impl Server {
         if !response.status().is_success() {
             let error = Error::bad_gateway("OpenCode event stream was rejected.");
             return Err(self
-                .classify_response_failure("/event", response, error)
+                .classify_response_failure("/api/event", response, error)
                 .await);
         }
         let (sender, receiver) = mpsc::channel(64);
@@ -564,14 +623,26 @@ impl Catalog {
             "plugin": [],
         });
         let server = Server::start(&s.config, &home, &home, &native, None, false).await?;
-        let value = server.get("/provider").await?;
+        let response = server.catalog("/api/integration", &[]).await?;
+        let rows = response["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|provider| {
+                json!({
+                    "id": provider["id"],
+                    "name": provider["name"],
+                })
+            })
+            .collect::<Vec<_>>();
+        let value = json!({ "data": rows });
         *cached = Some((now(), value.clone()));
         Ok(value)
     }
 
     pub async fn providers(&self, s: &Service) -> Result<Value> {
         let raw = self.raw(s).await?;
-        Ok(raw["all"]
+        Ok(raw["data"]
             .as_array()
             .into_iter()
             .flatten()
@@ -651,7 +722,10 @@ impl Catalog {
             false,
         )
         .await?;
-        let raw = server.get("/provider").await?;
+        let providers = server.catalog("/api/integration", &[]).await?;
+        let models = server.catalog("/api/model", &connected).await?;
+        let default = server.get("/api/model/default").await?;
+        let raw = inventory(&providers, &models, &default["data"]);
         let value = json!({
             "models": group(&raw, &connected),
             "checkedAt": now(),
@@ -793,7 +867,43 @@ fn efforts(model: &Value) -> Vec<Value> {
         .collect()
 }
 
-/// Groups `/provider`'s models across `connected` providers, in that order.
+// Keep only display metadata. Native settings may include provider secrets.
+fn inventory(providers: &Value, models: &Value, default: &Value) -> Value {
+    let mut defaults = json!({});
+    if let Some(id) = default["providerID"].as_str() {
+        defaults[id] = default["id"].clone();
+    }
+    let mut all = Vec::new();
+    for provider in providers["data"].as_array().into_iter().flatten() {
+        let mut entries = json!({});
+        for model in models["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|model| model["providerID"] == provider["id"] && model["enabled"] != false)
+        {
+            let mut variants = json!({});
+            for variant in model["variants"].as_array().into_iter().flatten() {
+                if let Some(id) = variant["id"].as_str().filter(|id| *id != "default") {
+                    variants[id] = json!({});
+                }
+            }
+            entries[text(model, "id")] = json!({
+                "name": model["name"],
+                "status": model["status"],
+                "variants": variants,
+            });
+        }
+        all.push(json!({
+            "id": provider["id"],
+            "name": provider["name"],
+            "models": entries,
+        }));
+    }
+    json!({ "all": all, "default": defaults })
+}
+
+/// Groups available models across `connected` providers, in that order.
 fn group(raw: &Value, connected: &[String]) -> Vec<Value> {
     let providers = raw["all"].as_array().map_or(&[][..], Vec::as_slice);
     // The first connection whose provider names a default model.
@@ -907,8 +1017,9 @@ fn release(version: &str) -> Option<[u64; 3]> {
 
 /// A stable release at or after [`MINIMUM`]; prereleases and snapshots never qualify.
 fn supported_version(version: &str) -> bool {
-    release(version)
-        .is_some_and(|version| release(MINIMUM).is_some_and(|minimum| version >= minimum))
+    release(version).is_some_and(|version| {
+        release(MINIMUM).is_some_and(|minimum| version[0] == minimum[0] && version >= minimum)
+    })
 }
 
 fn provider_name(provider: &Value) -> &str {
@@ -951,20 +1062,20 @@ mod tests {
         let mut server = test_server(listener.local_addr().unwrap());
         let router = Router::new()
             .route(
-                "/session",
+                "/api/session",
                 post(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
                     Json(json!({ "port": peer.port() }))
                 }),
             )
             .route(
-                "/event",
+                "/api/event",
                 get(|ConnectInfo(peer): ConnectInfo<SocketAddr>| async move {
                     let event = Event::default().data(peer.port().to_string());
                     let connected = futures_util::stream::iter([Ok::<_, Infallible>(event)]);
                     Sse::new(connected.chain(futures_util::stream::pending()))
                 }),
             )
-            .route("/session/example/prompt_async", post(|| async {}));
+            .route("/api/session/example/prompt", post(|| async {}));
         let service = tokio::spawn(async move {
             axum::serve(
                 listener,
@@ -975,13 +1086,13 @@ mod tests {
         });
 
         tokio::time::timeout(Duration::from_secs(5), async {
-            let session = server.create().await.unwrap();
+            let session = server.create(&json!({})).await.unwrap();
             let mut events = server.subscribe().await.unwrap();
             let stream_port = events.recv().await.unwrap().unwrap();
             assert_ne!(stream_port, session["port"]);
 
             server
-                .post("/session/example/prompt_async", &json!({}))
+                .post("/api/session/example/prompt", &json!({}))
                 .await
                 .unwrap();
         })
@@ -998,16 +1109,16 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let router = Router::new()
             .route(
-                "/global/health",
+                "/api/info",
                 get(|| async { (StatusCode::INTERNAL_SERVER_ERROR, "PRIVATE OpenCode EDQUOT") }),
             )
-            .route("/event", get(|| async { "" }))
+            .route("/api/event", get(|| async { "" }))
             .route(
                 "/unauthorized",
                 get(|| async { (StatusCode::UNAUTHORIZED, "Remote provider EDQUOT") }),
             )
             .route(
-                "/session/example",
+                "/api/session/example",
                 get(|| async {
                     (
                         StatusCode::BAD_GATEWAY,
@@ -1019,7 +1130,7 @@ mod tests {
         let mut server = test_server(address);
         let (reported_failure, disk_failure) = watch::channel(None);
         server.disk_failure = Some(disk_failure);
-        let diagnosed = server.get("/global/health").await.unwrap_err();
+        let diagnosed = server.get("/api/info").await.unwrap_err();
         assert!(diagnosed.message.contains("EDQUOT"));
         assert!(!diagnosed.message.contains("PRIVATE"));
         server.drains.push(tokio::spawn(async move {
@@ -1031,7 +1142,7 @@ mod tests {
         assert_eq!(disconnected.message, disk_error().message);
         let unrelated = server.get("/unauthorized").await.unwrap_err();
         assert!(unrelated.message.contains("HTTP 401"));
-        let upstream = server.get("/session/example").await.unwrap_err();
+        let upstream = server.get("/api/session/example").await.unwrap_err();
         assert!(upstream.message.contains("HTTP 502"));
         assert!(!upstream.message.contains("EDQUOT"));
         let expired = classify_transport_failure(
@@ -1043,7 +1154,7 @@ mod tests {
         assert_eq!(expired.message, "Unrelated connection error");
 
         server.disk_failure = None;
-        let ordinary = server.get("/global/health").await.unwrap_err();
+        let ordinary = server.get("/api/info").await.unwrap_err();
         assert!(ordinary.message.contains("HTTP 500"));
         assert!(!ordinary.message.contains("EDQUOT"));
         service.abort();
@@ -1060,14 +1171,17 @@ mod tests {
 
     #[test]
     fn only_stable_releases_from_the_minimum_are_supported() {
-        for version in ["1.19.0", "1.19.4", "1.19.12", "1.20.0", "1.190.0", "2.0.0"] {
+        for version in ["2.6.4", "2.6.12", "2.7.0", "2.100.0"] {
             assert!(supported_version(version), "{version}");
         }
         for version in [
             "",
             "1.19",
             "1.19.",
-            "1.18.9",
+            "1.19.6",
+            "2.6.3",
+            "2.6.5-beta",
+            "3.0.0",
             "0.99.99",
             "1.19.4.1",
             "+1.19.4",

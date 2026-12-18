@@ -397,17 +397,14 @@ async fn persisted_usage_errors_do_not_poison_the_replacement_provider() {
     let mut history: Value =
         serde_json::from_slice(&tokio::fs::read(&native_path).await.unwrap()).unwrap();
     let messages = history[session.as_str()]["messages"].as_array().unwrap();
-    assert_eq!(
-        messages.last().unwrap()["info"]["error"]["data"]["statusCode"],
-        429
-    );
+    assert_eq!(messages.last().unwrap()["error"]["status"], 429);
     // Across an ID rollover the old error sorts after the replacement's response.
     // Full creation times must decide which assistant response is newest.
     history[session.as_str()]["messages"]
         .as_array_mut()
         .unwrap()
         .last_mut()
-        .unwrap()["info"]["id"] = "msg_ffffffffffffabcdefghijklmn".into();
+        .unwrap()["id"] = "msg_ffffffffffffabcdefghijklmn".into();
     tokio::fs::write(&native_path, history.to_string())
         .await
         .unwrap();
@@ -678,12 +675,14 @@ async fn cancellation_stops_a_busy_native_turn() {
         });
         let stopping = cancel.clone();
         let task = tokio::spawn(async move { opencode::run(&config, input, tx, stopping).await });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // Bound fixture startup separately from the short cancellation deadline.
+        tokio::time::timeout(Duration::from_secs(15), async {
             while let Some(event) = rx.recv().await {
                 if event["type"] == "turn.started" {
-                    break;
+                    return;
                 }
             }
+            panic!("OpenCode stopped before the fixture started the turn");
         })
         .await
         .unwrap();
@@ -716,7 +715,13 @@ async fn native_cli_lists_providers_and_models() {
     .await
     .unwrap();
     let providers = s.opencode.providers(&s).await.unwrap();
-    for provider in ["opencode", "openai"] {
+    for provider in [
+        "opencode",
+        "opencode-go",
+        "openai",
+        "openrouter",
+        "anthropic",
+    ] {
         assert!(
             providers
                 .as_array()
@@ -735,6 +740,7 @@ async fn native_cli_lists_providers_and_models() {
     )
     .unwrap();
     let models = s.opencode.models(&s).await.unwrap();
+    assert!(!models.to_string().contains(KEY));
     assert_eq!(models["error"], "", "{models}");
     assert!(!models["models"].as_array().unwrap().is_empty(), "{models}");
 }
@@ -747,6 +753,91 @@ async fn native_cli_lists_providers_and_models() {
 #[tokio::test]
 #[ignore = "requires a native OpenCode binary"]
 async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
+    native_round_trip(None, false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires OPENCODE_NATIVE_BIN (v2) and OPENCODE_V1_BIN (1.19.6)"]
+async fn native_cli_migrates_v1_and_rolls_back() {
+    let v1 = std::env::var("OPENCODE_V1_BIN").unwrap();
+    native_round_trip(Some(&v1), true).await;
+    native_round_trip(Some(&v1), false).await;
+}
+
+/// Drive the old image's actual HTTP contract. No V1 code or executable is
+/// needed in a deployed V2 image.
+async fn legacy_turn(
+    binary: &str,
+    home: &Path,
+    plan: &Value,
+    id: Option<&str>,
+    prompt: &str,
+) -> String {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut command = tokio::process::Command::new(binary);
+    let mut native = plan["opencodeConfig"].clone();
+    native["provider"]["fixture"]["options"]["apiKey"] = KEY.into();
+    native["model"] = plan["model"].clone();
+    native["small_model"] = plan["model"].clone();
+    native["enabled_providers"] = json!(["fixture"]);
+    native["mcp"] = json!({});
+    let password = uuid::Uuid::new_v4().to_string();
+    let mut server = command
+        .args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home)
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("OPENCODE_SERVER_PASSWORD", &password)
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "true")
+        .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+        .env("OPENCODE_CONFIG_CONTENT", native.to_string())
+        .current_dir(text(plan, "cwd"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(server.stdout.take().unwrap()).lines();
+    let url = loop {
+        let line = lines.next_line().await.unwrap().unwrap();
+        if let Some((_, address)) = line.split_once("listening on ") {
+            break address.to_string();
+        }
+    };
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let send = async |path: String, body: Value| {
+        client
+            .post(format!("{url}{path}"))
+            .basic_auth("opencode", Some(&password))
+            .json(&body)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    let session = match id {
+        Some(id) => id.to_owned(),
+        None => text(&send("/session".into(), json!({})).await, "id").to_owned(),
+    };
+    let answer = send(
+        format!("/session/{session}/message"),
+        json!({
+            "model": { "providerID": "fixture", "modelID": "fixture-model" },
+            "parts": [{ "type": "text", "text": prompt }],
+        }),
+    )
+    .await;
+    assert_eq!(answer["info"]["finish"], "stop");
+    server.kill().await.unwrap();
+    session
+}
+
+async fn native_round_trip(v1: Option<&str>, upgrade: bool) {
     use axum::{Router, http::HeaderMap, routing::post};
     let binary = std::env::var("OPENCODE_NATIVE_BIN").expect("set OPENCODE_NATIVE_BIN");
     let root = TempDir::new().unwrap();
@@ -778,21 +869,54 @@ async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
     let recorded = requests.clone();
     let router = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap, body: axum::body::Bytes| async move {
         assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
-        recorded.lock().unwrap().push(serde_json::from_slice(&body).unwrap());
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let tools = request["tools"].to_string();
+        let messages = request["messages"].to_string();
+        let call = if tools.contains("probe_allowed") && !messages.contains("called-allowed") {
+            Some("probe_allowed")
+        } else if tools.contains("probe_confirm") && messages.contains("called-allowed") && !messages.contains("probe_confirm") {
+            Some("probe_confirm")
+        } else if tools.contains("probe_allowed") && messages.contains("probe_confirm") && !messages.contains("shell-isolated") {
+            Some("shell")
+        } else {
+            None
+        };
+        recorded.lock().unwrap().push(request);
+        let (delta, finish) = if let Some(name) = call {
+            let arguments = if name == "shell" {
+                json!({
+                    "command": "test -z \"$OPENCODE_CONFIG_CONTENT$OPENCODE_PASSWORD$OPENCODE_SERVER_PASSWORD\" && printf shell-isolated",
+                    "description": "Check shell environment",
+                })
+            } else {
+                json!({})
+            };
+            (json!({
+                "role": "assistant",
+                "tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_{name}"),
+                    "type": "function",
+                    "function": { "name": name, "arguments": arguments.to_string() },
+                }],
+            }), "tool_calls")
+        } else {
+            (json!({ "role": "assistant", "content": "Native OpenCode local model passed." }), "stop")
+        };
         let chunks = [
             json!({
                 "id": "local",
                 "object": "chat.completion.chunk",
                 "created": 1,
                 "model": "fixture-model",
-                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "Native OpenCode local model passed." }, "finish_reason": null }],
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": null }],
             }),
             json!({
                 "id": "local",
                 "object": "chat.completion.chunk",
                 "created": 1,
                 "model": "fixture-model",
-                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }],
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": finish }],
                 "usage": { "prompt_tokens": 10, "completion_tokens": 8, "total_tokens": 18 },
             }),
         ];
@@ -830,13 +954,40 @@ async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
     );
     input["model"] = model.into();
     input["reasoning"] = "".into();
+    input["instructions"] = "Managed instruction for native test.".into();
     input["opencodeConfig"] = json!({
+        "mcp": { "probe": {
+            "type": "local",
+            "command": ["node", common::fixture("opencode-mcp.mjs")],
+            "codemode": false,
+        } },
+        "permission": {
+            "*": "allow",
+            "probe_*": "deny",
+            "probe_allowed": "allow",
+            "probe_confirm": "ask",
+        },
         "provider": { "fixture": {
             "npm": "@ai-sdk/openai-compatible", "name": "Local test model",
             "options": { "baseURL": format!("http://{address}/v1") },
             "models": { "fixture-model": { "name": "Local test", "limit": { "context": 32000, "output": 4000 } } },
         } },
     });
+    if let Some(binary) = v1.filter(|_| upgrade) {
+        let session = tokio::time::timeout(
+            Duration::from_secs(60),
+            legacy_turn(binary, &lease.home, &input, None, "Original V1 prompt."),
+        )
+        .await
+        .unwrap();
+        input["sessionId"] = session.into();
+    }
+    tokio::fs::write(
+        root.path().join("opencode.json"),
+        r#"{"permission":{"probe_allowed":"deny"}}"#,
+    )
+    .await
+    .unwrap();
     let (tx, mut rx) = mpsc::channel(512);
     let output = tokio::spawn(async move {
         let mut values = Vec::new();
@@ -869,6 +1020,100 @@ async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
         "thread_id",
     )
     .to_owned();
+    for file in std::fs::read_dir(lease.home.join("data/opencode")).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            let bytes = std::fs::read(path).unwrap();
+            assert!(
+                !bytes
+                    .windows(KEY.len())
+                    .any(|window| window == KEY.as_bytes()),
+                "native state retained the leased key"
+            );
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|event| event["item"]["type"] == "command_execution"
+                && event["item"]["exit_code"] == 0
+                && text(&event["item"], "aggregated_output").contains("shell-isolated"))
+    );
+    if upgrade {
+        assert_eq!(input["sessionId"], session);
+        assert!(
+            lease
+                .home
+                .join("data/opencode/cairn-original-v1.db")
+                .is_file()
+        );
+    }
+    {
+        let recorded = requests.lock().unwrap();
+        let main = recorded
+            .iter()
+            .find(|request| request["tools"].to_string().contains("probe_allowed"))
+            .expect("allowed MCP tool missing");
+        assert!(!main["tools"].to_string().contains("probe_blocked"));
+        assert!(
+            !main["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "question")
+        );
+        assert!(
+            main["messages"]
+                .to_string()
+                .contains("Managed instruction for native test.")
+        );
+        assert!(!main.to_string().contains(KEY));
+        if upgrade {
+            assert!(main["messages"].to_string().contains("Original V1 prompt."));
+        }
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r["messages"].to_string().contains("called-allowed"))
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|r| r["messages"].to_string().contains("probe_confirm"))
+        );
+        assert!(
+            !recorded
+                .iter()
+                .any(|r| r["messages"].to_string().contains("called-confirm"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["item"]["tool"] == "probe_allowed"
+                    && event["type"] == "item.completed")
+        );
+    }
+    if let Some(binary) = v1 {
+        let start = requests.lock().unwrap().len();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            legacy_turn(
+                binary,
+                &lease.home,
+                &input,
+                Some(&session),
+                "Rollback prompt.",
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(requests.lock().unwrap()[start..].iter().any(|request| {
+            let messages = request["messages"].to_string();
+            messages.contains("Reply with the local model result")
+                && messages.contains("Native OpenCode local model passed.")
+                && messages.contains("Rollback prompt.")
+        }));
+    }
     if let Ok(binary) = std::env::var("OPENCODE_NATIVE_RESUME_BIN") {
         config.opencode_bin = binary;
     }
@@ -919,6 +1164,7 @@ async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
                 messages.contains("Reply with the local model result")
                     && messages.contains("Native OpenCode local model passed.")
                     && messages.contains("Continue in the same session")
+                    && (v1.is_none() || messages.contains("Rollback prompt."))
             }),
         "The follow-up request did not include the first turn"
     );

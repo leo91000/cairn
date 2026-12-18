@@ -81,13 +81,39 @@ or the first model request checks authentication. A provider rejection asks you 
 limit enters the shared exhaustion flow and retries the account after five minutes
 when no readable quota is available.
 
-Install **OpenCode 1.19.0 or later** on the manager and runners, or set `OPENCODE_BIN`
+Install **OpenCode v2.6.4 or later in v2** (`@opencode/cli`) on the manager and runners, or set `OPENCODE_BIN`
 to its executable. Each image build installs the OpenCode release CI resolved,
 and CI qualifies it before the image is validated (see
 [tool versions](CLI-UPDATES.md)). Startup rejects older releases. Initial OpenCode agents require **YOLO** access because the native
 engine does not implement Cairn's read-only/workspace-write sandbox. Production
 runner isolation still applies. OAuth, custom endpoints and quota reporting are
 outside this first integration. See [ADR 0042](adr/0042-opencode-api-key-integration.md).
+
+### Session upgrades and rollback
+
+Keep the entire private OpenCode run directory when moving a conversation,
+including any SQLite WAL files. On first resume of a v1 conversation Cairn
+takes a consistent copy of `data/opencode/opencode.db`, keeps the snapshot as
+`cairn-original-v1.db` and runs the [v2 importer](https://github.com/anomalyco/opencode/blob/v2.6.4/packages/core/src/database/v1-migration.bun.ts)
+on a separate database. A failed import stops resumption. Cairn does not
+silently start a replacement conversation.
+
+The v2 server keeps the full native session in `cairn-v2*.db`. At each
+completed turn Cairn also appends user and final assistant text under the same
+session ID to the v1 database, creating it for new conversations. Rolling back
+the Cairn image to OpenCode 1.19.6 therefore preserves conversational text.
+The rollback copy omits v2 tool activity, reasoning, images and incomplete
+turns. If a rolled-back installation adds messages, the next upgrade imports
+that transcript into another v2 database and keeps the previous database.
+Budget space for these copies. Only the migration qualification test needs
+both CLI releases.
+
+For the local-model upgrade, rollback and second upgrade check, set
+`OPENCODE_NATIVE_BIN` to an absolute path to the v2 executable and
+`OPENCODE_V1_BIN` to the 1.19.6 executable. Run
+`pnpm test:backend -p cairn-installation --test opencode native_cli_migrates_v1_and_rolls_back -- --ignored`.
+The [vendor migration guide](https://opencode.ai/docs/migrate-v1) describes the
+API and native configuration changes.
 
 Screenshots use synthetic accounts: [desktop](screenshots/agent-accounts/desktop-light.png) · [account detail](screenshots/agent-accounts/detail-light.png) · [mobile, dark theme](screenshots/agent-accounts/mobile-dark.png) · [Android](screenshots/agent-accounts/android-light.png).
 
