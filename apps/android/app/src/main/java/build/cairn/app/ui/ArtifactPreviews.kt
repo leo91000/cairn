@@ -298,15 +298,12 @@ internal fun ZoomableImage(
                 val width =
                     minOf(size.width, size.height * aspect, cssWidth?.times(density) ?: size.width)
                 Size(width, width / aspect)
-            } else null
-
-        // For an SVG without usable geometry, keep its center inside the viewport.
-        fun edge(length: Float?, available: Float): Float =
-            if (length != null) ((length * next - available) / 2).coerceAtLeast(0f)
-            else available * minOf(next - 1f, 1f) / 2
-
-        val maxX = edge(fitted?.width, size.width)
-        val maxY = edge(fitted?.height, size.height)
+            } else {
+                // With no intrinsic ratio, object-fit: contain uses the entire viewport.
+                size
+            }
+        val maxX = ((fitted.width * next - size.width) / 2).coerceAtLeast(0f)
+        val maxY = ((fitted.height * next - size.height) / 2).coerceAtLeast(0f)
         offset = Offset(shifted.x.coerceIn(-maxX, maxX), shifted.y.coerceIn(-maxY, maxY))
         scale = next
     }

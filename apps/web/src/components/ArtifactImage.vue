@@ -187,20 +187,23 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
       >
     </div>
     <div v-show="!immersive" class="my-2 flex shrink-0 items-center rounded-full border border-line bg-raised px-1 py-0.5">
+      <!-- Keep focus in the modal when zoom reaches either limit. -->
       <button
         :class="iconButton"
-        :disabled="scale <= 1"
+        class="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+        :aria-disabled="scale <= 1"
         aria-label="Zoom out"
-        @click="zoom(scale / 1.5)"
+        @click="scale > 1 && zoom(scale / 1.5)"
       >
         <Icon :name="Minus" />
       </button>
       <output class="w-16 text-center text-sm tabular-nums" aria-label="Image zoom">{{ Math.round(scale * 100) }}%</output>
       <button
         :class="iconButton"
-        :disabled="scale >= maximum"
+        class="aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
+        :aria-disabled="scale >= maximum"
         aria-label="Zoom in"
-        @click="zoom(scale * 1.5)"
+        @click="scale < maximum && zoom(scale * 1.5)"
       >
         <Icon :name="Plus" />
       </button>

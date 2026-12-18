@@ -372,6 +372,25 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    fun responsiveSvgCanPanBackToTheEdge() {
+        val file = File(compose.activity.cacheDir, "responsive.svg")
+        file.writeText(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%"><rect width="8%" height="100%" fill="red"/></svg>"""
+        )
+        try {
+            compose.setContent { FileContent(file, file.name, "image/svg+xml", "image", true, {}) }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            val image = compose.onNodeWithTag("artifact-image-gestures")
+            image.performTouchInput { doubleClick() }
+            compose.waitUntil(15000) { !screenContains(Color.RED) }
+            image.performTouchInput { swipeRight() }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun svgImageRendersWithinTheViewport() {
         val bytes =
             """<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="64"><rect width="2048" height="64" fill="red"/></svg>"""
