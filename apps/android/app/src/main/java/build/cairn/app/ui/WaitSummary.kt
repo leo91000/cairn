@@ -105,12 +105,16 @@ internal fun WaitSummary(
         members.firstOrNull { it.outcome?.tone == WaitTone.ERROR }
             ?: members.firstOrNull { it.outcome?.tone == WaitTone.WARNING }
             ?: retrying
+    val focused =
+        problem
+            ?: remaining.singleOrNull()
+            ?: if (mode == "any")
+                remaining.firstOrNull { it.jobStatus != null || it.links.isNotEmpty() }
+            else null
     val title =
         when {
-            problem != null -> problem.title
-            mode == "any" ->
-                remaining.firstOrNull { it.jobStatus != null }?.title ?: "Premier résultat"
-            remaining.size == 1 -> remaining.first().title
+            focused != null -> focused.title
+            mode == "any" -> "Premier résultat"
             members.isNotEmpty() -> "${remaining.size} résultats attendus"
             wakeup.conditionJson.string("type") == "job_finished" -> waitTarget(wakeup, now).short
             wakeup.conditionJson.string("type") == "github_pr_checks" -> "Vérifications requises"
@@ -186,10 +190,8 @@ internal fun WaitSummary(
             }
     }
     if (members.isEmpty()) WaitLinks(links)
-    else if (!expanded)
-        WaitLinks(
-            problem?.links?.takeIf { it.isNotEmpty() }
-                ?: retrying?.links?.takeIf { it.isNotEmpty() }
-                ?: remaining.firstOrNull { it.links.isNotEmpty() }?.links.orEmpty()
-        )
+    else if (!expanded) {
+        val target = focused ?: remaining.firstOrNull { it.links.isNotEmpty() }
+        WaitLinks(target?.links.orEmpty())
+    }
 }

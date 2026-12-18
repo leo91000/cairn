@@ -311,3 +311,23 @@ it('distinguishes identical PR numbers across projects in expanded rows', () => 
   }))
   expect(waitMembers({ condition: { type: 'group', mode: 'all', conditions }, members }).map(member => member.details)).toEqual([['first/repo', 'abcdef0'], ['second/repo', 'abcdef0']])
 })
+
+it('never pairs a failed member with another workflow’s link', async () => {
+  const conditions = [111, 222].map(runId => ({
+    type: 'plugin' as const,
+    conditionType: 'github_workflow',
+    pluginId: 'github',
+    input: { runId },
+  }))
+  const display = { title: 'Workflow', short: 'Workflow', details: ['fixture/repo'] }
+  const group: ChatWakeup = {
+    ...wakeup,
+    wakeAt: Date.now() + 60_000,
+    condition: { type: 'group', mode: 'all', conditions },
+    members: [{ display, observation: { state: 'unavailable' } }, { display }],
+  }
+  const card = await render({ wakeup: group }, { wakeup: group, paused: false })
+  expect(card).toContain('Result unavailable')
+  expect(card).not.toContain('actions/runs/')
+  expect(waitMembers(group)[1]?.links?.[0]?.url).toBe('https://github.com/fixture/repo/actions/runs/222')
+})

@@ -389,6 +389,38 @@ class WaitGroupViewsTest {
         assertEquals(emptyList<WaitLink>(), githubWaitLinks(checks, listOf("../repo"), null))
     }
 
+    @Test
+    fun unavailableWorkflowNeverShowsAnotherRunsLink() {
+        fun workflow(id: Int) = buildJsonObject {
+            put("type", "github_workflow")
+            put("pluginId", "github")
+            put("runId", id)
+        }
+        val waiting =
+            wakeup(
+                group("all", workflow(111), workflow(222)),
+                buildJsonObject { putJsonObject("observation") { put("state", "unavailable") } },
+                buildJsonObject {
+                    putJsonObject("display") {
+                        put("title", "Workflow")
+                        put("short", "Workflow")
+                        putJsonArray("details") { add("fixture/repo") }
+                    }
+                },
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
+                    WaitCard(ActivityWait(waiting))
+                }
+            }
+        }
+        compose.onNodeWithText("Résultat indisponible", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("Actions #222").assertDoesNotExist()
+        compose.onNodeWithTag("wait-summary").performClick()
+        compose.onNodeWithText("Actions #222").assertIsDisplayed()
+    }
+
     private fun shot(name: String) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         File(dir).mkdirs()

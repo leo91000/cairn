@@ -109,13 +109,22 @@ const remaining = computed(() => members.value.filter(member => !member.outcome)
 const retrying = computed(() => remaining.value.find(member => member.lastError))
 const problem = computed(() => members.value.find(member => member.outcome?.tone === 'error')
   ?? members.value.find(member => member.outcome?.tone === 'warning') ?? retrying.value)
-const focus = computed(() => {
+const focusedMember = computed(() => {
   if (problem.value)
-    return problem.value.title
+    return problem.value
+  if (remaining.value.length === 1)
+    return remaining.value[0]
   if (groupMode.value === 'any')
-    return remaining.value.find(member => member.jobStatus)?.title ?? 'First result'
+    return remaining.value.find(member => member.jobStatus || member.links)
+  return undefined
+})
+const focus = computed(() => {
+  if (focusedMember.value)
+    return focusedMember.value.title
+  if (groupMode.value === 'any')
+    return 'First result'
   if (members.value.length)
-    return remaining.value.length === 1 ? remaining.value[0]!.title : `${remaining.value.length} remaining`
+    return `${remaining.value.length} remaining`
   if (job.value)
     return target.value!.short
   const condition = polled.value?.condition
@@ -134,7 +143,7 @@ const summary = computed(() => {
 const visibleLinks = computed(() => {
   if (!compact.value || showDetails.value || !members.value.length)
     return links.value
-  return problem.value?.links ?? retrying.value?.links ?? remaining.value.find(member => member.links)?.links
+  return focusedMember.value ? focusedMember.value.links : remaining.value.find(member => member.links)?.links
 })
 
 // Why the agent waits, shown apart from the status: a long one is clamped so the card stays small.
