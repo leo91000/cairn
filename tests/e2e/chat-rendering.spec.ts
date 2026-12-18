@@ -1,11 +1,13 @@
 import type { Locator } from '@playwright/test'
 import type {} from '../../scripts/fixtures/chat-rendering'
 import { Buffer } from 'node:buffer'
+import { readFile } from 'node:fs/promises'
 import process from 'node:process'
 import { expect, test } from '@playwright/test'
 import tailwindcss from '@tailwindcss/vite'
 import vue from '@vitejs/plugin-vue'
 import { createServer } from 'vite'
+import interactive from '../../packages/interactive/reply.js'
 
 let server: Awaited<ReturnType<typeof createServer>>
 let address: string
@@ -1600,7 +1602,12 @@ test('interactive replies explore scenarios, restart streams and export a fixtur
   await expect(page.getByText('Total: 320 EUR', { exact: false }).first()).toBeVisible()
   const download = page.waitForEvent('download')
   await page.getByRole('button', { name: 'Export fixture' }).click()
-  expect((await download).suggestedFilename()).toBe('interactive-case.json')
+  const saved = await download
+  expect(saved.suggestedFilename()).toBe('interactive-case.json')
+  const item = JSON.parse(await readFile(await saved.path(), 'utf8'))
+  expect(item.name).toBe('Estimate monthly spend')
+  expect(item.expect.draft).toContain('320 EUR')
+  expect(JSON.parse(interactive(JSON.stringify(item)))).toMatchObject(item.expect)
 })
 
 test('interactive replies navigate a guided form and review ordered answers', async ({ page }) => {
@@ -1787,4 +1794,23 @@ test('interactive inspection loads only chosen chat images and stages attachment
   await upload.getByRole('button', { name: 'Attach original to draft' }).click()
   await expect(page.locator('[data-draft-files]')).toHaveText('local.png')
   await expect(page.locator('output')).toBeEmpty()
+  await upload.locator('input[type=file]').setInputFiles(picked)
+  await expect(upload.locator('img')).toHaveAttribute('src', /^blob:/)
+  await page.evaluate(() => {
+    const next = {
+      version: 1,
+      id: 'assets',
+      summary: 'Media',
+      nodes: [{
+        id: 'pick',
+        kind: 'visual',
+        label: 'Photo',
+        artifact: 'current',
+      }],
+    }
+    window.setReply(`\`\`\`cairn-ui\n${JSON.stringify(next)}\n\`\`\``)
+  })
+  await expect(upload.locator('input[type=file]')).toHaveCount(0)
+  await expect(upload.locator('img')).toHaveCount(0)
+  await expect(upload.getByRole('button', { name: 'Attach original to draft' })).toHaveCount(0)
 })

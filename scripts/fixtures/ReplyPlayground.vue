@@ -58,7 +58,15 @@ function replay() {
 }
 
 function download() {
-  const item = { source: source.value, values: JSON.parse(changes.value), expect: evaluation.value }
+  const result = evaluateReply(source.value, JSON.parse(changes.value))
+  if ('error' in result)
+    return
+  const item = {
+    name: examples[choice.value]!.summary,
+    source: source.value,
+    values: JSON.parse(changes.value),
+    expect: { draft: result.draft, valid: result.valid },
+  }
   const link = document.createElement('a')
   link.download = 'interactive-case.json'
   link.href = URL.createObjectURL(new Blob([JSON.stringify(item, null, 2)], { type: 'application/json' }))

@@ -56,3 +56,52 @@ describe('composable workbooks', () => {
     expect(run(doc).error).toMatch(/recursive/)
   })
 })
+
+describe('linked data snapshots', () => {
+  const table = {
+    kind: 'table',
+    id: 'grid',
+    label: 'Budget',
+    source: 'Example',
+    columns: [{
+      id: 'cost',
+      type: 'string',
+      label: 'Cost',
+      editable: true,
+    }],
+    rows: [{ id: 'first', cells: ['Visible'] }, { id: 'second', cells: ['Other'] }],
+  }
+  it('does not export unselected edits as metadata or draft text', () => {
+    const doc = {
+      version: 1,
+      id: 'test',
+      summary: 'Example',
+      nodes: [table],
+    }
+    const values = { grid: { selected: ['first'], committed: [{ column: 'cost', row: 'second', value: 'OMIT' }] } }
+    for (const format of ['csv', 'json', 'markdown']) {
+      const file = run(doc, values, { export: format }).text
+      expect(file).toContain('Visible')
+      expect(file).not.toContain('OMIT')
+    }
+  })
+  it('invalidates inherited data without losing unrelated notes', () => {
+    const doc = {
+      version: 1,
+      id: 'test',
+      summary: 'Example',
+      nodes: [table, {
+        id: 'inherited',
+        kind: 'table',
+        label: 'Details',
+        from: 'grid',
+      }, { kind: 'input', label: 'Notes', id: 'notes' }],
+    }
+    const previous = JSON.stringify(doc)
+    const next = structuredClone(doc)
+    next.nodes[0].rows[0].id = 'changed'
+    const result = run(next, { inherited: { selected: ['first'] }, notes: 'Keep' }, { previous, reconcile: true })
+    expect(result.discarded).toEqual(['inherited'])
+    expect(result.values.notes).toBe('Keep')
+  })
+})

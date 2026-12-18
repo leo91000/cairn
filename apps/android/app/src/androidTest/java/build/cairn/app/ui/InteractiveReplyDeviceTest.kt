@@ -320,6 +320,31 @@ class InteractiveReplyDeviceTest {
     }
 
     @Test
+    fun expandingRetainsLocalGallerySearch() {
+        val content =
+            """```cairn-ui
+{"version":1,"id":"choices","summary":"Choose","nodes":[{"id":"gallery","kind":"select","format":"gallery","label":"Cities","options":[{"id":"paris","label":"Paris"},{"id":"london","label":"London"}]}]}
+```"""
+        val drafts = ReplyDrafts()
+        compose.setContent {
+            CairnTheme("light") {
+                Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                    AgentReply(content, false, "chat" to "cities", drafts, null)
+                }
+            }
+        }
+        await("London")
+        compose.onNode(hasSetTextAction()).performTextInput("Par")
+        compose.onNodeWithText("London").assertDoesNotExist()
+        compose.onNodeWithText("Agrandir").performScrollTo().performClick()
+        await("Retour à la conversation")
+        compose.onNode(hasSetTextAction()).assertTextContains("Par")
+        compose.onNodeWithText("Retour à la conversation").performClick()
+        await("Agrandir")
+        compose.onNode(hasSetTextAction()).assertTextContains("Par")
+    }
+
+    @Test
     fun recycledRowRejectsEditsForAnIncompatibleField() {
         val original =
             """{"version":1,"id":"survey","summary":"Survey","nodes":[{"kind":"input","label":"Notes","id":"answer"}]}"""
@@ -344,7 +369,7 @@ class InteractiveReplyDeviceTest {
             assertEquals("Old answer", drafts[key]?.edits?.string("answer"))
             content = message.replace("Notes", "City")
         }
-        await("La réponse a changé. Les valeurs incompatibles ont été réinitialisées.")
+        await("La réponse a changé. Champs réinitialisés · answer")
         await("City")
         compose.onNodeWithText("Old answer").assertDoesNotExist()
         compose.runOnIdle {

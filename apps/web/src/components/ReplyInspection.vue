@@ -139,7 +139,12 @@ async function copy(value: string) {
         {{ symbol.label }}
       </button>
     </div>
-    <ReplyMedia v-if="view.artifact || node.kind === 'upload'" :node="node" :actions="actions" />
+    <ReplyMedia
+      v-if="view.artifact || node.kind === 'upload'"
+      :key="node.kind"
+      :node="node"
+      :actions="actions"
+    />
     <div ref="panel" class="max-h-96 overflow-auto font-mono text-sm">
       <div
         v-for="item of view.entries"

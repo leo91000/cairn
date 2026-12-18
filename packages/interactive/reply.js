@@ -374,6 +374,8 @@ export default (function interactive(input) {
 
   function signatures(doc) {
     const signatures = dictionary()
+    const sources = dictionary()
+    const dependencies = dictionary()
 
     function visit(nodes) {
       check(Array.isArray(nodes), 'reset incompatible edits')
@@ -381,7 +383,22 @@ export default (function interactive(input) {
         const key = id(node.id, 'id')
         if (has(types.inspection, node.kind))
           signatures[key] = JSON.stringify(node)
-        if (node.kind === 'repeat' || has(types.input, node.kind) || has(types.data, node.kind)) {
+        if (has(types.data, node.kind)) {
+          const deps = new Set([key])
+          for (const upstream of [node.from, node.link, ...(node.transform ?? []).map(step => step.from)]) {
+            if (upstream && owns(dependencies, upstream)) {
+              for (const source of dependencies[upstream])
+                deps.add(source)
+            }
+          }
+
+          dependencies[key] = deps
+          sources[key] = node
+          // Keep the transitive source set flat. Duplicate joins cannot expand it.
+          signatures[key] = JSON.stringify([...deps].map(source => sources[source]))
+        }
+
+        if (node.kind === 'repeat' || has(types.input, node.kind)) {
           signatures[key] = JSON.stringify([
             node.kind,
             node.label,
@@ -426,6 +443,7 @@ export default (function interactive(input) {
   const targets = []
   const anchors = dictionary()
   const draft = []
+  const exportExclusions = new Set()
   let edits
   let disabled
   let current
@@ -2259,10 +2277,17 @@ export default (function interactive(input) {
 
         if (group === 'data') {
           const selected = out.selected ?? out.value.selected
-          if (selected?.length)
+          // Exports already serialize the projected cells. Do not copy
+          // private edits to other rows through a second, unfiltered path.
+          if (selected?.length) {
+            exportExclusions.add(draft.length)
             draft.push(`${out.label}: ${selected.join(', ')}`)
-          if (out.value.committed?.length)
+          }
+
+          if (out.value.committed?.length) {
+            exportExclusions.add(draft.length)
             draft.push(`${out.label} · ${JSON.stringify(out.value.committed)}`)
+          }
         }
       }
       else {
@@ -2391,7 +2416,12 @@ export default (function interactive(input) {
     function add(nodes) {
       for (const node of nodes) {
         if (node.columns && Array.isArray(node.rows) && has(types.data, node.kind)) {
-          const { pending, ...filters } = node.value
+          const {
+            pending,
+            committed,
+            selected,
+            ...filters
+          } = node.value
           lines.push(`## ${node.label}`, node.source, '', `Filters and selection: ${JSON.stringify(filters)}`, '')
           const cols = node.columns
           rows.push([result.id, result.revision, node.label, 'View', JSON.stringify(filters), '', node.source])
@@ -2425,14 +2455,15 @@ export default (function interactive(input) {
     }
 
     add(result.nodes)
+    const exportedDraft = draft.filter((_, index) => !exportExclusions.has(index)).join('\n')
     if (format === 'markdown')
-      return lines.concat(result.draft, '', result.explanation).join('\n')
+      return lines.concat(exportedDraft, '', result.explanation).join('\n')
     if (format === 'json') {
       return JSON.stringify({
         id: result.id,
         revision: result.revision,
         summary: result.summary,
-        draft: result.draft,
+        draft: exportedDraft,
         explanation: result.explanation,
         rows,
       }, null, 2)

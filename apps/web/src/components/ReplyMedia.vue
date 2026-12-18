@@ -71,6 +71,7 @@ function clear() {
   failed.value = false
 }
 
+watch([() => props.node.kind, () => props.node.label, () => props.node.id], clear, { flush: 'sync' })
 onBeforeUnmount(clear)
 
 function pick(event: Event) {
@@ -91,7 +92,7 @@ function pick(event: Event) {
 }
 
 function stage() {
-  if (local.value && attach?.(local.value)) {
+  if (props.node.kind === 'upload' && local.value && attach?.(local.value)) {
     const name = local.value.name
     clear()
     notice.value = `${name} added to the message. Review or remove it in the composer before sending.`
@@ -101,7 +102,7 @@ function stage() {
   }
 }
 
-const urls = computed(() => preview.value
+const urls = computed(() => props.node.kind === 'upload' && preview.value
   ? [preview.value]
   : opened.value && available.value && file.value?.kind === 'image'
     ? [artifactUrl(file.value), ...(before.value ? [artifactUrl(before.value)] : [])]
@@ -183,7 +184,7 @@ const transform = computed(() => ({
     <p v-if="failed" role="alert">
       Preview unavailable. Choose a different file or retry.
     </p>
-    <template v-if="local">
+    <template v-if="node.kind === 'upload' && local">
       <p>The agent will receive the entire original after you send the message. Add the region separately to include this note {{ view.selection }}</p>
       <button type="button" class="min-h-11 px-2 text-accent underline" @click="stage">
         Attach original to draft
