@@ -316,6 +316,50 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("Code 0", substring = true).assertIsDisplayed()
     }
 
+    @Test
+    fun successfulTurnNeedingInputIsVisibleInTheSummary() {
+        val attention =
+            JsonObject(
+                finished(failedTask, "succeeded") +
+                    ("outcomeStatus" to JsonPrimitive("needs_input"))
+            )
+        val waiting =
+            wakeup(
+                group("all", task(failedTask), task(nextTask)),
+                buildJsonObject { put("observation", attention) },
+                JsonObject(emptyMap()),
+            )
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(waiting, false)) {
+                    WaitCard(ActivityWait(waiting))
+                }
+            }
+        }
+        compose.onNodeWithText("Attend votre réponse", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("1/2").assertIsDisplayed()
+    }
+
+    @Test
+    fun immediateJobKeepsItsName() {
+        val result = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            putJsonObject("jobResult") { put("name", "Tests Android") }
+        }
+        assertEquals("Tests Android", observedTarget(result))
+        val group = buildJsonObject {
+            put("type", "group")
+            putJsonArray("members") {
+                addJsonObject {
+                    put("condition", result)
+                    put("result", result)
+                }
+            }
+        }
+        assertEquals("Tests Android", waitMembers(null, group).single().title)
+    }
+
     private fun shot(name: String) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         File(dir).mkdirs()

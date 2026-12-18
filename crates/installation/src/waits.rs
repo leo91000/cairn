@@ -933,7 +933,8 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
         } else {
             results.pop().flatten()
         };
-        if let Some(observed) = observed {
+        if let Some(mut observed) = observed {
+            label_immediate_jobs(&mut observed, &slots);
             owner.wakeup = None;
             owner.save(db)?;
             let mut announced = serde_json::to_value(&observed)?;
@@ -987,6 +988,25 @@ fn settled(group: &WaitCondition, results: &[Option<WaitObservation>]) -> bool {
     match group {
         WaitCondition::Group { mode, .. } if mode == "any" => results.iter().any(Option::is_some),
         _ => !results.is_empty() && results.iter().all(Option::is_some),
+    }
+}
+
+// An immediate result has no wakeup to carry its already redacted job labels.
+fn label_immediate_jobs(observation: &mut WaitObservation, slots: &[WaitMemberProgress]) {
+    fn label(result: &mut WaitObservation, slot: &WaitMemberProgress) {
+        if let (Some(job), Some(display)) = (&mut result.job_result, &slot.display) {
+            job.0.insert("name".into(), display.short.clone().into());
+        }
+    }
+
+    if let Some(members) = observation.members.as_mut() {
+        for (member, slot) in members.iter_mut().zip(slots) {
+            if let Some(result) = member.result.as_deref_mut() {
+                label(result, slot);
+            }
+        }
+    } else if let Some(slot) = slots.first() {
+        label(observation, slot);
     }
 }
 
@@ -1826,6 +1846,37 @@ pub async fn tick_groups(s: &Service, active: &HashSet<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immediate_jobs_keep_their_own_wait_labels() {
+        let slots: Vec<WaitMemberProgress> = serde_json::from_value(json!([
+            { "display": { "title": "Android", "short": "Android" } },
+            { "display": { "title": "Web", "short": "Web" } },
+        ]))
+        .unwrap();
+        let mut job: WaitObservation = serde_json::from_value(json!({
+            "state": "completed",
+            "type": "job_finished",
+            "jobResult": { "state": "finished" },
+        }))
+        .unwrap();
+        let mut group: WaitObservation = serde_json::from_value(json!({
+            "state": "completed",
+            "type": "group",
+            "members": [
+                { "condition": { "type": "job_finished", "jobId": "a" }, "result": null },
+                { "condition": { "type": "job_finished", "jobId": "b" }, "result": job },
+            ],
+        }))
+        .unwrap();
+        label_immediate_jobs(&mut job, &slots[..1]);
+        label_immediate_jobs(&mut group, &slots);
+        assert_eq!(json!(job)["jobResult"]["name"], "Android");
+        assert_eq!(
+            json!(group)["members"][1]["result"]["jobResult"]["name"],
+            "Web"
+        );
+    }
 
     #[test]
     fn plugin_observations_preserve_opaque_messages_through_the_typed_wire() {

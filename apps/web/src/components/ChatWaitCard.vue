@@ -125,7 +125,7 @@ const summary = computed(() => {
   const issue = problem.value?.outcome?.title || (retry ? 'Check failed' : '')
   if (waitDue(polled.value!, now.value))
     return [issue, 'Resuming soon'].filter(Boolean).join(' · ')
-  const status = issue || (groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
+  const status = retry ? 'Check failed · retrying' : issue || (groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
   return `${status} · deadline ${wakeTime(polled.value!.wakeAt, now.value)}`
 })
 const visibleLinks = computed(() => {

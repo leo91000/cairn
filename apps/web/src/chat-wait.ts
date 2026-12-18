@@ -130,6 +130,11 @@ export function githubWaitLinks(condition: WaitCondition | undefined, details: s
   return links
 }
 
+function jobName(result: Observation) {
+  const name = (result?.jobResult as { name?: unknown })?.name
+  return typeof name === 'string' ? name : ''
+}
+
 function jobStatus(result: Observation, outcome: WaitOutcome | null) {
   if (!outcome)
     return 'Running'
@@ -170,7 +175,7 @@ export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | 
     if (condition?.type === 'job_finished') {
       return {
         kind: 'condition',
-        title: display?.short || `Job ${condition.jobId.slice(0, 8)}`,
+        title: display?.short || jobName(result) || `Job ${condition.jobId.slice(0, 8)}`,
         details: [],
         jobStatus: jobStatus(result, outcome),
         outcome,
@@ -442,7 +447,7 @@ export function observedTarget(observation: Observation) {
   if (members)
     return observation.mode === 'any' ? `First of ${members.length} results` : `${members.length} results`
   if (observation.type === 'job_finished')
-    return 'Background job'
+    return jobName(observation) || 'Background job'
   if (observation.type === 'task_finished')
     return 'Delegated task'
   if (observation.type === 'run_finished')
@@ -505,8 +510,13 @@ export function waitOutcome(observation: Observation): WaitOutcome {
   if (observation.type === 'task_finished') {
     const status = String(observation.status ?? '')
     const detail = typeof observation.error === 'string' ? observation.error : ''
-    if (status === 'succeeded')
-      return { tone: 'ok', title: 'The task finished', detail: runOutcomes[String(observation.outcomeStatus)] ?? '' }
+    if (status === 'succeeded') {
+      const attention = runOutcomes[String(observation.outcomeStatus)]
+      if (attention)
+        return { tone: 'warning', title: attention, detail: '' }
+      return { tone: 'ok', title: 'The task finished', detail: '' }
+    }
+
     const ended = status === 'failed' ? 'failed' : status === 'cancelled' ? 'was cancelled' : status === 'deleted' ? 'was deleted' : status === 'interrupted' ? 'was interrupted' : 'stopped'
     return { tone: status === 'failed' ? 'error' : 'warning', title: `The task ${ended}`, detail }
   }

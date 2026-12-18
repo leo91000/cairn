@@ -32,6 +32,8 @@ import build.cairn.contracts.ChatWaitResume
 import kotlinx.coroutines.delay
 import kotlinx.serialization.json.*
 
+private fun jobName(result: JsonObject?) = result?.get("jobResult").asObject()?.get("name").text()
+
 /** What a conversation waits for: a timer, a plugin's condition, a delegated task or several. */
 internal enum class WaitKind {
     TIMER,
@@ -290,7 +292,10 @@ internal fun waitMembers(
                     .text()
                     .ifBlank { display?.get("title").text() }
                     .ifBlank {
-                        if (job) "Travail ${condition.string("jobId").take(8)}"
+                        if (job)
+                            jobName(result).ifBlank {
+                                "Travail ${condition.string("jobId").take(8)}"
+                            }
                         else
                             condition
                                 .string("type")
@@ -485,15 +490,11 @@ internal fun waitOutcome(observation: JsonObject?): WaitOutcome {
     if (observation.string("type") == "task_finished") {
         val status = observation.string("status")
         if (status == "succeeded")
-            return WaitOutcome(
-                WaitTone.OK,
-                "La tâche est terminée",
-                when (observation.string("outcomeStatus")) {
-                    "blocked" -> "Bloquée"
-                    "needs_input" -> "Attend votre réponse"
-                    else -> ""
-                },
-            )
+            return when (observation.string("outcomeStatus")) {
+                "blocked" -> WaitOutcome(WaitTone.WARNING, "Tâche bloquée", "")
+                "needs_input" -> WaitOutcome(WaitTone.WARNING, "Attend votre réponse", "")
+                else -> WaitOutcome(WaitTone.OK, "La tâche est terminée", "")
+            }
         val title =
             when (status) {
                 "failed" -> "La tâche a échoué"
@@ -597,7 +598,8 @@ internal fun observedTarget(observation: JsonObject?): String =
                 if (observation.string("mode") == "any") "Premier de $it résultats"
                 else "$it résultats"
             }
-        observation.string("type") == "job_finished" -> "Travail de fond"
+        observation.string("type") == "job_finished" ->
+            jobName(observation).ifBlank { "Travail de fond" }
         observation.string("type") == "task_finished" -> "Tâche déléguée"
         observation.string("type") == "time" -> "Heure prévue"
         else ->

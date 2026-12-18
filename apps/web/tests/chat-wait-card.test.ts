@@ -240,3 +240,39 @@ it('keeps the name and pause status visible outside a completed job receipt', as
   expect(html.split('<details')[0]).toContain('Android tests · Resumes when you resume the conversation')
   expect(html.split('<details')[1]).toContain('Exit 0')
 })
+
+it('distinguishes delegated tasks needing attention and transient checks from successful results', async () => {
+  for (const [outcomeStatus, label] of [['blocked', 'Blocked'], ['needs_input', 'Needs your input']] as const) {
+    const group: ChatWakeup = {
+      ...wakeup,
+      wakeAt: Date.now() + 60_000,
+      condition: { type: 'group', mode: 'all', conditions: [{ type: 'task_finished', chatId: 'task' }, { type: 'job_finished', jobId: 'job' }] },
+      members: [{
+        observation: {
+          state: 'completed',
+          type: 'task_finished',
+          status: 'succeeded',
+          outcomeStatus,
+        },
+      }, {}],
+    }
+    const card = await render({ wakeup: group }, { wakeup: group, paused: false })
+    expect(card).toContain(label)
+    expect(card).toContain('1/2')
+  }
+
+  const retrying = {
+    ...wakeup,
+    display: { ...wakeup.display!, details: ['test/repo'] },
+    wakeAt: Date.now() + 60_000,
+    lastError: 'Busy',
+  }
+  expect(await render({ wakeup: retrying }, { wakeup: retrying, paused: false })).toContain('Check failed · retrying')
+})
+
+it('names jobs that finished immediately', async () => {
+  const result = { type: 'job_finished', state: 'completed', jobResult: { name: 'Android tests', receipt: { exitCode: 0 } } }
+  expect(await render({ wakeup: null, observation: result }, { wakeup: null, paused: false })).toContain('Android tests')
+  const members = waitMembers(null, { type: 'group', members: [{ condition: { type: 'job_finished', jobId: 'id' }, result }] })
+  expect(members[0]?.title).toBe('Android tests')
+})
