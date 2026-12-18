@@ -25,6 +25,8 @@ const LIMIT: usize = 2_000_000;
 struct Receipt {
     message_id: String,
     submissions: Vec<(String, String)>,
+    #[serde(default)]
+    fingerprints: HashMap<String, String>,
     submitted_at: Option<i64>,
     delivered: HashSet<String>,
     previously_delivered: HashSet<String>,
@@ -113,6 +115,11 @@ impl Receipt {
         }
         emit(events, json!({ "type": "turn.completed" })).await
     }
+}
+
+fn fingerprint(message: &Value) -> String {
+    let source = (&message["text"], &message["attachments"]);
+    blake3::hash(&serde_json::to_vec(&source).expect("JSON message")).to_string()
 }
 
 fn wire_id(timestamp: i64, counter: u64) -> String {
@@ -268,6 +275,10 @@ fn valid_id(id: &str, prefix: &str) -> bool {
     id.starts_with(prefix) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+pub(super) fn answer_fragment(row: &Value) -> bool {
+    row["type"] == "assistant" && matches!(text(row, "finish"), "length" | "stop")
+}
+
 pub(super) fn content_text(message: &Value) -> String {
     message["content"]
         .as_array()
@@ -323,7 +334,8 @@ impl Turn<'_> {
         Ok(())
     }
 
-    async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
+    async fn submit(&mut self, id: &str, body: &str, message: &Value) -> Result<()> {
+        let attachments = &message["attachments"];
         self.wire_counter += 1;
         let submitted_at = crate::config::now();
         let wire = self
@@ -337,6 +349,9 @@ impl Turn<'_> {
         )
         .await?;
         self.receipt.submitted_at.get_or_insert(submitted_at);
+        self.receipt
+            .fingerprints
+            .insert(wire.clone(), fingerprint(message));
         self.receipt.submissions.push((id.into(), wire.clone()));
         self.receipt.save(&self.receipt_path).await?;
         let content = input
@@ -378,16 +393,13 @@ impl Turn<'_> {
     // the inbox first so promotion between reads cannot hide the prompt.
     // Return true when the inbox itself can restart execution.
     async fn recover(&mut self) -> Result<bool> {
-        if self.receipt.submissions.is_empty() {
-            return Ok(false);
-        }
         let path = format!("/api/session/{}/inbox", self.session);
         let inbox = self
             .server
             .bounded_get(&path, 64 * 1024 * 1024)
             .await?
             .ok_or_else(|| Error::bad_gateway("OpenCode inbox exceeded the supported limit."))?;
-        let queued = inbox["data"]
+        let mut queued = inbox["data"]
             .as_array()
             .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?
             .iter()
@@ -395,6 +407,56 @@ impl Turn<'_> {
             .map(|row| text(row, "id").to_owned())
             .collect::<HashSet<_>>();
         drop(inbox);
+        // Interrupt leaves undelivered rows in the native inbox. A new
+        // turn can promote them immediately, including steering the person
+        // has since edited or withdrawn. Reconcile before any wakeup.
+        if !queued.is_empty() {
+            let directory = Path::new(text(self.plan, "inputDirectory"));
+            let current: Vec<Value> = match crate::chat_inbox::read(directory, LIMIT).await? {
+                Some(bytes) => serde_json::from_slice(&bytes)?,
+                None => Vec::new(),
+            };
+            let mut authorized = HashMap::new();
+            for message in current {
+                if crate::chat_inbox::joins_turn(&message, self.plan)
+                    && !message["sideQuestion"].is_object()
+                    && message["sideQuestionCancelled"] != true
+                    && message["questionCancelled"] != true
+                {
+                    authorized.insert(text(&message, "id").to_owned(), fingerprint(&message));
+                }
+            }
+            authorized.insert(
+                self.receipt.message_id.clone(),
+                fingerprint(&self.plan["execution"]),
+            );
+
+            let mut stale = HashSet::new();
+            for wire in &queued {
+                if !valid_id(wire, "msg_") {
+                    return Err(Error::bad_gateway("Invalid OpenCode inbox ID."));
+                }
+                let allowed = self.receipt.submissions.iter().any(|(id, saved)| {
+                    wire == saved
+                        && authorized
+                            .get(id)
+                            .is_some_and(|hash| self.receipt.fingerprints.get(wire) == Some(hash))
+                });
+                if !allowed {
+                    self.server
+                        .response(reqwest::Method::DELETE, &format!("{path}/{wire}"), None)
+                        .await?;
+                    stale.insert(wire.clone());
+                }
+            }
+            self.receipt
+                .submissions
+                .retain(|(_, wire)| !stale.contains(wire));
+            queued.retain(|wire| !stale.contains(wire));
+        }
+        if self.receipt.submissions.is_empty() {
+            return Ok(false);
+        }
         let received = self
             .messages()
             .await?
@@ -419,16 +481,16 @@ impl Turn<'_> {
         self.pending = self.submitted.clone();
 
         let Some(wire) = wake else { return Ok(false) };
-        if !valid_id(&wire, "msg_") {
-            return Err(Error::bad_gateway("Invalid OpenCode inbox ID."));
-        }
-        // Every submitted prompt uses steer. Waking one resumes the entire
-        // pending batch without enqueueing an additional continuation.
+        // A repeated prompt ID reconciles with the stored item before
+        // waking execution. PATCH only changes a different delivery mode.
         self.server
-            .response(
-                reqwest::Method::PATCH,
-                &format!("{path}/{wire}"),
-                Some(&json!({ "delivery": "steer" })),
+            .post(
+                &format!("/api/session/{}/prompt", self.session),
+                &json!({
+                    "id": wire,
+                    "delivery": "steer",
+                    "text": "",
+                }),
             )
             .await?;
         Ok(true)
@@ -464,8 +526,7 @@ impl Turn<'_> {
                 self.submitted.insert(id.into());
                 continue;
             }
-            self.submit(id, text(&message, "text"), &message["attachments"])
-                .await?;
+            self.submit(id, text(&message, "text"), &message).await?;
         }
         Ok(())
     }
@@ -813,10 +874,10 @@ impl Turn<'_> {
                     "OpenCode stopped before completing the response. Check the model output limit and provider policy.",
                 ));
             }
-            response = Some((index, latest));
+            response = Some((index, turn));
             break;
         }
-        let Some((parent, response)) = response else {
+        let Some((parent, turn)) = response else {
             return Ok(false);
         };
         let settled = self.receipt.submissions[..=parent]
@@ -836,21 +897,26 @@ impl Turn<'_> {
         if !self.pending.is_empty() {
             return Ok(false);
         }
-        self.receipt.answer = content_text(response);
-        self.receipt.items = response["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text")
-            .enumerate()
-            .map(|(ordinal, part)| {
-                json!({
+        // An output-limit continuation has its own assistant ID and
+        // continues mid-text. Keep the stream IDs and the entire answer.
+        self.receipt.answer.clear();
+        self.receipt.items.clear();
+        for response in turn.iter().rev().filter(|row| answer_fragment(row)) {
+            self.receipt.answer.push_str(&content_text(response));
+            for (ordinal, part) in response["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|part| part["type"] == "text")
+                .enumerate()
+            {
+                self.receipt.items.push(json!({
                     "id": format!("{}-text-{ordinal}", text(response,"id")),
                     "type": "agent_message",
                     "text": part["text"],
-                })
-            })
-            .collect();
+                }));
+            }
+        }
         let mut history = messages;
         if let Some(start) = history.iter().rposition(|row| {
             self.receipt
@@ -1055,8 +1121,7 @@ async fn execute(
                 "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
             );
         }
-        turn.submit(initial, &message, &plan["execution"]["attachments"])
-            .await?;
+        turn.submit(initial, &message, &plan["execution"]).await?;
     }
     active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));

@@ -474,7 +474,30 @@ impl Server {
         // The HTTP/1 pool can report the event connection idle while its response
         // is still streaming. A prompt queued behind that stream can never start.
         let stream_client = Self::http_client()?;
-        let request = self.request(&stream_client, Method::GET, "/api/event")?;
+        // The unfiltered feed includes entire base64 attachment payloads
+        // in inbox.enqueued. Subscribe only to events consumed by on_event.
+        let types = [
+            "session.created",
+            "form.created",
+            "permission.asked",
+            "session.inbox.delivered",
+            "session.execution.started",
+            "session.execution.succeeded",
+            "session.execution.interrupted",
+            "session.execution.failed",
+            "session.text.started",
+            "session.text.delta",
+            "session.text.ended",
+            "session.reasoning.started",
+            "session.reasoning.delta",
+            "session.reasoning.ended",
+            "session.tool.input.started",
+            "session.tool.called",
+            "session.tool.success",
+            "session.tool.failed",
+        ];
+        let path = format!("/api/event?types={}", types.join("&types="));
+        let request = self.request(&stream_client, Method::GET, &path)?;
         let Ok(response) = request.send().await else {
             let error = Error::bad_gateway("OpenCode event stream is unavailable.");
             return Err(

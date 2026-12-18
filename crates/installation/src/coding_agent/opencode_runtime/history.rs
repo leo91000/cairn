@@ -66,17 +66,26 @@ fn prepare_database(dir: &Path) -> Result<String> {
         "SELECT id FROM message ORDER BY rowid DESC LIMIT 1"
     };
     let latest: Option<String> = db.query_row(sql, [], |row| row.get(0)).optional()?;
-    let Some(id) = latest else {
-        return Ok(DATABASE.to_string());
-    };
-    if !id.starts_with("msg_")
-        || id.len() > 100
-        || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        return Err(Error::conflict("Invalid saved OpenCode message ID."));
-    }
+    // A v1 thread can be registered before its first prompt. Import it
+    // under the default v2 name so a later projection still selects it.
+    let name = if let Some(id) = latest {
+        if !id.starts_with("msg_")
+            || id.len() > 100
+            || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(Error::conflict("Invalid saved OpenCode message ID."));
+        }
 
-    let name = format!("cairn-v2-{id}.db");
+        format!("cairn-v2-{id}.db")
+    } else if !mirrored
+        && db.query_row("SELECT EXISTS(SELECT 1 FROM session)", [], |row| {
+            row.get::<_, bool>(0)
+        })?
+    {
+        DATABASE.to_owned()
+    } else {
+        return Ok(DATABASE.to_owned());
+    };
     let target = dir.join(&name);
     if !target.try_exists()? {
         let original = dir.join("cairn-original-v1.db");
@@ -129,11 +138,13 @@ fn project_turn(
             VALUES(?1, 'global', ?1, ?2, 'Cairn', '1.19.6', ?3, ?3)", params![session,cwd,now])?;
 
     let mut parent = None;
+    let mut fragments = String::new();
     for row in messages.iter().rev() {
         let id = text(row, "id");
         let created = row["time"]["created"].as_i64().unwrap_or(now);
         let (body, data) = match text(row, "type") {
             "user" => {
+                fragments.clear();
                 parent = Some(id);
                 (
                     text(row, "text").to_owned(),
@@ -145,9 +156,12 @@ fn project_turn(
                     }),
                 )
             }
-            "assistant" if parent.is_some() && row["finish"] == "stop" => (
-                super::turn::content_text(row),
-                json!({
+            "assistant" if parent.is_some() && super::turn::answer_fragment(row) => {
+                fragments.push_str(&super::turn::content_text(row));
+                if row["finish"] == "length" {
+                    continue;
+                }
+                let data = json!({
                     "role": "assistant",
                     "parentID": parent,
                     "agent": "build",
@@ -159,8 +173,9 @@ fn project_turn(
                     "tokens": { "input": 0, "output": 0, "reasoning": 0, "cache": { "read": 0, "write": 0 } },
                     "finish": "stop",
                     "time": { "created": created, "completed": row["time"]["completed"] },
-                }),
-            ),
+                });
+                (std::mem::take(&mut fragments), data)
+            }
             _ => continue,
         };
 

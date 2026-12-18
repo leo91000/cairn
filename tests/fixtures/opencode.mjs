@@ -100,7 +100,7 @@ async function main() {
     emit('session.execution.succeeded', { sessionID: session.id })
   }
 
-  async function finish(session, text, finish = 'stop') {
+  async function finishAnswer(session, text, finish = 'stop') {
     const now = Date.now()
     const message = {
       id: id('msg'),
@@ -115,6 +115,12 @@ async function main() {
     emit('session.text.started', data)
     emit('session.text.delta', { ...data, delta: text })
     emit('session.text.ended', { ...data, text })
+    if (finish === 'length' && config.fixtureContinue) {
+      session.messages.push(message, { type: 'synthetic', text: 'Continue the response' })
+      await finishAnswer(session, 'second half')
+      return
+    }
+
     session.messages.push(message, { type: 'idle', outcome: 'succeeded' })
     await persist()
     if (!session.deferIdle)
@@ -177,7 +183,7 @@ async function main() {
         time: { created: Date.now() },
         text: 'Continue if you have next steps...',
       })
-      await finish(session, 'Synthetic continuation response')
+      await finishAnswer(session, 'Synthetic continuation response')
       return
     }
 
@@ -189,7 +195,7 @@ async function main() {
     if (body.includes('fixture:cairn-question')) {
       const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT)
       await askCairn(config.mcp.cairn_workspace, [{ id: 'layout', title: 'Which layout?', options: [{ id: 'compact', label: 'Compact' }] }])
-      await finish(session, 'Awaiting input')
+      await finishAnswer(session, 'Awaiting input')
       return
     }
 
@@ -230,7 +236,7 @@ async function main() {
     const answer = config.fixtureReversePromptCompletion
       ? body
       : 'I checked the workspace and prepared a compact status panel. The model and API key were selected through OpenCode.'
-    await finish(session, answer, body.includes('fixture:opencode-length') ? 'length' : 'stop')
+    await finishAnswer(session, config.fixtureContinue ? 'first half, ' : answer, body.includes('fixture:opencode-length') ? 'length' : 'stop')
   }
 
   const server = http.createServer(async (request, response) => {
@@ -272,6 +278,14 @@ async function main() {
     }
 
     if (request.method === 'GET' && url.pathname === '/api/event') {
+      if (config.fixtureHistoricalMedia) {
+        const types = url.searchParams.getAll('types')
+        if (!types.includes('session.execution.succeeded') || types.includes('session.inbox.enqueued')) {
+          json(400, {})
+          return
+        }
+      }
+
       if (config.fixtureHoldSubscription) {
         await writeFile(path.join(root, 'subscribing'), 'waiting')
         while (!(await readFile(path.join(root, 'release-subscription')).catch(() => null)))
@@ -312,7 +326,7 @@ async function main() {
 
       questions.delete(question[2])
       json(204)
-      await finish(pending, 'Native question tools are disabled. Use cairn_workspace.ask_questions to ask the user.')
+      await finishAnswer(pending, 'Native question tools are disabled. Use cairn_workspace.ask_questions to ask the user.')
       return
     }
 
@@ -328,11 +342,15 @@ async function main() {
       return
     }
 
-    if (request.method === 'PATCH' && route[2] === `/inbox/${session.pending?.id}` && body.delivery === 'steer') {
-      const queued = session.pending
+    if (route[2]?.startsWith('/inbox/')) {
+      if (request.method !== 'DELETE' || route[2] !== `/inbox/${session.pending?.id}`) {
+        json(409, {})
+        return
+      }
+
       delete session.pending
+      await persist()
       json(204)
-      await prompt(session, queued)
       return
     }
 
@@ -385,7 +403,20 @@ async function main() {
     }
 
     if (route[2] === '/prompt') {
-      if (config.fixtureStopAfterEnqueue) {
+      if (session.pending) {
+        if (body.id !== session.pending.id) {
+          json(409, { error: 'Woke a stale user prompt' })
+          return
+        }
+
+        const queued = session.pending
+        delete session.pending
+        json(200, { data: { id: queued.id, sessionID: session.id } })
+        await prompt(session, queued)
+        return
+      }
+
+      if (config.fixtureStopAfterEnqueue || (config.fixtureStopAfterSteer && body.text === 'withdraw me')) {
         session.pending = { ...body, type: 'user' }
         await persist()
         json(503, {})

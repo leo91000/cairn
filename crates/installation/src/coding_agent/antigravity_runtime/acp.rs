@@ -60,6 +60,11 @@ pub(super) enum Event {
     },
 }
 
+pub(super) enum Compaction {
+    Completed,
+    Cancelled,
+}
+
 pub(super) enum NativeWarning {
     Complete(String),
     Incomplete,
@@ -456,32 +461,54 @@ impl Session {
     pub async fn compact(
         &mut self,
         errors: &mut tokio::sync::mpsc::Receiver<turn::ProviderDiagnostic>,
-    ) -> Result<()> {
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<Compaction> {
         let request = self.client.prepare_prompt(
             &self.id,
             vec![json!({ "type": "text", "text": "/compact" })],
         )?;
         self.dispatch(request).await?;
-        while let Some(message) = self.receive().await? {
+        let mut cancelling = false;
+        loop {
+            // Keep reading the same request after cancellation. A successful
+            // summary can race the notification, even if stdin already closed.
+            let message = tokio::select! {
+                biased;
+                () = cancel.cancelled(), if !cancelling => {
+                    cancelling = true;
+                    let _ = self.client.cancel(&self.id).await;
+                    continue;
+                }
+                received = self.receive() => received?,
+            };
+            let Some(message) = message else {
+                return Err(Error::bad_gateway(
+                    "Antigravity closed during context compaction.",
+                ));
+            };
+            let cancelled = cancelling
+                && matches!(&message, Message::Reply { result: Ok(reply), .. }
+                if reply["stopReason"] == "cancelled");
             let summarized = matches!(&message, Message::Reply { result: Ok(reply), .. }
                 if reply["usage"]["outputTokens"].as_u64().is_some_and(|tokens| tokens > 0));
             let mut events = self.events(message).await?;
+            // events validates the reply ID against the pending request.
+            if cancelled {
+                return Ok(Compaction::Cancelled);
+            }
             if events.is_empty() {
                 continue;
             }
             if summarized && let [Event::Result { result, .. }] = events.as_mut_slice() {
                 turn::apply_acp_stderr(result, errors).await;
                 if result["status"] == "SUCCESS" && text(result, "response").is_empty() {
-                    return Ok(());
+                    return Ok(Compaction::Completed);
                 }
             }
             return Err(Error::bad_gateway(
                 "Antigravity did not confirm context compaction.",
             ));
         }
-        Err(Error::bad_gateway(
-            "Antigravity closed during context compaction.",
-        ))
     }
 
     pub async fn prepare_prompt(

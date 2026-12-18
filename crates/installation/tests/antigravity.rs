@@ -2531,6 +2531,53 @@ async fn stopping_first_acp_setup_proves_the_message_was_never_sent() {
 }
 
 #[tokio::test]
+async fn compaction_stop_requires_native_confirmation_and_preserves_a_racing_summary() {
+    use cairn_installation::background_jobs::environment::ADAPTER_STOPPED;
+    for outcome in ["completed", "cancelled", "closed"] {
+        let root = TempDir::new().unwrap();
+        let s = service_with(&root, &common::fixture("antigravity-acp.mjs")).await;
+        connect(&s, "gemini", KEY).await;
+        std::fs::write(root.path().join("compact-test"), "").unwrap();
+        std::fs::write(root.path().join(format!("compact-{outcome}")), "").unwrap();
+        let mut input = plan(&root, "gemini-4-neon-high", "");
+        input["sessionId"] = uuid::Uuid::new_v4().to_string().into();
+        input["execution"]["operation"] = "compact".into();
+        let cancel = CancellationToken::new();
+        let stop = async {
+            common::eventually(
+                Duration::from_secs(10),
+                Duration::from_millis(10),
+                async || root.path().join("compact-started").exists().then_some(()),
+            )
+            .await;
+            cancel.cancel();
+        };
+        let ((result, events), ()) = tokio::join!(
+            run_cancellable(&s, input, cancel.clone(), 256, |_| {}),
+            stop
+        );
+        let notice = events
+            .iter()
+            .find(|e| e["type"] == "antigravity.stop_disposition")
+            .unwrap();
+        assert_eq!(notice["inputNeverStarted"], false);
+        assert_eq!(
+            result.is_ok(),
+            outcome == "completed",
+            "{outcome}: {result:?}"
+        );
+        assert_eq!(
+            result.err().and_then(|e| e.code).as_deref(),
+            (outcome == "cancelled").then_some(ADAPTER_STOPPED)
+        );
+        assert_eq!(
+            !completed(&events, "context_compaction").is_empty(),
+            outcome == "completed"
+        );
+    }
+}
+
+#[tokio::test]
 async fn acp_stop_drains_the_prompt_after_the_worker_closes_stdin() {
     for (marker, with_tool) in [
         ("fixture:acp-close-input-on-stop", false),

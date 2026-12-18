@@ -1366,6 +1366,7 @@ async fn compact(
     plan: &Value,
     events: &mpsc::Sender<Value>,
     cancel: &CancellationToken,
+    stop: &mut StopEvidence,
 ) -> Result<()> {
     let id = conversation_id(text(plan, "sessionId")).map_err(|_| unavailable_session())?;
     if let Some(path) = super::repository_commands(Path::new(text(plan, "cwd"))) {
@@ -1402,13 +1403,17 @@ async fn compact(
         });
         emit(events, json!({ "type": "item.started", "item": item })).await?;
 
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                session.cancel(&mut acp::CancellationDrain::default()).await;
+        if cancel.is_cancelled() {
+            return Err(crate::coding_agent::stopped(502, STOPPED));
+        }
+        stop.submitted = true;
+        stop.awaiting_acp_cancellation = true;
+        match session.compact(&mut errors, cancel).await? {
+            acp::Compaction::Cancelled => {
+                stop.awaiting_acp_cancellation = false;
                 return Err(crate::coding_agent::stopped(502, STOPPED));
             }
-            result = session.compact(&mut errors) => result?,
+            acp::Compaction::Completed => {}
         }
         atomic_write(Path::new(text(plan, "output")), b"").await?;
         item["status"] = "completed".into();
@@ -1418,6 +1423,7 @@ async fn compact(
     .await;
 
     if result.is_err()
+        || cancel.is_cancelled()
         || tokio::time::timeout(Duration::from_secs(5), child.wait())
             .await
             .is_err()
@@ -1446,7 +1452,7 @@ async fn execute(
         ));
     }
     if plan["execution"]["operation"] == crate::chats::COMPACT {
-        return compact(config, &plan, &events, &cancel).await;
+        return compact(config, &plan, &events, &cancel, stop).await;
     }
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("antigravity-receipt.json");

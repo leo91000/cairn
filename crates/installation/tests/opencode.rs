@@ -390,6 +390,78 @@ async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
 }
 
 #[tokio::test]
+async fn a_new_turn_discards_withdrawn_steering_before_waking_the_native_session() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "fixture:opencode-hang");
+    input["opencodeConfig"] = json!({ "fixtureStopAfterSteer": true });
+    let directory = root.path().join("inbox");
+    std::fs::create_dir_all(&directory).unwrap();
+    let inbox = directory.join("messages.json");
+    std::fs::write(
+        &inbox,
+        json!([{ "id": "steer", "text": "withdraw me" }]).to_string(),
+    )
+    .unwrap();
+    let (result, events) = run(&s, input.clone()).await;
+    assert!(result.unwrap_err().message.contains("503"));
+
+    std::fs::write(inbox, "[]").unwrap();
+    input["sessionId"] = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    input["execution"]["messageId"] = "next".into();
+    input["execution"]["text"] = "New request".into();
+    run(&s, input).await.0.unwrap();
+    let path = Provider::Opencode
+        .driver()
+        .home(&s, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let history = std::fs::read_to_string(path).unwrap();
+    assert!(!history.contains("withdraw me"));
+    assert!(history.contains("New request"));
+}
+
+#[tokio::test]
+async fn output_limit_continuation_keeps_both_fragments_in_receipt_output_and_rollback() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "fixture:opencode-length");
+    input["opencodeConfig"] = json!({ "fixtureContinue": true });
+    run(&s, input.clone()).await.0.unwrap();
+    let (result, replay) = run(&s, input).await;
+    result.unwrap();
+    let answer = "first half, second half";
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("result.md")).unwrap(),
+        answer
+    );
+    let fragments = replay
+        .iter()
+        .filter(|e| e["item"]["type"] == "agent_message")
+        .map(|e| text(&e["item"], "text"))
+        .collect::<String>();
+    assert_eq!(fragments, answer);
+    let path = Provider::Opencode
+        .driver()
+        .home(&s, "protocol-test")
+        .join("data/opencode/opencode.db");
+    let db = rusqlite::Connection::open(path).unwrap();
+    let projected: String = db
+        .query_row(
+            "SELECT json_extract(data, '$.text') FROM part ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(projected, answer);
+}
+
+#[tokio::test]
 async fn oversized_historical_images_do_not_block_text_settlement() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -819,15 +891,17 @@ async fn native_cli_lists_providers_and_models() {
 #[tokio::test]
 #[ignore = "requires a native OpenCode binary"]
 async fn pinned_native_cli_executes_and_resumes_without_global_plugins() {
-    native_round_trip(None, false).await;
+    native_round_trip(None, None).await;
 }
 
 #[tokio::test]
 #[ignore = "requires OPENCODE_NATIVE_BIN (v2) and OPENCODE_V1_BIN (1.19.6)"]
 async fn native_cli_migrates_v1_and_rolls_back() {
     let v1 = std::env::var("OPENCODE_V1_BIN").unwrap();
-    native_round_trip(Some(&v1), true).await;
-    native_round_trip(Some(&v1), false).await;
+    native_round_trip(Some(&v1), Some("Original V1 prompt.")).await;
+    // The v1 adapter published the session ID before submitting any input.
+    native_round_trip(Some(&v1), Some("")).await;
+    native_round_trip(Some(&v1), None).await;
 }
 
 /// Drive the old image's actual HTTP contract. No V1 code or executable is
@@ -890,6 +964,10 @@ async fn legacy_turn(
         Some(id) => id.to_owned(),
         None => text(&send("/session".into(), json!({})).await, "id").to_owned(),
     };
+    if prompt.is_empty() {
+        server.kill().await.unwrap();
+        return session;
+    }
     let answer = send(
         format!("/session/{session}/message"),
         json!({
@@ -903,7 +981,7 @@ async fn legacy_turn(
     session
 }
 
-async fn native_round_trip(v1: Option<&str>, upgrade: bool) {
+async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
     use axum::{Router, http::HeaderMap, routing::post};
     let binary = std::env::var("OPENCODE_NATIVE_BIN").expect("set OPENCODE_NATIVE_BIN");
     let root = TempDir::new().unwrap();
@@ -1039,10 +1117,10 @@ async fn native_round_trip(v1: Option<&str>, upgrade: bool) {
             "models": { "fixture-model": { "name": "Local test", "limit": { "context": 32000, "output": 4000 } } },
         } },
     });
-    if let Some(binary) = v1.filter(|_| upgrade) {
+    if let Some((binary, original)) = v1.zip(upgrade) {
         let session = tokio::time::timeout(
             Duration::from_secs(60),
-            legacy_turn(binary, &lease.home, &input, None, "Original V1 prompt."),
+            legacy_turn(binary, &lease.home, &input, None, original),
         )
         .await
         .unwrap();
@@ -1105,7 +1183,7 @@ async fn native_round_trip(v1: Option<&str>, upgrade: bool) {
                 && event["item"]["exit_code"] == 0
                 && text(&event["item"], "aggregated_output").contains("shell-isolated"))
     );
-    if upgrade {
+    if upgrade.is_some() {
         assert_eq!(input["sessionId"], session);
         assert!(
             lease
@@ -1134,7 +1212,7 @@ async fn native_round_trip(v1: Option<&str>, upgrade: bool) {
                 .contains("Managed instruction for native test.")
         );
         assert!(!main.to_string().contains(KEY));
-        if upgrade {
+        if upgrade.is_some_and(|prompt| !prompt.is_empty()) {
             assert!(main["messages"].to_string().contains("Original V1 prompt."));
         }
         assert!(
