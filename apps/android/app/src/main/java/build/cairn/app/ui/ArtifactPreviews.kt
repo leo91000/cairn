@@ -31,6 +31,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.center
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -171,6 +172,10 @@ private fun svgAspect(bytes: ByteArray): Float? {
     ratio(dimension("width"), dimension("height"))?.let {
         return it
     }
+    // A responsive SVG with no preserved aspect stretches to the viewport.
+    val preserve = root.getAttributeValue(null, "preserveAspectRatio")
+    if (preserve?.trim()?.split(Regex("\\s+"))?.contains("none") == true) return null
+
     val viewBox =
         root.getAttributeValue(null, "viewBox")?.trim()?.split(Regex("[,\\s]+"), limit = 5)
     if (viewBox?.size != 4) return null
@@ -347,14 +352,21 @@ internal fun ZoomableImage(
                         if (scale != 1f || close == null) return@pointerInput
                         // Observe a single downward swipe without stealing vertical pinches.
                         awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val down =
+                                awaitFirstDown(
+                                    requireUnconsumed = false,
+                                    pass = PointerEventPass.Final,
+                                )
+                            var drag = Offset.Zero
                             do {
-                                val event = awaitPointerEvent()
+                                // The pager moves this page while dragging. Observe its decision
+                                // and measure physical movement in each event's coordinate space.
+                                val event = awaitPointerEvent(PointerEventPass.Final)
                                 val finger = event.changes.singleOrNull() ?: break
-                                if (finger.id != down.id) break
-
+                                if (finger.id != down.id || (finger.pressed && finger.isConsumed))
+                                    break
+                                drag += finger.position - finger.previousPosition
                                 if (!finger.pressed) {
-                                    val drag = finger.position - down.position
                                     if (
                                         drag.y > 96.dp.toPx() &&
                                             drag.y > kotlin.math.abs(drag.x) * 1.4f

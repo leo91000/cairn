@@ -174,6 +174,23 @@ class ArtifactSwipeTest {
         }
 
     @Test
+    fun horizontalPagingWithDownwardDriftKeepsTheViewerOpen(): Unit = withFiles { vm ->
+        var open by remember { mutableStateOf(true) }
+        if (open) ArtifactGallery(vm, files.take(2), files[0]) { open = false }
+    }
+        .run {
+            waitForImage(1)
+            pager.performTouchInput {
+                swipe(Offset(350f, centerY), Offset(80f, centerY + 110f), durationMillis = 500)
+            }
+            waitForImage(2)
+            pager.performTouchInput {
+                swipe(center, center + Offset(10f, 160f), durationMillis = 500)
+            }
+            pager.assertDoesNotExist()
+        }
+
+    @Test
     fun doubleTapResetsAndTheContactSheetOpensAnotherFile(): Unit = withFiles { vm ->
         ArtifactGallery(vm, files.take(2), files[0]) {}
     }

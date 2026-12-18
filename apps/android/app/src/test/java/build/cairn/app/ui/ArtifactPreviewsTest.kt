@@ -119,6 +119,13 @@ class ArtifactPreviewsTest {
         fun vector(root: String) = embeddedImage(root.toByteArray(), "image/svg+xml").aspect
         assertEquals(2f, vector("""<svg width="320px" height="160"/>"""))
         assertEquals(0.5f, vector("""<svg viewBox="0, 0, 100, 200"/>"""))
+        assertNull(vector("""<svg viewBox="0 0 400 100" preserveAspectRatio="none"/>"""))
+        assertEquals(
+            2f,
+            vector(
+                """<svg width="320" height="160" viewBox="0 0 400 100" preserveAspectRatio="none"/>"""
+            ),
+        )
         assertNull(vector("""<svg viewBox="0 0 0 0"/>"""))
         assertNull(vector("unreadable"))
     }
