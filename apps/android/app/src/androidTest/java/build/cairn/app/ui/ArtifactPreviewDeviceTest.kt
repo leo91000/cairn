@@ -372,6 +372,40 @@ class ArtifactPreviewDeviceTest {
     }
 
     @Test
+    fun hidingControlsKeepsTheBottomOfATallImageInView() {
+        val file = File(compose.activity.cacheDir, "tall.svg")
+        file.writeText(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="1000"><rect y="920" width="100" height="80" fill="red"/></svg>"""
+        )
+        try {
+            val immersive = mutableStateOf(false)
+            compose.setContent {
+                FileContent(
+                    file,
+                    file.name,
+                    "image/svg+xml",
+                    "image",
+                    true,
+                    {},
+                    ImageActions(immersive.value, { immersive.value = !immersive.value }, {}),
+                )
+            }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            val image = compose.onNodeWithTag("artifact-image-gestures")
+            repeat(6) { compose.onNodeWithContentDescription("Agrandir").performClick() }
+            compose.waitUntil(15000) { !screenContains(Color.RED) }
+            repeat(5) { image.performTouchInput { swipeUp() } }
+            compose.waitUntil(15000) { screenContains(Color.RED) }
+            image.performTouchInput { click() }
+            compose.waitUntil(5000) { immersive.value }
+            compose.waitForIdle()
+            assertTrue(screenContains(Color.RED))
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test
     fun responsiveSvgCanPanBackToTheEdge() {
         val file = File(compose.activity.cacheDir, "responsive.svg")
         file.writeText(

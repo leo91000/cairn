@@ -311,20 +311,19 @@ internal fun ZoomableImage(
     var viewport by remember { mutableStateOf(IntSize.Zero) }
     val density = LocalDensity.current.density
 
+    fun fittedSize(size: Size): Size {
+        // With no intrinsic ratio, object-fit: contain uses the entire viewport.
+        if (aspect == null) return size
+        val width = minOf(size.width, size.height * aspect, cssWidth?.times(density) ?: size.width)
+        return Size(width, width / aspect)
+    }
+
     fun adjust(target: Float, focus: Offset = Offset.Unspecified, pan: Offset = Offset.Zero) {
         val next = target.coerceIn(1f, 8f)
         val size = viewport.toSize()
         val anchor = if (focus.isSpecified) focus - size.center else Offset.Zero
         val shifted = anchor + (offset - anchor) * (next / scale) + pan
-        val fitted =
-            if (aspect != null) {
-                val width =
-                    minOf(size.width, size.height * aspect, cssWidth?.times(density) ?: size.width)
-                Size(width, width / aspect)
-            } else {
-                // With no intrinsic ratio, object-fit: contain uses the entire viewport.
-                size
-            }
+        val fitted = fittedSize(size)
         val maxX = ((fitted.width * next - size.width) / 2).coerceAtLeast(0f)
         val maxY = ((fitted.height * next - size.height) / 2).coerceAtLeast(0f)
         offset = Offset(shifted.x.coerceIn(-maxX, maxX), shifted.y.coerceIn(-maxY, maxY))
@@ -341,6 +340,16 @@ internal fun ZoomableImage(
     Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(
             Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged {
+                if (it.width == 0 || it.height == 0) return@onSizeChanged
+                val before = fittedSize(viewport.toSize())
+                val after = fittedSize(it.toSize())
+                if (before.width > 0 && before.height > 0) {
+                    offset =
+                        Offset(
+                            offset.x * after.width / before.width,
+                            offset.y * after.height / before.height,
+                        )
+                }
                 viewport = it
                 adjust(scale)
             }

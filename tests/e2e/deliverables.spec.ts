@@ -435,6 +435,27 @@ test('actual size preserves the dimensions of a tall screenshot on a phone', asy
     const bounds = await image.boundingBox()
     return bounds && [Math.round(bounds.width), Math.round(bounds.height)]
   }).toEqual([360, 16000])
+
+  // Pan to the bottom, then reveal more of the image without losing that region.
+  for (let step = 0; step < 20; step++) {
+    await page.mouse.move(195, 570)
+    await page.mouse.down()
+    await page.mouse.move(195, 140)
+    await page.mouse.up()
+  }
+
+  const centerRow = () => image.evaluate((img) => {
+    const bounds = img.getBoundingClientRect()
+    const stage = img.parentElement!.getBoundingClientRect()
+    return (stage.top + stage.height / 2 - bounds.top) / bounds.height * 16000
+  })
+  await expect.poll(centerRow).toBeGreaterThan(15500)
+  for (const hidden of [true, false]) {
+    await page.mouse.click(195, 350)
+    await expect(viewer.locator('header')).toBeVisible({ visible: !hidden })
+    await expect.poll(async () => Math.round((await image.boundingBox())!.height)).toBe(16000)
+    await expect.poll(centerRow).toBeGreaterThan(15500)
+  }
 })
 
 test('the active thumbnail stays visible after rotation and an immersive swipe', async ({ page, workspace }) => {

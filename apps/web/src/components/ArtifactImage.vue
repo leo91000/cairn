@@ -21,6 +21,7 @@ const image = ref<HTMLImageElement>()
 const scale = ref(1)
 const actualSize = ref(1)
 const maximum = computed(() => Math.max(8, actualSize.value))
+let nativeZoom = false
 let fittedWidth = 0
 let fittedHeight = 0
 const x = ref(0)
@@ -42,6 +43,8 @@ function zoom(to: number, anchorX = 0, anchorY = 0, dx = 0, dy = 0, from = trans
 
   const next = Math.max(1, Math.min(maximum.value, to))
   const ratio = next / from.scale
+  if (next !== scale.value)
+    nativeZoom = false
   scale.value = next
   const viewport = stage.value.getBoundingClientRect()
   x.value = bound(anchorX + (from.x - anchorX) * ratio + dx, fittedWidth, viewport.width)
@@ -180,29 +183,49 @@ function cancel() {
   start = undefined
 }
 
-function measure() {
+function actual() {
+  zoom(actualSize.value)
+  nativeZoom = true
+}
+
+function fit() {
+  nativeZoom = false
+  zoom(1)
+}
+
+function measure(width = fittedWidth, height = fittedHeight) {
   const img = image.value
-  if (!img || !img.naturalWidth || !fittedWidth || !fittedHeight)
+  if (!img || !width || !height)
+    return
+
+  // Keep the same point of the source image at the center when the controls
+  // or viewport resize. zoom() then applies the scale change and clamps edges.
+  if (fittedWidth && fittedHeight) {
+    x.value *= width / fittedWidth
+    y.value *= height / fittedHeight
+  }
+
+  fittedWidth = width
+  fittedHeight = height
+  if (!img.naturalWidth)
     return
 
   // Use the longer side to minimize layout rounding on very tall or wide images.
   const nativeScale = img.naturalHeight > img.naturalWidth
-    ? img.naturalHeight / fittedHeight
-    : img.naturalWidth / fittedWidth
+    ? img.naturalHeight / height
+    : img.naturalWidth / width
   actualSize.value = Math.max(1, nativeScale)
-  zoom(scale.value)
+  if (nativeZoom)
+    actual()
+  else
+    zoom(scale.value)
+  pinch = pinchStart()
 }
 
 // contentRect retains fractional CSS pixels and excludes the zoom transform.
 const observer = new ResizeObserver((entries) => {
-  for (const entry of entries) {
-    if (entry.target === image.value) {
-      fittedWidth = entry.contentRect.width
-      fittedHeight = entry.contentRect.height
-    }
-  }
-
-  measure()
+  const box = entries.find(entry => entry.target === image.value)?.contentRect
+  measure(box?.width, box?.height)
 })
 onMounted(() => {
   observer.observe(stage.value!)
@@ -212,7 +235,7 @@ onBeforeUnmount(() => {
   observer.disconnect()
   cancel()
 })
-defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
+defineExpose({ adjust: (factor: number) => factor === 0 ? fit() : zoom(scale.value * factor) })
 </script>
 
 <template>
@@ -234,7 +257,7 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
         draggable="false"
         class="max-h-full max-w-full rounded-sm phone:rounded-none"
         :style="{ transform: `translate(${x}px,${y}px) scale(${scale})` }"
-        @load="measure"
+        @load="measure()"
         @error="emit('error')"
       >
     </div>
@@ -263,7 +286,7 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
         :class="iconButton"
         aria-label="Actual size"
         title="Actual size"
-        @click="zoom(actualSize)"
+        @click="actual"
       >
         1:1
       </button>
@@ -271,7 +294,7 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
         :class="iconButton"
         aria-label="Fit image"
         title="Fit image"
-        @click="zoom(1)"
+        @click="fit"
       >
         <Icon :name="Scan" />
       </button>
