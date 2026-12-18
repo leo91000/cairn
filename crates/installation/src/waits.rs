@@ -1929,7 +1929,12 @@ mod background_wait_tests {
             .transaction(|db| {
                 let chat = id();
                 let job = id();
-                let run = db.add_run_fixture(&json!({"chatId": chat, "status": "running"}))?;
+                let agent = db.agent_snapshot(crate::config::MAIN_AGENT_ID)?.unwrap();
+                let run = db.add_run_fixture(&json!({
+                    "chatId": chat,
+                    "status": "running",
+                    "snapshot": { "agent": agent },
+                }))?;
                 let unknown = json!({"state": "unknown", "message": "Lost supervision"});
                 db.0.execute(
                     "INSERT INTO background_jobs VALUES('request',?,'attempt',?,'hash',?)",
