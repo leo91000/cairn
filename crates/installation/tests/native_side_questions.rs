@@ -5,7 +5,11 @@
 //! conversation's history (ADR-0093). No credential or external service is used. Run
 //! through the credential-isolated backend launcher, for example:
 //! `CODEX_NATIVE_BIN=… CLAUDE_NATIVE_BIN=… pnpm test:backend -p cairn-installation --test native_side_questions -- --ignored --test-threads 1`.
+#[path = "common/codex_model.rs"]
+mod codex_model;
 mod common;
+
+use codex_model::{codex_exec, codex_message, codex_model, codex_reply, sse};
 
 use axum::{Router, body::Bytes, routing::post};
 use cairn_installation::{chat_process, claude_process, config::Config, skills::atomic_write};
@@ -48,18 +52,6 @@ async fn released(release: &AtomicBool) {
     while !release.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-}
-
-fn sse(events: &[Value]) -> String {
-    events
-        .iter()
-        .map(|event| {
-            format!(
-                "event: {}\ndata: {event}\n\n",
-                event["type"].as_str().unwrap()
-            )
-        })
-        .collect()
 }
 
 fn side_events(events: &[Value]) -> Vec<&Value> {
@@ -323,67 +315,12 @@ fn codex_user_texts(request: &Value) -> Vec<String> {
         .collect()
 }
 
-fn codex_reply(item: &Value) -> String {
-    let id = format!("resp_{}", uuid::Uuid::new_v4().simple());
-    sse(&[
-        json!({ "type": "response.created", "response": { "id": id } }),
-        json!({ "type": "response.output_item.done", "item": item }),
-        json!({
-            "type": "response.completed",
-            "response": {
-                "id": id,
-                "usage": {
-                    "input_tokens": 10,
-                    "input_tokens_details": null,
-                    "output_tokens": 5,
-                    "output_tokens_details": null,
-                    "total_tokens": 15,
-                },
-            },
-        }),
-    ])
-}
-
 /// Codex's code-mode shell, as its models call it.
 fn codex_shell(command: &str) -> Value {
-    json!({
-        "type": "custom_tool_call",
-        "id": format!("ctc_{}", uuid::Uuid::new_v4().simple()),
-        "call_id": format!("call_{}", uuid::Uuid::new_v4().simple()),
-        "namespace": "functions",
-        "name": "exec",
-        "input": format!("const result = await tools.exec_command({{ cmd: {} }});\ntext(result);", Value::from(command)),
-    })
-}
-
-fn codex_message(text: &str) -> Value {
-    json!({
-        "type": "message",
-        "role": "assistant",
-        "id": format!("msg_{}", uuid::Uuid::new_v4().simple()),
-        "content": [{ "type": "output_text", "text": text }],
-    })
-}
-
-/// A model Codex lists, ranked by its catalog: one whose shell runs through `exec`.
-fn codex_model(binary: &str, home: &Path) -> String {
-    let output = std::process::Command::new(binary)
-        .args(["debug", "models"])
-        .env("CODEX_HOME", home)
-        .output()
-        .unwrap();
-    let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
-    let mut listed = catalog["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|model| model["visibility"] == "list")
-        .collect::<Vec<_>>();
-    listed.sort_by_key(|model| model["priority"].as_i64());
-    listed.first().expect("Codex lists no model")["slug"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+    codex_exec(&format!(
+        "const result = await tools.exec_command({{ cmd: {} }});\ntext(result);",
+        Value::from(command)
+    ))
 }
 
 #[tokio::test]
