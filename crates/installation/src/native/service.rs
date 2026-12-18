@@ -550,12 +550,7 @@ impl Controller {
                     ));
                 }
                 Some(EnvironmentEvent::JobChanged { job_id, outcome }) => {
-                    if let Some(receipt) = super::disk_recovery::failed_job(&outcome) {
-                        tracing::info!(attempt = id, job_id, exit_code = ?receipt.exit_code,
-                            "Native managed job ended with a disk-space or disk-quota error");
-                        self.observe_disk_failure(id, Some((&job_id, receipt)))
-                            .await;
-                    }
+                    self.check_failed_job_capacity(id, &job_id, &outcome).await;
                 }
                 Some(_) => {}
                 // After Close the helper can drop its socket before systemd-run
@@ -1596,7 +1591,7 @@ impl Controller {
                 attempt = id,
                 "Native execution reported a disk-space or disk-quota error"
             );
-            self.observe_disk_failure(id, None).await;
+            self.capacity.lock().await.record_disk_failure(id, None);
         }
         self.append(id, stderr, bytes, LogPurpose::Execution).await
     }

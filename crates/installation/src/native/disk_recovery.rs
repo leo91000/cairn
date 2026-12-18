@@ -15,19 +15,10 @@ use std::{
 const RECOVERY_WAIT: Duration = Duration::from_millis(DISK_RECOVERY_WINDOW_MS as u64);
 
 pub(super) fn failed_job(outcome: &Outcome) -> Option<&Receipt> {
-    let Outcome::Finished {
-        receipt,
-        disk_error,
-        ..
-    } = outcome
-    else {
+    let Outcome::Finished { receipt, .. } = outcome else {
         return None;
     };
-    (receipt.failed()
-        && disk_error.unwrap_or_else(|| {
-            crate::run_output::reports_disk_error(&receipt.log_tail, true, true)
-        }))
-    .then_some(receipt)
+    receipt.failed().then_some(receipt)
 }
 
 pub(crate) fn reports_error(value: &Value) -> bool {
@@ -55,9 +46,11 @@ pub(crate) fn reported_failure(event: &Value) -> bool {
     }
     let item = &event["item"];
     if item["type"] == "command_execution" {
+        // A failed shell pipeline can print arbitrary source files or documentation.
+        // Only a separate error from the adapter can report a disk failure.
         return (item["status"] == "failed"
             || item["exit_code"].as_i64().is_some_and(|code| code != 0))
-            && (reports_error(&item["aggregated_output"]) || reports_error(&item["error"]));
+            && reports_error(&item["error"]);
     }
     // Remote tools can report their own storage failures. Restrict results
     // to the providers' local file operations and to terminal failures.
@@ -413,14 +406,29 @@ mod tests {
     };
 
     #[test]
-    fn large_command_output_and_native_errors_are_detected_before_encoding() {
+    fn failed_commands_cannot_report_disk_pressure_through_their_output() {
+        let mut event = serde_json::json!({
+            "type": "item.completed",
+            "item": {
+                "type": "command_execution", "status": "failed", "exit_code": 1,
+                "command": "cat docs/agents/pr-validation.md; cat /sys/fs/cgroup/cpu.max",
+                "aggregated_output": "instead of losing logs to ENOSPC.\ncat: No such file or directory",
+            },
+        });
+        assert!(!reported_failure(&event));
+        event["type"] = "item.updated".into();
+        event["item"]["aggregated_output"] = "EDQUOT: disk quota exceeded".into();
+        assert!(!reported_failure(&event));
+    }
+
+    #[test]
+    fn explicit_command_errors_are_detected_before_encoding() {
         let mut event = serde_json::json!({
             "type": "item.completed",
             "item": { "type": "command_execution", "status": "failed",
                 "aggregated_output": format!("{}[Errno 28]", "x".repeat(300_000)) },
         });
-        assert!(reported_failure(&event));
-        event["item"]["aggregated_output"] = Value::Null;
+        assert!(!reported_failure(&event));
         event["item"]["error"] = "code: 'ENOSPC'".into();
         assert!(reported_failure(&event));
         event["type"] = "item.updated".into();
@@ -475,14 +483,14 @@ mod tests {
     }
 
     #[test]
-    fn a_background_job_must_actually_fail_to_trigger_recovery() {
+    fn only_a_failed_job_needs_a_capacity_check_regardless_of_its_logs() {
         let mut receipt = Receipt {
             exit_code: Some(1),
             signal: None,
             elapsed_ms: 10,
             stopped: false,
             timed_out: false,
-            log_tail: "write: disk quota exceeded".into(),
+            log_tail: String::new(),
             log_truncated: true,
         };
         let outcome = |receipt| Outcome::Finished {
@@ -497,9 +505,10 @@ mod tests {
                 disk_error: Some(false),
                 disk_recovery: None,
             })
-            .is_none(),
-            "a per-stream check found no disk error"
+            .is_some(),
+            "legacy log scanning cannot decide whether to check capacity"
         );
+        receipt.log_tail = "write: disk quota exceeded".into();
         receipt.timed_out = true;
         assert!(failed_job(&outcome(receipt.clone())).is_none());
         receipt.timed_out = false;

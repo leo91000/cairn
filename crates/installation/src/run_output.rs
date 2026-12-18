@@ -68,7 +68,7 @@ pub(crate) fn reports_disk_error(output: &str, start: bool, end: bool) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct DiskErrorScan {
+struct DiskErrorScan {
     // Keep at most one read and the longest possible overlap between reads.
     sample: Vec<u8>,
     clipped: bool,
@@ -76,7 +76,7 @@ pub(crate) struct DiskErrorScan {
 }
 
 impl DiskErrorScan {
-    pub(crate) fn push(&mut self, data: &[u8]) {
+    fn push(&mut self, data: &[u8]) {
         if self.reported {
             return;
         }
@@ -92,7 +92,7 @@ impl DiskErrorScan {
         }
     }
 
-    pub(crate) fn reported(&self) -> bool {
+    fn reported(&self) -> bool {
         self.reported
             || crate::run_output::reports_disk_error(
                 &String::from_utf8_lossy(&self.sample),
@@ -820,6 +820,18 @@ pub(crate) fn native_privileges(mode: &Value) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn provider_disk_diagnostics_can_span_read_boundaries() {
+        let mut scan = super::DiskErrorScan::default();
+        scan.push(b"prefix: ENO");
+        scan.push(b"SPC");
+        assert!(scan.reported());
+        scan.push(b"_PENDING");
+        assert!(!scan.reported());
+        scan.push(b"\nDisk quota");
+        scan.push(b" exceeded");
+        assert!(scan.reported());
+    }
 
     #[test]
     fn delegated_tasks_always_allow_native_subagents_and_follow_the_cairn_grant() {

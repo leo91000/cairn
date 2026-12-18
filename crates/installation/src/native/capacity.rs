@@ -27,6 +27,7 @@ pub(super) struct Allowance {
     notice: Option<(u64, u8, String)>,
     last_notice_at: i64,
     recovery: Recovery,
+    checked_jobs: HashSet<String>,
     recovery_requested: bool,
     process_exited: bool,
     recovery_notice: Option<Arc<Value>>,
@@ -393,6 +394,7 @@ impl Capacity {
                 notice: None,
                 last_notice_at: 0,
                 recovery: Recovery::default(),
+                checked_jobs: HashSet::new(),
                 recovery_requested: false,
                 process_exited: false,
                 recovery_notice: None,
@@ -613,6 +615,45 @@ impl Capacity {
                     .is_some_and(|id| obsolete.contains(id))
             });
         }
+    }
+
+    pub fn unchecked_job_run(&self, id: &str, job: &str) -> Option<String> {
+        let attempt = self.attempts.get(id)?;
+        (!attempt.checked_jobs.contains(job)).then(|| attempt.run.clone())
+    }
+
+    pub fn record_job_pressure(
+        &mut self,
+        id: &str,
+        job: &str,
+        receipt: &Receipt,
+        pressure: disk_recovery::Pressure,
+    ) -> Option<Outcome> {
+        use disk_recovery::Pressure;
+
+        // JobChanged and JobStatus can race. Keep the first decision, including
+        // a negative one, so later disk use cannot reclassify an old failure.
+        if !self
+            .attempts
+            .get_mut(id)?
+            .checked_jobs
+            .insert(job.to_owned())
+        {
+            return self.disk_failure_job(id, job);
+        }
+        if !matches!(
+            pressure,
+            Pressure::PoolFull
+                | Pressure::Available {
+                    quota_reached: true
+                }
+        ) {
+            return None;
+        }
+        tracing::info!(attempt = id, job_id = job, exit_code = ?receipt.exit_code,
+            "Native job failed while workspace or pool capacity was exhausted");
+        self.record_disk_failure(id, Some((job, receipt)));
+        self.disk_failure_job(id, job)
     }
 
     pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
@@ -1050,6 +1091,43 @@ fn retained_credits(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_jobs_only_enter_recovery_on_measured_pressure_at_completion() {
+        use disk_recovery::Pressure;
+        let mut capacity = Capacity::default();
+        capacity.register("attempt", "run", 32 << 30);
+        let mut receipt = disk_recovery::failed_receipt();
+        let room = Pressure::Available {
+            quota_reached: false,
+        };
+        assert!(
+            capacity
+                .record_job_pressure("attempt", "first", &receipt, room)
+                .is_none()
+        );
+        assert!(capacity.unchecked_job_run("attempt", "first").is_none());
+        assert!(
+            capacity
+                .record_job_pressure("attempt", "first", &receipt, Pressure::PoolFull)
+                .is_none()
+        );
+        assert!(!capacity.disk_recovery_pending("attempt"));
+
+        receipt.log_tail.clear();
+        let full = Pressure::Available {
+            quota_reached: true,
+        };
+        for (job, pressure) in [("second", full), ("third", Pressure::PoolFull)] {
+            assert!(matches!(
+                capacity.record_job_pressure("attempt", job, &receipt, pressure),
+                Some(Outcome::Finished {
+                    disk_recovery: Some(crate::background_jobs::DiskRecovery::Pending),
+                    ..
+                })
+            ));
+        }
+    }
 
     #[test]
     fn exited_process_diagnoses_late_output_and_strips_cached_reactive_growth() {

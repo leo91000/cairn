@@ -3,7 +3,7 @@ use super::super::disk_recovery::{Observation, Pressure};
 use super::super::quota::{RESUME_HEADROOM_BYTES, RESUME_HEADROOM_INODES};
 use super::*;
 use crate::background_jobs::{
-    Outcome, Receipt, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
+    Outcome, controller::NativeResumeAdmission, protocol::NativeStartupSpace,
 };
 use std::os::unix::fs::MetadataExt;
 
@@ -34,14 +34,32 @@ impl Controller {
             .map(|handle| handle.volume.clone())
     }
 
-    pub(super) async fn observe_disk_failure(
+    pub(super) async fn check_failed_job_capacity(
         &self,
         id: &str,
-        job: Option<(&str, &Receipt)>,
+        job: &str,
+        outcome: &Outcome,
     ) -> Option<Outcome> {
-        let mut capacity = self.capacity.lock().await;
-        capacity.record_disk_failure(id, job);
-        job.and_then(|(job, _)| capacity.disk_failure_job(id, job))
+        let receipt = super::super::disk_recovery::failed_job(outcome)?;
+        let run = {
+            let mut capacity = self.capacity.lock().await;
+            let Some(run) = capacity.unchecked_job_run(id, job) else {
+                return capacity.disk_failure_job(id, job);
+            };
+            run
+        };
+        // The helper's logs and legacy diskError flag both come from arbitrary
+        // command output. Only a fresh measurement can start job recovery.
+        let pressure = self
+            .disk_recovery_sample(&run, 0, 1)
+            .await
+            .map_or(Pressure::ProbeUnavailable, |sample| {
+                sample.observation.pressure
+            });
+        self.capacity
+            .lock()
+            .await
+            .record_job_pressure(id, job, receipt, pressure)
     }
 
     pub(super) async fn verify_resume_quota(

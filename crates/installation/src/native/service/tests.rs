@@ -696,6 +696,36 @@ pub(super) async fn fixture() -> (tempfile::TempDir, Controller) {
 }
 
 #[tokio::test]
+async fn failed_job_with_legacy_disk_hint_needs_confirmed_capacity_pressure() {
+    use crate::background_jobs::Outcome;
+    let (_root, controller) = fixture().await;
+    let attempt = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&attempt, &crate::config::id(), 32 << 30);
+    for disk_error in [None, Some(true), Some(false)] {
+        let job = crate::config::id();
+        let outcome = Outcome::Finished {
+            receipt: super::super::disk_recovery::failed_receipt(),
+            disk_error,
+            disk_recovery: None,
+        };
+        assert!(
+            controller
+                .check_failed_job_capacity(&attempt, &job, &outcome)
+                .await
+                .is_none()
+        );
+        let mut capacity = controller.capacity.lock().await;
+        assert!(capacity.unchecked_job_run(&attempt, &job).is_none());
+        assert!(!capacity.disk_recovery_pending(&attempt));
+        assert!(capacity.disk_failure_job(&attempt, &job).is_none());
+    }
+}
+
+#[tokio::test]
 async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() {
     use crate::background_jobs::{
         DiskRecovery, Outcome,
@@ -718,9 +748,12 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
         .await
         .register(&attempt, &run, 32 << 30);
     let receipt = super::super::disk_recovery::failed_receipt();
-    controller
-        .observe_disk_failure(&attempt, Some((&job, &receipt)))
-        .await;
+    controller.capacity.lock().await.record_job_pressure(
+        &attempt,
+        &job,
+        &receipt,
+        super::super::disk_recovery::Pressure::PoolFull,
+    );
 
     let status = async |path: &str| {
         let response = tokio::time::timeout(
@@ -802,7 +835,11 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
         .lock()
         .await
         .register(&attempt, &crate::config::id(), 32 << 30);
-    controller.observe_disk_failure(&attempt, None).await;
+    controller
+        .capacity
+        .lock()
+        .await
+        .record_disk_failure(&attempt, None);
 
     let activity = async || {
         let response = handler(
