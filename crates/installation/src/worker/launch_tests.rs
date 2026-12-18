@@ -3771,12 +3771,10 @@ async fn check_held_wait_after_save(shutdown: bool) {
         })
         .await
         .unwrap();
-    service
-        .worker
-        .job_redactions
-        .lock()
-        .await
-        .insert(id.clone(), History::default());
+    service.worker.job_contexts.lock().await.insert(
+        id.clone(),
+        crate::worker::jobs::JobContext::new(History::default()),
+    );
     let mut saved = RunCheckpoint::fresh(None);
     saved.prepared = Some(Some(json!({ "backend": "native", "isolated": true })));
     saved.completed = Some(true);

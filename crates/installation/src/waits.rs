@@ -820,6 +820,23 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
     let grouped = matches!(request.condition, Some(WaitCondition::Group { .. }));
     let members = request.condition.as_ref().map(sources).unwrap_or_default();
     let count = members.len();
+    let mut job_displays = std::collections::HashMap::new();
+    if members
+        .iter()
+        .any(|c| matches!(c, WaitCondition::JobFinished { .. }))
+    {
+        let contexts = s.worker.job_contexts.lock().await;
+        if let Some(context) = contexts.get(text(&run, "chatId")) {
+            for member in &members {
+                if let WaitCondition::JobFinished { job_id } = member
+                    && let Some(display) = context.display(job_id)
+                {
+                    job_displays.insert(job_id.clone(), display);
+                }
+            }
+        }
+    }
+
     let checks = members
         .into_iter()
         .enumerate()
@@ -893,6 +910,9 @@ pub async fn schedule(s: &Service, bearer: &str, raw: &Value) -> Result<Value> {
                 checked.as_ref().and_then(|check| check.result.as_ref()).map(observed_from_wire).transpose()?
             };
             let mut slot = WaitMemberProgress { observation: result.clone(), ..Default::default() };
+            if let WaitCondition::JobFinished { job_id } = member {
+                slot.display = job_displays.remove(job_id);
+            }
             if result.is_none() && matches!(member, WaitCondition::Plugin { .. }) {
                 slot.next_check_at = Some(created);
                 slot.display = checked.as_ref().and_then(|check| check.display.as_ref())

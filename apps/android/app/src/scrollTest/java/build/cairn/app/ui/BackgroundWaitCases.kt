@@ -935,6 +935,99 @@ abstract class BackgroundWaitCases {
         }
 
     @Test
+    fun compactWaitShowsTheRemainingJobAndOpensItsGitHubLinks() {
+        val now = System.currentTimeMillis()
+        val condition = buildJsonObject {
+            put("type", "group")
+            put("mode", "all")
+            putJsonArray("conditions") {
+                addJsonObject {
+                    put("type", "job_finished")
+                    put("jobId", "android")
+                }
+                addJsonObject {
+                    put("type", "github_workflow")
+                    put("pluginId", "github")
+                    put("runId", 42)
+                }
+            }
+        }
+        val members = buildJsonArray {
+            addJsonObject {
+                putJsonObject("display") {
+                    put("title", "Tests Android")
+                    put("short", "Tests Android")
+                }
+                putJsonObject("observation") {
+                    put("type", "job_finished")
+                    put("state", "completed")
+                    putJsonObject("jobResult") {
+                        putJsonObject("receipt") {
+                            put("exitCode", 0)
+                            put("elapsedMs", 292578)
+                        }
+                    }
+                }
+            }
+            addJsonObject {
+                putJsonObject("display") {
+                    put("title", "GitHub Actions")
+                    put("short", "GitHub Actions")
+                    putJsonArray("details") {
+                        add("fixture/repo")
+                        add("PR #7")
+                    }
+                }
+            }
+        }
+        val wakeup =
+            wakeupFixture(
+                "wait",
+                "message",
+                "Validation finale",
+                600,
+                now,
+                now + 600000,
+                condition = condition,
+                members = members,
+            )
+        val opened = mutableListOf<String>()
+        val handler =
+            object : androidx.compose.ui.platform.UriHandler {
+                override fun openUri(uri: String) {
+                    opened += uri
+                }
+            }
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(
+                    LocalLiveWait provides LiveWait(wakeup, false),
+                    androidx.compose.ui.platform.LocalUriHandler provides handler,
+                ) {
+                    WaitCard(ActivityWait(wakeup))
+                }
+            }
+        }
+        compose.onNodeWithText("1/2").assertIsDisplayed()
+        compose.onNodeWithText("Validation finale").assertDoesNotExist()
+        compose.onNodeWithText("PR #7").performClick()
+        compose.onNodeWithText("Actions #42").performClick()
+        compose.runOnIdle {
+            assertEquals(
+                listOf(
+                    "https://github.com/fixture/repo/pull/7",
+                    "https://github.com/fixture/repo/actions/runs/42",
+                ),
+                opened,
+            )
+        }
+        compose.onNodeWithTag("wait-summary").performClick()
+        compose.onNodeWithText("4 min 53 s").assertIsDisplayed()
+        compose.onNodeWithText("Tests Android").assertIsDisplayed()
+        compose.onNodeWithText("Validation finale").assertIsDisplayed()
+    }
+
+    @Test
     fun conditionWaitShowsResultAndDeadlineWithoutWorkingIndicator() =
         conversation("succeeded", conditional = true) { _, _ ->
             compose

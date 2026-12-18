@@ -10,6 +10,7 @@ import {
   watch,
 } from 'vue'
 import {
+  githubWaitLinks,
   observedTarget,
   recordedTitle,
   timeLeft,
@@ -26,6 +27,7 @@ import {
 } from '../chat-wait'
 import {
   Bot,
+  ChevronDown,
   CircleCheck,
   CircleX,
   Clock,
@@ -37,6 +39,7 @@ import {
   Workflow,
 } from '../icons'
 import Icon from './Icon.vue'
+import WaitLinks from './WaitLinks.vue'
 import WaitMembers from './WaitMembers.vue'
 
 const props = defineProps<{
@@ -95,6 +98,35 @@ const groupMode = computed(() => {
   return mode === 'any' || mode === 'all' ? mode : null
 })
 const members = computed(() => groupMode.value ? waitMembers(polled.value, finished.value ? observation.value : undefined, environmentLost.value) : [])
+
+const links = computed(() => githubWaitLinks(polled.value?.condition, polled.value?.display?.details, observation.value))
+const job = computed(() => polled.value?.condition?.type === 'job_finished' || observation.value?.type === 'job_finished')
+const compact = computed(() => pending.value && !resume.value && (members.value.length || links.value.length || job.value))
+const showDetails = ref(false)
+watch(() => wakeup.value?.id, () => showDetails.value = false)
+const remaining = computed(() => members.value.filter(member => !member.outcome))
+const problem = computed(() => members.value.find(member => member.outcome?.tone === 'error')
+  ?? members.value.find(member => member.lastError || member.outcome?.tone === 'warning'))
+const focus = computed(() => {
+  if (problem.value)
+    return problem.value.title
+  if (groupMode.value === 'any')
+    return 'First result'
+  if (members.value.length)
+    return remaining.value.length === 1 ? remaining.value[0]!.title : `${remaining.value.length} remaining`
+  return job.value ? target.value!.short : polled.value?.condition?.type === 'plugin' && polled.value.condition.conditionType === 'github_pr_checks' ? 'Required checks' : 'GitHub Actions'
+})
+const summary = computed(() => {
+  if (waitDue(polled.value!, now.value))
+    return 'Resuming soon'
+  const status = problem.value?.outcome?.title || (problem.value?.lastError || polled.value?.lastError ? 'Check failed · retrying' : groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
+  return `${status} · deadline ${wakeTime(polled.value!.wakeAt, now.value)}`
+})
+const visibleLinks = computed(() => {
+  if (!compact.value || showDetails.value || !members.value.length)
+    return links.value
+  return (problem.value?.links ?? remaining.value.find(member => member.links)?.links ?? members.value.find(member => member.links)?.links)
+})
 
 // Why the agent waits, shown apart from the status: a long one is clamped so the card stays small.
 const reason = computed(() => wakeup.value?.reason ?? props.wait.reason ?? '')
@@ -267,7 +299,45 @@ const tones: Record<string, string> = {
 
 <template>
   <article class="chat-wait my-3 overflow-hidden rounded-xl border border-line bg-surface" :aria-label="view.title">
-    <div class="flex items-start gap-3 px-3.5 py-3">
+    <div v-if="compact" class="flex items-center gap-2 px-3 py-2">
+      <button
+        type="button"
+        class="flex min-w-0 flex-1 items-center gap-3 py-2 text-left"
+        :aria-expanded="showDetails"
+        @click="showDetails = !showDetails"
+      >
+        <span v-if="members.length" class="grid min-h-11 min-w-11 shrink-0 place-items-center rounded-full bg-soft p-[3px] text-xs font-bold tabular-nums text-accent" :style="{ background: `conic-gradient(currentColor ${100 * (1 - remaining.length / members.length)}%, var(--color-line) 0)` }">
+          <span class="grid size-full place-items-center rounded-full bg-surface px-1">{{ members.length - remaining.length }}/{{ members.length }}</span>
+        </span>
+        <Icon
+          v-else
+          :name="Workflow"
+          :size="20"
+          class="text-accent"
+        />
+        <span class="min-w-0 flex-1">
+          <span class="block truncate text-sm font-bold text-ink">{{ focus }}</span>
+          <span class="block text-xs wrap-anywhere" :class="problem || polled?.lastError ? 'text-danger' : 'text-muted'">{{ summary }}</span>
+        </span>
+        <Icon
+          :name="ChevronDown"
+          :size="16"
+          class="text-muted"
+          :class="{ 'rotate-180': showDetails }"
+        />
+      </button>
+      <button
+        v-if="pausable && !readOnly"
+        type="button"
+        class="grid size-11 shrink-0 place-items-center rounded-full bg-soft text-accent disabled:opacity-50"
+        aria-label="Pause wait"
+        :disabled="live?.busy"
+        @click="emit('pause')"
+      >
+        <Icon :name="Pause" :size="17" />
+      </button>
+    </div>
+    <div v-else class="flex items-start gap-3 px-3.5 py-3">
       <span class="relative grid size-8 shrink-0 place-items-center rounded-lg" :class="tones[view.tone]">
         <Icon :name="view.icon" :size="16" />
         <span v-if="pending" class="live-dot absolute -right-0.5 -top-0.5" />
@@ -290,7 +360,13 @@ const tones: Record<string, string> = {
             {{ expanded ? 'Show less' : 'Show more' }}
           </button>
         </template>
-        <p v-if="view.detail" class="m-0! mt-0.5 text-xs text-muted wrap-anywhere">
+        <details v-if="job && view.detail && finished && !resume" class="text-xs text-muted">
+          <summary class="cursor-pointer">
+            {{ resolution() || 'Details' }}
+          </summary>
+          <span class="whitespace-pre-wrap wrap-anywhere">{{ view.detail }}</span>
+        </details>
+        <p v-else-if="view.detail" class="m-0! mt-0.5 text-xs text-muted wrap-anywhere">
           {{ view.detail }}
         </p>
         <p v-if="chips.length || checked || (pending && polled?.lastError)" class="m-0! mt-2 flex flex-wrap gap-1.5 text-2xs">
@@ -324,9 +400,11 @@ const tones: Record<string, string> = {
         Deadline {{ wakeTime(wakeup.wakeAt, now) }}
       </p>
     </div>
-    <div v-if="members.length" class="px-3.5 pb-3 pl-[3.625rem] phone:pl-3.5">
+    <WaitLinks v-if="visibleLinks?.length" :links="visibleLinks" class="px-3.5 pb-2" />
+    <div v-if="members.length && (!compact || showDetails)" class="px-3.5 pb-3">
       <WaitMembers
         :members="members"
+        :inline="!!compact"
         :mode="groupMode!"
         :live="pending"
         :finished="finished"
@@ -334,6 +412,13 @@ const tones: Record<string, string> = {
         :folded="finished && !current"
         :now="now"
       />
+    </div>
+    <div v-if="compact && showDetails" class="border-t border-line px-3.5 py-2 text-xs text-muted wrap-anywhere">
+      <span v-if="groupMode">{{ groupMode === 'any' ? 'Resume on first result' : 'Resume after all results' }}</span>
+      <p v-if="reason" class="m-0! whitespace-pre-line">
+        {{ reason }}
+      </p>
+      <span>{{ [...chips, checked].filter(Boolean).join(' · ') }}</span>
     </div>
     <div v-if="resume?.canResume && wakeup && !readOnly" class="-mt-1 flex justify-end px-3 pb-2.5">
       <button
@@ -345,7 +430,7 @@ const tones: Record<string, string> = {
         <Icon :name="RefreshCw" :size="13" />Stop it and resume
       </button>
     </div>
-    <div v-if="pausable" class="-mt-1 flex justify-end px-3 pb-2.5">
+    <div v-if="pausable && !compact && !readOnly" class="-mt-1 flex justify-end px-3 pb-2.5">
       <button
         type="button"
         class="flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
@@ -355,7 +440,7 @@ const tones: Record<string, string> = {
         <Icon :name="Pause" :size="13" />Pause wait
       </button>
     </div>
-    <div v-if="pending" class="h-[3px] bg-hover" aria-hidden="true">
+    <div v-if="pending && !compact" class="h-[3px] bg-hover" aria-hidden="true">
       <i class="block h-full rounded-r-full bg-accent transition-[width] duration-1000 ease-linear" :style="{ width: `${progress}%` }" />
     </div>
   </article>

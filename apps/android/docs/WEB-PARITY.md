@@ -1,5 +1,18 @@
 # Android 0.6.0 / web parity
 
+## Attente compacte
+
+Sur le web et Android, les attentes groupées indiquent le nombre de résultats reçus,
+la dernière tâche attendue ou une erreur, et l’heure limite. Toucher le résumé
+ouvre la liste, le motif et les détails des commandes. Le bouton de pause reste
+indépendant. Un nom de travail indisponible est remplacé par un identifiant court.
+
+Les liens GitHub ouvrent la PR ou l’exécution Actions suivie dans un nouvel onglet
+sur le web et dans l’application choisie par Android. Pour un workflow, une PR
+associée apparaît si GitHub en indique une seule dans le dépôt. Les deux outils
+MCP lisent les mêmes libellés, identifiants et dépôts autorisés dans
+`get_chat` (`chat.execution.wakeup`), sans nouvelle autorisation.
+
 ## Fork de conversation
 
 Sous chaque message, **Copier le message** copie le texte et **Forker à

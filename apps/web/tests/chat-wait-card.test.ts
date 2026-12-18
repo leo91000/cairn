@@ -13,6 +13,7 @@ import {
 import { createSSRApp, h } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { renderToString } from 'vue/server-renderer'
+import { githubWaitLinks, waitMembers } from '../src/chat-wait'
 
 const server = await createServer({
   configFile: false,
@@ -109,12 +110,14 @@ it('lists the conditions of a group with their results as they arrive', async ()
   }
   const live = await render({ wakeup: group }, { wakeup: group, paused: false })
   expect(live).toContain('Waiting for 2 results')
-  expect(live).toContain('>All<')
+  expect(live).toContain('aria-expanded="false"')
+  expect(live).not.toContain('data-testid="wait-member"')
   expect(live).toContain('1/2')
   expect(live).toContain('The task failed')
-  expect(live).toContain('PR #1 checks')
-  expect(live).toContain('Next check in 20 s')
-  expect(live).toContain(`/chats/${chatId}`)
+  const list = await render({ wakeup: group }, { wakeup: group, paused: true })
+  expect(list).toContain('PR #1 checks')
+  expect(waitMembers(group)[1]?.nextCheckAt).toBe(group.members![1]?.nextCheckAt)
+  expect(list).toContain(`/chats/${chatId}`)
 
   const first = {
     state: 'completed',
@@ -154,7 +157,7 @@ it('identifies delegated tasks, links their conversations and shows task failure
       },
     }, {}],
   }
-  const html = await render({ wakeup: group }, { wakeup: group, paused: false })
+  const html = await render({ wakeup: group }, { wakeup: group, paused: true })
   expect(html).toContain('Delegated task')
   expect(html).toContain('a11ce123')
   expect(html).toContain('b11ce123')
@@ -172,11 +175,54 @@ it('large groups render a bounded list and retain the full result count', async 
     display: undefined,
     members: conditions.map((condition, index) => index === 99 ? { observation: { ...condition, state: 'completed', status: 'failed' } } : {}),
   }
-  const html = await render({ wakeup: group }, { wakeup: group, paused: false })
+  const html = await render({ wakeup: group }, { wakeup: group, paused: true })
   expect(html.match(/data-testid="wait-member"/g)).toHaveLength(10)
   expect(html).toContain('1/100')
   expect(html).toContain('1–10 of 100')
   expect(html).toContain('Next conditions')
   expect(html).toContain('aria-setsize="100"')
   expect(html).not.toContain('/chats/chat-99')
+})
+
+it('focuses on the remaining job, keeping receipts out of the collapsed card', async () => {
+  const group: ChatWakeup = {
+    ...wakeup,
+    wakeAt: Date.now() + 60_000,
+    condition: { type: 'group', mode: 'all', conditions: [{ type: 'job_finished', jobId: 'android' }, { type: 'job_finished', jobId: 'web' }] },
+    members: [{ display: { short: 'Android tests', title: 'Android tests', details: [] } }, {
+      observation: { state: 'completed', type: 'job_finished', jobResult: { receipt: { exitCode: 0, elapsedMs: 292578, logTail: 'receipt' } } },
+    }],
+  }
+  const html = await render({ wakeup: group }, { wakeup: group, paused: false })
+  expect(html).toContain('Android tests')
+  expect(html).toContain('1/2')
+  expect(html).not.toContain('receipt')
+  expect(html).not.toContain(group.reason)
+  expect(waitMembers(group)[1]).toMatchObject({ title: 'Job web', jobStatus: '4 min 53 s' })
+})
+
+it('links authorized GitHub waits and results without trusting arbitrary URLs', async () => {
+  const condition = {
+    type: 'plugin' as const,
+    conditionType: 'github_workflow',
+    pluginId: 'github',
+    input: { runId: 42 },
+  }
+  const github = { ...wakeup, condition, display: { title: 'Workflow', short: 'Workflow', details: ['Run 42', 'abc1234', 'test/repo', 'PR #7'] } }
+  const html = await render({ wakeup: github }, { wakeup: github, paused: false })
+  expect(html).toContain('https://github.com/test/repo/actions/runs/42')
+  expect(html).toContain('https://github.com/test/repo/pull/7')
+  expect(githubWaitLinks(wakeup.condition, ['test/repo'])[0]?.url).toBe('https://github.com/test/repo/pull/1')
+  expect(githubWaitLinks(condition, ['test/..'])).toEqual([])
+  expect(githubWaitLinks(condition, ['test/repo'], { state: 'unavailable' })).toEqual([])
+  expect(githubWaitLinks(undefined, [], {
+    type: 'github_workflow',
+    state: 'completed',
+    pluginResult: {
+      pluginId: 'github',
+      repository: 'test/repo',
+      runId: 42,
+      url: 'https://other.invalid',
+    },
+  })[0]?.url).toBe('https://github.com/test/repo/actions/runs/42')
 })

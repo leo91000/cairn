@@ -12,6 +12,7 @@ import {
   X,
 } from '../icons'
 import Icon from './Icon.vue'
+import WaitLinks from './WaitLinks.vue'
 
 // The conditions of a grouped wait, each with its own result as it arrives. A segmented meter
 // sums them up; the list stays open until the conversation moves past the wait.
@@ -25,12 +26,13 @@ const props = defineProps<{
   timedOut: boolean
   /** Folded by default: a wait the conversation has moved past. */
   folded?: boolean
+  inline?: boolean
   now: number
 }>()
 
 const listId = useId()
 const toggled = ref<boolean | null>(null)
-const open = computed(() => toggled.value ?? !props.folded)
+const open = computed(() => props.inline || (toggled.value ?? !props.folded))
 const received = computed(() => props.members.filter(member => member.outcome).length)
 // With `any`, the first result in the agent's order is the one that resumed the conversation.
 const first = computed(() => props.mode === 'any' && props.finished ? props.members.findIndex(member => member.outcome) : -1)
@@ -82,6 +84,8 @@ const meter = computed(() => {
 
 /** What a condition shows beside its name: its result, or how Cairn follows it. */
 function status(member: WaitMember) {
+  if (member.jobStatus && (member.outcome || props.live))
+    return member.jobStatus
   if (member.outcome)
     return [member.outcome.title, member.outcome.detail].filter(Boolean).join(' · ')
   if (props.finished)
@@ -110,6 +114,7 @@ const tones: Record<State, string> = {
 <template>
   <div class="wait-members" data-testid="wait-members">
     <button
+      v-if="!inline"
       type="button"
       class="flex w-full items-center gap-2.5 rounded-lg py-1 text-left"
       :aria-expanded="open"
@@ -154,13 +159,18 @@ const tones: Record<State, string> = {
         <span class="grid size-5.5 shrink-0 place-items-center rounded-full" :class="glyphs[state(member)].class" aria-hidden="true">
           <Icon v-if="glyphs[state(member)].icon" :name="glyphs[state(member)].icon!" :size="12" />
         </span>
-        <span class="min-w-0 flex-1" aria-hidden="true">
+        <span class="min-w-0 flex-1">
           <span class="flex min-w-0 items-center gap-1.5">
             <span class="truncate text-xs font-semibold text-ink">{{ member.title }}</span>
             <span v-for="detail in member.details.slice(0, 2)" :key="detail" class="shrink-0 rounded-full bg-hover px-1.5 font-mono text-[10px] text-muted">{{ detail }}</span>
             <span v-if="start + index === first" class="shrink-0 rounded-full bg-coral-soft px-1.5 text-[10px] font-bold text-coral">First</span>
           </span>
           <span class="block truncate text-2xs" :class="member.lastError && !member.outcome && live ? 'text-warning' : tones[state(member)]">{{ status(member) }}</span>
+          <details v-if="member.jobStatus && member.outcome?.detail" class="text-2xs text-muted">
+            <summary class="cursor-pointer">Details</summary>
+            <span class="block whitespace-pre-wrap wrap-anywhere">{{ member.outcome.detail }}</span>
+          </details>
+          <WaitLinks :links="member.links" />
         </span>
         <RouterLink
           v-if="member.chatId"

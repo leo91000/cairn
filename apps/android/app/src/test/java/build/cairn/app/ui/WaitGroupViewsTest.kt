@@ -133,8 +133,9 @@ class WaitGroupViewsTest {
         var theme by mutableStateOf("light")
         compose.setContent { Fixture(theme, opened) }
 
-        compose.onNodeWithText("Attente de 3 résultats").assertIsDisplayed()
-        compose.onNodeWithText("Tous").assertIsDisplayed()
+        compose.onNodeWithText("La tâche a échoué", substring = true).assertIsDisplayed()
+        compose.onAllNodesWithTag("wait-member").assertCountEquals(0)
+        compose.onNodeWithTag("wait-summary").performClick()
         compose.onNodeWithText("1/3").assertIsDisplayed()
         compose.onNodeWithText("La tâche a échoué").assertIsDisplayed()
         compose.onNodeWithText("PR #377 checks").assertIsDisplayed()
@@ -189,6 +190,7 @@ class WaitGroupViewsTest {
                 }
             }
         }
+        compose.onNodeWithTag("wait-summary").performClick()
         compose.onAllNodesWithText("Tâche déléguée")[0].assertIsDisplayed()
         compose.onNodeWithText("a11ce123").assertIsDisplayed()
         compose.onNodeWithText("La tâche a échoué · Review failed").assertIsDisplayed()

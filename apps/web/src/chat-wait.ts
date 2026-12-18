@@ -69,6 +69,8 @@ export function waited(ms: number) {
 /** One condition of a group, as its card lists it. */
 export interface WaitMember {
   kind: 'condition' | 'task'
+  links?: WaitLink[]
+  jobStatus?: string
   title: string
   details: string[]
   /** The delegated conversation, which its row links to. */
@@ -96,6 +98,48 @@ function capitalized(value: string) {
   return value ? value[0]!.toUpperCase() + value.slice(1) : value
 }
 
+export interface WaitLink {
+  label: string
+  url: string
+}
+
+/** Use the authorized GitHub display or result for the repository, never a URL from a tool. */
+export function githubWaitLinks(condition: WaitCondition | undefined, details: string[] = [], result?: Observation): WaitLink[] {
+  const plugin = result?.pluginResult as Record<string, unknown> | undefined
+  const source = condition?.type === 'plugin' ? condition : undefined
+  if ((source?.pluginId ?? plugin?.pluginId) !== 'github' || result?.state === 'unavailable')
+    return []
+  const type = source?.conditionType ?? result?.type
+  const workflow = type === 'github_workflow'
+  if (!workflow && type !== 'github_pr_checks')
+    return []
+  const repository = plugin?.repository ?? details.find(detail => detail.includes('/'))
+  if (typeof repository !== 'string' || !/^[a-z0-9-]+\/[\w.-]+$/i.test(repository) || /^\.{1,2}$/.test(repository.split('/')[1]!))
+    return []
+
+  const links: WaitLink[] = []
+  const base = `https://github.com/${repository}`
+  const pr = workflow ? plugin?.prNumber ?? Number(details.find(value => /^PR #\d+$/.test(value))?.slice(4)) : source?.input.prNumber ?? plugin?.prNumber
+  const run = source?.input.runId ?? plugin?.runId
+  if (typeof pr === 'number' && Number.isSafeInteger(pr) && pr > 0)
+    links.push({ label: `PR #${pr}`, url: `${base}/pull/${pr}` })
+  if (workflow && typeof run === 'number' && Number.isSafeInteger(run) && run > 0)
+    links.push({ label: `Actions #${run}`, url: `${base}/actions/runs/${run}` })
+  return links
+}
+
+function jobStatus(result: Observation, outcome: WaitOutcome | null) {
+  if (!outcome)
+    return 'Running'
+  if (outcome.tone !== 'ok')
+    return outcome.title
+  const ms = (result?.jobResult as { receipt?: { elapsedMs?: number } })?.receipt?.elapsedMs
+  if (typeof ms !== 'number' || ms < 0)
+    return 'Succeeded'
+  const seconds = Math.round(ms / 1000)
+  return seconds < 60 ? (seconds ? `${seconds} s` : '< 1 s') : `${Math.floor(seconds / 60)} min ${seconds % 60} s`
+}
+
 /**
  * The conditions of a group, each with its result as soon as it has one: from the final result
  * when the wait ended, otherwise from the progress Cairn records on the pending wakeup.
@@ -121,11 +165,23 @@ export function waitMembers(wakeup: Pick<ChatWakeup, 'condition' | 'members'> | 
 
     // A plugin condition reads as its plugin words it, or by its type.
     const display = progress?.display
+    if (condition?.type === 'job_finished') {
+      return {
+        kind: 'condition',
+        title: display?.short || `Job ${condition.jobId.slice(0, 8)}`,
+        details: [],
+        jobStatus: jobStatus(result, outcome),
+        outcome,
+      }
+    }
+
+    const links = githubWaitLinks(condition, display?.details, result)
     const title = display?.short || display?.title || capitalized(words(String(condition?.type === 'plugin' ? condition.conditionType : condition?.type ?? 'condition')))
     return {
       kind: 'condition',
       title,
-      details: display?.details ?? [],
+      ...(links.length ? { links } : {}),
+      details: links.length ? [] : display?.details ?? [],
       outcome,
       ...(outcome || !progress?.nextCheckAt ? {} : { nextCheckAt: progress.nextCheckAt }),
       ...(outcome || !progress?.lastError ? {} : { lastError: progress.lastError }),
@@ -172,8 +228,8 @@ export function waitTarget(wakeup: Pick<ChatWakeup, 'condition' | 'display' | 'w
   if (condition?.type === 'job_finished') {
     return {
       kind: 'condition',
-      title: 'Waiting for background work to finish',
-      short: 'Background job',
+      title: wakeup.display?.title || 'Waiting for background work to finish',
+      short: wakeup.display?.short || 'Background job',
       details: [condition.jobId.slice(0, 8)],
     }
   }
