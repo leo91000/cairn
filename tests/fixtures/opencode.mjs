@@ -110,6 +110,8 @@ async function main() {
       content: [{ type: 'text', text }],
     }
     const data = { sessionID: session.id, assistantMessageID: message.id, ordinal: 0 }
+    if (config.fixtureMixedContent)
+      message.content.unshift({ type: 'reasoning', text: 'analysis' })
     emit('session.text.started', data)
     emit('session.text.delta', { ...data, delta: text })
     emit('session.text.ended', { ...data, text })
@@ -314,15 +316,50 @@ async function main() {
       return
     }
 
-    const route = url.pathname.match(/^\/api\/session\/(ses_\w+)(\/message|\/prompt|\/interrupt|\/model|\/move|\/environment)?$/)
+    const route = url.pathname.match(/^\/api\/session\/(ses_\w+)(\/message|\/prompt|\/interrupt|\/model|\/move|\/environment|\/inbox(?:\/msg_\w+)?)?$/)
     const session = route && sessions[route[1]]
     if (!session) {
       json(404, {})
       return
     }
 
+    if (request.method === 'GET' && route[2] === '/inbox') {
+      json(200, { data: session.pending ? [session.pending] : [] })
+      return
+    }
+
+    if (request.method === 'PATCH' && route[2] === `/inbox/${session.pending?.id}` && body.delivery === 'steer') {
+      const queued = session.pending
+      delete session.pending
+      json(204)
+      await prompt(session, queued)
+      return
+    }
+
+    if (request.method === 'GET' && route[2] === '/message') {
+      const limit = Number(url.searchParams.get('limit'))
+      const start = Number(url.searchParams.get('cursor'))
+      const messages = [...session.messages].reverse()
+      if (config.fixtureHistoricalMedia) {
+        if (request.headers['x-opencode-capabilities'] !== 'experimental-media-uri') {
+          json(400, {})
+          return
+        }
+
+        // Two older images still inlined by a session without blob storage.
+        if (limit > messages.length)
+          messages.push(...Array.from({ length: 2 }, () => ({ type: 'user', files: [{ data: 'a'.repeat(8_000_000) }] })))
+      }
+
+      json(200, {
+        data: messages.slice(start, start + limit),
+        cursor: { next: start + limit < messages.length ? String(start + limit) : undefined },
+      })
+      return
+    }
+
     if (request.method === 'GET') {
-      json(200, { data: route[2] === '/message' ? [...session.messages].reverse() : { id: session.id, location: session.location } })
+      json(200, { data: { id: session.id, location: session.location } })
       return
     }
 
@@ -348,6 +385,13 @@ async function main() {
     }
 
     if (route[2] === '/prompt') {
+      if (config.fixtureStopAfterEnqueue) {
+        session.pending = { ...body, type: 'user' }
+        await persist()
+        json(503, {})
+        return
+      }
+
       if (config.fixtureHoldSubscription)
         await writeFile(path.join(root, 'prompt-after-stop'), 'sent')
       json(200, { data: { id: body.id, sessionID: session.id } })

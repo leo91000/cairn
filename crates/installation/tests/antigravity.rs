@@ -4170,9 +4170,12 @@ async fn native_cli_reads_google_quota_without_starting_a_turn() {
     let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let quota_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let observed = quota_requested.clone();
     let proxy = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let tls = tls.clone();
+            let observed = observed.clone();
             tokio::spawn(async move {
                 let mut stream = BufReader::new(socket);
                 let mut line = String::new();
@@ -4190,17 +4193,20 @@ async fn native_cli_reads_google_quota_without_starting_a_turn() {
                                 "currentTier": { "id": "free-tier", "name": "Test" },
                                 "cloudaicompanionProject": "synthetic",
                             }),
-                            "/v1internal:retrieveUserQuotaSummary" => json!({
-                                "groups": [{
-                                    "displayName": "Gemini Models",
-                                    "buckets": [{
-                                        "bucketId": "weekly",
-                                        "displayName": "Weekly",
-                                        "window": "weekly",
-                                        "remainingFraction": 0.75,
+                            "/v1internal:retrieveUserQuotaSummary" => {
+                                observed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                json!({
+                                    "groups": [{
+                                        "displayName": "Gemini Models",
+                                        "buckets": [{
+                                            "bucketId": "weekly",
+                                            "displayName": "Weekly",
+                                            "window": "weekly",
+                                            "remainingFraction": 0.75,
+                                        }],
                                     }],
-                                }],
-                            }),
+                                })
+                            }
                             _ => json!({ "email": "test@example.invalid", "id": "synthetic" }),
                         };
                         Ok::<_, std::convert::Infallible>(axum::Json(body).into_response())
@@ -4217,10 +4223,10 @@ async fn native_cli_reads_google_quota_without_starting_a_turn() {
     std::fs::write(
         &s.config.antigravity_bin,
         format!(
-            "#!/bin/sh\nif [ \"$1\" = usage ]; then\n\
+            "#!/bin/sh\nif [ \"$1\" = --version ] || [ \"$1\" = usage ]; then\n\
          export HTTPS_PROXY=http://{address} SSL_CERT_FILE='{}'\n\
          unset NO_PROXY no_proxy\n\
-         exec '{binary}' \"$@\"\nfi\nexec '{fixture}' \"$@\"\n",
+         exec '{binary}' \"$@\"\nfi\n[ \"$1\" = models ] || exit 2\nexec '{fixture}' \"$@\"\n",
             pem.display(),
         ),
     )
@@ -4235,6 +4241,7 @@ async fn native_cli_reads_google_quota_without_starting_a_turn() {
     )
     .await;
     proxy.abort();
+    assert!(quota_requested.load(std::sync::atomic::Ordering::Relaxed));
     assert!(quota.error.is_none(), "{quota:?}");
     assert_eq!(quota.windows[0].remaining_percent, 75.0);
     assert_eq!(quota.windows[0].label, "Weekly · Gemini Models");

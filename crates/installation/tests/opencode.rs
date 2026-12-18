@@ -293,7 +293,8 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     connect(&s).await;
-    let input = plan(&root, "Build the status panel");
+    let mut input = plan(&root, "Build the status panel");
+    input["opencodeConfig"] = json!({ "fixtureMixedContent": true });
     let (result, events) = run(&s, input.clone()).await;
     result.unwrap();
     assert!(
@@ -320,6 +321,15 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
         .await
         .unwrap();
     assert!(!receipt.contains(KEY));
+    let answer_id = events
+        .iter()
+        .find(|e| e["type"] == "item.started" && e["item"]["type"] == "agent_message")
+        .unwrap()["item"]["id"]
+        .clone();
+    assert_eq!(
+        serde_json::from_str::<Value>(&receipt).unwrap()["items"][0]["id"],
+        answer_id
+    );
     let (tx, mut rx) = mpsc::channel(128);
     let config = Config {
         opencode_bin: "/nonexistent-opencode".into(),
@@ -330,9 +340,65 @@ async fn native_turn_streams_and_completed_receipt_replays_without_an_engine() {
         .unwrap();
     let mut completed = false;
     while let Some(event) = rx.recv().await {
+        if event["item"]["type"] == "agent_message" {
+            assert_eq!(event["item"]["id"], answer_id);
+        }
         completed |= event["type"] == "turn.completed";
     }
     assert!(completed);
+}
+
+#[tokio::test]
+async fn recovery_wakes_the_durable_inbox_without_resubmitting_the_prompt() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "Run this once");
+    input["opencodeConfig"] = json!({ "fixtureStopAfterEnqueue": true });
+    let (result, events) = run(&s, input.clone()).await;
+    assert!(result.unwrap_err().message.contains("503"));
+
+    let session = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    let path = Provider::Opencode
+        .driver()
+        .home(&s, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let before: Value = serde_json::from_slice(&tokio::fs::read(&path).await.unwrap()).unwrap();
+    let key = session.as_str().unwrap();
+    let queued = &before[key]["pending"];
+    assert_eq!(queued["type"], "user");
+    input["sessionId"] = session.clone();
+    input["execution"]["recovery"] = true.into();
+    input["opencodeConfig"] = json!({});
+    run(&s, input).await.0.unwrap();
+
+    let after: Value = serde_json::from_slice(&tokio::fs::read(path).await.unwrap()).unwrap();
+    assert!(after[key]["pending"].is_null());
+    let users = after[key]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["type"] == "user")
+        .collect::<Vec<_>>();
+    assert_eq!(users.len(), 1);
+    assert_eq!(users[0]["id"], queued["id"]);
+    assert_eq!(users[0]["text"], queued["text"]);
+}
+
+#[tokio::test]
+async fn oversized_historical_images_do_not_block_text_settlement() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let mut input = plan(&root, "Read the workspace");
+    input["opencodeConfig"] = json!({ "fixtureHistoricalMedia": true });
+    let (result, events) = run(&s, input).await;
+    result.unwrap();
+    assert!(events.iter().any(|e| e["type"] == "turn.completed"));
 }
 
 #[tokio::test]

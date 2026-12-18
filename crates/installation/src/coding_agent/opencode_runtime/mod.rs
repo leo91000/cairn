@@ -317,9 +317,15 @@ impl Server {
         path: &str,
     ) -> Result<reqwest::RequestBuilder> {
         let url = self.url.join(path).map_err(Error::internal)?;
-        Ok(client
+        let media_refs = method == Method::GET
+            && (url.path().ends_with("/message") || url.path().ends_with("/inbox"));
+        let mut request = client
             .request(method, url)
-            .basic_auth("opencode", Some(&self.password)))
+            .basic_auth("opencode", Some(&self.password));
+        if media_refs {
+            request = request.header("x-opencode-capabilities", "experimental-media-uri");
+        }
+        Ok(request)
     }
 
     async fn response(&self, method: Method, path: &str, body: Option<&Value>) -> Result<Response> {
@@ -365,23 +371,37 @@ impl Server {
     }
 
     pub(super) async fn get(&self, path: &str) -> Result<Value> {
+        self.bounded_get(path, LIMIT)
+            .await?
+            .ok_or_else(|| Error::bad_gateway("OpenCode response exceeded the supported limit."))
+    }
+
+    // Only an oversized response is eligible for a smaller page retry.
+    async fn bounded_get(&self, path: &str, limit: usize) -> Result<Option<Value>> {
         let started_at = Instant::now();
-        let response = self.response(Method::GET, path, None).await?;
-        let stream = response.bytes_stream().map(|chunk| {
-            chunk.map_err(|_| std::io::Error::other("OpenCode response disconnected."))
-        });
-        let bytes = match read_bounded(tokio_util::io::StreamReader::new(stream), LIMIT).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return Err(classify_transport_failure(
-                    self.disk_failure.clone(),
-                    started_at,
-                    error,
-                )
-                .await);
+        let mut response = self.response(Method::GET, path, None).await?;
+        let mut bytes = Vec::new();
+        loop {
+            let chunk = match response.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(_) => {
+                    let error = Error::bad_gateway("OpenCode response disconnected.");
+                    return Err(classify_transport_failure(
+                        self.disk_failure.clone(),
+                        started_at,
+                        error,
+                    )
+                    .await);
+                }
+            };
+            if bytes.len() + chunk.len() > limit {
+                return Ok(None);
             }
-        };
+            bytes.extend_from_slice(&chunk);
+        }
         serde_json::from_slice(&bytes)
+            .map(Some)
             .map_err(|_| Error::bad_gateway("OpenCode returned an invalid session response."))
     }
 

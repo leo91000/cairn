@@ -289,6 +289,7 @@ struct Turn<'a> {
     receipt: Receipt,
     home: PathBuf,
     receipt_path: PathBuf,
+    retries: HashMap<String, String>,
     submitted: HashSet<String>,
     pending: HashSet<String>,
     tools: HashMap<String, Value>,
@@ -325,7 +326,10 @@ impl Turn<'_> {
     async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
         self.wire_counter += 1;
         let submitted_at = crate::config::now();
-        let wire = wire_id(submitted_at, self.wire_counter);
+        let wire = self
+            .retries
+            .remove(id)
+            .unwrap_or_else(|| wire_id(submitted_at, self.wire_counter));
         let input = parts(
             body,
             attachments,
@@ -368,6 +372,66 @@ impl Turn<'_> {
         self.submitted.insert(id.into());
         self.pending.insert(id.into());
         Ok(())
+    }
+
+    // A native prompt can be durable but still waiting for delivery. Read
+    // the inbox first so promotion between reads cannot hide the prompt.
+    // Return true when the inbox itself can restart execution.
+    async fn recover(&mut self) -> Result<bool> {
+        if self.receipt.submissions.is_empty() {
+            return Ok(false);
+        }
+        let path = format!("/api/session/{}/inbox", self.session);
+        let inbox = self
+            .server
+            .bounded_get(&path, 64 * 1024 * 1024)
+            .await?
+            .ok_or_else(|| Error::bad_gateway("OpenCode inbox exceeded the supported limit."))?;
+        let queued = inbox["data"]
+            .as_array()
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?
+            .iter()
+            .filter(|row| row["type"] == "user")
+            .map(|row| text(row, "id").to_owned())
+            .collect::<HashSet<_>>();
+        drop(inbox);
+        let received = self
+            .messages()
+            .await?
+            .into_iter()
+            .filter(|row| row["type"] == "user")
+            .map(|row| text(&row, "id").to_owned())
+            .collect::<HashSet<_>>();
+
+        let mut wake = None;
+        self.receipt.submissions.retain(|(id, wire)| {
+            if queued.contains(wire) && !received.contains(wire) {
+                wake = Some(wire.clone());
+            } else if !received.contains(wire) && !self.receipt.delivered.contains(id) {
+                // A receipt predates the POST. Keep the idempotency key even
+                // if neither store observed it yet.
+                self.retries.insert(id.clone(), wire.clone());
+                return false;
+            }
+            self.submitted.insert(id.clone());
+            true
+        });
+        self.pending = self.submitted.clone();
+
+        let Some(wire) = wake else { return Ok(false) };
+        if !valid_id(&wire, "msg_") {
+            return Err(Error::bad_gateway("Invalid OpenCode inbox ID."));
+        }
+        // Every submitted prompt uses steer. Waking one resumes the entire
+        // pending batch without enqueueing an additional continuation.
+        self.server
+            .response(
+                reqwest::Method::PATCH,
+                &format!("{path}/{wire}"),
+                Some(&json!({ "delivery": "steer" })),
+            )
+            .await?;
+        Ok(true)
     }
 
     async fn poll_inbox(&mut self) -> Result<()> {
@@ -641,11 +705,27 @@ impl Turn<'_> {
     // V2 returns a newest-first transcript without parent IDs. Pair the
     // latest answer with the user immediately preceding it in transcript order.
     async fn messages(&self) -> Result<Vec<Value>> {
-        let path = format!("/api/session/{}/message?limit=200", self.session);
-        let mut next = path.clone();
+        let mut limit = 32;
+        let mut after = String::new();
         let mut rows = Vec::new();
         loop {
-            let mut page = self.server.get(&next).await?;
+            let path = format!("/api/session/{}/message?limit={limit}{after}", self.session);
+            // Without blob storage the CLI still inlines media. Retry the
+            // same cursor, allowing a single 40 MiB message encoded as base64.
+            let budget = if limit == 1 {
+                64 * 1024 * 1024
+            } else {
+                super::LIMIT
+            };
+            let Some(mut page) = self.server.bounded_get(&path, budget).await? else {
+                if limit == 1 {
+                    return Err(Error::bad_gateway(
+                        "OpenCode message exceeded the supported limit.",
+                    ));
+                }
+                limit = 1;
+                continue;
+            };
             let messages = page["data"]
                 .as_array_mut()
                 .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
@@ -655,6 +735,11 @@ impl Turn<'_> {
                 .first()
                 .is_some_and(|(_, wire)| messages.iter().any(|row| row["id"] == wire.as_str()));
             let empty = messages.is_empty();
+            for row in messages.iter_mut() {
+                if let Some(fields) = row.as_object_mut() {
+                    fields.remove("files");
+                }
+            }
             rows.append(messages);
             let Some(cursor) = page["cursor"]["next"].as_str() else {
                 break;
@@ -670,7 +755,7 @@ impl Turn<'_> {
             let query = url::form_urlencoded::Serializer::new(String::new())
                 .append_pair("cursor", cursor)
                 .finish();
-            next = format!("{path}&{query}");
+            after = format!("&{query}");
         }
         Ok(rows)
     }
@@ -756,8 +841,8 @@ impl Turn<'_> {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|part| part["type"] == "text")
             .enumerate()
-            .filter(|(_, part)| part["type"] == "text")
             .map(|(ordinal, part)| {
                 json!({
                     "id": format!("{}-text-{ordinal}", text(response,"id")),
@@ -947,6 +1032,7 @@ async fn execute(
         }),
         home,
         receipt_path,
+        retries: HashMap::new(),
         submitted: HashSet::new(),
         pending: HashSet::new(),
         tools: HashMap::new(),
@@ -958,38 +1044,20 @@ async fn execute(
         started: false,
     };
     let mut stream = turn.server.subscribe().await?;
-    if !turn.receipt.submissions.is_empty() {
-        let messages = turn.messages().await?;
-        let received = messages
-            .iter()
-            .filter(|m| m["type"] == "user")
-            .map(|m| text(m, "id").to_owned())
-            .collect::<HashSet<_>>();
-        // A receipt is saved before submission. Unacknowledged messages that never
-        // reached the native session remain eligible for resubmission from the inbox.
-        turn.receipt
-            .submissions
-            .retain(|(id, wire)| received.contains(wire) || turn.receipt.delivered.contains(id));
+    if !turn.recover().await? {
+        // Recover a native result saved just before the manager's completion receipt.
+        if !turn.receipt.submissions.is_empty() && turn.settle(true).await? {
+            return turn.complete().await;
+        }
+        let mut message = crate::chats::execution_text(&plan);
+        if plan["execution"]["recovery"] == true {
+            message = format!(
+                "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
+            );
+        }
+        turn.submit(initial, &message, &plan["execution"]["attachments"])
+            .await?;
     }
-    turn.submitted = turn
-        .receipt
-        .submissions
-        .iter()
-        .map(|(id, _)| id.clone())
-        .collect();
-    turn.pending = turn.submitted.clone();
-    // Recover a native result saved just before the manager's completion receipt.
-    if !turn.receipt.submissions.is_empty() && turn.settle(true).await? {
-        return turn.complete().await;
-    }
-    let mut message = crate::chats::execution_text(&plan);
-    if plan["execution"]["recovery"] == true {
-        message = format!(
-            "Continue the interrupted request. Preserve completed work and verify external effects before repeating an action.\n{message}"
-        );
-    }
-    turn.submit(initial, &message, &plan["execution"]["attachments"])
-        .await?;
     active.store(true, Ordering::Relaxed);
     let mut timer = tokio::time::interval(Duration::from_millis(250));
     loop {
