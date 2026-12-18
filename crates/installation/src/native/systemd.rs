@@ -279,8 +279,10 @@ impl Settings {
     }
 
     fn restore(&self, bdi: &Path) -> std::io::Result<()> {
-        write_knob(&bdi.join("strict_limit"), self.strict)?;
-        write_knob(&bdi.join("max_ratio_fine"), self.ratio)
+        // An unwritable strict_limit must not prevent rolling back max_bytes.
+        let strict = write_knob(&bdi.join("strict_limit"), self.strict);
+        let ratio = write_knob(&bdi.join("max_ratio_fine"), self.ratio);
+        strict.and(ratio)
     }
 }
 
@@ -1126,6 +1128,19 @@ mod tests {
         drop(guard);
         assert_eq!(attribute(&bdi, "max_ratio_fine").unwrap(), 500);
         assert_eq!(attribute(&bdi, "strict_limit").unwrap(), 1);
+    }
+
+    #[test]
+    fn pool_writeback_restores_ratio_even_if_strict_limit_is_unwritable() {
+        let sys = tempfile::tempdir().unwrap();
+        let bdi = fake_bdi(sys.path(), 1073741824, 0);
+        let original = Settings::read(&bdi).unwrap();
+        write_knob(&bdi.join("max_ratio_fine"), 500).unwrap();
+        std::fs::remove_file(bdi.join("strict_limit")).unwrap();
+        std::fs::create_dir(bdi.join("strict_limit")).unwrap();
+
+        original.restore(&bdi).unwrap_err();
+        assert_eq!(attribute(&bdi, "max_ratio_fine").unwrap(), original.ratio);
     }
 
     #[test]
