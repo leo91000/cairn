@@ -22,6 +22,14 @@ pub(crate) enum Mode {
     Plan,
     /// A side question: no tool at all.
     Side,
+    /// Explicit context compaction has no user prompt or tools.
+    Compact,
+}
+
+impl Mode {
+    pub fn tool_less(self) -> bool {
+        matches!(self, Self::Side | Self::Compact)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -56,6 +64,9 @@ const UNREADABLE: &str = "Cairn could not read this tool call, so it was refused
 impl Policy {
     pub fn decide(&self, call: &Value) -> std::result::Result<(), &'static str> {
         let name = call["name"].as_str().unwrap_or_default();
+        if self.mode == Mode::Compact {
+            return Err("Tools are unavailable during context compaction.");
+        }
         if self.mode == Mode::Side {
             return Err(SIDE_REFUSAL);
         }
@@ -76,7 +87,7 @@ impl Policy {
             Mode::Turn if name == "ask_question" => Err(NATIVE_QUESTION),
             Mode::Turn => Ok(()),
             Mode::Plan if READ_ONLY.contains(&name) => Ok(()),
-            Mode::Plan | Mode::Side => Err(PLAN_REFUSAL),
+            Mode::Plan | Mode::Side | Mode::Compact => Err(PLAN_REFUSAL),
         }
     }
 
@@ -204,11 +215,17 @@ mod tests {
     }
 
     #[test]
-    fn side_questions_refuse_every_tool() {
-        let side = policy(Mode::Side);
-        for name in ["read_file", "run_command", "call_mcp_tool", "finish"] {
-            assert!(side.decide(&call(name)).is_err(), "{name}");
+    fn side_questions_and_compaction_refuse_every_tool() {
+        for mode in [Mode::Side, Mode::Compact] {
+            let restricted = policy(mode);
+            for name in ["read_file", "run_command", "call_mcp_tool", "finish"] {
+                assert!(restricted.decide(&call(name)).is_err(), "{name}");
+            }
+            assert!(
+                restricted
+                    .decide(&mcp("cairn_workspace", "list_nodes"))
+                    .is_err()
+            );
         }
-        assert!(side.decide(&mcp("cairn_workspace", "list_nodes")).is_err());
     }
 }

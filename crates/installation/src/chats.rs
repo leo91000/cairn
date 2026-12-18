@@ -484,6 +484,27 @@ fn compaction_blocker(
             "Compact after the scheduled continuation resumes.".into(),
         ));
     }
+    if provider == Provider::Antigravity {
+        // Cards omit the frozen snapshot. Read just the native settings for
+        // an otherwise eligible session so admission and the UI agree.
+        let document: Option<String> =
+            db.0.prepare_cached(
+                "SELECT json_extract(snapshot, '$.nativeConfiguration.document')
+                 FROM conversation_snapshots WHERE chat_id=?",
+            )?
+            .query_row([&chat.id], |row| row.get(0))
+            .optional()?
+            .flatten();
+        if let Some(document) = document {
+            let allows_acp = crate::coding_agent_configuration::parse(provider, &document)
+                .is_ok_and(|settings| !crate::antigravity::restricted(&settings));
+            if !allows_acp {
+                return Ok(Some(
+                    "Antigravity context compaction requires ACP, which this conversation's native settings prevent.".into(),
+                ));
+            }
+        }
+    }
     let undelivered: bool = db.0.query_row(
         "SELECT EXISTS(SELECT 1 FROM chat_messages WHERE chat_id=?
          AND status IN ('queued','sending'))",

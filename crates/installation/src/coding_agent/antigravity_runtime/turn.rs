@@ -250,7 +250,7 @@ fn native_settings(plan: &Value, credentials: &Value, mode: Mode) -> Result<Valu
             "deny": match mode {
                 Mode::Turn => json!([]),
                 // Native rules double the hook: no shell, writes or URL actions.
-                Mode::Plan | Mode::Side => json!([
+                Mode::Plan | Mode::Side | Mode::Compact => json!([
                     "command(*)",
                     "write_file(*)",
                     "read_url(*)",
@@ -322,7 +322,7 @@ pub(super) fn conversation_id(value: &str) -> Result<&str> {
 async fn configure(home: &Path, plan: &Value, policy: &Policy, settings: &Value) -> Result<()> {
     let config = home.join(".gemini/config");
     private_dir(&config).await?;
-    let mcp = if policy.mode == Mode::Side || !plan["antigravityMcp"].is_object() {
+    let mcp = if policy.mode.tool_less() || !plan["antigravityMcp"].is_object() {
         json!({ "mcpServers": {} })
     } else {
         plan["antigravityMcp"].clone()
@@ -367,9 +367,18 @@ pub(super) async fn launch(
     conversation: &str,
     continue_headless: bool,
 ) -> Result<(Child, bool)> {
-    let env = super::environment(config, home, Some(credentials));
+    let mut env = super::environment(config, home, Some(credentials));
+    if mode.tool_less() {
+        // No shell customization from the running turn applies to a tool-less launch.
+        env.remove("CAIRN_PREVIOUS_BASH_ENV");
+    }
     let version = super::check_version(config, &env).await?;
     let use_acp = !continue_headless && use_acp(version, plan);
+    if mode == Mode::Compact && !use_acp {
+        return Err(Error::conflict(
+            "Antigravity context compaction requires ACP without native terminal restrictions.",
+        ));
+    }
     let (launch, settings) = if use_acp {
         (acp::args(mode), native_settings(plan, credentials, mode)?)
     } else {
@@ -395,7 +404,10 @@ fn use_acp(version: [u64; 3], plan: &Value) -> bool {
 }
 
 fn requires_headless(plan: &Value) -> bool {
-    let settings = &plan["antigravitySettings"];
+    restricted(&plan["antigravitySettings"])
+}
+
+pub(crate) fn restricted(settings: &Value) -> bool {
     // The ACP worker did not enforce every CLI deny rule during qualification.
     // Keep using per-launch CLI overrides for agents with operator restrictions.
     settings["enableTerminalSandbox"].as_bool().is_some()
@@ -411,7 +423,7 @@ pub(super) async fn fresh_home(fresh: &Path) -> Result<()> {
         && error.kind() != std::io::ErrorKind::NotFound
     {
         return Err(Error::unavailable(
-            "Cairn could not reset Antigravity's private state for this plan turn or side question. Working files were preserved.",
+            "Cairn could not reset Antigravity's private state for this operation. Working files were preserved.",
         ));
     }
     private_dir(&fresh.join(".gemini/antigravity-cli")).await
@@ -466,16 +478,9 @@ pub(super) fn planted(directory: &Path) -> bool {
 
 const CONVERSATIONS: &str = ".gemini/antigravity-cli/conversations";
 
-/// A plan turn's native HOME: fresh, so plugins or configuration an earlier YOLO turn
-/// wrote into the run's native state never load, but sharing the run's conversations
-/// through a link. `agy` resumes and records the conversation there directly
-/// (measured on 1.5.14), so nothing is copied back and a stopped plan turn loses
-/// nothing.
-async fn plan_home(state: &Path, bounded: &Path) -> Result<()> {
-    fresh_home(bounded).await?;
+/// SQLite may also open the journal or WAL alongside the database.
+pub(super) async fn checked_conversations(state: &Path) -> Result<PathBuf> {
     let conversations = state.join(CONVERSATIONS);
-    // The link must lead to the run's own conversations, never where a link planted
-    // by an earlier turn would send the plan turn's writes.
     let (root, checked) = (state.to_owned(), conversations.clone());
     let replaced =
         tokio::task::spawn_blocking(move || redirected(&root, &checked) || planted(&checked))
@@ -483,9 +488,20 @@ async fn plan_home(state: &Path, bounded: &Path) -> Result<()> {
             .map_err(Error::internal)?;
     if replaced {
         return Err(Error::conflict(
-            "Antigravity's saved conversations were replaced by a link, so this plan turn cannot be bounded. Start a new conversation.",
+            "Antigravity's saved conversations were replaced by a link, so this plan turn, side question or compaction cannot be bounded. Start a new conversation.",
         ));
     }
+    Ok(conversations)
+}
+
+/// A plan turn's native HOME: fresh, so plugins or configuration an earlier YOLO turn
+/// wrote into the run's native state never load, but sharing the run's conversations
+/// through a link. `agy` resumes and records the conversation there directly
+/// (measured on 1.5.14), so nothing is copied back and a stopped plan turn loses
+/// nothing.
+async fn plan_home(state: &Path, bounded: &Path) -> Result<()> {
+    fresh_home(bounded).await?;
+    let conversations = checked_conversations(state).await?;
     private_dir(&conversations).await?;
     tokio::fs::symlink(&conversations, bounded.join(CONVERSATIONS)).await?;
     Ok(())
@@ -1343,6 +1359,79 @@ pub(super) async fn credentials(config: &Config) -> Result<(PathBuf, Value)> {
     Ok((home, credentials))
 }
 
+/// A compaction has no message, delivery, steering or receipt to replay. It
+/// resumes only the saved session, in a clean HOME with no MCP or tool access.
+async fn compact(
+    config: &Config,
+    plan: &Value,
+    events: &mpsc::Sender<Value>,
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let id = conversation_id(text(plan, "sessionId")).map_err(|_| unavailable_session())?;
+    if let Some(path) = super::repository_commands(Path::new(text(plan, "cwd"))) {
+        return Err(super::repository_commands_refusal(&path));
+    }
+
+    let (state, credentials) = credentials(config).await?;
+    let home = state.join(PLAN_HOME);
+    plan_home(&state, &home).await?;
+    let _files = CredentialFiles(home.clone());
+    super::prepare_native_home(config, &home, Some(&credentials)).await?;
+    let (mut child, _) =
+        launch(config, &home, plan, &credentials, Mode::Compact, id, false).await?;
+    let mut group = Group::of(&child);
+    let stderr = Arc::new(acp::WorkerStderr::default());
+    let (tx, mut errors) = mpsc::channel(8);
+    let drain = tokio::spawn(drain_provider_stderr(
+        child.stderr.take().unwrap(),
+        Some(stderr.clone()),
+        tx,
+        None,
+    ));
+
+    let result = async {
+        let mut session =
+            acp::Session::open(&mut child, plan, &credentials, Mode::Compact, id, stderr).await?;
+        emit(events, json!({ "type": "thread.started", "thread_id": id })).await?;
+        emit(events, json!({ "type": "turn.started" })).await?;
+        let mut item = json!({
+            "id": crate::config::id(),
+            "type": "context_compaction",
+            "trigger": "manual",
+            "status": "in_progress",
+        });
+        emit(events, json!({ "type": "item.started", "item": item })).await?;
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                session.cancel(&mut acp::CancellationDrain::default()).await;
+                return Err(crate::coding_agent::stopped(502, STOPPED));
+            }
+            result = session.compact(&mut errors) => result?,
+        }
+        atomic_write(Path::new(text(plan, "output")), b"").await?;
+        item["status"] = "completed".into();
+        emit(events, json!({ "type": "item.completed", "item": item })).await?;
+        emit(events, json!({ "type": "turn.completed" })).await
+    }
+    .await;
+
+    if result.is_err()
+        || tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+    {
+        group.stop();
+        let _ = child.wait().await;
+    } else {
+        group.exited();
+    }
+    drain.abort();
+    let _ = tokio::fs::remove_dir_all(&home).await;
+    result
+}
+
 async fn execute(
     config: &Config,
     plan: Value,
@@ -1355,6 +1444,9 @@ async fn execute(
         return Err(Error::bad(
             "Antigravity currently requires an isolated YOLO execution environment.",
         ));
+    }
+    if plan["execution"]["operation"] == crate::chats::COMPACT {
+        return compact(config, &plan, &events, &cancel).await;
     }
     let initial = text(&plan["execution"], "messageId");
     let receipt_path = Path::new(text(&plan, "output")).with_extension("antigravity-receipt.json");
@@ -1675,7 +1767,7 @@ async fn execute(
             nonce: crate::config::id()[..8].to_owned(),
             conversation: conversation.clone(),
             last_answer: None,
-            sides: Sides::new(config, &home, &plan, events.clone()),
+            sides: Sides::new(config, &state, &plan, events.clone()),
             google: credentials["kind"] == super::GOOGLE,
             renew: false,
             resend: Vec::new(),

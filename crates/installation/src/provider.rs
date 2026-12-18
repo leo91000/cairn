@@ -56,11 +56,9 @@ impl Provider {
         }
     }
 
-    /// Whether the coding agent can compact its native context on request. OpenCode runs
-    /// with automatic compaction disabled; neither it nor Antigravity exposes a
-    /// compaction control to Cairn.
+    /// Whether the coding agent can compact its native context on request.
     pub fn compacts_context(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude)
+        matches!(self, Self::Codex | Self::Claude | Self::Antigravity)
     }
 
     pub fn label(self) -> &'static str {

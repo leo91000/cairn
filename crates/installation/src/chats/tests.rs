@@ -1935,6 +1935,42 @@ async fn compaction_runs_only_between_turns_and_keeps_the_last_reply() {
 }
 
 #[tokio::test]
+async fn antigravity_compaction_respects_frozen_terminal_restrictions() {
+    let root = tempfile::tempdir().unwrap();
+    let store = crate::store::Store::open(root.path()).unwrap();
+    store
+        .transaction(|db| {
+            db.save_conversation_boundary(&json!({
+                "id": "chat",
+                "agentId": "agent",
+                "nativeProvenanceUnknown": false,
+            }))?;
+            db.add_run_fixture(&json!({
+                "chatId": "chat",
+                "createdAt": 0,
+                "status": "succeeded",
+                "sessionId": id(),
+                "snapshot": {
+                    "agent": { "provider": "antigravity" },
+                    "nativeConfiguration": {
+                        "provider": "antigravity",
+                        "revision": id(),
+                        "document": r#"{"permissions":{"deny":["command(*)"]}}"#,
+                    },
+                },
+            }))?;
+            let state = view(db, chat(db, "chat")?)?["compaction"].clone();
+            assert_eq!(state["available"], false);
+            assert!(text(&state, "reason").contains("requires ACP"));
+            let error = compact(db, "chat", &crate::native::policy::Origin::default()).unwrap_err();
+            assert_eq!(state["reason"], error.message);
+            Ok(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn compaction_explains_why_it_is_unavailable() {
     let root = tempfile::tempdir().unwrap();
     let store = crate::store::Store::open(root.path()).unwrap();

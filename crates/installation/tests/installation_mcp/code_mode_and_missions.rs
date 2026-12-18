@@ -728,12 +728,21 @@ async fn neither_agent_interface_can_review_an_administrator_node() {
 
 #[tokio::test]
 async fn chat_compaction_matches_public_mcp_and_installation_tools() {
-    for internal in [false, true] {
+    for (internal, provider) in [
+        (false, "codex"),
+        (true, "codex"),
+        (false, "antigravity"),
+        (true, "antigravity"),
+    ] {
         let root = TempDir::new().unwrap();
         let s = service(&root).await;
         let main = enabled_main(&s).await;
         let (_, client) = active_run(&s, &main).await;
-        let (target, _) = active_run(&s, &main).await;
+        let agent = s
+            .agent_fixture(json!({ "name": "Compaction", "provider": provider }), None)
+            .await
+            .unwrap();
+        let (target, _) = active_run(&s, &agent).await;
         let run_id = target["chatId"].as_str().unwrap();
         s.store
             .change_run(

@@ -68,7 +68,7 @@ it is not queued, acknowledged or added to the transcript.
 
 - **Availability.** `chat.compaction` = `{ supported, running, available, reason }`.
   Compaction requires all of the following:
-  - a Codex or Claude Code session saved by a turn that succeeded;
+  - a Codex, Claude Code or Antigravity ACP session saved by a turn that succeeded;
   - an idle run with no recovery pending;
   - no queued or sending messages;
   - no scheduled continuation;
@@ -90,6 +90,12 @@ it is not queued, acknowledged or added to the transcript.
     Code answers after the command's result. The execution waits for it, up to five seconds,
     so the run shows the compacted estimate. A report requested before a later measured
     response is ignored, as it describes the older context.
+  - Antigravity resumes the saved session with tools disabled and sends the native
+    `/compact` command only if ACP advertises it. On 1.6.0, success returns
+    `end_turn` and positive output tokens with no assistant message or error.
+    The next request begins with a context summary. Restrictions requiring
+    `stream-json` prevent compaction. The separate `agy conversations compact`
+    command only deduplicates stored data and keeps backups.
 - **Queue and steering.**
   - While a compaction runs, new messages stay queued. They are not steered into it, and
     they start the next turn once it ends.
@@ -117,6 +123,8 @@ it is not queued, acknowledged or added to the transcript.
     Claude formula.
   - Adapter fixtures: `tests/chat_process.rs` and `tests/claude.rs` cover usage, automatic
     and explicit compaction, no steering, failures and missing sessions.
+  - The native `antigravity` tests check a fresh session skipped by disk compaction,
+    the summary in the next model request and a rejected summary.
   - Chat state and availability are covered in `chats::tests`, worker persistence in
     `worker::output::tests`, and MCP parity in `tests/installation_mcp.rs`.
 - **Clients.**

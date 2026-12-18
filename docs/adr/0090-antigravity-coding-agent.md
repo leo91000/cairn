@@ -104,9 +104,23 @@ avec `--process-per-session` et `--disable-telemetry`. Cairn écrit la configura
 MCP dans `~/.gemini/config/mcp_config.json` et ses hooks dans
 `~/.gemini/config/hooks.json`. Le fichier MCP conserve les listes d'outils
 autorisés et les autorisations de l'exécution, dont les questionnaires et la
-publication d'artefacts. ACP reçoit aussi les images jointes si le serveur
-annonce cette capacité et que les fichiers préparés passent le contrôle
-d'intégrité. Les réglages du projet (`.agents/`) restent ceux du dépôt.
+publication d'artefacts. Les réglages du projet (`.agents/`) restent ceux du dépôt.
+
+**Pièces jointes.** Chaque fichier garde sa référence locale. ACP reçoit aussi
+les images si le serveur annonce `image`. Depuis 1.5.27, `audio` signale la prise
+en charge des blocs audio et, avec `embeddedContext`, des ressources binaires
+vidéo et PDF. Le type des fichiers ordinaires, stockés comme
+`application/octet-stream`, vient des signatures reconnues par Cairn (WAV, MP3,
+Ogg, FLAC, M4A, MP4, WebM, PDF). Une ressource porte un URI `urn:uuid:` et
+ses octets en base64. Le worker exige un identifiant valide, un fichier
+ordinaire sans lien symbolique final, une empreinte SHA-256 conforme et un
+budget commun de 10 Mio avant encodage. En dehors de ces limites, pour un
+format inconnu ou en `stream-json`, seule la référence est transmise.
+La reconnaissance des en-têtes ne valide pas les codecs. Un média endommagé
+peut faire refuser le prompt entier par `agy` (erreur ACP -32602).
+Avec 1.6.0, le serveur Gemini local a reçu les octets exacts des fixtures PNG,
+WAV, MP4 et PDF. Le modèle de génération du titre reçoit un sous-ensemble.
+
 Pour les outils natifs de fichiers, l'activité Cairn conserve les chemins,
 le statut et le type de modification. Le contenu reste dans la session native.
 
@@ -137,13 +151,36 @@ fichier spécial : SQLite écrirait à travers, hors de l'état natif. Un tour d
 le répertoire de travail ou l'un de ses parents contient `.agents/hooks.json` ou
 `.agents/mcp_config.json` : ces commandes du dépôt ne peuvent pas être bornées.
 
-**Questions à côté.** ACP ne fournit pas `/btw` ni `session/fork` sur la
-version testée. L'adaptateur copie la seule base de la conversation dans un HOME
-temporaire neuf et la reprend dans un second processus ACP avec un hook qui
-refuse tous les outils et les identifiants courants du courtier. Le mode
-`stream-json` utilise `--conversation <id>`. Cairn supprime ensuite la copie.
-Le processus principal et son historique ne sont pas touchés. La réponse voit le
-contexte enregistré jusqu'à la dernière étape terminée, pas l'étape en cours.
+**Questions à côté.** `agy` 1.6.0 annonce `sessionCapabilities.fork` et crée
+une seconde base persistante dès `session/fork`. Cairn réserve donc cette
+opération à un autre processus, dans un HOME temporaire avec son propre
+répertoire de travail. Seule la base de la conversation est copiée par
+`VACUUM INTO`, après le même contrôle des liens que pour un plan. Le processus
+reçoit les identifiants courants du courtier, une configuration MCP vide et le
+hook qui refuse tous les outils. Il démarre sans approbation automatique.
+L'adaptateur exige un nouvel identifiant de session. Si la capacité manque ou
+si la méthode est inconnue (-32601), ACP reprend la copie privée. Les autres
+erreurs interrompent la question. En `stream-json`, le processus reprend la
+copie par `--conversation <id>`. Le HOME entier disparaît à la fin de la
+question, y compris en cas d'annulation. Le tour principal ne reçoit rien.
+La réponse voit les étapes déjà enregistrées.
+
+**Compaction.** `agy conversations compact` déduplique les métadonnées sur
+disque et garde une sauvegarde dans `conversations_precompact`. Sur 1.6.0,
+la commande retourne aussi zéro quand elle ignore une session modifiée depuis
+moins de dix minutes ou sans espace à récupérer. Elle ne réduit pas le
+contexte envoyé au modèle. Pour cette action, Cairn reprend la session au
+repos dans un HOME propre lié aux conversations, sans MCP et avec tous les
+outils refusés. Il attend que la session ACP annonce `compact` puis envoie
+`/compact` seul. Un message ordinaire commençant par une barre oblique reste
+du texte. L'action ne livre aucun message et ne lit pas la file. Elle échoue
+si la session manque, si les restrictions exigent `stream-json`, si la commande
+manque ou si la CLI ne confirme pas le résumé. Sur 1.6.0, une réussite produit
+`end_turn` avec des jetons de sortie, sans texte de réponse ni diagnostic
+d'échec. Un refus du modèle peut aussi produire `end_turn` avec un avertissement
+et sans jetons. Le test natif vérifie la présence de `<CONTEXT_SUMMARY>` à
+la reprise. Ce résumé inclut les requêtes récentes et la commande native.
+L'historique visible et la dernière réponse de Cairn restent inchangés.
 
 **Comptes.** Un compte Antigravity est l'un de :
 
@@ -175,7 +212,7 @@ de la session pour un message déjà reçu. Si l'expiration survient avant l'acc
 du message, l'utilisateur envoie un nouveau message.
 
 Le propriétaire peut lire les quotas d'un compte Google actif avec le bouton de
-vérification dans Connexions. Le manager utilise `agy -p /usage --output-format json`
+vérification dans Connexions. Le manager utilise `agy usage --json` (depuis 1.5.22)
 dans un HOME temporaire privé avec le seul jeton d'accès. La requête ne dépend
 pas de la durée du relevé et l'actualisation habituelle de Connexions affiche
 les résultats, gardés en mémoire jusqu'au redémarrage du manager ou à une
@@ -184,6 +221,13 @@ charge cet usage du mode non interactif par une application tierce pour les comp
 grand public. Les outils exposent le dernier relevé aux agents autorisés et la
 vérification reste une action du propriétaire. Une clé API Gemini et un projet
 Google Cloud gardent leurs tableaux de bord Google.
+
+La qualification de 1.6.0 utilise un compte synthétique et un serveur HTTPS
+local sans relais externe. Le JSON conserve `command.data.groups`. Seules
+les fenêtres avec une fraction connue entre zéro et un sont représentables.
+Les soldes en nombre d'unités et les groupes purement informatifs sont omis.
+Sans fenêtre valide, ou avec un manager dont la CLI ignore `usage`, le relevé
+est indisponible et le dernier échantillon reste visible en cas d'échec.
 
 Le relevé indique les groupes de modèles, le quota restant et l'heure de
 réinitialisation quand elle est connue. La CLI peut signaler un horaire fictif
@@ -248,4 +292,4 @@ qualification CI exécute le binaire résolu contre un faux serveur Gemini.
   et à l'arrêt. Une commande détachée (`nohup … &`) dont le shell se termine avant
   d'être vu quitte cet arbre : comme pour les autres moteurs, seul le nettoyage de
   l'environnement l'arrête (le subreaper de chaque tour en microVM).
-- Pas de compaction demandée par Cairn ni de vitesse.
+- Pas de réglage de vitesse ni de mesure de remplissage du contexte.
