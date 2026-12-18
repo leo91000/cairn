@@ -1,4 +1,4 @@
-use super::{Server, model_id};
+use super::{Server, history, model_id};
 use crate::{
     accounts::broker,
     config::Config,
@@ -231,20 +231,21 @@ fn chat_item(part: &Value, native: bool) -> Option<Value> {
 }
 
 fn native_error(error: &Value, native: bool) -> Error {
-    let status = error["data"]["statusCode"]
+    let status = error["status"].as_u64().or(error["data"]["statusCode"]
         .as_u64()
-        .or(error["statusCode"].as_u64());
+        .or(error["statusCode"].as_u64()));
+    let detail = error["message"]
+        .as_str()
+        .or(error["data"]["message"].as_str());
     if native
         && status.is_none()
-        && error["data"]["message"]
-            .as_str()
-            .is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
+        && detail.is_some_and(|message| crate::run_output::reports_disk_error(message, true, true))
     {
         return super::disk_error();
     }
     let message = match status {
         Some(400)
-            if error["data"]["message"].as_str().is_some_and(|message| {
+            if detail.is_some_and(|message| {
                 message.contains("This Go model requires Global regions.")
             }) =>
         {
@@ -263,6 +264,21 @@ fn native_error(error: &Value, native: bool) -> Error {
     Error::bad_gateway(message)
 }
 
+fn valid_id(id: &str, prefix: &str) -> bool {
+    id.starts_with(prefix) && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(super) fn content_text(message: &Value) -> String {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 struct Turn<'a> {
     server: Server,
     cancel: &'a CancellationToken,
@@ -271,10 +287,11 @@ struct Turn<'a> {
     session: String,
     sessions: HashSet<String>,
     receipt: Receipt,
+    home: PathBuf,
     receipt_path: PathBuf,
     submitted: HashSet<String>,
     pending: HashSet<String>,
-    user_messages: HashSet<String>,
+    tools: HashMap<String, Value>,
     items: HashMap<String, Value>,
     finished_items: HashSet<String>,
     wire_counter: u64,
@@ -306,7 +323,6 @@ impl Turn<'_> {
     }
 
     async fn submit(&mut self, id: &str, body: &str, attachments: &Value) -> Result<()> {
-        let (provider, model) = model_id(text(self.plan, "model"))?;
         self.wire_counter += 1;
         let submitted_at = crate::config::now();
         let wire = wire_id(submitted_at, self.wire_counter);
@@ -319,16 +335,28 @@ impl Turn<'_> {
         self.receipt.submitted_at.get_or_insert(submitted_at);
         self.receipt.submissions.push((id.into(), wire.clone()));
         self.receipt.save(&self.receipt_path).await?;
-        let mut message = json!({
-            "messageID": wire,
-            "model": { "providerID": provider, "modelID": model },
-            "system": self.plan["instructions"],
-            "parts": input,
+        let content = input
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let files = input
+            .iter()
+            .filter(|part| part["type"] == "file")
+            .map(|part| {
+                json!({
+                    "uri": part["url"],
+                    "name": part["filename"],
+                })
+            })
+            .collect::<Vec<_>>();
+        let message = json!({
+            "id": wire,
+            "text": content,
+            "files": files,
+            "delivery": "steer",
         });
-        if !text(self.plan, "reasoning").is_empty() {
-            message["variant"] = self.plan["reasoning"].clone();
-        }
-        let path = format!("/session/{}/prompt_async", self.session);
+        let path = format!("/api/session/{}/prompt", self.session);
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
@@ -379,8 +407,6 @@ impl Turn<'_> {
     }
 
     fn observe_user(&mut self, info: &Value) -> Result<()> {
-        let id = text(info, "id");
-        self.user_messages.insert(id.into());
         if self.receipt.unexpected_user(info) {
             return Err(Error::bad_gateway(
                 "OpenCode created an unsupported continuation. Automatic compaction is disabled for this integration. Start a new conversation; working files were preserved.",
@@ -431,165 +457,157 @@ impl Turn<'_> {
         Ok(())
     }
 
-    /// OpenCode publishes an error for its own successful abort. Only
-    /// tolerate that exact outcome on the session we just stopped.
-    fn expected_abort(&self, error: &Value) -> bool {
-        self.abort_confirmed && error["name"] == "MessageAbortedError"
-    }
-
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
-        let props = &event["properties"];
-        if self.cancel.is_cancelled()
-            && matches!(text(event, "type"), "permission.asked" | "question.asked")
+        let kind = text(event, "type");
+        let data = &event["data"];
+        let session = text(data, "sessionID");
+        if kind == "session.created"
+            && self.sessions.contains(text(data, "parentID"))
+            && valid_id(session, "ses_")
         {
-            return Err(Error::bad_gateway("OpenCode execution stopped."));
+            self.sessions.insert(session.into());
         }
-        match text(event, "type") {
-            "session.created" if self.sessions.contains(text(&props["info"], "parentID")) => {
-                self.sessions.insert(text(&props["info"], "id").into());
-            }
-            "message.updated" => {
-                let info = &props["info"];
-                if info["sessionID"] != self.session {
-                    return Ok(false);
+        // Forms include MCP elicitation. Never grant a native prompt, including
+        // those from subagents. Cairn's own question tool is the supported path.
+        if kind == "form.created" {
+            let form = &data["form"];
+            let owner = text(form, "sessionID");
+            if self.sessions.contains(owner) || owner == "global" {
+                let id = text(form, "id");
+                if !valid_id(id, "frm_") {
+                    return Err(Error::bad_gateway("OpenCode returned an invalid form."));
                 }
-                if info["role"] == "user" {
-                    self.observe_user(info)?;
-                    let owned = self
-                        .receipt
-                        .submissions
-                        .iter()
-                        .find(|(_, wire)| info["id"] == wire.as_str())
-                        .map(|(id, _)| id.clone());
-                    if let Some(id) = owned {
-                        // Only the new wire ID confirms this replacement.
-                        let resumed = self
-                            .resumed_prompt
-                            .take_if(|wire| info["id"] == wire.as_str())
-                            .is_some();
-                        self.deliver(&id, resumed).await?;
-                    }
-                } else if !info["error"].is_null() && !self.expected_abort(&info["error"]) {
-                    return Err(native_error(
-                        &info["error"],
-                        self.plan["backend"] == "native",
-                    ));
-                }
-            }
-            "message.part.updated"
-                if props["part"]["sessionID"] == self.session
-                    && !self
-                        .user_messages
-                        .contains(text(&props["part"], "messageID"))
-                    && !self
-                        .receipt
-                        .submissions
-                        .iter()
-                        .any(|(_, wire)| props["part"]["messageID"] == wire.as_str()) =>
-            {
-                self.publish_part(&props["part"]).await?;
-            }
-            "message.part.delta"
-                if props["sessionID"] == self.session && props["field"] == "text" =>
-            {
-                let id = text(props, "partID");
-                if let Some(item) = self.items.get_mut(id) {
-                    let content = format!("{}{}", text(item, "text"), text(props, "delta"));
-                    if content.len() > 8_000_000 {
-                        return Err(Error::bad_gateway(
-                            "OpenCode response exceeded the supported limit.",
-                        ));
-                    }
-                    item["text"] = content.into();
-                    emit(
-                        &self.events,
-                        json!({
-                            "type": "item.updated",
-                            "item": item,
-                        }),
+                self.server
+                    .response(
+                        reqwest::Method::DELETE,
+                        &format!("/api/session/{owner}/form/{id}"),
+                        None,
                     )
                     .await?;
+            }
+        }
+        if kind == "permission.asked" && self.sessions.contains(session) {
+            let id = text(data, "id");
+            if !valid_id(id, "per_") {
+                return Err(Error::bad_gateway(
+                    "OpenCode returned an invalid permission request.",
+                ));
+            }
+            self.server
+                .post(
+                    &format!("/api/session/{session}/permission/{id}/reply"),
+                    &json!({
+                        "decision": "reject",
+                        "message": "This tool is outside the agent's access policy. Ask the user in your response.",
+                    }),
+                )
+                .await?;
+        }
+        if session != self.session {
+            return Ok(false);
+        }
+        let assistant = text(data, "assistantMessageID");
+        match kind {
+            "session.inbox.delivered" => {
+                let wire = text(data, "inboxID");
+                if let Some((id, _)) = self
+                    .receipt
+                    .submissions
+                    .iter()
+                    .find(|(_, native)| native == wire)
+                {
+                    let resumed = self
+                        .resumed_prompt
+                        .take_if(|pending| pending == wire)
+                        .is_some();
+                    self.deliver(&id.clone(), resumed).await?;
                 }
             }
-            "session.error"
-                if props["sessionID"] == self.session && !self.expected_abort(&props["error"]) =>
-            {
+            "session.execution.started" if !self.started => {
+                self.started = true;
+                emit(&self.events, json!({ "type": "turn.started" })).await?;
+            }
+            "session.execution.succeeded" => return self.settle(false).await,
+            "session.execution.interrupted" if !self.abort_confirmed => {
+                return Err(Error::bad_gateway("OpenCode execution stopped."));
+            }
+            "session.execution.failed" => {
                 return Err(native_error(
-                    &props["error"],
+                    &data["error"],
                     self.plan["backend"] == "native",
                 ));
             }
-            "question.asked" if self.sessions.contains(text(props, "sessionID")) => {
-                let id = text(props, "id");
-                if !id.starts_with("que_")
-                    || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    return Err(Error::bad_gateway("OpenCode returned an invalid question."));
+            "session.text.started"
+            | "session.text.delta"
+            | "session.text.ended"
+            | "session.reasoning.started"
+            | "session.reasoning.delta"
+            | "session.reasoning.ended" => {
+                let category = if kind.starts_with("session.text.") {
+                    "text"
+                } else {
+                    "reasoning"
+                };
+                let id = format!("{assistant}-{category}-{}", data["ordinal"]);
+                let mut content = text(data, "text").to_owned();
+                if kind.ends_with(".delta") {
+                    content = self
+                        .items
+                        .get(&id)
+                        .map(|item| text(item, "text"))
+                        .unwrap_or_default()
+                        .to_owned();
+                    content.push_str(text(data, "delta"));
                 }
-                // The reject endpoint has no feedback field. Add context without
-                // starting another inference, before releasing the native tool.
-                self.wire_counter += 1;
-                let note_id = wire_id(crate::config::now(), self.wire_counter);
-                self.receipt.context_messages.insert(note_id.clone());
-                if text(props, "sessionID") == self.session {
-                    let (message_id, _) = self.receipt.submissions.last().ok_or_else(|| {
-                        Error::bad_gateway("OpenCode refused a question before receiving input.")
-                    })?;
-                    // The next assistant response is parented to this new user
-                    // context. It still completes the same Cairn submission.
-                    self.receipt
-                        .submissions
-                        .push((message_id.clone(), note_id.clone()));
-                }
-                self.receipt.save(&self.receipt_path).await?;
-                self.server
-                    .post(
-                        &format!("/session/{}/message", text(props, "sessionID")),
-                        &json!({
-                            "messageID": note_id,
-                            "noReply": true,
-                            "parts": [{
-                                "type": "text",
-                                "text": crate::chats::questions::NATIVE_DENIED,
-                            }],
-                        }),
-                    )
-                    .await?;
-                self.server
-                    .post(&format!("/question/{id}/reject"), &json!({}))
-                    .await?;
-            }
-            "permission.asked" if self.sessions.contains(text(props, "sessionID")) => {
-                let id = text(props, "id");
-                if !id.starts_with("per_")
-                    || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
+                if content.len() > 8_000_000 {
                     return Err(Error::bad_gateway(
-                        "OpenCode returned an invalid permission request.",
+                        "OpenCode response exceeded the supported limit.",
                     ));
                 }
-                // Configured MCP denials remain denials. Unexpected prompts are rejected;
-                // the engine may explain them to the user rather than escalate access.
-                self.server.post(&format!("/permission/{id}/reply"), &json!({
-                    "reply": "reject",
-                    "message": "This tool is outside the agent's access policy. Ask the user in your response.",
-                })).await?;
+                self.publish_part(&json!({
+                    "id": id,
+                    "type": category,
+                    "text": content,
+                    "time": { "end": kind.ends_with(".ended").then_some(true) },
+                }))
+                .await?;
             }
-            "session.idle" if props["sessionID"] == self.session => {
-                return self.settle(false).await;
-            }
-            "session.status"
-                if props["sessionID"] == self.session && props["status"]["type"] == "idle" =>
-            {
-                return self.settle(false).await;
-            }
-            "session.status"
-                if props["sessionID"] == self.session
-                    && props["status"]["type"] == "busy"
-                    && !self.started =>
-            {
-                self.started = true;
-                emit(&self.events, json!({ "type": "turn.started" })).await?;
+            "session.tool.input.started"
+            | "session.tool.called"
+            | "session.tool.success"
+            | "session.tool.failed" => {
+                let id = format!("{assistant}-tool-{}", text(data, "id"));
+                if kind == "session.tool.input.started" {
+                    let name = match text(data, "name") {
+                        "shell" => "bash",
+                        other => other,
+                    };
+                    self.tools.insert(
+                        id.clone(),
+                        json!({
+                            "id": id,
+                            "type": "tool",
+                            "tool": name,
+                            "state": { "status": "running" },
+                        }),
+                    );
+                } else if let Some(part) = self.tools.get_mut(&id) {
+                    if kind == "session.tool.called" {
+                        part["state"]["input"] = data["input"].clone();
+                    } else {
+                        part["state"]["status"] = if kind.ends_with(".success") {
+                            "completed"
+                        } else {
+                            "error"
+                        }
+                        .into();
+                        part["state"]["output"] = content_text(data).into();
+                        part["state"]["metadata"] = data["metadata"].clone();
+                        part["state"]["error"] = data["error"]["message"].clone();
+                    }
+                    let snapshot = part.clone();
+                    self.publish_part(&snapshot).await?;
+                }
             }
             _ => {}
         }
@@ -620,106 +638,100 @@ impl Turn<'_> {
         Ok(false)
     }
 
-    async fn settle(&mut self, recovering: bool) -> Result<bool> {
-        let messages = self
-            .server
-            .get(&format!("/session/{}/message?limit=100", self.session))
-            .await?;
-        if self.abort_confirmed {
-            // The abort response can precede its terminal subscription
-            // events. Do not rely on an older acknowledgement or a truncated
-            // page that omits the current submission.
-            let current = self.receipt.submissions.last().map(|(_, wire)| wire);
-            let observed = messages.as_array().is_some_and(|messages| {
-                messages.iter().any(|message| {
-                    let info = &message["info"];
-                    info["role"] == "user"
-                        && info["sessionID"] == self.session
-                        && current.is_some_and(|wire| info["id"] == wire.as_str())
-                })
-            });
-            if !observed {
-                return Err(Error::bad_gateway("OpenCode execution stopped."));
-            }
-        }
-        for message in messages.as_array().into_iter().flatten() {
-            if message["info"]["role"] == "user" {
-                self.observe_user(&message["info"])?;
-            }
-        }
-        let Some(response) = messages
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                m["info"]["role"] == "assistant"
-                    && self
-                        .receipt
-                        .submissions
-                        .iter()
-                        .any(|(_, wire)| m["info"]["parentID"] == wire.as_str())
-            })
-            .max_by_key(|message| {
-                let info = &message["info"];
-                // Overlapping prompts can create responses out of order. Settle
-                // the newest submission before comparing its assistant messages.
-                let submission = self
-                    .receipt
-                    .submissions
-                    .iter()
-                    .rposition(|(_, wire)| info["parentID"] == wire.as_str());
-                (
-                    submission,
-                    info["time"]["created"].as_i64().unwrap_or(0),
-                    text(info, "id"),
-                )
-            })
-        else {
-            return Ok(false);
-        };
-        let info = &response["info"];
-        if !info["error"].is_null() {
-            let current = self
+    // V2 returns a newest-first transcript without parent IDs. Pair the
+    // latest answer with the user immediately preceding it in transcript order.
+    async fn messages(&self) -> Result<Vec<Value>> {
+        let path = format!("/api/session/{}/message?limit=200", self.session);
+        let mut next = path.clone();
+        let mut rows = Vec::new();
+        loop {
+            let mut page = self.server.get(&next).await?;
+            let messages = page["data"]
+                .as_array_mut()
+                .ok_or_else(|| Error::bad_gateway("Invalid OpenCode transcript."))?;
+            let reached_start = self
                 .receipt
                 .submissions
-                .last()
-                .is_some_and(|(_, wire)| info["parentID"] == wire.as_str());
-            // A replacement account resumes the same native history. Its new
-            // submission must not inherit the previous account's terminal error.
-            if recovering || !current || self.expected_abort(&info["error"]) {
+                .first()
+                .is_some_and(|(_, wire)| messages.iter().any(|row| row["id"] == wire.as_str()));
+            let empty = messages.is_empty();
+            rows.append(messages);
+            let Some(cursor) = page["cursor"]["next"].as_str() else {
+                break;
+            };
+            if reached_start || empty {
+                break;
+            }
+            if rows.len() >= 2000 {
+                return Err(Error::bad_gateway(
+                    "OpenCode turn exceeded the transcript limit.",
+                ));
+            }
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("cursor", cursor)
+                .finish();
+            next = format!("{path}&{query}");
+        }
+        Ok(rows)
+    }
+
+    async fn settle(&mut self, recovering: bool) -> Result<bool> {
+        let messages = self.messages().await?;
+        for message in messages.iter().filter(|row| row["type"] == "user") {
+            self.observe_user(message)?;
+        }
+        let current = self.receipt.submissions.last().map(|(_, wire)| wire);
+        let position = |wire: &String| {
+            messages
+                .iter()
+                .position(|row| row["id"] == wire.as_str() && row["type"] == "user")
+        };
+        if self.abort_confirmed && current.and_then(position).is_none() {
+            return Err(Error::bad_gateway("OpenCode execution stopped."));
+        }
+
+        // Several steering prompts may settle together or in reverse order.
+        // Match by Cairn submission order, never by wrapped native IDs.
+        let mut response = None;
+        for (index, (_, wire)) in self.receipt.submissions.iter().enumerate().rev() {
+            let Some(at) = position(wire) else { continue };
+            let start = messages[..at]
+                .iter()
+                .rposition(|row| row["type"] == "user")
+                .map_or(0, |previous| previous + 1);
+            let turn = &messages[start..at];
+            let terminal = turn.iter().find(|row| row["type"] == "idle");
+            let latest = turn.iter().find(|row| row["type"] == "assistant");
+            let error = terminal
+                .and_then(|idle| idle.get("error"))
+                .or_else(|| latest.and_then(|m| m.get("error")));
+            if let Some(error) = error.filter(|e| !e.is_null()) {
+                if recovering || current != Some(wire) {
+                    return Ok(false);
+                }
+                return Err(native_error(error, self.plan["backend"] == "native"));
+            }
+            if terminal.is_some_and(|idle| idle["outcome"] == "interrupted") {
                 return Ok(false);
             }
-            return Err(native_error(
-                &info["error"],
-                self.plan["backend"] == "native",
-            ));
-        }
-        if info["time"]["completed"].is_null() {
-            return Ok(false);
-        }
-        if info["finish"] != "stop" {
-            let latest = self
-                .receipt
-                .submissions
-                .last()
-                .is_some_and(|(_, wire)| info["parentID"] == wire.as_str());
-            if latest
-                && !text(info, "finish").is_empty()
-                && info["finish"] != "tool-calls"
-                && info["finish"] != "unknown"
-            {
+            let Some(latest) = latest else { continue };
+            if latest["time"]["completed"].is_null() {
+                return Ok(false);
+            }
+            if latest["finish"] != "stop" {
+                if matches!(text(latest, "finish"), "tool-calls" | "unknown" | "")
+                    && terminal.is_none()
+                {
+                    return Ok(false);
+                }
                 return Err(Error::bad_gateway(
                     "OpenCode stopped before completing the response. Check the model output limit and provider policy.",
                 ));
             }
-            return Ok(false);
+            response = Some((index, latest));
+            break;
         }
-        let Some(parent) = self
-            .receipt
-            .submissions
-            .iter()
-            .rposition(|(_, wire)| info["parentID"] == wire.as_str())
-        else {
+        let Some((parent, response)) = response else {
             return Ok(false);
         };
         let settled = self.receipt.submissions[..=parent]
@@ -739,22 +751,31 @@ impl Turn<'_> {
         if !self.pending.is_empty() {
             return Ok(false);
         }
-        let answer = response["parts"]
+        self.receipt.answer = content_text(response);
+        self.receipt.items = response["content"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| part["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.receipt.answer = answer;
-        self.receipt.items = response["parts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|part| part["type"] == "text")
-            .filter_map(|part| chat_item(part, false))
+            .enumerate()
+            .filter(|(_, part)| part["type"] == "text")
+            .map(|(ordinal, part)| {
+                json!({
+                    "id": format!("{}-text-{ordinal}", text(response,"id")),
+                    "type": "agent_message",
+                    "text": part["text"],
+                })
+            })
             .collect();
+        let mut history = messages;
+        if let Some(start) = history.iter().rposition(|row| {
+            self.receipt
+                .submissions
+                .iter()
+                .any(|(_, id)| row["id"] == id.as_str())
+        }) {
+            history.truncate(start + 1);
+            history::project(&self.home, &self.session, self.plan, history).await?;
+        }
         self.receipt.save(&self.receipt_path).await?;
         Ok(true)
     }
@@ -818,7 +839,7 @@ async fn execute(
         Duration::from_secs(10),
     )
     .await?;
-    let (provider, _) = model_id(text(&plan, "model"))?;
+    let (provider, model) = model_id(text(&plan, "model"))?;
     if credentials["modelProvider"] != provider {
         return Err(Error::bad(
             "This OpenCode account does not match the selected model provider.",
@@ -831,6 +852,8 @@ async fn execute(
     native["model"] = plan["model"].clone();
     native["small_model"] = plan["model"].clone();
     native["enabled_providers"] = json!([provider]);
+    native["automations"] = false.into();
+    native["update"] = "disable".into();
     native["share"] = "disabled".into();
     native["autoupdate"] = false.into();
     native["plugin"] = json!([]);
@@ -838,10 +861,25 @@ async fn execute(
         native["compaction"] = json!({});
     }
     native["compaction"]["auto"] = false.into();
+    native["compaction"]["background"] = false.into();
     native["compaction"]["prune"] = false.into();
     if native["permission"].is_null() {
         native["permission"] = json!({ "*": "allow" });
     }
+    native["permission"]["question"] = "deny".into();
+    let mut selection = json!({ "id": model, "providerID": provider });
+    if !text(&plan, "reasoning").is_empty() {
+        selection["variant"] = plan["reasoning"].clone();
+    }
+    // V2 prompts carry user text and files only. Load managed instructions
+    // through the isolated global instruction file on every server start.
+    let directory = home.join("config/opencode");
+    crate::skills::private_dir(&directory).await?;
+    atomic_write(
+        &directory.join("AGENTS.md"),
+        text(&plan, "instructions").as_bytes(),
+    )
+    .await?;
     let server = tokio::select! {
         result = crate::performance::wait(
             "opencode_startup",
@@ -850,26 +888,44 @@ async fn execute(
         () = cancel.cancelled() => return Err(Error::bad_gateway("OpenCode execution stopped.")),
     };
     let session = if let Some(id) = plan["sessionId"].as_str() {
-        if !id.starts_with("ses_") || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !valid_id(id, "ses_") {
             return Err(Error::bad("Invalid OpenCode session."));
         }
-        let saved_session = server.get(&format!("/session/{id}")).await?;
+        let saved_session = server.get(&format!("/api/session/{id}")).await?["data"].take();
         if saved_session["id"] != id {
             return Err(Error::conflict(
                 "The OpenCode session is unavailable. Working files were preserved.",
             ));
         }
+        if saved_session["location"]["directory"] != plan["cwd"] {
+            server
+                .post(
+                    &format!("/api/session/{id}/move"),
+                    &json!({ "directory": plan["cwd"] }),
+                )
+                .await?;
+        }
+        server
+            .post(
+                &format!("/api/session/{id}/model"),
+                &json!({ "model": selection }),
+            )
+            .await?;
         id.to_owned()
     } else {
-        text(&server.create().await?, "id").to_owned()
+        text(&server.create(&selection).await?["data"], "id").to_owned()
     };
-    if !session.starts_with("ses_")
-        || !session
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if !valid_id(&session, "ses_") {
         return Err(Error::bad_gateway("OpenCode returned an invalid session."));
     }
+    // A shell must not inherit the server's inline provider and MCP keys.
+    server
+        .response(
+            reqwest::Method::PUT,
+            &format!("/api/session/{session}/environment"),
+            Some(&json!({ "variables": super::environment(config, &home) })),
+        )
+        .await?;
     emit(
         &events,
         json!({
@@ -889,10 +945,11 @@ async fn execute(
             message_id: initial.into(),
             ..Receipt::default()
         }),
+        home,
         receipt_path,
         submitted: HashSet::new(),
         pending: HashSet::new(),
-        user_messages: HashSet::new(),
+        tools: HashMap::new(),
         items: HashMap::new(),
         finished_items: HashSet::new(),
         wire_counter: 0,
@@ -902,16 +959,11 @@ async fn execute(
     };
     let mut stream = turn.server.subscribe().await?;
     if !turn.receipt.submissions.is_empty() {
-        let messages = turn
-            .server
-            .get(&format!("/session/{}/message?limit=100", turn.session))
-            .await?;
+        let messages = turn.messages().await?;
         let received = messages
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| m["info"]["role"] == "user")
-            .map(|m| text(&m["info"], "id").to_owned())
+            .iter()
+            .filter(|m| m["type"] == "user")
+            .map(|m| text(m, "id").to_owned())
             .collect::<HashSet<_>>();
         // A receipt is saved before submission. Unacknowledged messages that never
         // reached the native session remain eligible for resubmission from the inbox.

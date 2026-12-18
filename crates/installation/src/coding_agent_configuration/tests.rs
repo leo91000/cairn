@@ -124,6 +124,18 @@ fn managed_settings_are_refused_before_launch_and_errors_do_not_echo_values() {
         (Provider::Opencode, json!({ "plugins": ["untrusted"] })),
         (Provider::Opencode, json!({ "providers": {} })),
         (Provider::Opencode, json!({ "autoupdate": true })),
+        (Provider::Opencode, json!({ "update": "auto" })),
+        (Provider::Opencode, json!({ "policies": [] })),
+        (
+            Provider::Opencode,
+            json!({ "experimental": { "policies": [] } }),
+        ),
+        (Provider::Opencode, json!({ "identities": {} })),
+        (Provider::Opencode, json!({ "automations": true })),
+        (
+            Provider::Opencode,
+            json!({ "compaction": { "background": true } }),
+        ),
     ] {
         let error = validate(provider, &value).unwrap_err().to_string();
         assert!(!error.contains("private-test-value"));

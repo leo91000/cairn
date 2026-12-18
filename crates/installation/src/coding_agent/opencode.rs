@@ -77,6 +77,7 @@ impl ExecutionAdapter for Opencode {
                         "headers": configuration.bearer_headers(),
                         "oauth": false,
                         "enabled": true,
+                        "codemode": false,
                         "timeout": timeout.unwrap_or(60) * 1000,
                     }),
                     enabled_tools,
@@ -105,6 +106,7 @@ impl ExecutionAdapter for Opencode {
                             "command": command_line,
                             "environment": env,
                             "enabled": true,
+                        "codemode": false,
                         }),
                         enabled_tools,
                     )
