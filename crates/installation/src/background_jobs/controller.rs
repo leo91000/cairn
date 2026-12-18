@@ -518,7 +518,7 @@ impl Control {
         } else {
             None
         };
-        let (channel, guest_socket, native_bindings, first_turn, initial_deadline) = {
+        let (channel, guest_socket, native_bindings, first_turn) = {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
                 return Err(error.clone());
@@ -572,23 +572,11 @@ impl Control {
                     state.preparing_turn = Some(turn_id.clone());
                 }
             }
-            // The helper acknowledges the first turn only after preparing
-            // the command. Count from authentication, even on a repeated request.
-            let first_turn = state.starts.is_empty();
-            let initial_deadline = match (&request, &state.native_ready) {
-                (Request::ResumeTurn { turn_id, .. }, Some((id, ready)))
-                    if first_turn && turn_id == id && storage_paused.is_none() =>
-                {
-                    Some(*ready + crate::runner::TURN_START_TIMEOUT)
-                }
-                _ => None,
-            };
             (
                 state.channel.clone(),
                 state.guest_socket.clone(),
                 state.native_bindings.clone(),
-                first_turn,
-                initial_deadline,
+                state.starts.is_empty(),
             )
         };
         if let Some(channel) = channel {
@@ -615,7 +603,8 @@ impl Control {
             }
             let storage = verify_storage.await;
             let admission = storage.as_ref().ok().copied().flatten();
-            self.mark_dispatch(&request, storage_paused, storage.map(|_| ()))
+            let initial_deadline = self
+                .mark_dispatch(&request, storage_paused, storage.map(|_| ()))
                 .await?;
             if let (Some(verified), Request::ResumeTurn { plan, .. }) = (admission, &mut request) {
                 plan["resumeBeforeBootMs"] = verified.deadline.into();
@@ -690,7 +679,7 @@ impl Control {
         request: &Request,
         storage_paused: Option<StoragePaused<'_>>,
         storage: Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<Instant>> {
         if let Request::ResumeTurn { turn_id, .. } = request {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
@@ -703,10 +692,26 @@ impl Control {
                 state.preparing_turn = None;
                 return Err(super::protocol::resume_paused_by_storage());
             }
-            if storage.is_err() {
+            if let Err(error) = storage {
                 state.preparing_turn = None;
-                return storage;
+                return Err(error);
             }
+
+            // The helper acknowledges the first turn only after preparing
+            // the command. Check the original deadline while Stop can still
+            // distinguish a proven refusal from an uncertain dispatch.
+            let initial_deadline = state
+                .native_ready
+                .as_ref()
+                .filter(|(id, _)| {
+                    id == turn_id && state.starts.is_empty() && storage_paused.is_none()
+                })
+                .map(|(_, ready)| *ready + crate::runner::TURN_START_TIMEOUT);
+            if initial_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                state.preparing_turn = None;
+                return Err(Error::timeout("Native provider startup deadline elapsed."));
+            }
+
             // Both native and VM refreshes have finished. From here on a
             // lost acknowledgement leaves dispatch uncertain.
             if state.channel.is_some()
@@ -720,8 +725,9 @@ impl Control {
             }
             state.requested_turn = Some(turn_id.clone());
             state.preparing_turn = None;
+            return Ok(initial_deadline);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) async fn has_open_turn(&self) -> bool {
@@ -932,7 +938,7 @@ fn replace_origin(value: &mut serde_json::Value, origin: &str) {
 mod tests {
     use super::*;
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn initial_native_dispatch_waits_for_the_provider_without_relaxing_other_requests() {
         use crate::microvm::wire;
         use tokio::{io::BufReader, net::UnixStream};
@@ -959,7 +965,10 @@ mod tests {
         let respond = async {
             let frame = wire::read(&mut read).await.unwrap().unwrap();
             assert_eq!(frame["operation"], "resume_turn");
-            tokio::time::sleep(Duration::from_secs(40)).await;
+            // Advance only after the actual socket delivered the request.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(40)).await;
+            tokio::time::resume();
             wire::write(
                 &mut write,
                 &Event::Accepted {
@@ -975,6 +984,7 @@ mod tests {
         let job = Request::Activity {
             request_id: "activity".into(),
         };
+        tokio::time::pause();
         let reply = tokio::time::timeout(Duration::from_secs(11), control.request(job))
             .await
             .unwrap();
@@ -1035,6 +1045,37 @@ mod tests {
         assert_eq!(reply.unwrap_err().status, 408);
         assert!((Duration::from_secs(20)..Duration::from_secs(21)).contains(&since.elapsed()));
         assert!(wire::read(&mut read).await.unwrap().is_none());
+        assert!(control.native_turn_was_forwarded("initial").await);
+        assert!(!control.seal_native_admission(Some("initial")).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_native_dispatch_seals_expiry_before_sending_the_first_frame() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({ "turnId": "initial", "chat": {} });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(181)).await;
+
+        let start = Request::ResumeTurn {
+            request_id: "start".into(),
+            turn_id: "initial".into(),
+            plan,
+        };
+        assert_eq!(control.request(start).await.unwrap_err().status, 408);
+        assert!(!control.native_turn_was_forwarded("initial").await);
+        assert!(control.seal_native_admission(Some("initial")).await);
+
+        let mut read = BufReader::new(peer);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), wire::read(&mut read))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

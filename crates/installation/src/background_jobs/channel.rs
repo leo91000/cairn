@@ -247,9 +247,6 @@ impl Channel {
     }
 
     pub(super) async fn initial_turn(&self, request: Request, deadline: Instant) -> Result<Event> {
-        if Instant::now() >= deadline {
-            return Err(Error::timeout("Native provider startup deadline elapsed."));
-        }
         self.dispatch(request, RequestMode::InitialTurn(deadline))
             .await
     }
