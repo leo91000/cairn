@@ -958,11 +958,15 @@ diagnostics list keeps its reasons, gains the stale-runner one and dates offline
 machines with the same server-time reference when one exists (an online machine,
 or a runner contact that changed while watched), and with the device clock
 otherwise. Free slots and slot totals follow the runtime pool, as placement does.
-Platform difference: web lists machines as compact rows and opens a side panel
-(Overview, Access, Storage, Settings) whose existing editors and confirmations are
-unchanged; Android uses compact Material cards with the health pill, reason and
-slot availability, and expands each card to show capacity, access, diagnostics
-and settings. The existing editors and confirmations are unchanged. Health is derived from the existing `list_nodes` inventory,
+Both lists show the runtime, agent identities and the reported RAM and disk
+usage as percentages with meters, including on phones. Offline machines and
+silent runners show their last measurements only in the details, marked as
+historical. Web rows reflow below the table heading breakpoint and open a side
+panel (Overview, Access, Storage, Settings). On Android, tapping a machine card
+expands it in place. Configure and Storage come first, followed by shared
+budgets, access and diagnostics, with revocation in Administration. The fleet
+summary switches to one metric per line when text needs more room.
+Health is derived from the existing `list_nodes` inventory,
 already returned by public MCP and `cairn_installation`; no capability, grant or
 command changes.
 
