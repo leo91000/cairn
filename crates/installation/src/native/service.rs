@@ -524,14 +524,19 @@ impl Controller {
         let mut command_output = super::disk_recovery::CommandOutput::default();
         let mut commands = tokio::task::JoinSet::new();
         let mut jobs = tokio::task::JoinSet::new();
+        let schedule = |checks: &mut tokio::task::JoinSet<bool>| {
+            let (controller, run) = (self.clone(), run.to_owned());
+            self.spawn_command_check(id, checks, async move {
+                controller.check_command_capacity(&run).await
+            });
+        };
         let mut confirmed = false;
         let result = async {
             loop {
                 // Keep the ordered reader responsive. A burst of failed jobs must
                 // not consume the supervisor's two-second terminal drain budget.
                 if commands.is_empty() && std::mem::take(&mut command_output.check_capacity) {
-                    let (controller, run) = (self.clone(), run.to_owned());
-                    commands.spawn(async move { controller.check_command_capacity(&run).await });
+                    schedule(&mut commands);
                 }
                 let event = tokio::select! {
                     () = stop.cancelled() => return Ok(()),
@@ -540,10 +545,7 @@ impl Controller {
                         continue;
                     }
                     Some(result) = commands.join_next(), if !commands.is_empty() => {
-                        if result.map_err(Error::internal)? {
-                            self.capacity.lock().await.record_disk_failure(id, None);
-                            confirmed = true;
-                        }
+                        confirmed |= result.map_err(Error::internal)?;
                         continue;
                     }
                     event = events.recv() => event,
@@ -569,17 +571,17 @@ impl Controller {
                         // Finish the foreground readback before sealing the log.
                         // The worker needs the attempt-scoped hint to keep growth
                         // eligible even when the provider immediately ends its turn.
+                        if std::mem::take(&mut command_output.check_capacity) {
+                            schedule(&mut commands);
+                        }
                         control
                             .before_native_stop(self.finish_command_checks(
                                 id,
-                                run,
                                 &mut commands,
-                                command_output.check_capacity,
                                 confirmed,
                             ))
                             .await?;
                         confirmed = false;
-                        command_output.check_capacity = false;
                         self.turn_finished(id, &control, &turn_id, code).await?;
                     }
                     Some(EnvironmentEvent::ProcessUnstopped { uid }) => {
@@ -623,38 +625,43 @@ impl Controller {
 
         // A disconnected guest can no longer return these receipts. Give
         // accepted probes their retry window, preserving the original error.
-        self.drain_capacity_checks(
-            id,
-            run,
-            &mut jobs,
-            &mut commands,
-            command_output.check_capacity,
-        )
-        .await;
+        if command_output.check_capacity {
+            schedule(&mut commands);
+        }
+        Self::drain_capacity_checks(id, &mut jobs, &mut commands).await;
         result
     }
 
-    async fn drain_capacity_checks(
+    fn spawn_command_check(
         &self,
         id: &str,
-        run: &str,
+        commands: &mut tokio::task::JoinSet<bool>,
+        check: impl Future<Output = bool> + Send + 'static,
+    ) {
+        let (capacity, attempt) = (self.capacity.clone(), id.to_owned());
+        commands.spawn(async move {
+            // Stop can cancel the reader's wait between two samples. Commit
+            // each observation in its own task before publishing the result.
+            if !check.await {
+                return false;
+            }
+            capacity.lock().await.record_disk_failure(&attempt, None);
+            true
+        });
+    }
+
+    async fn drain_capacity_checks(
+        id: &str,
         jobs: &mut tokio::task::JoinSet<()>,
         commands: &mut tokio::task::JoinSet<bool>,
-        recheck: bool,
     ) {
         let drain = async {
             // Even without TurnFinished, retain a measured failure for the
             // supervisor's final diagnosis after the process has exited.
-            if (!commands.is_empty() || recheck)
-                && let Err(error) = self
-                    .finish_command_checks(id, run, commands, recheck, false)
-                    .await
-            {
-                tracing::warn!(
-                    attempt = id,
-                    status = error.status,
-                    "Native foreground capacity probe failed"
-                );
+            while let Some(result) = commands.join_next().await {
+                if let Err(error) = result {
+                    tracing::warn!(attempt = id, %error, "Native foreground capacity probe failed");
+                }
             }
             while let Some(result) = jobs.join_next().await {
                 if let Err(error) = result {
@@ -676,24 +683,19 @@ impl Controller {
     async fn finish_command_checks(
         &self,
         id: &str,
-        run: &str,
         commands: &mut tokio::task::JoinSet<bool>,
-        recheck: bool,
-        confirmed: bool,
+        mut confirmed: bool,
     ) -> Result<()> {
-        // Retain a positive sample even if a later read fails. Both reads
-        // share one retry window when a second failure arrived during the first.
-        let (first, latest) = tokio::join!(commands.join_next(), async {
-            recheck && self.check_command_capacity(run).await
-        });
-        let exhausted = first.transpose().map_err(Error::internal)?.unwrap_or(false) || latest;
-        let pending = {
-            let mut capacity = self.capacity.lock().await;
-            if exhausted {
-                capacity.record_disk_failure(id, None);
-            }
-            exhausted || (confirmed && capacity.disk_activity(id).is_some_and(|disk| disk.pending))
-        };
+        while let Some(result) = commands.join_next().await {
+            confirmed |= result.map_err(Error::internal)?;
+        }
+        let pending = confirmed
+            && self
+                .capacity
+                .lock()
+                .await
+                .disk_activity(id)
+                .is_some_and(|disk| disk.pending);
         if pending
             && let Err(error) = self
                 .append(

@@ -43,9 +43,12 @@ async fn foreground_capacity_is_verified_before_sealing_an_immediate_turn_end() 
             grow(&log, MAX_LOG + 1).await;
         }
         let mut commands = tokio::task::JoinSet::new();
-        commands.spawn(async move { exhausted });
+        controller.spawn_command_check(&id, &mut commands, std::future::ready(exhausted));
+        if recheck {
+            controller.spawn_command_check(&id, &mut commands, std::future::ready(false));
+        }
         controller
-            .finish_command_checks(&id, "run", &mut commands, recheck, false)
+            .finish_command_checks(&id, &mut commands, false)
             .await
             .unwrap();
         controller
@@ -83,18 +86,18 @@ async fn antigravity_stop_seals_the_turn_while_a_foreground_probe_is_blocked() {
     let turn = crate::config::id();
     controller.turn_started(&id, &control, &turn).await.unwrap();
     let mut commands = tokio::task::JoinSet::new();
-    commands.spawn(std::future::pending::<bool>());
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&id, "run", 32 << 30);
+    controller.spawn_command_check(&id, &mut commands, std::future::ready(true));
+    controller.spawn_command_check(&id, &mut commands, std::future::pending());
     let finished = root.path().join("finished");
     let unstarted = root.path().join("unstarted");
     let seal = async {
         control
-            .before_native_stop(controller.finish_command_checks(
-                &id,
-                "run",
-                &mut commands,
-                false,
-                false,
-            ))
+            .before_native_stop(controller.finish_command_checks(&id, &mut commands, false))
             .await
             .unwrap();
         controller
@@ -103,7 +106,9 @@ async fn antigravity_stop_seals_the_turn_while_a_foreground_probe_is_blocked() {
             .unwrap();
     };
     let stop = async {
-        tokio::task::yield_now().await;
+        while !controller.capacity.lock().await.disk_recovery_pending(&id) {
+            tokio::task::yield_now().await;
+        }
         control
             .drain_antigravity_stop_to(&unstarted, &finished, Some(&turn))
             .await;
@@ -113,6 +118,7 @@ async fn antigravity_stop_seals_the_turn_while_a_foreground_probe_is_blocked() {
         .unwrap();
     assert!(finished.is_file());
     assert!(!unstarted.exists());
+    assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
 }
 
 #[tokio::test]
@@ -125,19 +131,11 @@ async fn disconnect_retains_a_foreground_observation_for_exit_diagnosis() {
         .await
         .register(&id, "run", 32 << 30);
     let mut commands = tokio::task::JoinSet::new();
-    commands.spawn(async {
+    controller.spawn_command_check(&id, &mut commands, async {
         tokio::task::yield_now().await;
         true
     });
-    controller
-        .drain_capacity_checks(
-            &id,
-            "run",
-            &mut tokio::task::JoinSet::new(),
-            &mut commands,
-            false,
-        )
-        .await;
+    Controller::drain_capacity_checks(&id, &mut tokio::task::JoinSet::new(), &mut commands).await;
     assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
 }
 
