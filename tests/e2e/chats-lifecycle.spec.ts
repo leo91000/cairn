@@ -2,6 +2,7 @@ import type { Route } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { renderedBorderContrast, renderedTextContrast } from '../fixtures/text-contrast'
 import { fillBrowserStorage, fillSessionStorage } from './account-draft-journey'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   signIn as authenticateWorkspace,
   closeChatDetails,
@@ -1586,14 +1587,8 @@ test('fork a conversation at a delivered message and continue independently', as
   const chat = await workspace.api('/api/chats', 'POST', {})
   const first = 'Compare two release strategies'
   const later = 'Choose the second strategy'
-  for (const text of [first, later]) {
-    const id = randomUUID()
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id, text })
-    await expect.poll(() => {
-      const { execution } = workspace.service.chats.detail(chat.id)
-      return execution?.status === 'succeeded' && execution.chatExecution?.messageId === id
-    }).toBe(true)
-  }
+  await sendMessageAndWaitForSuccess(workspace, chat.id, first)
+  await sendMessageAndWaitForSuccess(workspace, chat.id, later)
 
   await page.goto(workspacePath(`/chats/${chat.id}`))
   await authenticateWorkspace(page)
