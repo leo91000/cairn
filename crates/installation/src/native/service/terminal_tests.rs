@@ -69,6 +69,32 @@ async fn foreground_capacity_is_verified_before_sealing_an_immediate_turn_end() 
 }
 
 #[tokio::test]
+async fn disconnect_retains_a_foreground_observation_for_exit_diagnosis() {
+    let (_root, controller) = fixture().await;
+    let id = crate::config::id();
+    controller
+        .capacity
+        .lock()
+        .await
+        .register(&id, "run", 32 << 30);
+    let mut commands = tokio::task::JoinSet::new();
+    commands.spawn(async {
+        tokio::task::yield_now().await;
+        true
+    });
+    controller
+        .drain_capacity_checks(
+            &id,
+            "run",
+            &mut tokio::task::JoinSet::new(),
+            &mut commands,
+            false,
+        )
+        .await;
+    assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
+}
+
+#[tokio::test]
 async fn slow_failed_jobs_do_not_block_terminal_frames() {
     use crate::background_jobs::{Outcome, channel::Channel, controller::Control};
 

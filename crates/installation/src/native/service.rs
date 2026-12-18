@@ -622,7 +622,39 @@ impl Controller {
 
         // A disconnected guest can no longer return these receipts. Give
         // accepted probes their retry window, preserving the original error.
+        self.drain_capacity_checks(
+            id,
+            run,
+            &mut jobs,
+            &mut commands,
+            command_output.check_capacity,
+        )
+        .await;
+        result
+    }
+
+    async fn drain_capacity_checks(
+        &self,
+        id: &str,
+        run: &str,
+        jobs: &mut tokio::task::JoinSet<()>,
+        commands: &mut tokio::task::JoinSet<bool>,
+        recheck: bool,
+    ) {
         let drain = async {
+            // Even without TurnFinished, retain a measured failure for the
+            // supervisor's final diagnosis after the process has exited.
+            if (!commands.is_empty() || recheck)
+                && let Err(error) = self
+                    .finish_command_checks(id, run, commands, recheck, false)
+                    .await
+            {
+                tracing::warn!(
+                    attempt = id,
+                    status = error.status,
+                    "Native foreground capacity probe failed"
+                );
+            }
             while let Some(result) = jobs.join_next().await {
                 if let Err(error) = result {
                     tracing::warn!(attempt = id, %error, "Native job capacity probe failed");
@@ -635,10 +667,9 @@ impl Controller {
         {
             tracing::debug!(
                 attempt = id,
-                "Native job capacity probes exceeded drain deadline"
+                "Native capacity probes exceeded drain deadline"
             );
         }
-        result
     }
 
     async fn finish_command_checks(

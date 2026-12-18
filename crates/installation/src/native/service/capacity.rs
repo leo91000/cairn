@@ -10,6 +10,25 @@ use std::os::unix::fs::MetadataExt;
 static QUOTA_PROBES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 static RECOVERY_NOTICES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
+async fn quota_probe<T: Send + 'static>(
+    permits: &'static tokio::sync::Semaphore,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    // Queue briefly behind other attempts. The same deadline covers waiting
+    // for a permit and the kernel read. A stuck read keeps its permit.
+    tokio::time::timeout(Duration::from_millis(500), async {
+        let permit = permits.acquire().await.ok()?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            read()
+        })
+        .await
+        .ok()
+    })
+    .await
+    .ok()?
+}
+
 struct DiskRecoverySample {
     observation: Observation,
     startup_space: NativeStartupSpace,
@@ -238,13 +257,9 @@ impl Controller {
         minimum_free_bytes: u64,
         minimum_free_inodes: u64,
     ) -> Option<DiskRecoverySample> {
-        let permit = QUOTA_PROBES.try_acquire().ok()?;
         let (state, run) = (self.state.clone(), run.to_owned());
         let sampled_at = std::time::Instant::now();
-        let sample = tokio::task::spawn_blocking(move || {
-            // Hold the permit in the blocking task. A stuck kernel read must
-            // not enqueue another read each time supervision gets a tick.
-            let _permit = permit;
+        let sample = quota_probe(&QUOTA_PROBES, move || {
             let (free, reserve) = super::super::directory::work_pool_headroom(&state)?;
             let available = free.saturating_sub(reserve);
             if available == 0 || available < minimum_free_bytes {
@@ -266,11 +281,8 @@ impl Controller {
             // Stamp the result on the probing thread, before the async task
             // or HTTP relay has a chance to defer its observation.
             Ok::<_, Error>((pressure, quota, reserve, crate::nodes::boot_ms()))
-        });
-        let sample = tokio::time::timeout(Duration::from_millis(500), sample)
-            .await
-            .ok()?
-            .ok()?;
+        })
+        .await?;
         let (pressure, quota, pool_reserve, observed_boot_ms) =
             sample.unwrap_or((Pressure::Unconfirmed, None, 0, 0));
         Some(DiskRecoverySample {
@@ -1405,4 +1417,16 @@ fn resumable_backing(state: &Path, run: &str, partitioned: bool) -> Result<u64> 
         return super::super::quota::usage(&workload);
     }
     workspace::reclaimable_bytes(&workload)
+}
+
+#[tokio::test]
+async fn a_command_can_wait_for_a_busy_quota_probe_within_the_read_deadline() {
+    static BUSY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = BUSY.acquire().await.unwrap();
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(permit);
+    };
+    let (observed, ()) = tokio::join!(quota_probe(&BUSY, || Pressure::PoolFull), release);
+    assert!(matches!(observed, Some(Pressure::PoolFull)));
 }
