@@ -99,14 +99,23 @@ const media = computed(() => ['image', 'video', 'audio'].includes(current.value?
 const immersive = ref(false)
 const strip = ref<HTMLElement>()
 
-function revealCurrent() {
+function revealCurrent(moveFocus = false) {
   const thumbnail = strip.value?.querySelector<HTMLButtonElement>('[aria-current=true]')
-  if (strip.value?.contains(document.activeElement))
+  if (moveFocus && strip.value?.contains(document.activeElement))
     thumbnail?.focus({ preventScroll: true })
   thumbnail?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 }
 
-watch(position, revealCurrent, { flush: 'post' })
+watch(position, () => revealCurrent(true), { flush: 'post' })
+// A hidden strip has no layout. Reveal the active file again once it has
+// dimensions, including when rotation makes fewer thumbnails fit.
+watch(strip, (element, _, cleanup) => {
+  if (!element)
+    return
+  const observer = new ResizeObserver(() => revealCurrent())
+  observer.observe(element)
+  cleanup(() => observer.disconnect())
+}, { flush: 'post' })
 const full = ref(false)
 const sharing = ref(false)
 

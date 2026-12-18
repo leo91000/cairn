@@ -433,6 +433,37 @@ test('actual size preserves the dimensions of a tall screenshot on a phone', asy
   }).toEqual([360, 16000])
 })
 
+test('the active thumbnail stays visible after rotation and an immersive swipe', async ({ page, workspace }) => {
+  const { chat, publish } = await deliverableChat(workspace)
+  const svg = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg" width="320" height="160"/>')
+  for (let n = 1; n <= 15; n++)
+    await publish(`Sheet ${n}`, `sheet-${n}.svg`, 'image', svg)
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Open Sheet 8', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  const current = viewer.locator('footer [aria-current=true]')
+  await expect(current).toHaveAccessibleName('View Sheet 8')
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(current).toBeInViewport({ ratio: 0.99 })
+  await viewer.getByRole('img', { name: 'Sheet 8' }).click()
+  await expect(viewer.locator('footer')).toBeHidden()
+
+  await page.mouse.move(300, 360)
+  await page.mouse.down()
+  await page.mouse.move(90, 360, { steps: 6 })
+  await page.mouse.up()
+  await expect(current).not.toHaveAccessibleName('View Sheet 8')
+  await expect(current).toBeInViewport({ ratio: 0.99 })
+
+  await page.mouse.move(190, 310)
+  await page.mouse.down()
+  await page.mouse.move(190, 520, { steps: 6 })
+  await page.mouse.up()
+  await expect(viewer).toBeHidden()
+})
+
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
