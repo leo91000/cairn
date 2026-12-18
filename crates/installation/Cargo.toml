@@ -118,6 +118,7 @@ jsonc-parser = { version = "0.34", features = [
   "cst",
   "serde"
 ] }
+csv = "1.4"
 
 [dev-dependencies]
 tracing-core = "0.1"

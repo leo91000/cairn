@@ -5,7 +5,26 @@ async fn interactive_reply_preview_is_a_read_on_both_mcp_endpoints() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
     let main = enabled_main(&s).await;
-    let (_, client) = active_run(&s, &main).await;
+    let (run, client) = active_run(&s, &main).await;
+    let chat = text(&run, "chatId");
+    let file_id = cairn_installation::config::id();
+    let data = "name,cost\na,42";
+    let file = common::deliverable(
+        chat,
+        &file_id,
+        &json!({
+            "name":"report.csv","size":data.len(),"digest":hex_digest(data),
+            "mediaType":"text/plain; charset=utf-8","kind":"code",
+        }),
+    );
+    let directory = s.config.data_dir.join("artifacts");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(&file_id), data).unwrap();
+    s.store
+        .transaction(move |db| db.insert_artifact(&file))
+        .await
+        .unwrap();
+
     let name = "preview_interactive_reply";
     let source = json!({
         "version": 1,
@@ -24,6 +43,33 @@ async fn interactive_reply_preview_is_a_read_on_both_mcp_endpoints() {
     assert_eq!(denied["result"]["isError"], true, "{denied}");
     for internal in [false, true] {
         let invoke = client.caller(internal, &["read"]);
+        let bound = json!({
+            "version":1,"id":"refs","summary":"Status",
+            "nodes":[
+                {"id":"who","kind":"select","label":"Agent","bind":[{"kind":"agent","id":MAIN_AGENT_ID}]},
+                {"id":"state","kind":"text","bind":[{"kind":"conversation","id":chat}]},
+                {"id":"cost","kind":"table","label":"Cost","columns":[
+                    {"id":"name","label":"Name","type":"string"},
+                    {"id":"cost","label":"Cost","type":"number"}
+                ],"bind":[{"kind":"artifact","id":file_id,"chatId":chat}]}
+            ]
+        });
+        let response = invoke(name, json!({"source":bound.to_string()})).await;
+        let materialized = result(&response);
+        let nodes = &materialized["preview"]["nodes"];
+        assert_eq!(
+            nodes[0]["options"][0]["resource"],
+            format!("agent:{MAIN_AGENT_ID}"),
+            "{response}"
+        );
+        assert!(nodes[1]["help"].as_str().unwrap().contains(chat));
+        assert_eq!(nodes[2]["rows"][0]["cells"], json!(["a", 42]));
+        assert!(
+            !materialized["markdown"]
+                .as_str()
+                .unwrap()
+                .contains("\"bind\"")
+        );
         let edited = invoke(
             name,
             json!({

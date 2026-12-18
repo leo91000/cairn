@@ -123,6 +123,16 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
                 }
                 if (open) ReplyNodes(children, state, active)
             }
+            "repeat" -> ReplyRepeat(node, state)
+            "steps" -> {
+                LaunchedEffect(target) {
+                    if (target != null)
+                        children
+                            .find { it.containsTarget(target) }
+                            ?.let { state.open(id, it.string("id")) }
+                }
+                ReplySteps(node, state, active) { ReplyNode(it, state, active) }
+            }
             "tabs" -> {
                 val current =
                     children.find { it.string("id") == state.section()[id] }
@@ -215,6 +225,13 @@ private fun ReplyNode(node: JsonObject, state: ReplyState, parentEnabled: Boolea
                         Text(node.string("detail"), style = MaterialTheme.typography.bodySmall)
                 }
             }
+            "sourceTree",
+            "diff",
+            "json",
+            "logs",
+            "visual",
+            "media",
+            "upload" -> ReplyInspection(node, state, active)
             "table",
             "chart" -> ReplyTable(node, state, active)
             else -> ReplyInput(node, state, active, error)

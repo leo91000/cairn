@@ -358,11 +358,14 @@ async fn call_tool(s: &Service, bearer: &str, name: &str, args: &Value) -> Resul
             ToolResult::from_result(result, summary)
         }
         "preview_interactive_reply" => ToolResult::from_result(
-            crate::interactive_reply::preview(if args.is_null() {
-                json!({})
-            } else {
-                args.clone()
-            })
+            crate::interactive_reply::authorized(
+                if args.is_null() {
+                    json!({})
+                } else {
+                    args.clone()
+                },
+                crate::interactive_reply::Access::Workspace(s, bearer),
+            )
             .await,
             |output| {
                 output["guide"]

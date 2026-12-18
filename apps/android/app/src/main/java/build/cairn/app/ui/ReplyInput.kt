@@ -71,6 +71,31 @@ internal fun ReplyInput(node: JsonObject, state: ReplyState, enabled: Boolean, e
                 minLines = if (kind == "textarea") 3 else 1,
                 maxLines = if (kind == "textarea") 8 else 1,
             )
+            if (!numeric) {
+                val hint =
+                    when (node.string("format")) {
+                        "date" -> "AAAA-MM-JJ"
+                        "time" -> "HH:MM"
+                        "zone" -> "UTC+02:00"
+                        "tags" -> "Séparez les étiquettes par des virgules"
+                        "color" -> "#123456"
+                        else -> ""
+                    }
+                if (hint.isNotEmpty()) Text(hint, style = MaterialTheme.typography.bodySmall)
+                FlowRow {
+                    (node["suggestions"] as? JsonArray)
+                        .orEmpty()
+                        .filter { it.jsonPrimitive.content.contains(current, true) }
+                        .take(6)
+                        .forEach { suggestion ->
+                            AssistChip(
+                                onClick = { state.edit(id, suggestion) },
+                                enabled = enabled,
+                                label = { Text(suggestion.jsonPrimitive.content) },
+                            )
+                        }
+                }
+            }
             if (numeric) {
                 val min = node.number("min")!!
                 val step = node.number("step")!!
@@ -116,6 +141,10 @@ internal fun ReplyInput(node: JsonObject, state: ReplyState, enabled: Boolean, e
         "segmented",
         "multi" -> {
             Text(label, accessibility, style = MaterialTheme.typography.titleSmall)
+            if (node.string("format") in listOf("gallery", "search", "rank")) {
+                ReplyCollection(node, state, enabled)
+                return
+            }
             val choices = node.items("options")
             fun caption(choice: JsonObject) =
                 choice.string("label") + if (choice.flag("recommended")) " (recommandé)" else ""
@@ -206,6 +235,14 @@ internal fun ReplyInput(node: JsonObject, state: ReplyState, enabled: Boolean, e
             if (kind != "multi" && current.isNotEmpty())
                 TextButton({ state.edit(id, JsonNull) }, enabled = enabled) {
                     Text("Effacer le choix")
+                }
+            val selectedLabels =
+                choices
+                    .filter { if (value is JsonArray) it["id"] in value else it["id"] == value }
+                    .map { it.string("label") }
+            if (selectedLabels.isNotEmpty())
+                TextButton({ state.ask(label + " · " + selectedLabels.joinToString()) }) {
+                    Text("Question sur ce choix")
                 }
         }
     }

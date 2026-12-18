@@ -4,6 +4,8 @@ import { computed, ref, useId } from 'vue'
 import { displayValue } from '../interactive-reply'
 import ReplyData from './ReplyData.vue'
 import ReplyField from './ReplyField.vue'
+import ReplyInspection from './ReplyInspection.vue'
+import ReplyRepeat from './ReplyRepeat.vue'
 
 const props = defineProps<{
   node: ReplyNode
@@ -14,10 +16,12 @@ const uid = useId()
 const selection = ref('')
 const tab = computed(() => {
   const node = props.node
-  if (node.kind === 'tabs')
-    return node.children.find(child => child.id === selection.value) ?? node.children[0]
+  if (node.kind === 'tabs' || node.kind === 'steps')
+    return node.kind === 'steps' && selection.value === '#review' ? undefined : node.children.find(child => child.id === selection.value) ?? node.children[0]
   return undefined
 })
+
+const step = computed(() => props.node.kind === 'steps' ? tab.value ? props.node.children.findIndex(c => c.id === tab.value?.id) : props.node.children.length : 0)
 
 function isField(node: ReplyNode): node is Field {
   // Unanswered fields still need an input even when the value is absent.
@@ -46,7 +50,33 @@ function navigate(event: KeyboardEvent) {
     class="min-w-0 wrap-anywhere focus-visible:outline-2 focus-visible:outline-accent"
     :class="{ 'text-accent': node.tone === 'accent', 'text-warning': node.tone === 'warning' }"
   >
-    <template v-if="node.kind === 'tabs'">
+    <ReplyRepeat
+      v-if="node.kind === 'repeat'"
+      :node="node"
+      :actions="actions"
+      :error="errors[node.id]"
+    />
+    <template v-else-if="node.kind === 'tabs' || node.kind === 'steps'">
+      <div v-if="node.kind === 'steps'" class="mb-2 flex flex-wrap items-center justify-between">
+        <button
+          type="button"
+          class="min-h-11 text-accent"
+          :disabled="step === 0"
+          @click="selection = node.children[step - 1]!.id"
+        >
+          Back
+        </button>
+        {{ step + 1 }} / {{ node.children.length + 1 }}
+        <button
+          type="button"
+          class="min-h-11 text-accent"
+          :disabled="step === node.children.length"
+          @click="selection = node.children[step + 1]?.id ?? '#review'"
+        >
+          {{ step + 1 === node.children.length ? 'Review' : 'Next' }}
+        </button>
+      </div>
+      <pre v-if="node.kind === 'steps' && selection === '#review'" class="whitespace-pre-wrap">{{ actions.summary() || 'Complete required fields to review.' }}</pre>
       <div
         role="tablist"
         :aria-label="node.label"
@@ -113,6 +143,7 @@ function navigate(event: KeyboardEvent) {
         />
       </div>
     </component>
+    <ReplyInspection v-else-if="'inspect' in node" :node="node" :actions="actions" />
     <ReplyData v-else-if="'rows' in node" :node="node" :actions="actions" />
     <ReplyField
       v-else-if="isField(node)"

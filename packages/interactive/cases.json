@@ -179,5 +179,78 @@
     "expect": {
       "error": "nodes[0].value[2]: reference an earlier input or binding"
     }
+  },
+  {
+    "name": "Locked number",
+    "source": "{\"version\":1,\"id\":\"lock\",\"summary\":\"Fixed defaults\",\"nodes\":[{\"id\":\"locked\",\"kind\":\"number\",\"label\":\"Fixed\",\"disabled\":true,\"help\":\"Cannot edit\",\"value\":1,\"min\":0,\"max\":10}]}",
+    "values": {
+      "locked": 5
+    },
+    "expect": {
+      "error": "nodes[0].disabled: omit edits for permanently disabled controls"
+    }
+  },
+  {
+    "name": "Locked table",
+    "source": "{\"version\":1,\"id\":\"lock\",\"summary\":\"Fixed defaults\",\"nodes\":[{\"id\":\"locked\",\"kind\":\"table\",\"label\":\"Fixed\",\"disabled\":true,\"help\":\"Cannot edit\",\"source\":\"Example\",\"columns\":[{\"id\":\"x\",\"label\":\"Test\",\"type\":\"number\"}],\"rows\":[{\"id\":\"a\",\"cells\":[1]}]}]}",
+    "values": {
+      "locked": {
+        "selected": [
+          "a"
+        ]
+      }
+    },
+    "expect": {
+      "error": "nodes[0].disabled: omit edits for permanently disabled controls"
+    }
+  },
+  {
+    "name": "Review inspection snapshots",
+    "source": "{\"version\":1,\"id\":\"audit\",\"summary\":\"Review\",\"nodes\":[{\"id\":\"source\",\"kind\":\"sourceTree\",\"label\":\"Preview\",\"files\":[{\"path\":\"src/run.ts\",\"start\":6,\"text\":\"run()\\nreturn 1\",\"symbols\":[{\"name\":\"run\",\"line\":6,\"end\":7}]}]},{\"id\":\"logs\",\"kind\":\"logs\",\"label\":\"Failures\",\"events\":[{\"severity\":\"error\",\"text\":\"Oops\",\"time\":\"12:00\"},{\"severity\":\"error\",\"text\":\"Oops\",\"time\":\"12:01\"}]},{\"id\":\"data\",\"kind\":\"json\",\"label\":\"Expected\",\"payload\":{\"ok\":true},\"compare\":{\"ok\":false}},{\"id\":\"view\",\"kind\":\"visual\",\"label\":\"Screenshot\",\"artifact\":\"after\",\"before\":\"before\"},{\"id\":\"clip\",\"kind\":\"media\",\"label\":\"Recording\",\"artifact\":\"audio\",\"cues\":[{\"at\":5,\"text\":\"Start\"}]},{\"id\":\"upload\",\"kind\":\"upload\",\"label\":\"Photo\"},{\"id\":\"patch\",\"kind\":\"diff\",\"label\":\"Changes\",\"hunks\":[{\"id\":\"fix\",\"path\":\"src/run.ts\",\"line\":7,\"severity\":\"major\",\"before\":\"return 1\",\"after\":\"return 2\"}]},{\"id\":\"count\",\"kind\":\"metric\",\"label\":\"Failures\",\"value\":[\"field\",[\"get\",\"logs\"],\"count\"]}]}",
+    "values": {
+      "source": {
+        "focus": "0:6",
+        "through": 7
+      },
+      "logs": {
+        "mode": "group"
+      },
+      "data": {
+        "focus": "1"
+      },
+      "view": {
+        "mode": "wipe",
+        "image": "before"
+      },
+      "clip": {
+        "start": 5,
+        "end": 8
+      },
+      "upload": {
+        "x": 10,
+        "note": "Private"
+      },
+      "patch": {
+        "reviews": {
+          "fix": {
+            "decision": "reject",
+            "note": "Missing tests"
+          }
+        },
+        "review": true
+      }
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Review\nChanges: src/run.ts#L7 · major [fix] · reject Missing tests\nFailures: 1"
+    }
+  },
+  {
+    "name": "Reject external inspection sources",
+    "source": "{\"version\":1,\"id\":\"images\",\"summary\":\"Preview\",\"nodes\":[{\"id\":\"image\",\"kind\":\"visual\",\"label\":\"Image\",\"artifact\":\"https://example.test/\"}]}",
+    "values": {},
+    "expect": {
+      "error": "nodes[0]: supply a chat artifact ID"
+    }
   }
 ]

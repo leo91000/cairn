@@ -974,8 +974,13 @@ private fun NativeImage(
 }
 
 @Composable
-private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Unit) {
-    var page by rememberSaveable { mutableIntStateOf(0) }
+internal fun NativePdf(
+    file: File,
+    active: Boolean,
+    zoomChanged: (Boolean) -> Unit,
+    initialPage: Int? = null,
+) {
+    var page by rememberSaveable(initialPage) { mutableIntStateOf((initialPage ?: 1) - 1) }
     var total by remember { mutableIntStateOf(0) }
     var bitmap by remember { mutableStateOf<Bitmap?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -986,6 +991,9 @@ private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Uni
                     ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use {
                         descriptor ->
                         PdfRenderer(descriptor).use { pdf ->
+                            require(initialPage == null || initialPage in 1..pdf.pageCount) {
+                                "Page indisponible"
+                            }
                             pdf.openPage(page.coerceIn(0, pdf.pageCount - 1)).use { content ->
                                 val width = 1200
                                 val image =
@@ -1018,9 +1026,11 @@ private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Uni
     }
     Column {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
-            TextButton(onClick = { page-- }, enabled = page > 0) { Text("Précédente") }
+            if (initialPage == null)
+                TextButton(onClick = { page-- }, enabled = page > 0) { Text("Précédente") }
             Text("${page + 1} / $total", Modifier.padding(12.dp))
-            TextButton(onClick = { page++ }, enabled = page + 1 < total) { Text("Suivante") }
+            if (initialPage == null)
+                TextButton(onClick = { page++ }, enabled = page + 1 < total) { Text("Suivante") }
         }
         bitmap?.let {
             key(it) {
@@ -1034,7 +1044,14 @@ private fun NativePdf(file: File, active: Boolean, zoomChanged: (Boolean) -> Uni
 }
 
 @Composable
-private fun NativeMedia(file: File, active: Boolean, audioTitle: String?) {
+internal fun NativeMedia(
+    file: File,
+    active: Boolean,
+    audioTitle: String?,
+    start: Int = 0,
+    end: Int = 0,
+    captions: List<Pair<Int, String>> = emptyList(),
+) {
     var video by remember { mutableStateOf<VideoView?>(null) }
     var controller by remember { mutableStateOf<MediaController?>(null) }
     if (!active) {
@@ -1042,6 +1059,18 @@ private fun NativeMedia(file: File, active: Boolean, audioTitle: String?) {
             Icon(Icons.Default.PlayArrow, "Aperçu multimédia", Modifier.size(48.dp))
         }
         return
+    }
+    val startMs by rememberUpdatedState((start * 1000).coerceAtLeast(1))
+    var caption by remember(file) { mutableStateOf("") }
+    LaunchedEffect(video, start) { video?.seekTo(startMs) }
+    LaunchedEffect(video, end, start, captions) {
+        val player = video ?: return@LaunchedEffect
+        while (captions.isNotEmpty() || end > start) {
+            val position = player.currentPosition
+            caption = captions.lastOrNull { it.first * 1000 <= position }?.second.orEmpty()
+            if (end > start && player.isPlaying && position >= end * 1000) player.pause()
+            kotlinx.coroutines.delay(200)
+        }
     }
     val container = Modifier.fillMaxSize()
     Column(
@@ -1073,15 +1102,18 @@ private fun NativeMedia(file: File, active: Boolean, audioTitle: String?) {
                     val player = this
                     controller = MediaController(context).apply { setAnchorView(player) }
                     setMediaController(controller)
-                    setOnPreparedListener { seekTo(1) }
+                    setOnPreparedListener { seekTo(startMs) }
                 }
             },
             modifier =
                 if (audioTitle == null) Modifier.fillMaxWidth().weight(1f)
                 else Modifier.fillMaxWidth().height(1.dp),
         )
+        if (caption.isNotEmpty()) Text(caption)
         TextButton(
             onClick = {
+                if (end > start && (video?.currentPosition ?: 0) >= end * 1000)
+                    video?.seekTo(startMs)
                 video?.start()
                 controller?.show()
             }

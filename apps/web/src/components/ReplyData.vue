@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type {
+  CellChange,
   DataRow,
   Dataset,
   ReplyActions,
@@ -8,12 +9,57 @@ import type {
 import { computed, ref } from 'vue'
 import { notify } from '../api'
 import { columnTitle, displayValue, toggleOption } from '../interactive-reply'
+import ReplyAnalysis from './ReplyAnalysis.vue'
 import ReplyPlot from './ReplyPlot.vue'
 
 const props = defineProps<{ node: Dataset, actions: ReplyActions }>()
 const expanded = ref<string[]>([])
 const state = computed(() => props.node.value)
-const selected = computed(() => state.value.selected ?? [])
+const selected = computed(() => props.node.selected)
+const pending = computed(() => state.value.pending ?? [])
+const chosen = computed(() => props.node.rows.filter(row => selected.value.includes(row.id)))
+const paste = ref('')
+const editable = computed(() => props.node.columns.filter(col => col.editable))
+const locked = computed(() => props.node.disabled || props.node.locked)
+
+function select(ids: string[]) {
+  const id = props.node.selectionId ?? props.node.id
+  props.actions.change(id, { ...props.actions.raw(id) as TableState, selected: ids })
+}
+
+function summary(row: DataRow) {
+  return `${row.id} · ${props.node.columns.map((col, i) => `${columnTitle(col)} = ${displayValue(row.cells[i])}`).join(', ')}`
+}
+
+function combine(before: CellChange[], next: CellChange[]) {
+  const changes = new Map([...before, ...next].map(change => [`${change.row}.${change.column}`, change]))
+  return [...changes.values()]
+}
+
+function stage(cells: CellChange[]) {
+  const changes = combine(pending.value, cells)
+  if (changes.length > 100 || changes.some(change => change.value.length > 200)) {
+    notify('Use at most 100 edits of 200 characters each')
+    return
+  }
+
+  update({ pending: changes })
+}
+
+function bulk(fill: boolean) {
+  const lines = paste.value.replace(/\r?\n$/, '').split(/\r?\n/).map(line => line.split('\t'))
+  const targets = selected.value.length ? chosen.value : props.node.rows
+  if (!targets.length || lines.length > targets.length || lines.some(row => row.length > editable.value.length) || (fill && lines.length > 1)) {
+    notify('Match the visible rows and editable columns. Fill takes one row.')
+    return
+  }
+
+  stage((fill ? targets : targets.slice(0, lines.length)).flatMap((row, i) => lines[fill ? 0 : i]!.map((value, j) => ({ row: row.id, column: editable.value[j]!.id, value }))))
+}
+
+function resetView() {
+  props.actions.change(props.node.id, { pending: state.value.pending, committed: state.value.committed })
+}
 
 function update(values: Partial<TableState>) {
   props.actions.change(props.node.id, { ...state.value, ...values })
@@ -50,7 +96,41 @@ async function copy(row: DataRow) {
     <p class="text-xs text-muted">
       {{ node.source }}
     </p>
-    <ReplyPlot v-if="node.plot && node.rows.length" :node="node" />
+    <ReplyPlot
+      v-if="node.plot && node.rows.length"
+      :node="node"
+      @update="update"
+      @select="select"
+    />
+    <div v-if="selected.length" class="rounded-lg bg-inset p-2 text-sm">
+      <p v-for="row of chosen.slice(0, 3)" :key="row.id">
+        {{ summary(row) }}
+      </p>
+      <p v-if="selected.length > Math.min(3, chosen.length)">
+        + {{ selected.length - Math.min(3, chosen.length) }} selected
+      </p>
+      <div class="flex flex-wrap gap-x-3">
+        <button
+          type="button"
+          :disabled="locked"
+          class="min-h-11 text-accent"
+          @click="select([])"
+        >
+          Deselect
+        </button>
+        <button
+          type="button"
+          :disabled="node.disabled"
+          class="min-h-11 text-accent"
+          @click="update({ drill: !state.drill })"
+        >
+          {{ state.drill ? 'Show all rows' : 'Drill into selection' }}
+        </button>
+        <button type="button" class="min-h-11 text-accent" @click="actions.ask(`${node.label} · ${selected.join(', ')}\n${chosen.slice(0, 3).map(summary).join('\n')}`)">
+          Ask about selection
+        </button>
+      </div>
+    </div>
     <fieldset class="flex min-w-0 flex-wrap gap-2" :disabled="node.disabled">
       <legend class="sr-only">
         {{ node.label }}
@@ -91,8 +171,45 @@ async function copy(row: DataRow) {
       >
       <div class="flex w-full flex-wrap items-center justify-between gap-2 text-sm text-muted">
         <span role="status">{{ node.rows.length }} / {{ node.total }} · {{ selected.length }} selected</span>
-        <button type="button" class="min-h-11 text-accent underline" @click="actions.change(node.id, {})">
-          Clear filters and selection
+        <button type="button" class="min-h-11 text-accent underline" @click="resetView">
+          {{ node.selectionId ? 'Reset view' : 'Clear filters and selection' }}
+        </button>
+      </div>
+    </fieldset>
+    <ReplyAnalysis :node="node" @apply="update({ aggregate: $event })" />
+    <fieldset v-if="editable.length" class="space-y-2 text-sm" :disabled="node.disabled">
+      <details>
+        <summary class="min-h-11 cursor-pointer text-accent">
+          Paste or fill editable cells
+        </summary>
+        <label>Tab-separated {{ editable.map(columnTitle).join(', ') }} · {{ selected.length ? 'selected visible' : 'visible' }} rows in order
+          <textarea v-model="paste" maxlength="8000" autocomplete="off" />
+        </label>
+        <button type="button" class="me-3 min-h-11 text-accent" @click="bulk(false)">
+          Paste rows
+        </button>
+        <button type="button" class="min-h-11 text-accent" @click="bulk(true)">
+          Fill down
+        </button>
+      </details>
+      <div v-if="pending.length" class="rounded-lg border border-line p-2">
+        <strong>Review edits · calculations use committed values</strong>
+        <ul class="max-h-40 overflow-auto">
+          <li v-for="change of node.review" :key="`${change.row}.${change.column}`">
+            {{ change.row }} · {{ change.column }} · {{ displayValue(change.before) }} → {{ change.value }}
+            <span v-if="!change.valid" class="text-danger">Invalid</span>
+          </li>
+        </ul>
+        <button
+          type="button"
+          class="me-3 min-h-11 text-accent"
+          :disabled="node.review.some(c => !c.valid)"
+          @click="update({ pending: undefined, committed: combine(state.committed ?? [], pending) })"
+        >
+          Commit locally
+        </button>
+        <button type="button" class="min-h-11 text-accent" @click="update({ pending: undefined })">
+          Discard edits
         </button>
       </div>
     </fieldset>
@@ -137,7 +254,7 @@ async function copy(row: DataRow) {
             </td>
           </tr>
           <template v-for="row in node.rows" :key="row.id">
-            <tr :class="{ 'bg-soft': selected.includes(row.id) }">
+            <tr :class="{ 'bg-soft': selected.includes(row.id) || node.related?.includes(row.id) }">
               <td class="p-0">
                 <label class="min-h-11 cursor-pointer items-center justify-center">
                   <input
@@ -145,8 +262,8 @@ async function copy(row: DataRow) {
                     :aria-label="`Select ${row.id}`"
                     :checked="selected.includes(row.id)"
                     class="size-4 accent-primary"
-                    :disabled="node.disabled"
-                    @change="update({ selected: toggleOption(selected, row.id) })"
+                    :disabled="locked"
+                    @change="select(toggleOption(selected, row.id))"
                   >
                 </label>
               </td>
@@ -156,6 +273,20 @@ async function copy(row: DataRow) {
                 class="px-3 py-1 text-sm text-ink"
                 :class="{ 'text-end tabular-nums': col.type === 'number' }"
               >
+                <label v-if="col.editable">
+                  <input
+                    class="min-w-24"
+                    type="text"
+                    :aria-label="`${row.id} · ${columnTitle(col)}`"
+                    maxlength="200"
+                    autocomplete="off"
+                    :disabled="node.disabled"
+                    :aria-invalid="node.review.some(c => c.row === row.id && c.column === col.id && !c.valid)"
+                    :value="pending.find(c => c.row === row.id && c.column === col.id)?.value ?? row.cells[i] ?? ''"
+                    @input="stage([{ row: row.id, column: col.id, value: read($event) }])"
+                  >
+                  <small v-if="col.min != null || col.max != null">{{ col.min ?? '−∞' }} – {{ col.max ?? '∞' }}</small>
+                </label>
                 <button
                   v-if="!i"
                   type="button"
@@ -163,9 +294,9 @@ async function copy(row: DataRow) {
                   :aria-expanded="expanded.includes(row.id)"
                   @click="expanded = toggleOption(expanded, row.id)"
                 >
-                  {{ displayValue(row.cells[i]) }} <span aria-hidden="true">{{ expanded.includes(row.id) ? '−' : '+' }}</span>
+                  {{ col.editable ? 'Details' : displayValue(row.cells[i]) }} <span aria-hidden="true">{{ expanded.includes(row.id) ? '−' : '+' }}</span>
                 </button>
-                <span v-else>{{ displayValue(row.cells[i]) }}</span>
+                <span v-else-if="!col.editable">{{ displayValue(row.cells[i]) }}</span>
               </td>
             </tr>
             <tr v-if="expanded.includes(row.id)">
@@ -175,6 +306,16 @@ async function copy(row: DataRow) {
                     <dt>{{ columnTitle(col) }}</dt>
                     <dd class="text-ink">
                       {{ displayValue(row.cells[i]) }}
+                      <button
+                        v-if="String(row.cells[i]).length <= 200"
+                        type="button"
+                        class="block min-h-11 text-start text-accent underline"
+                        :aria-label="`Filter by ${columnTitle(col)}`"
+                        :disabled="node.disabled"
+                        @click="filter(col.id, String(row.cells[i]))"
+                      >
+                        Filter by this value
+                      </button>
                     </dd>
                   </div>
                 </dl>

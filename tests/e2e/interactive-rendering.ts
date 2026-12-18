@@ -1,7 +1,10 @@
+import type { Deliverable } from '../../packages/contracts/artifacts'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import { createApp, h, ref } from 'vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
+import { useChatAttachments } from '../../apps/web/src/use-chat-attachments'
 
+const deliverables = ref<Deliverable[]>([])
 const revision = ref(0)
 const response = ref('')
 const draft = ref('')
@@ -29,32 +32,44 @@ function card(): TimelineEntry {
 const root = document.getElementById('app')!
 root.style.cssText = 'height:100dvh;display:flex;flex-direction:column'
 createApp({
-  render: () => [
-    h(ActivityFeed, {
-      events: [],
-      timeline: [card()],
-      chatId: 'thread',
-      active: true,
-      agent: 'Synthetic',
-      task: 'Interactive answers',
-      more: false,
-      loading: false,
-      trimmed: 0,
-      chat: true,
-      canDraftResults: true,
-      onDraftResults: (text: string) => draft.value = text,
-    }),
-    h('output', draft.value),
-  ],
+  setup() {
+    const { attachments } = useChatAttachments({
+      busy: ref(false),
+      error: ref(''),
+      canAdd: () => true,
+      chatId: () => 'thread',
+      focus: () => {},
+    })
+    return () => [
+      h(ActivityFeed, {
+        events: [],
+        deliverables: deliverables.value,
+        timeline: [card()],
+        chatId: 'thread',
+        active: true,
+        agent: 'Synthetic',
+        task: 'Interactive answers',
+        more: false,
+        loading: false,
+        trimmed: 0,
+        chat: true,
+        canDraftResults: true,
+        onDraftResults: (text: string) => draft.value = text,
+      }),
+      h('output', draft.value),
+      h('span', { 'data-draft-files': '' }, attachments.value.map(item => item.name).join(' ')),
+    ]
+  },
 }).mount(root)
 
 declare global {
   interface Window {
-    setReply: (text: string) => void
+    setReply: (text: string, files?: Deliverable[]) => void
   }
 }
 
-window.setReply = (text) => {
+window.setReply = (text, files = []) => {
+  deliverables.value = files
   revision.value++
   response.value = text
 }

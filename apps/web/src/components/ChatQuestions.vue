@@ -1,11 +1,19 @@
 <script setup lang="ts">
 import type { ChatQuestion } from '../../../../packages/contracts/chats'
-import { computed, ref, watch } from 'vue'
+import {
+  computed,
+  onBeforeUnmount,
+  ref,
+  watch,
+} from 'vue'
 import { validQuestionAnswer } from '../../../../packages/contracts/chats'
 import { answerChatQuestion } from '../../../../packages/contracts/generated/answerChatQuestion'
 import { cancelChatQuestion } from '../../../../packages/contracts/generated/cancelChatQuestion'
-import { api, state } from '../api'
+import { getChat } from '../../../../packages/contracts/generated/getChat'
+import { api, ApiError, state } from '../api'
 import { ChevronDown, MessageCircleQuestion, Send } from '../icons'
+import { countReplyEvent } from '../interactive-reply'
+import { replyDestination } from '../reply-decision'
 import { exclusiveSuspensionLabel } from '../run-status'
 import Icon from './Icon.vue'
 import Modal from './Modal.vue'
@@ -19,10 +27,23 @@ const props = defineProps<{
   highlighted?: string
   // Only people who may use the agent answer its questions (ADR-0075).
   readOnly?: boolean
+  review?: {
+    field: string
+    text: string
+    destination: string
+    agentId: string
+  }
 }>()
-const emit = defineEmits<{ answered: [] }>()
+const emit = defineEmits<{ answered: [], close: [], receipt: [status: string] }>()
 const pending = computed(() => props.questions.filter(question => question.status === 'pending'))
-const open = ref(false)
+const open = ref(!!props.review)
+watch(open, (value) => {
+  if (!value)
+    emit('close')
+})
+onBeforeUnmount(() => {
+  open.value = false
+})
 const selected = ref('')
 const question = computed(() => pending.value.find(question => question.id === selected.value) ?? pending.value[0])
 const fields = computed(() => {
@@ -50,7 +71,7 @@ watch(question, (value) => {
   }
 
   answers.value[value.id] ??= {}
-  custom.value[value.id] ??= {}
+  custom.value[value.id] ??= props.review ? { [props.review.field]: props.review.text } : {}
 }, { immediate: true })
 watch([() => props.highlighted, () => pending.value.some(question => question.id === props.highlighted)], ([highlighted, available], [previousHighlighted]) => {
   if (highlighted !== previousHighlighted)
@@ -117,7 +138,36 @@ async function send() {
     const serialized = JSON.stringify({ questionId: current.id, answers: values })
     if (submission?.serialized !== serialized)
       submission = { id: crypto.randomUUID(), serialized }
+    const requestId = submission.id
+    if (props.review) {
+      // A retry can follow a lost response. Check the immutable question and
+      // receipt first, even if the live feed has not caught up yet.
+      const chat = await getChat(api, { chatId: current.chatId })
+      const latest = chat.questions.find(q => q.id === current.id)
+      if (!open.value) {
+        countReplyEvent('stale')
+        return
+      }
+
+      if (latest?.messageId === requestId) {
+        countReplyEvent('accepted')
+        emit('receipt', `Accepted · ${requestId}`)
+        open.value = false
+        return
+      }
+
+      if (latest?.status !== 'pending' || chat.lifecycle !== 'active' || chat.id !== current.chatId
+        || chat.agentId !== props.review.agentId || replyDestination(chat) !== props.review.destination) {
+        countReplyEvent('stale')
+        error.value = 'Rejected · Target changed. Review the conversation again.'
+        return
+      }
+    }
+
     await answerChatQuestion(api, { chatId: current.chatId, questionId: current.id, answer: { id: submission.id, answers: values } })
+    if (props.review)
+      countReplyEvent('accepted')
+    emit('receipt', `Accepted · ${requestId}`)
     navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
     delete answers.value[current.id]
     delete custom.value[current.id]
@@ -125,7 +175,12 @@ async function send() {
     emit('answered')
     open.value = false
   }
-  catch (e) { error.value = (e as Error).message }
+  catch (e) {
+    const rejected = e instanceof ApiError && e.status >= 400 && e.status < 500 && e.status !== 408
+    if (props.review)
+      countReplyEvent(rejected ? 'rejected' : 'pending')
+    error.value = props.review ? rejected ? `Rejected · ${e.message}` : 'Outcome unknown. Retry to check Cairn before sending again.' : (e as Error).message
+  }
   finally { busy.value = false }
 }
 
@@ -150,7 +205,7 @@ async function withdraw() {
 </script>
 
 <template>
-  <div v-if="question" class="mb-3 flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/8 px-3 py-3" role="status">
+  <div v-if="question && !review" class="mb-3 flex items-center gap-3 rounded-xl border border-accent/30 bg-accent/8 px-3 py-3" role="status">
     <span class="grid size-8 shrink-0 place-items-center rounded-lg bg-accent text-on-brand"><Icon :name="MessageCircleQuestion" :size="16" /></span>
     <div v-if="readOnly" class="min-w-0 flex-1">
       <span class="mb-0.5 block text-[10px] font-semibold text-accent">{{ pending.length > 1 ? `${pending.length} questions` : 'Question' }} · Waiting for someone with access to this agent</span>
@@ -168,6 +223,9 @@ async function withdraw() {
   </div>
   <Modal v-if="open && question && !readOnly" title="Your input" @close="open = false">
     <form class="space-y-5 p-6 phone:p-4" @submit.prevent="send">
+      <p v-if="review" class="text-sm">
+        Cairn · {{ review.destination }} · Review before sending
+      </p>
       <div class="flex items-center justify-between gap-3">
         <span class="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-2.5 py-1 text-[11px] font-medium text-accent"><span class="size-1.5 rounded-full bg-accent" />{{ question.blocking && active ? 'Agent is waiting' : active && suspended ? exclusiveSuspensionLabel : active ? 'Agent keeps working' : 'Continue the conversation' }}</span>
         <div v-if="pending.length > 1" class="flex items-center gap-2 text-xs text-muted">
@@ -246,7 +304,7 @@ async function withdraw() {
           <textarea
             v-else
             v-model="custom[question.id]![field.id]"
-            rows="2"
+            :rows="review ? 6 : 2"
             maxlength="10000"
             class="mt-2! max-h-40 resize-y"
             placeholder="What do you have in mind?"

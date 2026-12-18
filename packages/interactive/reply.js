@@ -6,11 +6,13 @@ export default (function interactive(input) {
   const number = value => typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= 1e12
   const dictionary = () => Object.create(null)
   const types = {
-    layout: 'stack row grid wrap card tabs details',
+    layout: 'stack row grid wrap card tabs steps details',
+    repeating: 'repeat',
     decoration: 'divider spacer',
     content: 'text heading quote badge code callout',
     output: 'metric bar progress',
     input: 'input textarea number slider checkbox toggle radio segmented select multi',
+    inspection: 'sourceTree diff json logs visual media upload',
     data: 'chart table',
     other: 'list jump',
   }
@@ -197,6 +199,179 @@ export default (function interactive(input) {
 
   // Compare authored controls, never their current answers. IDs alone do
   // not distinguish a repurposed field from an edit to explanatory prose.
+  // Instantiate literal patterns before type checking. No recursion through
+  // templates, property interpolation or expansion of reader-supplied values.
+  function expand(doc) {
+    const templates = doc.templates ?? {}
+    const datasets = doc.datasets ?? {}
+    check(record(templates) && record(datasets), 'use named template and dataset objects')
+    let remaining = 96000
+
+    function instantiate(pattern, args, slots, prefix) {
+      check(record(pattern) && record(pattern.params) && Array.isArray(pattern.nodes), 'provide params and nodes for each template')
+      known(pattern, 'params nodes')
+      check(record(args) && record(slots), 'use named arguments and slots')
+      for (const [name, type] of Object.entries(pattern.params)) {
+        id(name)
+        const supplied = typeof args[name]
+        check(has('string boolean number', type) && owns(args, name) && supplied === type, `supply a ${type} for ${name}`)
+      }
+
+      check(Object.keys(args).every(key => owns(pattern.params, key)), 'remove unknown template arguments')
+
+      function replace(value) {
+        if (Array.isArray(value)) {
+          if (value[0] === 'local' && value.length === 2)
+            return ['get', prefix + id(value[1])]
+          return value.map(replace)
+        }
+
+        if (!record(value))
+          return value
+        if (owns(value, 'param')) {
+          check(owns(args, id(value.param)), 'supply the template parameter')
+          return args[value.param]
+        }
+
+        if (owns(value, 'slot')) {
+          const supplied = slots[id(value.slot)]
+          check(record(supplied), 'supply a component for each slot')
+          return supplied
+        }
+
+        const item = dictionary()
+        for (const [k, v] of Object.entries(value))
+          item[k] = replace(v)
+        if (item.kind && item.id)
+          item.id = prefix + id(item.id)
+        return item
+      }
+
+      return pattern.nodes.map(replace)
+    }
+
+    function compile(nodes, allowUse, depth) {
+      check(Array.isArray(nodes) && nodes.length <= limits.nodes && depth <= limits.depth, 'limit expanded layouts to six levels and 80 nodes')
+      const result = []
+      for (const raw of nodes) {
+        check(record(raw), 'use objects for nodes')
+        if (raw.kind === 'use') {
+          known(raw, 'id kind template args slots each')
+          check(allowUse && owns(templates, id(raw.template)), 'choose a non-recursive template')
+          check(!raw.each || !raw.args, 'use either each or args')
+          const items = raw.each ?? [raw.args ?? {}]
+          check(Array.isArray(items) && items.length > 0 && items.length <= limits.nodes, 'repeat one to 80 times')
+          items.forEach((args, index) => {
+            const prefix = `${id(raw.id)}_${index}_`
+            const children = instantiate(templates[raw.template], args, raw.slots ?? {}, prefix)
+            result.push(...compile(children, false, depth))
+          })
+          continue
+        }
+
+        const node = { ...raw }
+        if (owns(node, 'dataset')) {
+          const data = datasets[id(node.dataset)]
+          check(has('table chart', node.kind) && record(data), 'choose a named table dataset')
+          known(data, 'columns rows source')
+          check(!owns(node, 'columns') && !owns(node, 'rows') && !owns(node, 'source'), 'use one data source')
+          delete node.dataset
+          Object.assign(node, data)
+        }
+
+        if (node.children)
+          node.children = compile(node.children, allowUse, depth + 1)
+        if (node.kind === 'range') {
+          const key = id(node.id)
+          known(node, 'id kind label min max step value unit')
+          check(Array.isArray(node.value) && node.value.length === 2, 'supply both range ends')
+          const field = { kind: 'number', min: node.min, max: node.max }
+          if (node.step !== undefined)
+            field.step = node.step
+          if (node.unit !== undefined)
+            field.unit = node.unit
+          result.push({
+            kind: 'row',
+            id: key,
+            label: node.label,
+            children: [
+              {
+                ...field,
+                id: `${key}_from`,
+                label: 'Min',
+                value: node.value[0],
+              },
+              {
+                ...field,
+                id: `${key}_to`,
+                label: 'Max',
+                value: node.value[1],
+                validate: ['not', ['lt', ['get', `${key}_to`], ['get', `${key}_from`]]],
+                message: 'Check the range',
+              },
+            ],
+          })
+          continue
+        }
+
+        remaining -= JSON.stringify({ ...node, children: undefined }).length
+        check(remaining >= 0 && result.length < limits.nodes, 'shorten the expanded document')
+        result.push(node)
+      }
+
+      return result
+    }
+
+    doc.nodes = compile(doc.nodes, true, 1)
+    return doc
+  }
+
+  function specialized(node, out) {
+    if (node.format === undefined && node.suggestions === undefined)
+      return
+    const format = node.format ?? 'search'
+    if (node.suggestions !== undefined) {
+      check(node.kind === 'input' && Array.isArray(node.suggestions) && node.suggestions.length <= 30, 'use up to 30 suggestions on a text field', 'suggestions')
+      out.suggestions = node.suggestions.map(item => string(item, 120))
+    }
+
+    out.format = format
+    const value = out.value
+    if (has('money percent rating duration', format)) {
+      check(has('number slider', node.kind), 'choose a numeric field', 'format')
+      if (format === 'money' || format === 'duration')
+        check(!!node.unit, 'supply the currency or time unit', 'unit')
+      if (format === 'percent')
+        out.unit = '%'
+      if (format === 'rating')
+        check(node.min >= 0 && node.max <= 10 && node.step !== 0 && Number.isInteger(node.min) && Number.isInteger(node.max) && out.step === 1, 'rate on an integer scale from 0 to 10')
+      return
+    }
+
+    if (has('gallery rank search', format) && node.kind !== 'input') {
+      check(format === 'rank' ? node.kind === 'multi' : has('radio select multi segmented', node.kind), 'choose a choice field, multi for ranking', 'format')
+      return
+    }
+
+    check(node.kind === 'input' && has('date time zone color tags search', format), 'choose a supported input format', 'format')
+    if (!value)
+      return
+    const formats = {
+      date: /^\d{4}-\d{2}-\d{2}$/,
+      time: /^(?:[01]\d|2[0-3]):[0-5]\d$/,
+      zone: /^UTC(?:[+-](?:(?:0\d|1[0-3]):[0-5]\d|14:00))?$/,
+      color: /^#[0-9a-f]{6}$/i,
+    }
+    if (format === 'tags') {
+      const tags = value.split(',').map(s => s.trim())
+      if (tags.length > 20 || tags.some((tag, i) => !tag || tag.length > 40 || tags.indexOf(tag) !== i))
+        issue('Use up to 20 unique tags')
+    }
+    else if (format !== 'search' && (!formats[format].test(value) || (format === 'date' && (!Number.isFinite(Date.parse(`${value}T00:00:00Z`)) || new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) !== value)))) {
+      issue(`Invalid ${format}`)
+    }
+  }
+
   function signatures(doc) {
     const signatures = dictionary()
 
@@ -204,7 +379,9 @@ export default (function interactive(input) {
       check(Array.isArray(nodes), 'reset incompatible edits')
       for (const node of nodes) {
         const key = id(node.id, 'id')
-        if (has(types.input, node.kind) || has(types.data, node.kind)) {
+        if (has(types.inspection, node.kind))
+          signatures[key] = JSON.stringify(node)
+        if (node.kind === 'repeat' || has(types.input, node.kind) || has(types.data, node.kind)) {
           signatures[key] = JSON.stringify([
             node.kind,
             node.label,
@@ -214,6 +391,11 @@ export default (function interactive(input) {
             node.max,
             node.step,
             node.required,
+            node.format,
+            node.fields,
+            node.suggestions,
+            node.link,
+            node.transform,
             node.disabled,
             node.rows,
             node.columns,
@@ -250,6 +432,8 @@ export default (function interactive(input) {
   let budget = 2048
   let count = 0
   let rowsLeft = 200
+  let rowScope
+  const conversions = 'convert duration dateAdd dateGroup zoned exchange'
 
   function issue(message) {
     if (!errors[current])
@@ -283,6 +467,18 @@ export default (function interactive(input) {
       }
     }
 
+    if (op === 'cell') {
+      check(rowScope && x.length === 2 && owns(rowScope, id(x[1])), 'choose an earlier column')
+      return rowScope[x[1]].type
+    }
+
+    if (has(conversions, op)) {
+      requireType(0, has('convert exchange', op) ? 'number' : 'string')
+      if (op !== 'exchange')
+        requireType(1, op === 'dateAdd' ? 'number' : 'string')
+      return has('convert duration exchange', op) ? 'number' : 'string'
+    }
+
     if (op === 'if') {
       requireType(0, 'boolean')
       check(args[1] === args[2] || args[1] === 'null' || args[2] === 'null', 'use matching branch types')
@@ -291,7 +487,7 @@ export default (function interactive(input) {
 
     if (op === 'field') {
       requireType(0, 'record')
-      check(has('selected count total', x[2]), 'use an existing table field')
+      check(has('selected count total result', x[2]), 'use an existing table field')
       return x[2] === 'selected' ? 'list' : 'number'
     }
 
@@ -348,6 +544,10 @@ export default (function interactive(input) {
       return variables[x[1]]
     }
 
+    if (op === 'cell')
+      return rowScope[x[1]].value
+    if (has(conversions, op))
+      return conversion(x, depth, skip)
     if (op === 'if') {
       check(x.length === 4, 'if needs a boolean and two branches')
       const condition = expr(x[1], depth + 1, skip)
@@ -478,6 +678,40 @@ export default (function interactive(input) {
     return keys
   }
 
+  function repeatGroup(node, out) {
+    const keys = choices(node.fields, 6, 'fields')
+    const min = node.min ?? 0
+    const max = node.max ?? 8
+    check(Number.isInteger(min) && Number.isInteger(max) && min >= 0 && max >= 1 && max >= min && max <= 12, 'use 0–12 repeatable rows')
+    out.fields = node.fields.map((item) => {
+      known(item, 'id label required')
+      check(item.id !== 'id' && (item.required === undefined || typeof item.required === 'boolean'), 'use a unique field name and boolean required flag')
+      string(item.label, 80)
+      return item
+    })
+    out.min = min
+    out.max = max
+    const rows = edits[node.id] ?? []
+    check(Array.isArray(rows) && rows.length <= max, 'use a list of rows')
+    if (rows.length < min)
+      issue('Add more rows')
+    const ids = dictionary()
+    for (const row of rows) {
+      check(record(row) && !owns(ids, id(row.id)) && Object.keys(row).every(k => k === 'id' || owns(keys, k)), 'provide unique row IDs and named fields')
+      ids[row.id] = true
+      for (const field of node.fields) {
+        const value = string(row[field.id] ?? '', 120, true)
+        if (field.required && !value.trim())
+          issue('Required')
+      }
+    }
+
+    out.value = rows
+    variables[node.id] = rows
+    values[node.id] = rows
+    bindings[node.id] = 'list'
+  }
+
   function field(node, out) {
     const kind = node.kind
     const key = out.id
@@ -536,7 +770,11 @@ export default (function interactive(input) {
       for (const [index, option] of node.options.entries()) {
         const here = `${parent}.options[${index}]`
         path = here
-        known(option, 'label id recommended')
+        known(option, 'label id recommended caption resource')
+        if (option.resource !== undefined)
+          string(option.resource, 200, false, 'resource')
+        if (option.caption !== undefined)
+          string(option.caption, 200, false, 'caption')
         path = `${here}.label`
         string(option.label, 120)
         path = `${here}.recommended`
@@ -575,104 +813,1251 @@ export default (function interactive(input) {
     out.value = value
   }
 
-  function dataset(node, out) {
-    const keys = choices(node.columns, 8, 'columns')
-    const chart = node.kind === 'chart'
-    check(chart || node.plot === undefined, 'plot needs a chart', 'plot')
-    if (chart) {
-      check(has('bar stacked line area sparkline scatter', node.plot), 'choose a supported plot', 'plot')
-      check(node.columns.length >= 2, 'include X and Y columns', 'columns')
-      out.plot = node.plot
+  // Inspection surfaces consume only bounded snapshots. The renderer can resolve
+  // an opaque file ID in the current chat after an explicit local action.
+  function inspection(node, out) {
+    const { kind, id: key } = node
+    const state = owns(edits, key) ? edits[key] : {}
+    check(record(state), 'provide inspection controls')
+    const view = { controls: [], entries: [] }
+    out.inspect = view
+    out.value = values[key] = state
+
+    function spec(properties, controls) {
+      known(node, `id kind label help visible disabled tone ${properties}`)
+      known(state, controls)
     }
 
-    const rowKeys = choices(node.rows, limits.rows, 'rows')
-    rowsLeft -= node.rows.length
-    check(rowsLeft >= 0, 'use at most 200 rows per block', 'rows')
-    out.source = string(node.source, 300, false, 'source')
-    out.columns = node.columns
-    const location = path
-    node.columns.forEach((column, i) => {
-      const here = `${location}.columns[${i}]`
-      path = here
-      known(column, 'type id label unit')
-      path = `${here}.label`
-      string(column.label, 80)
-      path = `${here}.unit`
-      if (column.unit !== undefined)
-        string(column.unit, 24)
-      if (chart && i > 1)
-        check(column.unit === node.columns[1].unit, 'use the same unit for each series')
-      path = `${here}.type`
-      check(column.type === 'number' || (column.type === 'string' && (!chart || (i === 0 && node.plot !== 'scatter'))), 'declare numeric series and numeric scatter X')
+    function artifact(value) {
+      check(typeof value === 'string' && /^[\w-]{1,80}$/.test(value), 'supply a chat artifact ID')
+      return value
+    }
+
+    function list(items, limit) {
+      check(Array.isArray(items) && items.length && items.length <= limit && items.every(record), `provide 1–${limit} records`)
+      return items
+    }
+
+    function integer(value, min = 1, max = 1000000) {
+      check(Number.isInteger(value) && value >= min && value <= max, `use a whole number from ${min} to ${max}`)
+      return value
+    }
+
+    function range(field, fallback, min, max) {
+      const value = state[field] === undefined ? fallback : integer(state[field], min, max)
+      view.controls.push({
+        field,
+        value,
+        min,
+        max,
+      })
+      return value
+    }
+
+    function text(field) {
+      const value = state[field] === undefined ? '' : string(state[field], 160, true, field)
+      view.controls.push({ field, value })
+      return value
+    }
+
+    function choice(field, options) {
+      const unique = [...new Set(options)]
+      const value = state[field] === undefined ? unique[0] : state[field]
+      check(unique.includes(value), 'select an available option', field)
+      view.controls.push({ field, value, options: unique })
+      return value
+    }
+
+    function filePath(value) {
+      const name = string(value, 160)
+      const parts = name.split('/')
+      check(parts.length <= 10 && parts.every(p => p.trim() && p !== '.' && p !== '..') && !/[\r\n]/.test(name), 'use a relative display path')
+      return name
+    }
+
+    const foldable = []
+    const toggled = state.toggled === undefined ? [] : state.toggled
+    check(Array.isArray(toggled) && toggled.length <= 200, 'toggle at most 200 sections')
+    const indexed = []
+    const focus = state.focus
+    const query = has('sourceTree diff json logs media', kind) ? text('query').toLowerCase() : ''
+    const matches = value => value.toLowerCase().includes(query)
+    const selection = []
+
+    function add(entry, visible, summary) {
+      indexed.push(entry.id)
+      if (visible) {
+        view.entries.push(entry)
+        if (entry.id === focus) {
+          selection.push(focus)
+          view.selection = summary.slice(0, 500)
+        }
+      }
+    }
+
+    if (kind === 'sourceTree') {
+      spec('files', 'file focus through query toggled')
+      const files = list(node.files, 20)
+      const names = files.map(file => filePath(file.path))
+      check(new Set(names).size === names.length, 'use unique paths')
+      const file = choice('file', names)
+      view.breadcrumb = file.split('/').join(' › ')
+      let lineCount = 0
+      files.forEach((item, index) => {
+        known(item, 'path text start symbols artifact')
+        const start = item.start === undefined ? 1 : integer(item.start)
+        const lines = string(item.text, 12000, true).split('\n')
+        lineCount += lines.length
+        check(lineCount <= 200, 'provide excerpts of at most 200 lines in total')
+        const last = start + lines.length - 1
+        const currentFile = file === item.path
+        if (item.artifact !== undefined && artifact(item.artifact) && currentFile)
+          view.source = item.artifact
+        const symbols = item.symbols === undefined ? [] : list(item.symbols, 40)
+        const names = dictionary()
+        const hidden = []
+        for (const symbol of symbols) {
+          known(symbol, 'line name end')
+          const line = integer(symbol.line, start, last)
+          names[line] = string(symbol.name, 80)
+          if (symbol.end !== undefined) {
+            const end = integer(symbol.end, line + 1, last)
+            const mark = `${index}:${line}`
+            foldable.push(mark)
+            if (toggled.includes(mark))
+              hidden.push([line, end])
+          }
+        }
+
+        if (!currentFile)
+          return
+        const chosen = lines.findIndex((_, i) => focus === `${index}:${start + i}`)
+        const through = chosen < 0 ? undefined : range('through', start + chosen, start + chosen, last)
+        check(through !== undefined || state.through === undefined, 'select a starting line')
+        view.symbols = []
+        lines.forEach((line, i) => {
+          const n = start + i
+          const id = `${index}:${n}`
+          const symbol = names[n] || (/\.md$/i.test(file) && /^#{1,6} /.test(line) ? line.slice(0, 80) : '')
+          if (symbol)
+            view.symbols.push({ id, label: `${n} · ${symbol}` })
+          const folded = hidden.some(([first, end]) => n > first && n <= end)
+          const visible = query ? matches(line) || matches(symbol) || matches(String(n)) : !folded
+          const entry = {
+            id,
+            label: String(n),
+            text: line,
+            inRange: i >= chosen && n <= through,
+          }
+          if (foldable.includes(id))
+            entry.folded = toggled.includes(id)
+          add(entry, visible, id === focus ? `${file}#L${n}-L${through} · ${lines.slice(i, through - start + 1).join('\n')}` : '')
+        })
+      })
+      view.tree = names.map(name => ({ path: name, parts: name.split('/') }))
+    }
+    else if (kind === 'diff') {
+      spec('hunks', 'file focus query mode reviews review')
+      const hunks = list(node.hunks, 40)
+      const file = choice('file', ['', ...hunks.map(h => filePath(h.path))])
+      const mode = choice('mode', ['unified', 'split', 'inline'])
+      const reviews = state.reviews === undefined ? {} : state.reviews
+      check(record(reviews) && (state.review === undefined || typeof state.review === 'boolean'), 'provide a patch review draft')
+      const notes = []
+      for (const hunk of hunks) {
+        known(hunk, 'id path line severity before after')
+        const anchor = id(hunk.id)
+        check(!indexed.includes(anchor), 'use unique hunk IDs')
+        const label = `${hunk.path}#L${integer(hunk.line)} · ${string(hunk.severity, 32)}`
+        const before = string(hunk.before, 6000, true)
+        const after = string(hunk.after, 6000, true)
+        const entry = {
+          id: anchor,
+          label,
+          before,
+          after,
+          mode,
+        }
+        if (owns(reviews, anchor)) {
+          const review = reviews[anchor]
+          check(record(review), 'use a hunk review')
+          known(review, 'decision note')
+          if (review.decision !== undefined)
+            check(review.decision === 'accept' || review.decision === 'reject', 'accept or reject the hunk')
+          if (review.note !== undefined)
+            string(review.note, 300, true)
+          if (review.decision || review.note)
+            notes.push(`${label} [${anchor}] · ${review.decision || 'comment'} ${review.note || ''}`.trim())
+        }
+
+        add(entry, (!file || hunk.path === file) && matches(label + before + after), `${label} [${anchor}]\n− ${before}\n+ ${after}`)
+      }
+
+      check(Object.keys(reviews).every(k => indexed.includes(k)), 'review existing hunks')
+      if (state.review && notes.length)
+        view.review = notes.join('\n')
+    }
+    else if (kind === 'json') {
+      spec('payload compare hints', 'toggled focus query')
+      check(owns(node, 'payload'), 'supply a JSON payload')
+      const hints = node.hints === undefined ? {} : node.hints
+      check(record(hints), 'key hints by JSON pointer')
+      for (const hint of Object.values(hints))
+        string(hint, 120)
+      const compare = owns(node, 'compare')
+      const nested = value => record(value) || Array.isArray(value)
+
+      function visit(value, before, pointer, depth, shown) {
+        check(indexed.length < 200 && depth <= 10 && pointer.length <= 240, 'shorten the JSON tree')
+        for (const item of [value, before]) {
+          if (typeof item === 'string')
+            string(item, 12000, true)
+          if (typeof item === 'number')
+            check(number(item), 'supply finite, bounded numbers')
+        }
+
+        const id = String(indexed.length)
+        const keys = [...new Set([value, before].flatMap(v => nested(v) ? Object.keys(v) : []))]
+        const expandable = keys.length > 0
+        const collapsed = (depth > 0) !== toggled.includes(id)
+        const display = v => nested(v) ? (Array.isArray(v) ? `[${v.length}]` : `{${Object.keys(v).length}}`) : JSON.stringify(v) ?? '—'
+        const content = display(value)
+        const label = `${pointer || '$'} · ${value === null ? 'null' : Array.isArray(value) ? 'array' : value === undefined ? 'removed' : typeof value}`
+        const entry = {
+          id,
+          label,
+          depth,
+          text: content,
+        }
+        if (owns(hints, pointer))
+          entry.hint = hints[pointer]
+        if (compare && display(before) !== content)
+          entry.previous = display(before)
+        const large = content.length > 120 || entry.previous?.length > 120
+        if (expandable || large) {
+          foldable.push(id)
+          entry.folded = expandable ? collapsed : !toggled.includes(id)
+          if (large && entry.folded) {
+            entry.text = `${content.slice(0, 100)}…`
+            if (entry.previous)
+              entry.previous = `${entry.previous.slice(0, 100)}…`
+          }
+        }
+
+        if (focus === id && (!large || !entry.folded))
+          entry.copy = JSON.stringify(value === undefined ? before : value, null, 2)
+        add(entry, query ? matches(pointer) || matches(content) : shown, `${label} · ${entry.text}`)
+        for (const name of keys) {
+          string(name, 100, true)
+          visit(nested(value) && owns(value, name) ? value[name] : undefined, nested(before) && owns(before, name) ? before[name] : undefined, `${pointer}/${name.replace(/~/g, '~0').replace(/\//g, '~1')}`, depth + 1, shown && !collapsed)
+        }
+      }
+
+      visit(node.payload, node.compare, '', 0, true)
+    }
+    else if (kind === 'logs') {
+      spec('events', 'focus query severity attempt from to mode')
+      const events = list(node.events, 100)
+      const severity = choice('severity', ['', ...events.map(e => string(e.severity, 24))])
+      const attempt = choice('attempt', ['', ...events.map(e => e.attempt === undefined ? '' : string(e.attempt, 32))])
+      const from = text('from')
+      const to = text('to')
+      const mode = choice('mode', ['timeline', 'group', 'compare'])
+      const groups = new Map()
+      events.forEach((event, index) => {
+        known(event, 'time text severity attempt evidence artifact')
+        const time = string(event.time, 40)
+        const message = string(event.text, 3000)
+        const entry = { id: String(index), label: [time, event.severity, event.attempt].filter(Boolean).join(' · '), text: message }
+        if (event.evidence !== undefined)
+          entry.evidence = string(event.evidence, 3000)
+        if (event.artifact !== undefined)
+          entry.source = artifact(event.artifact)
+        const visible = (!severity || event.severity === severity) && (!attempt || event.attempt === attempt)
+          && (!from || time >= from) && (!to || time <= to) && matches(`${entry.label} ${message} ${entry.evidence || ''}`)
+        if (visible && mode !== 'timeline') {
+          const groupKey = JSON.stringify([event.severity, message])
+          const previous = groups.get(groupKey)
+          if (previous) {
+            previous.count++
+            previous.related.push(entry)
+            indexed.push(entry.id)
+            return
+          }
+
+          groups.set(groupKey, entry)
+          entry.related = []
+          entry.count = 1
+          entry.folded = (mode === 'group') !== toggled.includes(entry.id)
+        }
+
+        add(entry, visible, `${entry.label} · ${message}`)
+      })
+      foldable.push(...indexed)
+    }
+    else if (kind === 'media') {
+      spec('artifact cues pages', 'focus query page start end')
+      view.artifact = artifact(node.artifact)
+      if (node.pages !== undefined) {
+        check(node.cues === undefined && state.start === undefined && state.end === undefined, 'use either PDF pages or timed captions')
+        view.controls.pop()
+        check(state.query === undefined, 'provide a transcript for search')
+        view.page = range('page', 1, 1, integer(node.pages, 1, 10000))
+        view.selection = `${view.artifact} · p. ${view.page}`
+      }
+      else {
+        check(state.page === undefined, 'provide a PDF page count')
+        const cues = node.cues === undefined ? [] : list(node.cues, 100)
+        let previous = -1
+        cues.forEach((cue, index) => {
+          known(cue, 'at text')
+          previous = integer(cue.at, previous + 1, 86400)
+          const caption = string(cue.text, 500)
+          add({
+            id: String(index),
+            label: `${cue.at}s`,
+            at: cue.at,
+            text: caption,
+          }, matches(caption), caption)
+        })
+        view.cues = cues
+        const cue = cues.find((_, index) => String(index) === focus)
+        view.start = range('start', cue?.at ?? 0, 0, 86400)
+        if (cue && cue.at !== view.start) {
+          selection.length = 0
+          delete view.selection
+        }
+
+        view.end = range('end', view.start, view.start, 86400)
+        view.selection = `${view.artifact} · ${view.start}s–${view.end}s ${view.selection || ''}`.trim()
+      }
+    }
+    else {
+      spec(kind === 'visual' ? 'artifact before' : '', `${kind === 'visual' ? 'mode split zoom panX panY image' : ''} x y width height note`)
+      if (kind === 'visual') {
+        view.artifact = artifact(node.artifact)
+        if (node.before !== undefined) {
+          view.before = artifact(node.before)
+          view.mode = choice('mode', ['wipe', 'overlay', 'split'])
+          view.split = range('split', 50, 0, 100)
+          view.image = choice('image', [view.artifact, view.before])
+        }
+        else {
+          check(state.mode === undefined && state.split === undefined && state.image === undefined, 'supply a before image')
+          view.image = view.artifact
+        }
+
+        view.zoom = range('zoom', 100, 100, 400)
+        view.panX = range('panX', 50, 0, 100)
+        view.panY = range('panY', 50, 0, 100)
+      }
+
+      const x = range('x', 0, 0, 99)
+      const y = range('y', 0, 0, 99)
+      const width = range('width', 100 - x, 1, 100 - x)
+      const height = range('height', 100 - y, 1, 100 - y)
+      const note = text('note')
+      view.region = {
+        x,
+        y,
+        width,
+        height,
+      }
+      view.selection = `${view.image || ''} · x ${x}%, y ${y}% · ${width}% × ${height}% ${note}`.trim()
+    }
+
+    check(focus === undefined || indexed.includes(focus), 'select an existing entry')
+    check(toggled.every(mark => foldable.includes(mark)), 'toggle an existing section')
+    bindings[key] = 'record'
+    out.selected = selection
+    variables[key] = { selected: selection, count: view.entries.length, total: indexed.length }
+  }
+
+  // Row expressions can only read already computed cells. Time calculations
+  // always use an explicit offset, including on hosts with no Intl database.
+  const datasets = dictionary()
+  const measures = {
+    ms: ['time', 1],
+    s: ['time', 1000],
+    min: ['time', 60000],
+    h: ['time', 3600000],
+    d: ['time', 86400000],
+    mm: ['length', 0.001],
+    cm: ['length', 0.01],
+    m: ['length', 1],
+    km: ['length', 1000],
+    mi: ['length', 1609.344],
+    ft: ['length', 0.3048],
+    in: ['length', 0.0254],
+    g: ['mass', 1],
+    kg: ['mass', 1000],
+    lb: ['mass', 453.59237],
+    B: ['bytes', 1],
+    KiB: ['bytes', 1024],
+    MiB: ['bytes', 1048576],
+    GiB: ['bytes', 1073741824],
+  }
+
+  function zoneOffset(zone) {
+    if (zone === 'Z' || zone === 'UTC')
+      return 0
+    const parts = typeof zone === 'string' && /^(?:UTC)?([+-])(0\d|1[0-4]):([0-5]\d)$/.exec(zone)
+    if (!parts || (parts[2] === '14' && parts[3] !== '00'))
+      return null
+    return (parts[1] === '-' ? -1 : 1) * (Number(parts[2]) * 60 + Number(parts[3])) * 60000
+  }
+
+  function instant(text) {
+    const parts = typeof text === 'string' && /^(\d{4}-\d\d-\d\d)T([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d)(?:\.(\d{3}))?)?(Z|[+-]\d\d:\d\d)$/.exec(text)
+    if (!parts)
+      return null
+    const offset = zoneOffset(parts[6])
+    const stamp = Date.parse(`${parts[1]}T${parts[2]}:${parts[3]}:${parts[4] || '00'}.${parts[5] || '000'}Z`)
+    if (offset === null || !Number.isFinite(stamp) || new Date(stamp).toISOString().slice(0, 10) !== parts[1])
+      return null
+    return stamp - offset
+  }
+
+  function rounded(value) {
+    return Math.round(value * 1e6) / 1e6
+  }
+
+  function conversion(x, depth, skip) {
+    const [op, left, right, unit] = x
+    const fail = () => skip ? null : issue('Check the date, unit or range')
+    const a = expr(left, depth + 1, skip)
+    if (op === 'exchange') {
+      check(x.length === 3 && record(right), 'provide rate metadata')
+      known(right, 'from to rate source at')
+      check(/^[A-Z]{3}$/.test(string(right.from, 3)) && /^[A-Z]{3}$/.test(string(right.to, 3)) && right.from !== right.to, 'use two currency codes')
+      check(number(right.rate) && right.rate > 0 && instant(right.at) !== null, 'provide a positive rate and timestamp')
+      string(right.source, 200)
+      return number(a) && number(a * right.rate) ? rounded(a * right.rate) : fail()
+    }
+
+    const b = expr(right, depth + 1, skip)
+    if (op === 'convert') {
+      check(x.length === 4 && owns(measures, string(right, 10)) && owns(measures, string(unit, 10)) && measures[right][0] === measures[unit][0], 'use compatible units')
+      const result = a * measures[right][1] / measures[unit][1]
+      return number(a) && number(result) ? rounded(result) : fail()
+    }
+
+    const start = instant(a)
+    if (op === 'duration' || op === 'dateAdd') {
+      check(x.length === 4 && has('ms s min h d', string(unit, 3)), 'use a time unit')
+      const scale = measures[unit][1]
+      if (op === 'duration') {
+        const end = instant(b)
+        const result = (end - start) / scale
+        return start !== null && end !== null && number(result) ? rounded(result) : fail()
+      }
+
+      const result = start + b * scale
+      return start !== null && number(b) && result >= -62167219200000 && result < 253402300800000 ? new Date(result).toISOString() : fail()
+    }
+
+    check(op === 'zoned' ? x.length === 3 : x.length === 4 && has('year month day hour', string(unit, 5)), 'choose a date grouping')
+    const offset = zoneOffset(b)
+    if (start === null || offset === null)
+      return fail()
+    const label = new Date(start + offset).toISOString()
+    if (label.length !== 24)
+      return fail()
+    if (op === 'zoned')
+      return label.slice(0, -1) + (offset ? b.slice(-6) : 'Z')
+    return label.slice(0, {
+      year: 4,
+      month: 7,
+      day: 10,
+      hour: 13,
+    }[unit])
+  }
+
+  function percentile(values, p) {
+    const sorted = [...values].sort((a, b) => a - b)
+    const index = (sorted.length - 1) * p / 100
+    const low = sorted[Math.floor(index)]
+    return low + (sorted[Math.ceil(index)] - low) * (index % 1)
+  }
+
+  function sortedRows(rows, index, descending) {
+    return [...rows].sort((a, b) => {
+      const left = a.cells[index]
+      const right = b.cells[index]
+      if (left === right)
+        return 0
+      if (left === null || right === null)
+        return left === null ? 1 : -1
+      return (left < right ? -1 : 1) * (descending ? -1 : 1)
     })
-    path = location
+  }
+
+  function columnIndex(columns, key) {
+    id(key)
+    const index = columns.findIndex(c => c.id === key)
+    check(index >= 0, 'use an existing column')
+    return index
+  }
+
+  // Transformations never fan out. A left lookup keeps the first matching
+  // row in stable order. Group and pivot appear beside the original rows.
+  function transformRows(steps, columns, rows) {
+    check(Array.isArray(steps) && steps.length <= 8, 'use at most eight transforms')
+    for (const step of steps) {
+      check(record(step), 'provide a transformation')
+      const op = string(step.op, 16)
+      check(has('filter sort search dedupe join', op), 'choose filter, sort, search, dedupe or join')
+      if (op === 'search') {
+        known(step, 'op value')
+        const query = evaluate(step.value, 'string', 'value')?.toLowerCase()
+        rows = rows.filter(row => row.cells.some(cell => cell !== null && String(cell).toLowerCase().includes(query ?? '')))
+        continue
+      }
+
+      const j = columnIndex(columns, step.column)
+      if (op === 'join') {
+        known(step, 'op column from key take as')
+        const other = earlierData(step.from)
+        check(other && columns.length < 8, 'join an earlier table within the column limit')
+        const key = columnIndex(other.columns, step.key)
+        const take = columnIndex(other.columns, step.take)
+        const as = id(step.as)
+        check(columns[j].type === other.columns[key].type && !columns.some(col => col.id === as), 'match key types and choose a new column ID')
+        const { type, label, unit } = other.columns[take]
+        columns.push({
+          id: as,
+          type,
+          label,
+          unit,
+        })
+        rows = rows.map((row) => {
+          const match = row.cells[j] === null ? undefined : other.rows.find(r => row.cells[j] === r.cells[key])
+          return { ...row, cells: [...row.cells, match?.cells[take] ?? null] }
+        })
+      }
+      else if (op === 'filter') {
+        known(step, 'op column test value')
+        check(has('eq gt lt', string(step.test, 2)), 'use eq, gt or lt')
+        const match = evaluate(step.value, columns[j].type)
+        rows = rows.filter((row) => {
+          const value = row.cells[j]
+          if (step.test === 'eq')
+            return value === match
+          return value !== null && match !== null && (step.test === 'gt' ? value > match : value < match)
+        })
+      }
+      else if (op === 'sort') {
+        known(step, 'op column descending')
+        check(step.descending === undefined || typeof step.descending === 'boolean', 'use boolean descending')
+        rows = sortedRows(rows, j, step.descending)
+      }
+      else {
+        known(step, 'op column')
+        const unique = new Set()
+        rows = rows.filter(({ cells }) => {
+          if (unique.has(cells[j]))
+            return false
+          unique.add(cells[j])
+          return true
+        })
+      }
+    }
+
+    return rows
+  }
+
+  function aggregate(rows, columns, spec) {
+    check(record(spec), 'provide an aggregation')
+    known(spec, 'op by pivot column p')
+    const { op, p } = spec
+    check(has('sum count min max mean percentile', string(op, 12)), 'choose a supported aggregation')
+    check(op === 'percentile' ? number(p) && p >= 0 && p <= 100 : p === undefined, 'provide p from 0 to 100 for percentile')
+    const value = columnIndex(columns, spec.column)
+    check(columns[value].type === 'number' || op === 'count', 'aggregate numeric values')
+    const by = spec.by === undefined ? -1 : columnIndex(columns, spec.by)
+    const pivot = spec.pivot === undefined ? -1 : columnIndex(columns, spec.pivot)
+    const groups = new Map()
+    const headings = new Set()
+    const all = []
+
+    function summarize(numbers) {
+      if (op === 'count')
+        return numbers.length
+      if (!numbers.length)
+        return null
+      if (op === 'min')
+        return Math.min(...numbers)
+      if (op === 'max')
+        return Math.max(...numbers)
+      if (op === 'percentile')
+        return rounded(percentile(numbers, p))
+      const total = numbers.reduce((a, b) => a + b, 0)
+      const result = op === 'mean' ? total / numbers.length : total
+      return number(result) ? rounded(result) : issue('Out of range')
+    }
+
+    for (const { cells } of rows) {
+      const key = cells[by] ?? null
+      const heading = cells[pivot] ?? null
+      headings.add(heading)
+      if (!groups.has(key))
+        groups.set(key, new Map())
+      const group = groups.get(key)
+      if (!group.has(heading))
+        group.set(heading, [])
+      if (cells[value] !== null) {
+        group.get(heading).push(cells[value])
+        all.push(cells[value])
+      }
+    }
+
+    const truncated = groups.size * headings.size > 400
+    if (truncated)
+      issue('Narrow the pivot to 400 cells')
+    return {
+      spec,
+      total: summarize(all),
+      headings: [...headings],
+      groups: truncated ? [] : [...groups].map(([key, group]) => ({ key, cells: [...headings].map(h => summarize(group.get(h) ?? [])) })),
+    }
+  }
+
+  function gridChanges(state, rowKeys, columns, out) {
+    const changes = new Map()
+    out.review = []
+
+    function apply(list, pending) {
+      check(Array.isArray(list) && list.length <= 100, 'limit grid changes to 100 cells')
+      const applied = new Set()
+      for (const change of list) {
+        check(record(change), 'provide a cell change')
+        known(change, 'column row value')
+        const column = columns[columnIndex(columns, change.column)]
+        const key = `${id(change.row)}.${column.id}`
+        check(column.editable && owns(rowKeys, change.row) && !applied.has(key), 'choose a unique editable cell')
+        applied.add(key)
+        const raw = string(change.value, 200, true)
+        const value = column.type === 'number' ? (/^-?\d+(?:[.,]\d+)?$/.test(raw) ? Number(raw.replace(',', '.')) : null) : raw
+        const valid = column.type === 'number'
+          ? number(value) && value >= (column.min ?? -1e12) && value <= (column.max ?? 1e12)
+          : !column.required || !!raw.trim()
+        if (pending) {
+          if (!valid)
+            issue(`Check ${change.row} · ${column.label}`)
+          out.review.push({ ...change, valid })
+        }
+        else {
+          check(valid, 'correct invalid cells before committing')
+          changes.set(key, value)
+        }
+      }
+    }
+
+    if (state.committed !== undefined)
+      apply(state.committed, false)
+    if (state.pending !== undefined)
+      apply(state.pending, true)
+    return changes
+  }
+
+  function earlierData(key) {
+    const data = datasets[id(key)]
+    check(data, 'use an earlier table or chart')
+    if (reads)
+      reads[key] = true
+    return data
+  }
+
+  function dataset(node, out) {
     const state = owns(edits, node.id) ? edits[node.id] : {}
     check(record(state), 'provide table controls')
-    known(state, 'query sort descending selected filter')
-    if (state.query !== undefined)
-      string(state.query, 200, true)
-    if (state.filter !== undefined) {
-      check(record(state.filter) && owns(keys, id(state.filter.column)), 'choose an existing filter column')
-      known(state.filter, 'column value')
-      string(state.filter.value, 200, true)
+    known(state, 'query sort descending selected filter hidden collapsed trace zoom drill pending committed aggregate')
+    const inherited = node.from === undefined ? null : earlierData(node.from)
+    if (inherited)
+      check(node.columns === undefined && node.rows === undefined && node.source === undefined, 'use from without inline data')
+    const chart = node.kind === 'chart'
+    const columns = inherited
+      ? inherited.columns.map(({
+          id,
+          type,
+          unit,
+          label,
+        }) => ({
+          id,
+          type,
+          unit,
+          label,
+        }))
+      : node.columns
+    choices(columns, 8, 'columns')
+    const rows = inherited ? inherited.rows : node.rows
+    const rowKeys = inherited ? inherited.keys : choices(rows, limits.rows, 'rows')
+    rowsLeft -= rows.length
+    check(rowsLeft >= 0, 'use at most 200 rows per block', 'rows')
+    out.source = string(inherited ? inherited.source : node.source, 300, false, 'source')
+    const location = path
+    columns.forEach((column, i) => {
+      const here = `${location}.columns[${i}]`
+      path = here
+      known(column, 'type id label unit editable min max required formula')
+      string(column.label, 80, false, 'label')
+      if (column.unit !== undefined)
+        string(column.unit, 24, false, 'unit')
+      check(typeof column.type === 'string' && has('string number', column.type), 'declare string or number', 'type')
+      if (column.editable !== undefined)
+        check(column.editable === true && !chart && column.formula === undefined, 'edit ordinary table columns', 'editable')
+      if (column.min !== undefined || column.max !== undefined)
+        check(column.editable && column.type === 'number' && number(column.min ?? -1e12) && number(column.max ?? 1e12) && (column.min ?? -1e12) <= (column.max ?? 1e12), 'check numeric editing bounds')
+      if (column.required !== undefined)
+        check(column.editable && column.type === 'string' && typeof column.required === 'boolean', 'require editable strings')
+    })
+    path = location
+    const changes = gridChanges(state, rowKeys, columns, out)
+    const evaluated = inherited
+      ? rows
+      : rows.map((row, i) => {
+          path = `${location}.rows[${i}]`
+          known(row, 'id cells')
+          check(Array.isArray(row.cells) && row.cells.length === columns.length, 'match column count', 'cells')
+          rowScope = dictionary()
+          const cells = row.cells.map((cell, j) => {
+            path = `${location}.rows[${i}].cells[${j}]`
+            const column = columns[j]
+            const key = `${row.id}.${column.id}`
+            if (column.formula !== undefined)
+              check(cell === null, 'use null placeholders for formula columns')
+            const initial = evaluate(column.formula === undefined ? cell : column.formula, column.type)
+            const value = changes.has(key) ? changes.get(key) : initial
+            rowScope[column.id] = { value, type: column.type }
+            const review = out.review.find(change => change.row === row.id && change.column === column.id)
+            if (review)
+              review.before = value
+            return value
+          })
+          rowScope = undefined
+          path = location
+          return { id: row.id, cells }
+        })
+    out.columns = [...columns]
+    let view = node.transform === undefined ? evaluated : transformRows(node.transform, out.columns, evaluated)
+    const owner = node.link === undefined ? null : earlierData(node.link)
+    if (owner) {
+      check(!owner.link && state.selected === undefined && Object.keys(rowKeys).every(k => owns(owner.keys, k)), 'link matching IDs directly to one selection owner')
+      out.selectionId = node.link
+      out.locked = owner.locked
     }
 
-    if (state.sort !== undefined)
-      check(owns(keys, id(state.sort)), 'choose an existing sort column')
+    if (node.linkedFilter !== undefined)
+      check(owner && typeof node.linkedFilter === 'boolean', 'linkedFilter requires link')
+    const selected = owner ? owner.selected : state.selected === undefined ? [] : state.selected
+    check(owner || (Array.isArray(selected) && selected.length <= Object.keys(rowKeys).length && selected.every((v, i) => typeof v === 'string' && owns(rowKeys, v) && selected.indexOf(v) === i)), 'select unique rows')
+    out.selected = selected.filter(key => owns(rowKeys, key))
+    out.total = evaluated.length
+    const query = state.query === undefined ? '' : string(state.query, 200, true).toLowerCase()
+    const filter = state.filter
+    if (filter !== undefined) {
+      check(record(filter), 'provide a filter')
+      known(filter, 'column value')
+      string(filter.value, 200, true)
+      const j = columnIndex(out.columns, filter.column)
+      view = view.filter(row => String(row.cells[j]) === filter.value)
+    }
+
+    if (query)
+      view = view.filter(row => row.cells.some(cell => cell !== null && String(cell).toLowerCase().includes(query)))
     if (state.descending !== undefined)
       check(typeof state.descending === 'boolean', 'supply a sort direction')
-    const selected = state.selected === undefined ? [] : state.selected
-    check(Array.isArray(selected) && selected.length <= node.rows.length && selected.every((v, i) => typeof v === 'string' && owns(rowKeys, v) && selected.indexOf(v) === i), 'select unique rows')
-    const columns = node.columns.map(column => column.id)
-    const filter = state.filter
-    const query = (state.query || '').toLowerCase()
-    const rows = node.rows.map((row, i) => {
-      const parent = path
-      path += `.rows[${i}]`
-      known(row, 'id cells')
-      check(Array.isArray(row.cells) && row.cells.length === columns.length, 'match column count', 'cells')
-      const cells = row.cells.map((cell, j) => {
-        path = `${parent}.rows[${i}].cells[${j}]`
-        const value = evaluate(cell, node.columns[j].type)
-        if (value === null && chart)
-          return issue('Missing input')
-        if (chart && j > 0 && value < 0)
-          return issue('Out of range')
-        return value
-      })
-      path = parent
-      return { id: row.id, cells }
-    })
-    out.rows = rows.filter(row =>
-      (!filter || String(row.cells[columns.indexOf(filter.column)]) === filter.value)
-      && (!query || row.cells.some(cell => String(cell).toLowerCase().includes(query))))
-    if (state.sort) {
-      const index = columns.indexOf(state.sort)
-      out.rows.sort((a, b) => {
-        const left = a.cells[index]
-        const right = b.cells[index]
-        if (left === right)
-          return 0
-        if (left === null || right === null)
-          return left === null ? 1 : -1
-        return (left < right ? -1 : 1) * (state.descending ? -1 : 1)
-      })
+    if (state.sort !== undefined)
+      view = sortedRows(view, columnIndex(out.columns, state.sort), state.descending)
+    if (state.drill !== undefined)
+      check(typeof state.drill === 'boolean', 'use boolean drill')
+    if (selected.length && (state.drill || node.linkedFilter))
+      view = view.filter(row => selected.includes(row.id))
+    out.rows = view
+    if (chart) {
+      chartScene(node, out, rowKeys, state)
+    }
+    else {
+      for (const key of ['plot', 'annotations', 'targetLine', 'edges', 'zone'])
+        check(node[key] === undefined, 'use with chart', key)
+      check(state.hidden === undefined && state.collapsed === undefined && state.trace === undefined && state.zoom === undefined, 'use chart controls on a chart')
     }
 
-    out.total = rows.length
+    if (node.aggregate !== undefined)
+      out.analysis = aggregate(out.rows, out.columns, node.aggregate)
+    if (state.aggregate !== undefined)
+      out.analysis = aggregate(out.rows, out.columns, state.aggregate)
     out.value = state
     values[node.id] = state
     bindings[node.id] = 'record'
-    variables[node.id] = { selected, count: out.rows.length, total: rows.length }
+    variables[node.id] = {
+      selected: out.selected,
+      count: out.rows.length,
+      total: evaluated.length,
+      result: out.analysis?.total ?? null,
+    }
+    datasets[node.id] = {
+      rows: out.rows,
+      columns: out.columns,
+      source: out.source,
+      keys: rowKeys,
+      selected: out.selected,
+      link: node.link,
+      locked: !!out.disabled,
+    }
+    if (out.review.length)
+      issue('Commit or discard pending cells')
+  }
+
+  // Coordinates use a fixed logical width. The tuple format keeps even dense
+  // plots within the preview envelope. Labels and paint are separate so the
+  // native clients never interpret authored SVG, paths or CSS.
+  function chartScene(node, out, rowKeys, state) {
+    const { columns, selected } = out
+    const plot = string(node.plot, 24, false, 'plot')
+    const schedule = has('calendar timeline gantt', plot)
+    const graph = has('graph architecture sequence', plot)
+    const metric = has('line bar stacked scatter area sparkline multiples heatmap distribution box histogram waterfall funnel treemap composition band', plot)
+    check(metric || graph || schedule, 'choose a supported plot', 'plot')
+    out.plot = plot
+    if (metric) {
+      check(columns.length >= 2 && (plot !== 'scatter' || columns[0].type === 'number'), 'include X and Y columns and numeric scatter X', 'columns')
+      if (has('histogram waterfall funnel treemap', plot))
+        check(columns.length === 2, 'use a label and one series', 'columns')
+      if (plot === 'band')
+        check(columns.length === 4, 'use X, lower, estimate, upper', 'columns')
+      columns.slice(1).forEach((col, i) => {
+        check(col.unit === columns[1].unit, 'use the same unit for each series', `columns[${i + 1}].unit`)
+        check(col.type === 'number', 'declare numeric series', `columns[${i + 1}].type`)
+      })
+    }
+    else if (schedule) {
+      check(columns.length === 3 && columns.every(c => c.type === 'string'), 'use label, start and end timestamp strings')
+      check(zoneOffset(node.zone) !== null, 'provide UTC or a signed offset', 'zone')
+      out.zone = node.zone
+    }
+    else {
+      check(columns[0].type === 'string', 'provide node labels')
+    }
+
+    check(schedule || node.zone === undefined, 'zone needs a schedule')
+    const target = node.targetLine
+    if (target !== undefined) {
+      check(has('line bar stacked scatter area sparkline band', plot) && number(target), 'use a numeric target on a Cartesian plot')
+      out.targetLine = target
+    }
+
+    if (node.annotations !== undefined) {
+      check(Array.isArray(node.annotations) && node.annotations.length <= 20, 'use up to 20 annotations')
+      out.annotations = node.annotations.map((annotation) => {
+        check(record(annotation) && owns(rowKeys, id(annotation.row)), 'choose an existing annotation row')
+        known(annotation, 'row label')
+        string(annotation.label, 120)
+        return annotation
+      })
+    }
+
+    if (state.zoom !== undefined)
+      check([1, 2, 4].includes(state.zoom), 'zoom 1, 2 or 4 times')
+    const hidden = state.hidden === undefined ? [] : state.hidden
+    check(Array.isArray(hidden) && hidden.length < columns.length && hidden.every((key, i) => columnIndex(columns, key) > 0 && hidden.indexOf(key) === i), 'hide unique series')
+    const series = columns.map((col, i) => i).slice(1).filter(i => !hidden.includes(columns[i].id))
+    out.toggleSeries = metric && columns.length > 2 && plot !== 'band'
+    check(!hidden.length || (out.toggleSeries && series.length), 'keep a visible series')
+    const edges = node.edges === undefined ? [] : node.edges
+    check(Array.isArray(edges) && edges.length <= 100 && (graph || schedule || !edges.length), 'use up to 100 dependency edges')
+    for (const pair of edges)
+      check(Array.isArray(pair) && pair.length === 2 && pair[0] !== pair[1] && pair.every(key => owns(rowKeys, id(key))), 'connect existing, different row IDs')
+    if (edges.length)
+      out.edges = edges
+
+    function reachable(seeds, reverse) {
+      const reached = new Set()
+      const queue = [...seeds]
+      while (queue.length) {
+        const key = queue.pop()
+        for (const edge of edges) {
+          const next = edge[reverse ? 0 : 1]
+          if (edge[reverse ? 1 : 0] === key && !reached.has(next)) {
+            reached.add(next)
+            queue.push(next)
+          }
+        }
+      }
+
+      return [...reached]
+    }
+
+    if (state.collapsed !== undefined) {
+      const roots = state.collapsed
+      check(edges.length && Array.isArray(roots) && roots.length <= limits.rows && roots.every((key, i) => owns(rowKeys, id(key)) && roots.indexOf(key) === i), 'collapse existing nodes')
+      const descendants = reachable(roots, false)
+      out.rows = out.rows.filter(row => roots.includes(row.id) || !descendants.includes(row.id))
+    }
+
+    if (state.trace !== undefined)
+      check(edges.length && typeof state.trace === 'boolean', 'trace dependencies')
+    if (state.trace)
+      out.related = [...new Set([...reachable(selected, true), ...reachable(selected, false)])]
+    const rows = out.rows
+    if (!rows.length)
+      return
+    if (rows.some(row => row.cells.includes(null)))
+      return issue('Missing input')
+    const data = rows.map(row => row.cells)
+    const n = rows.length
+    const width = 480
+    const step = width / n
+    const scene = {
+      height: 180,
+      marks: [],
+      labels: [],
+      notes: [],
+    }
+    const marks = scene.marks
+
+    function rect(row, color, x, y, w, h, opacity = 1) {
+      marks.push(['r', row, color, opacity, x, y, w, h])
+    }
+
+    function dot(row, color, x, y) {
+      marks.push(['d', row, color, 1, x, y])
+    }
+
+    function line(color, points, alpha = 1) {
+      marks.push(['l', -1, color, alpha, ...points])
+    }
+
+    function label(x, y, text, max = 14) {
+      const chars = Array.from(String(text))
+      scene.labels.push([x, y, chars.length <= max ? String(text) : `${chars.slice(0, max - 1).join('')}…`])
+    }
+
+    function arrow(from, to, color) {
+      const [x, y] = to
+      const angle = Math.atan2(y - from[1], x - from[0])
+      const wing = offset => [x - 7 * Math.cos(angle + offset), y - 7 * Math.sin(angle + offset)]
+      line(color, [...from, x, y, ...wing(-0.5), x, y, ...wing(0.5)])
+    }
+
+    const links = edges.map(pair => pair.map(key => rows.findIndex(row => row.id === key))).filter(pair => !pair.includes(-1))
+    const primary = data.map(cells => cells[1])
+    if (graph || schedule) {
+      const times = schedule ? data.map(cells => [instant(cells[1]), instant(cells[2])]) : []
+      if (schedule && times.some(([a, b]) => a === null || b === null || b < a))
+        return issue('Use valid timestamps in start–end order')
+      const positions = []
+      const ends = []
+      const order = []
+      const level = []
+      const duration = []
+      const parent = []
+      // Longest dependency chain by work duration, independent of lane order.
+      for (let k = 0; k < n; k++) {
+        const i = data.findIndex((_, j) => !order.includes(j) && links.every(([a, b]) => b !== j || order.includes(a)))
+        if (i < 0)
+          break
+        const inputs = links.filter(pair => pair[1] === i).map(pair => pair[0])
+        const first = inputs.sort((a, b) => duration[b] - duration[a])[0]
+        parent[i] = first
+        duration[i] = (duration[first] || 0) + (schedule ? times[i][1] - times[i][0] : 1)
+        level[i] = 1 + Math.max(-1, ...inputs.map(a => level[a]))
+        order.push(i)
+      }
+
+      if (schedule && links.length) {
+        check(order.length === n, 'remove circular schedule dependencies')
+        out.critical = []
+        // Prefer terminal milestones when several jobs finish together.
+        const finish = Math.max(...duration)
+        let index = order.filter(i => duration[i] === finish).at(-1)
+        while (index !== undefined) {
+          out.critical.unshift(rows[index].id)
+          index = parent[index]
+        }
+      }
+
+      if (plot === 'calendar') {
+        const offset = zoneOffset(node.zone)
+        const days = times.map(([start]) => Math.floor((start + offset) / 86400000))
+        const weeks = [...new Set(days.map(day => day - ((day + 4) % 7 + 7) % 7))].sort((a, b) => a - b)
+        const w = width / 7
+        const counts = new Map()
+        const weekHeight = []
+        for (let j = 0; j < 7; j++)
+          label((j + 0.5) * w, 10, ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][j])
+        let top = 24
+        for (const week of weeks) {
+          const lines = Math.max(...days.slice().filter(day => day >= week && day < week + 7).map(day => days.filter(d => d === day).length))
+          weekHeight.push(top)
+          for (let j = 0; j < 7; j++)
+            label((j + 0.5) * w, top + 8, new Date((week + j) * 86400000).toISOString().slice(5, 10))
+          top += 26 + lines * 20
+        }
+
+        days.forEach((day, i) => {
+          const j = weeks.findIndex(week => day >= week && day < week + 7)
+          const line = counts.get(day) || 0
+          const x = (day - weeks[j]) * w
+          const y = weekHeight[j] + 18 + line * 20
+          rect(i, 0, x + 1, y, w - 2, 18, 0.22)
+          label(x + w / 2, y + 9, data[i][0], 8)
+          counts.set(day, line + 1)
+        })
+        scene.height = top
+      }
+      else if (schedule) {
+        const start = Math.min(...times.map(pair => pair[0]))
+        const end = Math.max(...times.map(pair => pair[1]))
+        const offset = zoneOffset(node.zone)
+        const local = t => new Date(t + offset).toISOString().slice(0, 19).replace('T', ' ')
+        scene.axis = [local(start), local(end)]
+        const x = stamp => 6 + (stamp - start) / (end - start || 1) * (width - 12)
+        const lanes = []
+        for (const i of data.map((_, i) => i).sort((a, b) => times[a][0] - times[b][0])) {
+          const [a, b] = times[i]
+          const free = lanes.findIndex(stop => stop + 85 <= x(a))
+          const lane = plot === 'timeline' && free >= 0 ? free : lanes.length
+          const y = lane * 40 + 27
+          lanes[lane] = x(b)
+          const color = out.critical?.includes(rows[i].id) ? 3 : 0
+          label(Math.max(42, Math.min(438, x(a) + 32)), y - 16, data[i][0], 10)
+          if (a === b)
+            dot(i, color, x(a), y)
+          else
+            rect(i, color, x(a), y - 6, Math.max(1, x(b) - x(a)), 12)
+          positions[i] = [x(a), y]
+          ends[i] = [x(b), y]
+        }
+
+        scene.height = lanes.length * 40
+      }
+      else if (plot === 'sequence') {
+        const spacing = width / n
+        scene.height = 40 + links.length * 26
+        data.forEach((cells, i) => {
+          const x = spacing * (i + 0.5)
+          rect(i, 0, i * spacing + 1, 0, Math.max(1, spacing - 2), 24, 0.2)
+          label(x, 12, cells[0], Math.max(1, Math.floor(spacing / 8)))
+          line(6, [x, 24, x, scene.height], 0.5)
+        })
+        links.forEach(([a, b], i) => {
+          const y = 40 + i * 26
+          arrow([(a + 0.5) * spacing, y], [(b + 0.5) * spacing, y], 0)
+          dot(b, 0, (b + 0.5) * spacing, y)
+        })
+      }
+      else {
+        const ranks = new Map()
+        data.forEach((cells, i) => {
+          const key = order.length === n && links.length ? level[i] : Math.floor(i / 3)
+          if (!ranks.has(key))
+            ranks.set(key, [])
+          ranks.get(key).push(i)
+        })
+        let top = 0
+        for (const rank of [...ranks.keys()].sort((a, b) => a - b)) {
+          const indices = ranks.get(rank)
+          const w = width / Math.min(3, indices.length)
+          indices.forEach((i, j) => {
+            const x = w * ((j % 3) + 0.5)
+            const y = top + Math.floor(j / 3) * 64
+            rect(i, rank % 3, x - 68, y, 136, 34, 0.25)
+            label(x, y + 17, data[i][0], 16)
+            positions[i] = [x, y]
+            ends[i] = [x, y + 34]
+          })
+          top += Math.ceil(indices.length / 3) * 64
+        }
+
+        scene.height = top - 26
+      }
+
+      if (ends.length) {
+        for (const [a, b] of links)
+          arrow(ends[a], positions[b], selected.includes(rows[a].id) || selected.includes(rows[b].id) ? 0 : 6)
+      }
+    }
+    else if (plot === 'histogram') {
+      const lo = Math.min(...primary)
+      const hi = Math.max(...primary)
+      const count = lo === hi ? 1 : Math.ceil(Math.sqrt(n))
+      const bins = Array.from({ length: count }, () => [])
+      primary.forEach((v, i) => bins[Math.min(count - 1, Math.floor((v - lo) / (hi - lo || 1) * count))].push(i))
+      const unit = 180 / Math.max(...bins.map(bin => bin.length))
+      bins.forEach((bin, i) => {
+        bin.forEach((index, j) => rect(index, 0, i * width / count + 1, 180 - (j + 1) * unit, width / count - 2, unit))
+        scene.notes.push(`${rounded(lo + i * (hi - lo) / count)}–${rounded(lo + (i + 1) * (hi - lo) / count)} · ${bin.length}`)
+      })
+      scene.axis = [lo, hi]
+      scene.scale = [0, Math.max(...bins.map(bin => bin.length))]
+    }
+    else if (plot === 'box' || plot === 'distribution') {
+      const samples = data.flatMap(cells => series.map(j => cells[j]))
+      const lo = Math.min(...samples)
+      const hi = Math.max(...samples)
+      const x = value => hi === lo ? width / 2 : 5 + (width - 10) * (value - lo) / (hi - lo)
+      scene.axis = [lo, hi]
+      scene.height = 60 * series.length
+      series.forEach((j, k) => {
+        const y = k * 60 + 30
+        const values = data.map(cells => cells[j])
+        const summary = [0, 25, 50, 75, 100].map(p => percentile(values, p))
+        const [low, q1, median, q3, high] = summary.map(x)
+        if (plot === 'box') {
+          line(j - 1, [low, y, high, y])
+          rect(-1, j - 1, q1, y - 15, q3 - q1, 30, 0.3)
+          line(j - 1, [median, y - 15, median, y + 15])
+        }
+
+        values.forEach((v, i) => dot(i, j - 1, x(v), plot === 'box' ? y : y + 6 * (i % 7 - 3)))
+        scene.notes.push(`${columns[j].label} · min / Q1 / median / Q3 / max · ${summary.map(rounded).join(' / ')}`)
+      })
+    }
+    else if (plot === 'treemap' || plot === 'funnel') {
+      if (primary.some(v => v < 0))
+        return issue('Use positive sizes')
+      const total = primary.reduce((sum, value) => sum + value, 0)
+      if (!total)
+        return issue('Include a non-zero size')
+      if (plot === 'funnel') {
+        scene.height = n * 32
+        primary.forEach((value, i) => {
+          const w = width * value / Math.max(...primary)
+          rect(i, 0, (width - w) / 2, i * 32, w, 30, 0.32)
+          label(width / 2, i * 32 + 15, `${data[i][0]} · ${value}`, 44)
+        })
+      }
+      else {
+        const queue = [{
+          x: 0,
+          y: 0,
+          w: width,
+          h: 230,
+          sum: total,
+          items: primary.map((_, i) => i).filter(i => primary[i] > 0),
+        }]
+        scene.height = 230
+        while (queue.length) {
+          const {
+            x,
+            y,
+            w,
+            h,
+            items,
+            sum,
+          } = queue.pop()
+          if (items.length === 1) {
+            const i = items[0]
+            rect(i, i % 6, x, y, Math.max(0, w - 1), Math.max(0, h - 1), 0.36)
+            if (w >= 28 && h >= 22)
+              label(x + w / 2, y + h / 2, data[i][0], Math.floor(w / 9))
+            continue
+          }
+
+          const split = Math.floor(items.length / 2)
+          const parts = [items.slice(0, split), items.slice(split)]
+          let offset = 0
+          for (const part of parts) {
+            const weight = part.reduce((s, i) => s + primary[i], 0)
+            const f = weight / sum
+            queue.push({
+              x: x + (w >= h ? w * offset : 0),
+              y: y + (w < h ? h * offset : 0),
+              w: w >= h ? w * f : w,
+              h: w >= h ? h : h * f,
+              items: part,
+              sum: weight,
+            })
+            offset += f
+          }
+        }
+      }
+    }
+    else {
+      const stacked = plot === 'stacked' || plot === 'composition'
+      const values = data.map(cells => series.map(j => cells[j]))
+      const sums = values.map(row => row.reduce((sum, v) => sum + v, 0))
+      if (stacked && values.some(row => row.some(v => v < 0)))
+        return issue('Use nonnegative sizes')
+      if (plot === 'band' && values.some(([a, b, c]) => a > b || b > c))
+        return issue('Check lower, estimate and upper values')
+      const waterfall = [0]
+      for (const value of primary)
+        waterfall.push(waterfall.at(-1) + value)
+      const domain = plot === 'waterfall' ? waterfall : plot === 'composition' ? [100] : stacked ? sums : values.flat()
+      const min = Math.min(0, target ?? 0, ...domain)
+      const max = Math.max(0, target ?? 0, ...domain) || (min ? 0 : 1)
+      scene.scale = [min, max]
+      const xValues = data.map(cells => cells[0])
+      const scatter = plot === 'scatter'
+      const left = scatter ? Math.min(...xValues) : xValues[0]
+      const right = scatter ? Math.max(...xValues) : xValues[n - 1]
+      scene.axis = [left, right]
+      const x = i => scatter && left !== right ? width * (xValues[i] - left) / (right - left) : scatter ? width / 2 : step * (i + 0.5)
+      const panels = plot === 'multiples'
+      const heat = plot === 'heatmap'
+      const h = panels ? 80 : heat ? 38 : 180
+      scene.height = panels || heat ? h * series.length : h
+      const y = value => (max - value) / (max - min) * h
+      if (!heat && !panels)
+        line(6, [0, y(0), width, y(0)], 0.55)
+      if (plot === 'band') {
+        const points = k => values.map((row, i) => [x(i), y(row[k])])
+        marks.push(['p', -1, 1, 0.2, ...points(0).flat(), ...points(2).reverse().flat()])
+      }
+
+      series.forEach((j, k) => {
+        const top = panels || heat ? k * h : 0
+        if (panels)
+          line(6, [0, top + y(0), width, top + y(0)], 0.5)
+        if (has('line area sparkline multiples band', plot)) {
+          const points = values.flatMap((row, i) => [x(i), top + y(row[k])])
+          if (plot === 'area')
+            marks.push(['p', -1, j - 1, 0.15, x(0), y(0), ...points, x(n - 1), y(0)])
+          line(j - 1, points, plot === 'band' && k !== 1 ? 0.4 : 1)
+        }
+
+        values.forEach((row, i) => {
+          if (heat) {
+            rect(i, j - 1, i * step, top, Math.max(1, step - 1), h - 1, 0.1 + 0.9 * ((row[k] - min) / (max - min)))
+          }
+          else if (stacked || plot === 'waterfall' || plot === 'bar') {
+            const scale = plot === 'composition' ? 100 / (sums[i] || 1) : 1
+            const base = plot === 'waterfall' ? waterfall[i] : stacked ? row.slice(0, k).reduce((sum, v) => sum + v, 0) * scale : 0
+            const w = step * 0.85 / (stacked ? 1 : series.length)
+            const a = y(base)
+            const b = y(base + row[k] * scale)
+            rect(i, plot === 'waterfall' && row[k] < 0 ? 3 : j - 1, step * (i + 0.075) + (stacked ? 0 : w * k), Math.min(a, b), w, Math.abs(a - b))
+          }
+          else {
+            dot(i, j - 1, x(i), top + y(row[k]))
+          }
+        })
+      })
+      if (target !== undefined)
+        line(3, [0, y(target), width, y(target)])
+    }
+
+    for (const mark of marks) {
+      for (let i = 3; i < mark.length; i++) {
+        check(Number.isFinite(mark[i]), 'reduce the chart range')
+        mark[i] = Math.round(mark[i] * 100) / 100
+      }
+    }
+
+    out.scene = scene
   }
 
   const props = {
     layout: 'children columns',
+    repeating: 'fields min max',
     decoration: '',
     content: '',
     output: 'value unit max detail',
-    input: 'value unit required min max step options validate message',
-    data: 'columns rows source plot',
+    input: 'value unit required min max step options validate message format suggestions',
+    inspection: 'files hunks payload compare hints events artifact before pages cues',
+    data: 'columns rows source plot from link linkedFilter transform aggregate edges annotations targetLine zone',
     other: 'target items',
   }
 
@@ -709,19 +2094,23 @@ export default (function interactive(input) {
         out.columns = node.columns
       }
 
-      if (kind === 'tabs')
+      if (kind === 'tabs' || kind === 'steps')
         check(Array.isArray(node.children) && node.children.every(child => record(child) && has(types.layout, child.kind) && child.label), 'label each tab container', 'children')
     }
     else if (group === 'input') {
       if (node.required !== undefined)
         check(typeof node.required === 'boolean', 'use a boolean required flag', 'required')
       field(node, out)
+      specialized(node, out)
       if (node.validate !== undefined) {
         const pass = evaluate(node.validate, 'boolean', 'validate') ?? false
         check(typeof pass === 'boolean', 'supply a boolean validation rule')
         if (!pass)
           issue(string(node.message, 160, false, 'message'))
       }
+    }
+    else if (group === 'repeating') {
+      repeatGroup(node, out)
     }
     else if (group === 'output') {
       path = `${here}.value`
@@ -745,6 +2134,9 @@ export default (function interactive(input) {
         out.detail = boundText(node.detail, 200, 'detail')
       bindings[key] = inferred(node.value)
       variables[key] = out.value
+    }
+    else if (group === 'inspection') {
+      inspection(node, out)
     }
     else if (group === 'data') {
       dataset(node, out)
@@ -775,6 +2167,8 @@ export default (function interactive(input) {
       const kind = node.kind
       const group = Object.keys(types).find(k => has(types[k], kind))
       check(group, 'choose a supported component', 'kind')
+      if (node.disabled === true && owns(edits, key))
+        check(false, 'omit edits for permanently disabled controls', 'disabled')
       check(!disabledComponents.includes(kind) && !disabled.includes(kind), 'component disabled', 'kind')
       known(node, `id kind label help visible disabled tone ${props[group]}`)
       if (node.max !== undefined && kind === 'metric') {
@@ -787,7 +2181,7 @@ export default (function interactive(input) {
       if (node.items !== undefined && kind !== 'list')
         check(false, 'items requires list', 'items')
       if (node.disabled !== undefined)
-        check(group === 'input' || group === 'data' || kind === 'jump', 'disable individual controls', 'disabled')
+        check(group === 'input' || group === 'data' || group === 'inspection' || kind === 'jump', 'disable individual controls', 'disabled')
       if (group === 'input') {
         const numeric = has('slider number', kind)
         check(numeric || node.step === undefined, 'step needs a numeric field', 'step')
@@ -796,7 +2190,7 @@ export default (function interactive(input) {
       }
 
       const cached = previous?.entries[key]
-      const reuse = cached && cached.shown === shown
+      const reuse = group !== 'data' && cached && cached.shown === shown
         && JSON.stringify(edits[key]) === JSON.stringify(previous.edits[key])
         && cached.reads.every(input => !changed[input])
 
@@ -846,18 +2240,210 @@ export default (function interactive(input) {
         if (group === 'input' || group === 'output') {
           const value = out.value
           const selected = Array.isArray(value) ? value : [value]
-          const display = out.options ? out.options.filter(o => selected.includes(o.id)).map(o => o.label).join(', ') : value
+          const display = out.options
+            ? selected.filter(v => v !== null).map((v) => {
+                const option = out.options.find(o => o.id === v)
+                return option.label + (option.resource ? ` (${option.resource})` : '')
+              }).join(', ')
+            : value
           draft.push(`${out.label}: ${display === null || display === '' ? '—' : display}${out.unit ? ` ${out.unit}` : ''}`)
         }
 
-        if (group === 'data' && out.value.selected && out.value.selected.length)
-          draft.push(`${out.label}: ${out.value.selected.join(', ')}`)
+        if (group === 'repeating') {
+          for (const [index, row] of out.value.entries())
+            draft.push(`${out.label} ${index + 1} · ${out.fields.map(f => `${f.label} = ${row[f.id] ?? ''}`).join(', ')}`)
+        }
+
+        if (group === 'inspection' && out.inspect.review)
+          draft.push(`${out.label}: ${out.inspect.review}`)
+
+        if (group === 'data') {
+          const selected = out.selected ?? out.value.selected
+          if (selected?.length)
+            draft.push(`${out.label}: ${selected.join(', ')}`)
+          if (out.value.committed?.length)
+            draft.push(`${out.label} · ${JSON.stringify(out.value.committed)}`)
+        }
       }
       else {
         delete errors[key]
       }
     })
     return result
+  }
+
+  // Only renderable, visible state enters a follow-up. No memo, inactive field,
+  // draft cell or host action ever crosses the conversation boundary here.
+  function project(doc, source, nodes, valid) {
+    let fingerprint = 2166136261
+    for (let i = 0; i < source.length; i++)
+      fingerprint = Math.imul(fingerprint ^ source.charCodeAt(i), 16777619)
+    const revision = (fingerprint >>> 0).toString(16).padStart(8, '0')
+    const changes = dictionary()
+    const resources = []
+    const selected = dictionary()
+    const explanation = []
+    const visible = dictionary()
+
+    function inspect(items) {
+      for (const node of items) {
+        visible[node.id] = node
+        if (owns(edits, node.id) && owns(values, node.id)) {
+          const value = values[node.id]
+          if (has(types.data, node.kind)) {
+            const { pending, ...applied } = value
+            changes[node.id] = applied
+          }
+          else if (node.inspect) {
+            // Search and fold state, local attachments and unreviewed patch
+            // decisions never form part of a structured return.
+            if (node.kind === 'diff' && node.inspect.review)
+              changes[node.id] = { reviews: value.reviews }
+            if (node.kind === 'visual' || node.kind === 'media')
+              changes[node.id] = { selection: node.inspect.selection }
+            if (node.kind === 'sourceTree' && node.inspect.selection)
+              changes[node.id] = { selection: node.inspect.selection }
+          }
+          else {
+            changes[node.id] = value
+          }
+        }
+
+        if (node.options) {
+          const ids = Array.isArray(node.value) ? node.value : node.value === null ? [] : [node.value]
+          if (ids.length)
+            selected[node.id] = ids
+          for (const option of node.options) {
+            if (ids.includes(option.id) && option.resource)
+              resources.push(option.resource)
+          }
+        }
+
+        if (node.selected?.length)
+          selected[node.id] = node.selected
+        if (node.children)
+          inspect(node.children)
+      }
+    }
+
+    inspect(nodes)
+
+    function describe(items) {
+      for (const node of items) {
+        const rendered = visible[node.id]
+        if (!rendered)
+          continue
+        if (Array.isArray(node.value) && has(types.output, node.kind)) {
+          const dependencies = []
+
+          function explain(value) {
+            if (!Array.isArray(value))
+              return
+            if (value[0] === 'get') {
+              const control = visible[value[1]]
+              if (control && !record(control.value))
+                dependencies.push(`${control.label} = ${control.value ?? '—'}`)
+            }
+            else {
+              value.slice(1).forEach(explain)
+            }
+          }
+
+          explain(node.value)
+          explanation.push(`${rendered.label} = ${JSON.stringify(node.value)} → ${rendered.value ?? '—'} ${rendered.unit ?? ''}\n${[...new Set(dependencies)].join(' · ')}`)
+        }
+
+        if (rendered.source && rendered.columns)
+          explanation.push(`${rendered.label} · ${rendered.rows.length}/${rendered.total} · ${rendered.source}`)
+        if (node.children)
+          describe(node.children)
+      }
+    }
+
+    if (doc.assumptions)
+      explanation.push(doc.assumptions)
+    describe(doc.nodes)
+    const fields = {
+      blockId: doc.id,
+      revision,
+      changes,
+      selected,
+      resources,
+    }
+    const text = draft.join('\n')
+    const review = `${text}\n\n${JSON.stringify(fields)}`
+    const details = explanation.join('\n\n').slice(0, 12000)
+    return {
+      revision,
+      explanation: details,
+      questionId: doc.questionId,
+      questionField: doc.questionField,
+      review: valid && review.length <= 32000 ? review : '',
+    }
+  }
+
+  function portable(result, format) {
+    const rows = [['block', 'revision', 'section', 'key', 'value', 'unit', 'source']]
+    rows.push([result.id, result.revision, 'Summary', 'Assumptions', result.explanation, '', result.summary])
+    const lines = [`# ${result.summary}`, '', `${result.id} · ${result.revision}`, '']
+    const cell = v => String(v ?? '—').replace(/[\r\n]/g, ' ').replace(/\|/g, '\\|')
+
+    function add(nodes) {
+      for (const node of nodes) {
+        if (node.columns && Array.isArray(node.rows) && has(types.data, node.kind)) {
+          const { pending, ...filters } = node.value
+          lines.push(`## ${node.label}`, node.source, '', `Filters and selection: ${JSON.stringify(filters)}`, '')
+          const cols = node.columns
+          rows.push([result.id, result.revision, node.label, 'View', JSON.stringify(filters), '', node.source])
+          const table = ['Row', ...cols.map(c => c.label + (c.unit ? ` (${c.unit})` : ''))]
+          lines.push(`| ${table.map(cell).join(' | ')} |`, `| ${table.map(() => '---').join(' | ')} |`)
+          const chosen = node.selected ?? node.value.selected ?? []
+          for (const row of node.rows) {
+            if (chosen.length && !chosen.includes(row.id))
+              continue
+            lines.push(`| ${[row.id, ...row.cells].map(cell).join(' | ')} |`)
+            row.cells.forEach((value, i) => rows.push([result.id, result.revision, `${node.id}.${row.id}`, cols[i].label, value, cols[i].unit ?? '', node.source]))
+          }
+
+          lines.push('')
+        }
+        else if (node.inspect) {
+          const chosen = node.inspect.review || node.inspect.selection
+          if (node.kind !== 'upload' && chosen) {
+            rows.push([result.id, result.revision, node.id, node.label, chosen, '', node.inspect.artifact || node.inspect.source || result.summary])
+            if (!node.inspect.review)
+              lines.push(`${cell(node.label)} · ${cell(chosen)}`, '')
+          }
+        }
+        else if (owns(node, 'value')) {
+          rows.push([result.id, result.revision, node.id, node.label, JSON.stringify(node.value), node.unit ?? '', result.summary])
+        }
+
+        if (node.children)
+          add(node.children)
+      }
+    }
+
+    add(result.nodes)
+    if (format === 'markdown')
+      return lines.concat(result.draft, '', result.explanation).join('\n')
+    if (format === 'json') {
+      return JSON.stringify({
+        id: result.id,
+        revision: result.revision,
+        summary: result.summary,
+        draft: result.draft,
+        explanation: result.explanation,
+        rows,
+      }, null, 2)
+    }
+
+    check(format === 'csv', 'choose csv, json or markdown')
+    return rows.map(row => row.map((v) => {
+      const text = String(v ?? '')
+      const guarded = typeof v === 'string' && /^\s*[=+@-]/.test(text) ? `'${text}` : text
+      return `"${guarded.replace(/"/g, '""')}"`
+    }).join(',')).join('\r\n')
   }
 
   try {
@@ -870,7 +2456,17 @@ export default (function interactive(input) {
     check(record(doc), 'provide a document')
     summary = string(doc.summary, 500, false, 'summary')
     check(doc.version === 1, 'unsupported version, use 1', 'version')
-    known(doc, 'version id summary nodes')
+    known(doc, 'version id summary nodes templates datasets questionId questionField assumptions')
+    if (doc.questionId !== undefined)
+      check(typeof doc.questionId === 'string' && /^[a-f0-9]{64}$/.test(doc.questionId), 'use a question ID', 'questionId')
+    if (doc.questionField !== undefined) {
+      check(doc.questionId !== undefined, 'specify the question ID', 'questionField')
+      string(doc.questionField, 100, false, 'questionField')
+    }
+
+    if (doc.assumptions !== undefined)
+      string(doc.assumptions, 500, false, 'assumptions')
+    expand(doc)
     id(doc.id, 'id')
     edits = request.values === undefined ? {} : request.values
     disabled = request.disabled === undefined ? [] : request.disabled
@@ -895,10 +2491,17 @@ export default (function interactive(input) {
         return initial
     }
 
+    let discarded
     if (request.previous !== undefined && request.previous !== request.source && Object.keys(edits).length) {
-      const before = signatures(parse(request.previous, limits.source))
+      const before = signatures(expand(parse(request.previous, limits.source)))
       const after = signatures(doc)
-      check(Object.keys(edits).every(key => owns(before, key) && before[key] === after[key]), 'reset incompatible edits')
+      const conflicts = Object.keys(edits).filter(key => !owns(before, key) || before[key] !== after[key])
+      if (conflicts.length) {
+        check(request.reconcile === true, 'reset incompatible edits')
+        discarded = conflicts
+        for (const key of conflicts)
+          delete edits[key]
+      }
     }
 
     draft.push(summary)
@@ -914,6 +2517,8 @@ export default (function interactive(input) {
 
     const valid = Object.keys(errors).length === 0
     const output = JSON.stringify({
+      ...project(doc, request.source, nodes, valid),
+      discarded,
       id: doc.id,
       summary,
       nodes,
@@ -923,6 +2528,13 @@ export default (function interactive(input) {
       draft: valid ? draft.join('\n') : '',
     })
     check(output.length <= 100000, 'reduce repeated content')
+    if (request.export) {
+      check(valid, 'correct validation errors before exporting')
+      const text = portable(JSON.parse(output), request.export)
+      check(text.length <= 250000, 'reduce the export size')
+      return JSON.stringify({ text })
+    }
+
     if (memo && JSON.stringify(memo).length <= 256000)
       return JSON.stringify({ ...JSON.parse(output), memo })
     return output

@@ -1,0 +1,120 @@
+package build.cairn.app.ui
+
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import build.cairn.app.data.*
+import kotlinx.serialization.json.JsonObject
+
+internal class ForkProposal(val text: String) {
+    var current by mutableStateOf(true)
+}
+
+internal data class DecisionChat(
+    val vm: CairnViewModel,
+    val state: Workspace,
+    val chat: Chat,
+    val canReview: Boolean,
+    val source: Long?,
+    val fork: (Long, ForkProposal) -> Unit,
+)
+
+internal val LocalDecisionChat = compositionLocalOf<DecisionChat?> { null }
+
+internal class QuestionReview(
+    val field: String,
+    val text: String,
+    val destination: String,
+    val agentId: String,
+    val receipt: (String) -> Unit,
+) {
+    var current = true
+}
+
+internal val LocalQuestionReview = compositionLocalOf<QuestionReview?> { null }
+
+internal fun Chat.replyDestination() =
+    listOfNotNull(title, agentName, provider).filter { it.isNotBlank() }.joinToString(" · ")
+
+internal fun Chat.replyRoute() =
+    when {
+        paused || exclusiveSuspended -> "Mise en file jusqu’à la reprise."
+        wakeup != null -> "L’envoi remplace l’attente programmée."
+        execution?.status == "running" ->
+            "Oriente le travail en cours si possible, sinon lance un tour ensuite."
+        execution?.status in listOf("waiting", "queued") ->
+            "Mise en file jusqu’à la disponibilité de l’agent."
+        else -> "L’envoi lance un tour."
+    }
+
+@Composable
+internal fun ReplyDecision(result: JsonObject, payload: String) {
+    val context = LocalDecisionChat.current ?: return
+    val chat = context.chat
+    val destination = chat.replyDestination()
+    val style = MaterialTheme.typography.labelMedium
+    Text("Cairn · $destination · ${chat.replyRoute()}", style = style)
+    if (context.canReview && context.source != null && payload.isNotBlank()) {
+        val proposal =
+            remember(chat.id, chat.agentId, context.source, payload) { ForkProposal(payload) }
+        DisposableEffect(proposal) { onDispose { proposal.current = false } }
+        OutlinedButton(
+            onClick = { context.fork(context.source, proposal) },
+            enabled = !context.state.busy,
+        ) {
+            Text("Brouillon dans un fork")
+        }
+    }
+    val id =
+        result.string("questionId").ifEmpty {
+            return
+        }
+    val question = chat.questions.find { it.id == id && it.chatId == chat.id }
+    val active = chat.execution?.status == "running"
+    var receipt by remember(chat.id, id) { mutableStateOf("") }
+    val status =
+        when (question?.status) {
+            "cancelled" -> "Retirée"
+            "answered" -> "Réponse envoyée"
+            "answering" -> "Acceptée · En attente de livraison"
+            "pending" ->
+                when {
+                    receipt.isNotBlank() -> receipt
+                    active && question.blocking -> "En attente · L’agent attend votre réponse"
+                    active -> "En attente · L’agent peut continuer"
+                    else -> "En attente · Répondez à votre rythme"
+                }
+            else -> "Expirée ou indisponible"
+        }
+    Text("Question · $status ${question?.messageId.orEmpty()}", style = style)
+    if (question?.status != "pending" || receipt.isNotBlank()) return
+    val target = result.string("questionField")
+    val field =
+        if (target.isBlank()) question.fields.singleOrNull()
+        else question.fields.find { it.id == target }
+    if (field == null || field.secret || payload.length > 10000) {
+        Text("Utilisez le formulaire de la conversation pour répondre.", style = style)
+        return
+    }
+    if (!context.canReview || payload.isBlank()) return
+    var review by
+        remember(chat.id, chat.agentId, id, field.id, destination, payload) {
+            mutableStateOf<QuestionReview?>(null)
+        }
+    Text(field.title)
+    OutlinedButton(
+        onClick = {
+            review = QuestionReview(field.id, payload, destination, chat.agentId) { receipt = it }
+        },
+        enabled = !context.state.busy,
+    ) {
+        Text("Vérifier la réponse à la question")
+    }
+    review?.let { check ->
+        DisposableEffect(check) { onDispose { check.current = false } }
+        CompositionLocalProvider(LocalQuestionReview provides check) {
+            QuestionDialog(context.vm, context.state, question, listOf(question), {}) {
+                review = null
+            }
+        }
+    }
+}

@@ -42,6 +42,40 @@ class InteractiveReplyDeviceTest {
         cases.single { it.string("name") == name }.string("source")
 
     @Test
+    fun compareAndRestoreScenarioInExpandedView() {
+        val content = "```cairn-ui\n" + fixture("CI 0") + "\n```"
+        var handoff = ""
+        val drafts = ReplyDrafts()
+        compose.setContent {
+            CairnTheme("light") {
+                Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                    AgentReply(content, false, "example" to "entry", drafts) { handoff = it }
+                }
+            }
+        }
+        await("18 min")
+        compose.onNodeWithText("Garder un scénario").performScrollTo().performClick()
+        compose.onNodeWithText("Parallel").performScrollTo().performClick()
+        await("14 min")
+        compose.onNodeWithText("Agrandir").performScrollTo().performClick()
+        await("Retour à la conversation")
+        compose.onNodeWithText("Annuler").performScrollTo().performClick()
+        await("18 min")
+        compose.onNodeWithText("Rétablir").performScrollTo().performClick()
+        await("14 min")
+        compose.onNodeWithText("Dupliquer").performScrollTo().performClick()
+        await("18 min")
+        assertTrue(handoff.isEmpty())
+        compose.onNodeWithText("Vérifier et exporter").performScrollTo().performClick()
+        compose
+            .onNodeWithText("Ajouter la réponse structurée au brouillon")
+            .performScrollTo()
+            .performClick()
+        compose.waitUntil(10000) { handoff.contains("\"blockId\":\"ci\"") }
+        assertTrue(handoff.contains("18 min"))
+    }
+
+    @Test
     fun sharedEvaluatorCorpus() = runBlocking {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
         for (case in cases) {
@@ -134,6 +168,66 @@ class InteractiveReplyDeviceTest {
         compose.onNodeWithText("Ajouter au brouillon").assertDoesNotExist()
         compose.onNodeWithContentDescription("Ligne two").performClick()
         await("1 / 2 · Sélection : 1")
+    }
+
+    @Test
+    fun sharedSelectionFiltersChartWithoutSubmitting() {
+        val source =
+            """
+            {"version":1,"id":"report","summary":"Run times","nodes":[
+              {"id":"jobs","kind":"table","label":"Logs","source":"Simulated",
+               "columns":[{"id":"job","label":"Job","type":"string"},{"id":"ms","label":"Time","type":"number"}],
+               "rows":[{"id":"one","cells":["Build",7]},{"id":"two","cells":["Test",4]}]},
+              {"id":"trend","kind":"chart","plot":"bar","label":"Chart","from":"jobs","link":"jobs",
+               "linkedFilter":true,"aggregate":{"op":"sum","column":"ms"}}
+            ]}
+            """
+                .trimIndent()
+        val drafts = ReplyDrafts()
+        compose.setContent {
+            CairnTheme("dark") {
+                Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                    AgentReply("```cairn-ui\n$source\n```", false, "chat" to "report", drafts) {
+                        fail("Editing an analysis must never submit a message")
+                    }
+                }
+            }
+        }
+        await("ms · sum · 11")
+        compose.onAllNodesWithContentDescription("Ligne one").onFirst().performClick()
+        await("ms · sum · 7")
+        compose.onNodeWithText("Zoom · 1×").performScrollTo().performClick()
+        await("Zoom · 2×")
+        compose.onAllNodesWithText("Désélectionner").onLast().performScrollTo().performClick()
+        await("ms · sum · 11")
+    }
+
+    @Test
+    fun excerptNavigationPreparesARevisionBoundQuestionLocally() {
+        val content = "```cairn-ui\n" + fixture("Review inspection snapshots") + "\n```"
+        val drafts = ReplyDrafts()
+        var received: String? = null
+        compose.setContent {
+            CairnTheme("light") {
+                Column(Modifier.width(320.dp).verticalScroll(rememberScrollState())) {
+                    AgentReply(content, false, "chat" to "inspect", drafts) { received = it }
+                }
+            }
+        }
+        await("6 · run")
+        compose.onNodeWithText("6 · run").performScrollTo().performClick()
+        await("src/run.ts#L6-L6 · run()")
+        compose
+            .onAllNodesWithText("Interroger sur la sélection")
+            .onFirst()
+            .performScrollTo()
+            .performClick()
+        await("Préparer une question")
+        assertNull(received)
+        compose.onNodeWithText("Préparer une question").performScrollTo().performClick()
+        compose.waitUntil(10000) { received != null }
+        assertTrue(received.orEmpty().contains("audit · "))
+        assertTrue(received.orEmpty().contains("src/run.ts#L6-L6"))
     }
 
     @Test

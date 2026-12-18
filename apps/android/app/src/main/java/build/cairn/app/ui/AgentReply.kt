@@ -62,7 +62,14 @@ internal fun AgentReply(
             val position = ReplyDrafts.Key(identity.first, identity.second, part.string("id"))
             key(position) {
                 if (part.flag("pending") && streaming) ReplyLoading()
-                else ReplyBlock(part, drafts, position, append.takeIf { parsed.first == text })
+                else
+                    ReplyBlock(
+                        part,
+                        drafts,
+                        position,
+                        append.takeIf { parsed.first == text },
+                        streaming,
+                    )
             }
         }
     }
@@ -82,6 +89,8 @@ internal fun Context.copyReply(text: String) {
 }
 
 internal class ReplyState(
+    val ask: (String) -> Unit,
+    val summary: () -> String,
     val section: () -> Map<String, String>,
     val edits: () -> JsonObject,
     val errors: () -> JsonObject,
@@ -98,11 +107,14 @@ private fun ReplyBlock(
     drafts: ReplyDrafts,
     position: ReplyDrafts.Key,
     append: ((String) -> Unit)?,
+    streaming: Boolean,
 ) {
     val context = LocalContext.current
     val interact by rememberUpdatedState(LocalReplyInteraction.current)
     val source = part.string("source")
     val pending = part.flag("pending")
+    val history = remember(position, source) { ReplyHistory() }
+    var wide by remember(position) { mutableStateOf(false) }
     val saved =
         remember(position) {
             drafts[position] ?: ReplyDrafts.Draft(source, JsonObject(emptyMap()), emptyMap())
@@ -140,13 +152,35 @@ private fun ReplyBlock(
                         put("source", source)
                         put("values", values)
                         put("memo", memo)
+                        put("reconcile", true)
                         if (values.isNotEmpty() && editsSource != source)
                             put("previous", editsSource)
                     }
                     val result = ReplyRuntime.evaluate(context.assets, request)
                     if (values != edits) return@collect
                     memo = result?.get("memo") as? JsonObject ?: JsonObject(emptyMap())
+                    val discarded =
+                        (result?.get("discarded") as? JsonArray)?.map { it.jsonPrimitive.content }
+                    if (!discarded.isNullOrEmpty()) {
+                        countReplyEvent("stale")
+                        notice =
+                            "La réponse a changé. Champs réinitialisés · " +
+                                discarded.joinToString()
+                        editsSource = source
+                        edits = JsonObject(edits.filterKeys { it !in discarded })
+                        sections = emptyMap()
+                        revision++
+                        drafts[position] = ReplyDrafts.Draft(source, edits, sections)
+                        return@collect
+                    }
                     val previous = rendered
+                    if (result?.containsKey("error") == true)
+                        countReplyEvent(
+                            if (result.string("error").contains("unsupported")) "unsupported"
+                            else "invalid"
+                        )
+                    else if (result != null && previous?.output?.containsKey("error") == true)
+                        countReplyEvent("repaired")
                     if (result != null && "error" in result && values.isNotEmpty()) {
                         if (
                             previous?.source == source &&
@@ -157,6 +191,8 @@ private fun ReplyBlock(
                         } else {
                             notice =
                                 "La réponse a changé. Les valeurs incompatibles ont été réinitialisées."
+                            countReplyEvent("stale")
+                            notice += " " + edits.keys.joinToString()
                             editsSource = source
                             edits = JsonObject(emptyMap())
                             sections = emptyMap()
@@ -183,9 +219,31 @@ private fun ReplyBlock(
     val unavailable = result == null && rendered != null
     val valid = result?.flag("valid") == true && current && !pending
     val errors = result?.get("errors") as? JsonObject ?: JsonObject(emptyMap())
+    fun restore(next: JsonObject) {
+        interact()
+        editsSource = source
+        edits = next
+        drafts[position] = ReplyDrafts.Draft(source, edits, sections)
+        revision++
+    }
+    val handoff = append?.let { callback ->
+        { text: String ->
+            wide = false
+            countReplyEvent("drafted")
+            callback(text)
+        }
+    }
     val state =
         remember(saved, source) {
             ReplyState(
+                ask = { selection ->
+                    val report = rendered?.output
+                    if (report != null)
+                        history.selection =
+                            "À propos de ${report.string("id")} · ${report.string("revision")}\n" +
+                                selection.take(4000)
+                },
+                summary = { rendered?.output?.string("draft").orEmpty() },
                 section = { sections },
                 edits = { edits },
                 errors = {
@@ -194,6 +252,7 @@ private fun ReplyBlock(
                 edit = { id, value ->
                     interact()
                     notice = ""
+                    history.push(edits)
                     edits = JsonObject(edits + (id to value))
                     drafts[position] = ReplyDrafts.Draft(editsSource, edits, sections)
                 },
@@ -205,110 +264,136 @@ private fun ReplyBlock(
             )
         }
 
-    OutlinedCard(
-        Modifier.fillMaxWidth()
-            .onPressDown(interact)
-            .onFocusChanged { if (it.hasFocus) interact() }
-            .focusGroup()
-    ) {
-        Column(
-            Modifier.fillMaxWidth().padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+    ReplyWorkspace(wide, { wide = false }) {
+        OutlinedCard(
+            Modifier.fillMaxWidth()
+                .onPressDown(interact)
+                .onFocusChanged { if (it.hasFocus) interact() }
+                .focusGroup()
         ) {
-            Text(
-                "Réponse interactive · Aperçu local",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            if (summary.isNotBlank()) SelectionContainer { Text(summary) }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                TextButton({ expanded = !expanded }) {
-                    Text(if (expanded) "Réduire" else "Développer")
-                }
-                if (!pending) {
-                    TextButton({ preferences.edit().putBoolean("textOnly", !plain).apply() }) {
-                        Text(if (plain) "Activer les réponses interactives" else "Texte seul")
+            Column(
+                Modifier.fillMaxWidth().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "Réponse interactive · Aperçu local",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                if (summary.isNotBlank()) SelectionContainer { Text(summary) }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    if (!wide && !plain && !pending)
+                        TextButton({
+                            wide = true
+                            expanded = true
+                        }) {
+                            Text("Agrandir")
+                        }
+                    TextButton({ expanded = !expanded }) {
+                        Text(if (expanded) "Réduire" else "Développer")
                     }
-                }
-                if (summary.isNotEmpty())
-                    TextButton({
-                        context.copyReply(if (valid && !plain) result.string("draft") else summary)
-                    }) {
-                        Text("Copier le texte")
+                    if (!pending) {
+                        TextButton({ preferences.edit().putBoolean("textOnly", !plain).apply() }) {
+                            Text(if (plain) "Activer les réponses interactives" else "Texte seul")
+                        }
                     }
-            }
-            if (!expanded) return@Column
+                    if (summary.isNotEmpty())
+                        TextButton({
+                            context.copyReply(
+                                if (valid && !plain) result.string("draft") else summary
+                            )
+                        }) {
+                            Text("Copier le texte")
+                        }
+                }
+                if (!expanded) return@Column
 
-            if (notice.isNotBlank())
-                Text(notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            when {
-                pending -> Text("Réponse interrompue. Demandez à l’agent de terminer ce bloc.")
-                plain -> Unit
-                unavailable -> Text("Aperçu indisponible. Le texte reste accessible.")
-                problem.isNotEmpty() ->
-                    Text(
-                        if (
-                            problem.contains("unsupported version") ||
-                                problem.contains("component disabled")
-                        )
-                            "Ce format est indisponible. Utilisez le résumé."
-                        else "Bloc invalide. Demandez à l’agent de le corriger."
-                    )
-                result == null -> ReplyLoading()
-                else -> {
-                    key(revision) { ReplyNodes(result.items("nodes"), state) }
-                    if (errors.isNotEmpty()) {
+                if (notice.isNotBlank())
+                    Text(notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                when {
+                    pending -> Text("Réponse interrompue. Demandez à l’agent de terminer ce bloc.")
+                    plain -> Unit
+                    unavailable -> Text("Aperçu indisponible. Le texte reste accessible.")
+                    problem.isNotEmpty() ->
                         Text(
-                            "Corrigez ces valeurs pour préparer le brouillon",
-                            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            if (
+                                problem.contains("unsupported version") ||
+                                    problem.contains("component disabled")
+                            )
+                                "Ce format est indisponible. Utilisez le résumé."
+                            else "Bloc invalide. Demandez à l’agent de le corriger."
                         )
-                        for ((id, message) in errors) {
-                            TextButton({ state.target = id }) {
-                                Text(
-                                    replyError(message.jsonPrimitive.content),
-                                    color = MaterialTheme.colorScheme.error,
-                                )
+                    result == null -> ReplyLoading()
+                    else -> {
+                        key(revision) { ReplyNodes(result.items("nodes"), state) }
+                        if (errors.isNotEmpty()) {
+                            Text(
+                                "Corrigez ces valeurs pour préparer le brouillon",
+                                Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                            for ((id, message) in errors) {
+                                TextButton({ state.target = id }) {
+                                    Text(
+                                        replyError(message.jsonPrimitive.content),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
+                        ReplyWorkbench(
+                            result,
+                            valid,
+                            source,
+                            edits,
+                            history,
+                            ::restore,
+                            handoff.takeIf { current },
+                        )
+                        ReplyDecision(
+                            result,
+                            if (valid && !streaming) result.string("review") else "",
+                        )
+                        if (handoff != null) {
+                            Button(
+                                {
+                                    if (valid && rendered?.edits == edits)
+                                        handoff(result.string("draft"))
+                                },
+                                enabled = valid,
+                            ) {
+                                Text("Ajouter au brouillon")
                             }
                         }
                     }
-                    if (append != null) {
-                        Button(
-                            {
-                                if (valid && rendered?.edits == edits)
-                                    append(result.string("draft"))
-                            },
-                            enabled = valid,
-                        ) {
-                            Text("Ajouter au brouillon")
-                        }
-                    }
                 }
-            }
 
-            FlowRow {
-                if (!pending && !plain)
-                    TextButton({
-                        notice = ""
-                        editsSource = source
-                        edits = JsonObject(emptyMap())
-                        sections = emptyMap()
-                        drafts[position] = ReplyDrafts.Draft(editsSource, edits, sections)
-                        revision++
-                    }) {
-                        Text("Réinitialiser")
+                FlowRow {
+                    if (!pending && !plain)
+                        TextButton({
+                            notice = ""
+                            history.push(edits)
+                            editsSource = source
+                            edits = JsonObject(emptyMap())
+                            sections = emptyMap()
+                            drafts[position] = ReplyDrafts.Draft(editsSource, edits, sections)
+                            revision++
+                        }) {
+                            Text("Réinitialiser")
+                        }
+                    var show by remember { mutableStateOf(false) }
+                    TextButton({ show = !show }) {
+                        Text(if (show) "Masquer la source" else "Voir la source")
                     }
-                var show by remember { mutableStateOf(false) }
-                TextButton({ show = !show }) {
-                    Text(if (show) "Masquer la source" else "Voir la source")
+                    if (show)
+                        SelectionContainer {
+                            Text(
+                                source.take(16384) +
+                                    if (source.length > 16384) "\n… (extrait)" else "",
+                                fontFamily = FontFamily.Monospace,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
                 }
-                if (show)
-                    SelectionContainer {
-                        Text(
-                            source.take(16384) + if (source.length > 16384) "\n… (extrait)" else "",
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
             }
         }
     }
@@ -318,6 +403,13 @@ private data class ReplyPreview(val source: String, val edits: JsonObject, val o
 
 internal fun replyError(error: String): String =
     when (error) {
+        "Invalid date" -> "Date invalide"
+        "Invalid time" -> "Heure invalide"
+        "Invalid zone" -> "Fuseau invalide"
+        "Invalid color" -> "Couleur invalide"
+        "Use up to 20 unique tags" -> "Saisissez au plus 20 étiquettes distinctes"
+        "Add more rows" -> "Ajoutez des lignes"
+        "Check the range" -> "Vérifiez les bornes"
         "Required" -> "Champ obligatoire"
         "Missing input" -> "Valeur manquante"
         "Division by zero" -> "Division par zéro"

@@ -177,7 +177,12 @@ const OUTSIDE_CONVERSATIONS: &[&str] = &[
 /// Reading another conversation, run or task through these tools (a delegated task's
 /// report included) is an agent entry in the caller's own conversation (ADR-0075): that
 /// content now reaches it.
-async fn record_reading(s: &Service, run: &Value, name: &str, args: &Value) -> Result<()> {
+pub(crate) async fn record_reading(
+    s: &Service,
+    run: &Value,
+    name: &str,
+    args: &Value,
+) -> Result<()> {
     if OUTSIDE_CONVERSATIONS.contains(&name) {
         return Ok(());
     }

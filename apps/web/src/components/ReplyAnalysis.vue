@@ -1,0 +1,115 @@
+<script setup lang="ts">
+import type { Aggregate, Dataset } from '../interactive-reply'
+import { computed, ref } from 'vue'
+import { columnTitle, displayValue } from '../interactive-reply'
+
+const props = defineProps<{ node: Dataset }>()
+const emit = defineEmits<{ apply: [Aggregate | undefined] }>()
+const initial = props.node.analysis?.spec
+const by = ref(initial?.by ?? '')
+const pivot = ref(initial?.pivot ?? '')
+const value = ref(initial?.column ?? props.node.columns.find(c => c.type === 'number')?.id ?? props.node.columns[0]!.id)
+const op = ref(initial?.op ?? 'count')
+const text = computed(() => props.node.columns.find(c => c.id === value.value)?.type === 'string')
+const p = ref(initial?.p ?? 50)
+
+function apply() {
+  const operation = text.value ? 'count' : op.value
+  emit('apply', {
+    by: by.value || undefined,
+    pivot: pivot.value || undefined,
+    column: value.value,
+    op: operation,
+    p: operation === 'percentile' ? p.value : undefined,
+  })
+}
+</script>
+
+<template>
+  <div class="space-y-2 text-sm">
+    <details>
+      <summary class="min-h-11 cursor-pointer py-3 text-accent">
+        Group, pivot and total
+      </summary>
+      <fieldset class="flex flex-wrap gap-2" :disabled="node.disabled">
+        <label>Group by
+          <select v-model="by">
+            <option value="">All rows</option>
+            <option v-for="col of node.columns" :key="col.id" :value="col.id">{{ col.label }}</option>
+          </select>
+        </label>
+        <label>Pivot
+          <select v-model="pivot">
+            <option value="">None</option>
+            <option v-for="col of node.columns" :key="col.id" :value="col.id">{{ col.label }}</option>
+          </select>
+        </label>
+        <label>Values
+          <select v-model="value">
+            <option v-for="col of node.columns" :key="col.id" :value="col.id">{{ columnTitle(col) }}</option>
+          </select>
+        </label>
+        <label v-if="!text">Statistic
+          <select v-model="op">
+            <option v-for="stat in ['count', 'sum', 'mean', 'min', 'max', 'percentile']" :key="stat">{{ stat }}</option>
+          </select>
+        </label>
+        <label v-if="!text && op === 'percentile'">Percentile
+          <input
+            v-model.number="p"
+            min="0"
+            max="100"
+            type="number"
+          >
+        </label>
+        <button
+          type="button"
+          class="min-h-11 text-accent"
+          :disabled="!text && op === 'percentile' && (!Number.isFinite(p) || p < 0 || p > 100)"
+          @click="apply"
+        >
+          Calculate
+        </button>
+        <button
+          v-if="node.value.aggregate"
+          type="button"
+          class="min-h-11 text-accent"
+          @click="emit('apply', undefined)"
+        >
+          Restore
+        </button>
+      </fieldset>
+    </details>
+    <div
+      v-if="node.analysis"
+      class="max-h-60 overflow-auto rounded-lg bg-inset p-2"
+      tabindex="0"
+      role="region"
+      aria-label="Aggregation"
+    >
+      <strong>{{ node.analysis.spec.column }} · {{ node.analysis.spec.op }} {{ node.analysis.spec.p }} · {{ displayValue(node.analysis.total) }}</strong>
+      <table v-if="node.analysis.spec.pivot || node.analysis.spec.by">
+        <thead>
+          <tr>
+            <th scope="col">
+              {{ node.analysis.spec.by }} {{ node.analysis.spec.pivot }}
+            </th>
+            <th v-for="(h, i) of node.analysis.headings" :key="i" scope="col">
+              {{ node.analysis.spec.pivot ? displayValue(h) : node.analysis.spec.op }}
+            </th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr v-for="(group, i) of node.analysis.groups" :key="i">
+            <th scope="row">
+              {{ node.analysis.spec.by ? displayValue(group.key) : 'All' }}
+            </th>
+            <td v-for="(cell, j) of group.cells" :key="j" class="px-2 text-end tabular-nums">
+              {{ displayValue(cell) }}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</template>

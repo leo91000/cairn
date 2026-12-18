@@ -2,7 +2,7 @@
 
 package build.cairn.app.ui
 
-import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -13,17 +13,13 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.serialization.json.*
 
-private fun JsonObject.caption() =
+internal fun JsonObject.caption() =
     listOf(string("label"), string("unit")).filter(String::isNotEmpty).joinToString(" · ")
 
 @Composable
@@ -34,7 +30,14 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val rows = node.items("rows")
     val columns = node.items("columns")
     val controls = (state.edits()[id] ?: node.getValue("value")).jsonObject
-    val selected = (controls["selected"] as? JsonArray).orEmpty()
+    val selectionId = node.string("selectionId").ifEmpty { id }
+    val selection = state.edits()[selectionId] as? JsonObject ?: JsonObject(emptyMap())
+    val selected = selection.elements("selected")
+    val chosen = rows.filter { it["id"] in selected }
+    val selectable = enabled && !node.flag("locked")
+    fun select(ids: List<JsonElement>) {
+        state.edit(selectionId, JsonObject(selection + ("selected" to JsonArray(ids))))
+    }
     val sort = controls.string("sort")
     fun update(field: String, value: JsonElement) {
         state.edit(id, JsonObject(controls + (field to value)))
@@ -46,10 +49,41 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
         style = MaterialTheme.typography.titleMedium,
     )
     Text("Source · ${node.string("source")}", style = MaterialTheme.typography.bodySmall)
-    if (
-        node.string("kind") == "chart" && rows.isNotEmpty() && state.errors().string(id).isEmpty()
-    ) {
-        ReplyChart(node.string("plot"), columns, rows)
+    if ("scene" in node) {
+        ReplyPlot(node, controls, selected, enabled, ::update, ::select)
+    }
+    if (selected.isNotEmpty()) {
+        val summary =
+            chosen.take(3).joinToString("\n") { row ->
+                row.string("id") +
+                    " · " +
+                    row.elements("cells")
+                        .mapIndexed { i, cell ->
+                            columns[i].caption() + " = " + cell.displayValue(numbers)
+                        }
+                        .joinToString(", ")
+            }
+        if (summary.isNotEmpty()) Text(summary, style = MaterialTheme.typography.bodySmall)
+        FlowRow {
+            TextButton({ select(emptyList()) }, enabled = selectable) { Text("Désélectionner") }
+            TextButton(
+                { update("drill", JsonPrimitive(!controls.flag("drill"))) },
+                enabled = enabled,
+            ) {
+                Text(if (controls.flag("drill")) "Tout afficher" else "Isoler la sélection")
+            }
+            TextButton({
+                state.ask(
+                    node.string("label") +
+                        " · " +
+                        selected.joinToString(", ") { it.jsonPrimitive.content } +
+                        "\n" +
+                        summary
+                )
+            }) {
+                Text("Question sur la sélection")
+            }
+        }
     }
     OutlinedTextField(
         controls.string("query"),
@@ -70,6 +104,25 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
         "${rows.size} / ${node.string("total")} · Sélection : ${selected.size}",
         style = MaterialTheme.typography.labelMedium,
     )
+    TextButton(
+        {
+            state.edit(id, JsonObject(controls.filterKeys { it == "pending" || it == "committed" }))
+        },
+        enabled = enabled,
+    ) {
+        Text("Réinitialiser la vue")
+    }
+    ReplyAnalysis(node, enabled) { spec ->
+        state.edit(
+            id,
+            JsonObject(
+                if (spec == null) controls - "aggregate" else controls + ("aggregate" to spec)
+            ),
+        )
+    }
+    ReplyGridChanges(node, controls, if (selected.isEmpty()) rows else chosen, enabled) {
+        state.edit(id, it)
+    }
     if (rows.isEmpty()) {
         Text("Aucun résultat")
         return
@@ -114,36 +167,76 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
             items(rows, key = { it.string("id") }) { row ->
                 val key = row.getValue("id")
                 val checked = key in selected
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                val highlight = checked || key in node.elements("related")
+                Row(
+                    modifier =
+                        if (highlight)
+                            Modifier.background(MaterialTheme.colorScheme.secondaryContainer)
+                        else Modifier,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Checkbox(
                         checked,
                         {
-                            update(
-                                "selected",
-                                JsonArray(if (it) selected + key else selected - key),
-                            )
+                            select(if (it) selected + key else selected - key)
                         },
                         modifier =
                             Modifier.width(48.dp).semantics {
                                 contentDescription = "Ligne ${row.string("id")}"
                             },
-                        enabled = enabled,
+                        enabled = selectable,
                     )
                     TextButton({ inspect = row.string("id") }, Modifier.width(64.dp)) {
                         Text("Voir")
                     }
                     row.getValue("cells").jsonArray.forEachIndexed { index, cell ->
                         val label = columns[index].caption()
-                        Text(
-                            cell.displayValue(numbers),
-                            modifier =
-                                Modifier.width(width).padding(6.dp).semantics {
-                                    contentDescription = label
+                        val column = columns[index]
+                        if (column.flag("editable")) {
+                            val pending = controls.items("pending")
+                            val staged = pending.find {
+                                it["row"] == key && it["column"] == column["id"]
+                            }
+                            val invalid =
+                                node.items("review").any {
+                                    it["row"] == key &&
+                                        it["column"] == column["id"] &&
+                                        !it.flag("valid")
+                                }
+                            val bounds =
+                                listOf(column.string("min"), column.string("max"))
+                                    .filter(String::isNotEmpty)
+                                    .joinToString("–")
+                            OutlinedTextField(
+                                staged?.string("value")
+                                    ?: cell.jsonPrimitive.contentOrNull.orEmpty(),
+                                {
+                                    if (it.length <= 200)
+                                        update(
+                                            "pending",
+                                            mergeCells(
+                                                pending,
+                                                listOf(cellChange(row, column, it)),
+                                            ),
+                                        )
                                 },
-                            textAlign =
-                                if (columns[index].string("type") == "number") TextAlign.End
-                                else TextAlign.Start,
-                        )
+                                label = { Text(label + " " + bounds) },
+                                modifier = Modifier.width(width),
+                                enabled = enabled,
+                                isError = invalid,
+                                singleLine = true,
+                            )
+                        } else
+                            Text(
+                                cell.displayValue(numbers),
+                                modifier =
+                                    Modifier.width(width).padding(6.dp).semantics {
+                                        contentDescription = label
+                                    },
+                                textAlign =
+                                    if (columns[index].string("type") == "number") TextAlign.End
+                                    else TextAlign.Start,
+                            )
                     }
                 }
             }
@@ -187,98 +280,4 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                 }
             }
         }
-}
-
-@Composable
-private fun ReplyChart(plot: String, columns: List<JsonObject>, rows: List<JsonObject>) {
-    val numbers = replyNumbers()
-    val series = columns.drop(1)
-    val data = rows.map { it.getValue("cells").jsonArray }
-    if (data.any { cells -> cells.any { it is JsonNull } }) return
-    val xValues = data.map { it.first().jsonPrimitive.content }
-    val yValues = data.map { row -> row.drop(1).map { it.jsonPrimitive.double } }
-    val stacked = plot == "stacked"
-    val bars = stacked || plot == "bar"
-    val scatter = plot == "scatter"
-    val maxY = yValues.maxOf { if (stacked) it.sum() else it.max() }.takeIf { it > 0 } ?: 1.0
-    val minX = if (scatter) xValues.minOf { it.toDouble() } else 0.0
-    val maxX = if (scatter) xValues.maxOf { it.toDouble() } else data.lastIndex.toDouble()
-    val colors =
-        MaterialTheme.colorScheme.run {
-            listOf(
-                primary,
-                tertiary,
-                secondary,
-                error,
-                primary.copy(alpha = 0.7f),
-                tertiary.copy(alpha = 0.7f),
-                onSurface,
-            )
-        }
-
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-        series.forEachIndexed { i, column ->
-            Text(
-                "● ${column.caption()}",
-                style = MaterialTheme.typography.labelMedium,
-                color = colors[i],
-            )
-        }
-    }
-    Text(
-        "0 – ${numbers.format(maxY)}",
-        style = MaterialTheme.typography.labelSmall,
-    )
-    Canvas(
-        Modifier.fillMaxWidth().height(if (plot == "sparkline") 54.dp else 144.dp).padding(5.dp)
-    ) {
-        val stride = size.width / data.size
-        fun x(i: Int) =
-            when {
-                bars -> stride * (i + 0.5f)
-                minX == maxX -> size.width / 2
-                else ->
-                    size.width *
-                        (((if (scatter) xValues[i].toDouble() else i.toDouble()) - minX) /
-                                (maxX - minX))
-                            .toFloat()
-            }
-        fun y(value: Double) = size.height * (1 - value / maxY).toFloat()
-        drawLine(colors.last(), Offset(0f, size.height), Offset(size.width, size.height))
-        if (bars) {
-            val width = stride * 0.8f / (if (stacked) 1 else series.size)
-            yValues.forEachIndexed { i, values ->
-                var base = 0.0
-                values.forEachIndexed { j, v ->
-                    val left = stride * (i + 0.1f) + (if (stacked) 0f else width * j)
-                    val top = y(base + v)
-                    drawRect(colors[j], Offset(left, top), Size(width, y(base) - top))
-                    if (stacked) base += v
-                }
-            }
-        } else {
-            series.indices.forEach { j ->
-                val path = Path()
-                data.indices.forEach { i ->
-                    val px = x(i)
-                    val py = y(yValues[i][j])
-                    if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
-                    if (scatter || data.size == 1)
-                        drawCircle(colors[j], 3.dp.toPx(), Offset(px, py))
-                }
-                if (!scatter) {
-                    drawPath(path, colors[j], style = Stroke(2.dp.toPx()))
-                    if (plot == "area") {
-                        path.lineTo(x(data.lastIndex), size.height)
-                        path.lineTo(x(0), size.height)
-                        path.close()
-                        drawPath(path, colors[j].copy(alpha = 0.18f))
-                    }
-                }
-            }
-        }
-    }
-    val from = if (scatter) numbers.format(minX) else data.first().first().displayValue(numbers)
-    val to = if (scatter) numbers.format(maxX) else data.last().first().displayValue(numbers)
-    Text("${columns.first().caption()} · $from – $to", style = MaterialTheme.typography.labelSmall)
 }

@@ -74,7 +74,7 @@ crate::capabilities::operations! {
     "read_chat_activity", "read", ReadChatActivityInput => ChatActivityPage,
         "Read activity a conversation shows folded or apart, summarized as the conversation receives it: pass a folded run's after/before range (from minus one, to plus one) with finishedFrom set to its first, or a subagent's item ID and the IDs it replaced as parentIds for its steps. Continue from nextAfter while hasMore is true. Read an event's full output, diff or arguments with read_chat_content.";
     "preview_interactive_reply", "read", PreviewInteractiveReplyInput => PreviewInteractiveReplyOutput,
-        "Call with {} for the cairn-ui format and limits. Supply a JSON document as source plus optional sample values by component ID to validate, calculate and get Markdown to include in a reply. This preview cannot send messages or perform actions. Never include secrets.";
+        "Call with {} for the cairn-ui format and limits. Supply a JSON document as source (optional bind references resolve to authorized snapshots) plus optional sample values by component ID to validate, calculate and get Markdown to include in a reply. This preview cannot send messages or perform actions. Never include secrets.";
     "read_chat_timeline", "read", ReadChatTimelineInput => ChatTimelineOutput,
         "Read interpreted conversation timeline cards (user messages, assistant messages, notices) in bounded pages. Omit before for the newest page, pass before: oldest with snapshot: changeCursor to paginate backwards, or pass changes: changeCursor to follow updates. Use read_chat_content with entryId or timelineSnapshot for truncated cards.";
     "read_chat_content", "read", ReadChatContentInput => ChatContentOutput,
@@ -117,6 +117,7 @@ impl ChatOperation {
         let mcp_send =
             self.name == "send_chat_message" && !matches!(context, ResumeContext::Human(_));
         let reader = super::personal::listing_reader(&context);
+        let preview_context = context.clone();
         let (bearer, origin) = match context {
             ResumeContext::Human(account) => (None, crate::native::policy::Origin::Human(account)),
             ResumeContext::Public(scopes, _) => {
@@ -139,7 +140,9 @@ impl ChatOperation {
             }
         };
         if self.name == "preview_interactive_reply" {
-            return crate::interactive_reply::preview(input).await;
+            let access =
+                crate::interactive_reply::Access::Management(s, preview_context, member_account);
+            return crate::interactive_reply::authorized(input, access).await;
         }
         if self.name == "upload_chat_attachment" {
             use base64::Engine;

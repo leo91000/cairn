@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import type { ArtifactResolver } from '../markdown-media'
-import { computed } from 'vue'
+import { computed, inject, provide } from 'vue'
 import { replyParts } from '../interactive-reply'
+import { decisionSource } from '../reply-decision'
+import { attachToDraft, inspectArtifact } from '../reply-inspection'
 import ActivityContent from './ActivityContent.vue'
 import InteractiveReply from './InteractiveReply.vue'
 
@@ -10,8 +12,14 @@ const props = defineProps<{
   resolveArtifact?: ArtifactResolver
   streaming?: boolean
   canDraft?: boolean
+  forkSource?: number
 }>()
 const emit = defineEmits<{ draft: [summary: string] }>()
+const attach = inject(attachToDraft, undefined)
+if (attach)
+  provide(attachToDraft, file => !!props.canDraft && attach(file))
+provide(decisionSource, () => props.forkSource)
+provide(inspectArtifact, (id, source) => props.resolveArtifact?.(id, source))
 const parts = computed(() => replyParts(props.content))
 </script>
 

@@ -308,14 +308,24 @@ limited to 64 KiB. Read `preview.nodes`, `preview.values`, `preview.errors`
 and `preview.valid` to inspect the result. A required field can legitimately
 start unanswered. Correct a document diagnostic in `preview.error` before
 embedding the returned `markdown` in an agent reply. The block uses the
-original document, excluding simulated edits. Include the conclusion and
+authored defaults, excluding simulated edits. Include the conclusion and
 assumptions in ordinary text and keep secrets out of both arguments.
 
 The public and installation operations use the same evaluator as the
-`cairn_workspace` tool in ordinary agent turns. Previewing a document never
-reads anyone's local edits, fetches data or submits an answer. To follow up,
-review the computed `preview.draft` and use the existing authorized messaging
-operation explicitly. Only conversation history records a sent message.
+`cairn_workspace` tool in ordinary agent turns. An optional `bind` on a
+top-level node resolves up to 12 authorized resource references per document
+at preview time. See the [snapshot and decision guide](../packages/interactive/decisions.md).
+The Markdown contains a copy of the resolved data or an immutable media ID.
+Check the audience before sharing it. Rendering a reply never runs those
+lookups or submits an answer.
+
+For a follow-up, review `preview.review` and explicitly use
+`send_chat_message` or `fork_chat` followed by a separate send. For
+a document linked to a Cairn question, check `list_chat_questions`
+and submit the reviewed comment and selections via `answer_chat_question`
+with a stable message UUID. Check its `messageId` before retrying.
+A question ID refers to an immutable questionnaire. A changed target or
+reply revision requires fresh review. Access to preview grants no write scope.
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`

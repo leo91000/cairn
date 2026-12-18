@@ -20,10 +20,12 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
 import build.cairn.app.data.*
 import build.cairn.contracts.AnswerChatQuestionInput
+import build.cairn.contracts.ChatInput
 import build.cairn.contracts.ChatQuestionInput
 import build.cairn.contracts.QuestionAnswerInput
 import build.cairn.contracts.answerChatQuestion
 import build.cairn.contracts.cancelChatQuestion
+import build.cairn.contracts.getChat
 import java.util.UUID
 import kotlinx.serialization.json.*
 
@@ -38,7 +40,12 @@ internal fun QuestionDialog(
 ) {
     val supported = question.fields.isNotEmpty() && question.fields.all { it.supportsAnswers }
     // Private answers never enter SavedState or on-disk drafts.
-    var answers by remember(question.id) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val review = LocalQuestionReview.current
+    var answers by
+        remember(question.id, review) {
+            mutableStateOf(review?.let { mapOf(it.field to it.text) } ?: emptyMap<String, String>())
+        }
+    var outcome by remember(review) { mutableStateOf("") }
     var selected by remember(question.id) { mutableStateOf<Map<String, List<String>>>(emptyMap()) }
     var submission by remember(question.id) { mutableStateOf("") }
     var submissionKey by remember(question.id) { mutableStateOf("") }
@@ -64,6 +71,8 @@ internal fun QuestionDialog(
                             if (question.blocking) "L’agent attend votre réponse."
                             else "Répondez quand vous êtes prêt."
                         )
+                        if (review != null)
+                            Text("Cairn · ${review.destination} · Vérifiez avant d’envoyer")
                         if (questions.size > 1)
                             Choice(
                                 "Question",
@@ -186,6 +195,7 @@ internal fun QuestionDialog(
                                         2,
                                     )
                             }
+                        if (outcome.isNotBlank()) Text(outcome)
                         state.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         TextButton(
                             onClick = {
@@ -236,17 +246,63 @@ internal fun QuestionDialog(
                                     submissionKey = values.toString()
                                     submission = UUID.randomUUID().toString()
                                 }
-                                api.answerChatQuestion(
-                                    AnswerChatQuestionInput(
-                                        chatId = question.chatId,
-                                        questionId = question.id,
-                                        answer =
-                                            QuestionAnswerInput(
-                                                id = submission,
-                                                answers = wireJson.decodeFromJsonElement(values),
-                                            ),
+                                try {
+                                    if (review != null) {
+                                        outcome = "Vérification en cours…"
+                                        val chat = api.getChat(ChatInput(question.chatId))
+                                        if (!review.current) {
+                                            countReplyEvent("stale")
+                                            return@perform
+                                        }
+                                        val latest = chat.questions.find { it.id == question.id }
+                                        if (latest?.messageId == submission) {
+                                            countReplyEvent("accepted")
+                                            review.receipt("Acceptée · $submission")
+                                            close()
+                                            return@perform
+                                        }
+                                        if (
+                                            chat.id != question.chatId ||
+                                                chat.lifecycle != "active" ||
+                                                latest?.status != "pending" ||
+                                                chat.agentId != review.agentId ||
+                                                chat.replyDestination() != review.destination
+                                        ) {
+                                            countReplyEvent("stale")
+                                            outcome =
+                                                "Refusée · Destination modifiée. Vérifiez la conversation."
+                                            return@perform
+                                        }
+                                        outcome = "Envoi en cours…"
+                                    }
+                                    api.answerChatQuestion(
+                                        AnswerChatQuestionInput(
+                                            chatId = question.chatId,
+                                            questionId = question.id,
+                                            answer =
+                                                QuestionAnswerInput(
+                                                    id = submission,
+                                                    answers =
+                                                        wireJson.decodeFromJsonElement(values),
+                                                ),
+                                        )
                                     )
-                                )
+                                    if (review != null) countReplyEvent("accepted")
+                                    review?.receipt("Acceptée · $submission")
+                                } catch (e: Exception) {
+                                    if (review != null) {
+                                        val rejected =
+                                            e is ApiException &&
+                                                e.status in 400..499 &&
+                                                e.status != 408
+                                        countReplyEvent(if (rejected) "rejected" else "pending")
+                                        outcome =
+                                            if (rejected) "Réponse refusée."
+                                            else
+                                                "Résultat inconnu. Réessayez pour vérifier avant un nouvel envoi."
+                                    }
+                                    throw e
+                                }
                                 answers = emptyMap()
                                 selected = emptyMap()
                                 close()

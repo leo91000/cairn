@@ -1195,7 +1195,7 @@ test('interactive replies preserve focused edits while streaming, with local dra
   await expect(field).toHaveCount(0)
   await page.evaluate(text => window.setReply(text), completed)
   await field.fill('4,5')
-  await expect(reply.getByText('189 EUR')).toBeVisible()
+  await expect(reply.getByText('189 EUR', { exact: true })).toBeVisible()
   await expect(reply.locator('img')).toHaveCount(0)
   await page.evaluate(text => window.setReply(text), `${completed}\n\nAfter`)
   await expect(page.getByText('After')).toBeVisible()
@@ -1212,7 +1212,7 @@ test('interactive replies preserve focused edits while streaming, with local dra
   await expect(add).toBeDisabled()
   await reply.getByRole('button', { name: 'Reset' }).click()
   await expect(field).toHaveValue('3')
-  await expect(reply.getByText('126 EUR')).toBeVisible()
+  await expect(reply.getByText('126 EUR', { exact: true })).toBeVisible()
   await reply.getByRole('button', { name: 'Text only' }).click()
   await expect(field).toHaveCount(0)
   await expect(reply.getByText('Monthly estimates', { exact: true })).toBeVisible()
@@ -1295,6 +1295,8 @@ test('interactive replies link table state to metrics, navigate tabs and isolate
   await expect(table.getByRole('row')).toHaveCount(2)
   await table.getByRole('button', { name: /Build/ }).click()
   await expect(table.getByRole('button', { name: 'Copy row' })).toBeVisible()
+  await table.getByRole('button', { name: /Filter by Duration/ }).click()
+  await expect(page.getByLabel('Exact value')).toHaveValue('2')
   await page.getByRole('button', { name: 'Add results to draft' }).click()
   await expect(page.locator('output')).toContainText('Job times: tests')
   await expect(page.locator('body')).toHaveJSProperty('scrollWidth', 390)
@@ -1452,6 +1454,7 @@ test('interactive replies preserve compatible corrections, validate choices and 
   await page.evaluate(text => window.setReply(text), block.replace('"phone"', '"tablet"'))
   await expect(page.getByText('This reply changed.', { exact: false })).toBeVisible()
   await expect(phone).not.toBeChecked()
+  await expect(note).toHaveValue('Keep this comment')
   await expect(add).toBeDisabled()
   await expect(page.locator('output')).toHaveText('')
 })
@@ -1494,4 +1497,294 @@ test('interactive replies never turn an earlier text entry into a choice on revi
     await expect(phone).not.toBeChecked()
     await expect(page.getByRole('button', { name: 'Add results to draft' })).toBeDisabled()
   }
+})
+
+test('interactive inspection keeps source and test evidence inert and decisions local until review', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 812 })
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply !== undefined)
+  const source = JSON.stringify({
+    version: 1,
+    id: 'check',
+    summary: 'Test failure',
+    nodes: [
+      {
+        id: 'code',
+        kind: 'sourceTree',
+        label: 'Source',
+        files: [{
+          path: 'src/f.ts',
+          start: 5,
+          text: 'function f() {\nreturn 1\n}',
+          symbols: [{ name: 'f', line: 5, end: 7 }],
+        }],
+      },
+      {
+        id: 'logs',
+        kind: 'logs',
+        label: 'Events',
+        events: [{
+          time: '10:00',
+          severity: 'error',
+          text: '<img src="https://invalid.test">',
+          evidence: 'Mismatch',
+        }],
+      },
+      {
+        id: 'patch',
+        kind: 'diff',
+        label: 'Changes',
+        hunks: [{
+          id: 'fix',
+          path: 'src/f.ts',
+          line: 6,
+          severity: 'major',
+          before: 'return 1',
+          after: 'return 2',
+        }],
+      },
+      {
+        id: 'json',
+        kind: 'json',
+        label: 'Payload',
+        payload: { count: 2 },
+        compare: { count: 1 },
+      },
+    ],
+  })
+  await page.evaluate(text => window.setReply(text), `\`\`\`cairn-ui\n${source}\n\`\`\``)
+  const code = page.locator('[data-reply-node="code"]')
+  await code.getByRole('button', { name: 'Toggle 5' }).click()
+  await expect(code.getByText('return 1')).toHaveCount(0)
+  await code.getByRole('button', { name: '5 · f' }).click()
+  await code.getByLabel('Through line').fill('6')
+  await code.getByLabel('Through line').press('Tab')
+  await code.getByRole('button', { name: 'Ask about selection' }).click()
+  await expect(page.locator('[data-selection-review]')).toContainText('src/f.ts#L5-L6')
+  const logs = page.locator('[data-reply-node="logs"]')
+  await expect(logs.locator('img')).toHaveCount(0)
+  await logs.getByText('Evidence', { exact: true }).click()
+  await expect(logs).toContainText('Mismatch')
+  const patch = page.locator('[data-reply-node="patch"]')
+  await patch.getByRole('button', { name: /src\/f.ts#L6/ }).click()
+  await patch.getByRole('button', { name: 'reject' }).click()
+  await patch.getByLabel('Annotation').fill('regression')
+  await patch.getByRole('button', { name: 'Review patch for draft' }).click()
+  await expect(patch).toContainText('reject regression')
+  await expect(page.locator('output')).toBeEmpty()
+  await expect(page.locator('[data-reply-node="json"] del')).toHaveText('1')
+})
+
+test('interactive replies explore scenarios, restart streams and export a fixture', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/reply-playground.html`)
+  await page.getByLabel('Example', { exact: true }).selectOption({ label: 'Estimate monthly spend' })
+  const view = page.getByRole('region', { name: 'Interactive reply' })
+  await expect(view).toContainText('110 EUR')
+  await view.getByRole('button', { name: 'Save scenario' }).click()
+  const number = view.getByRole('textbox', { name: 'Worker nodes' })
+  await number.fill('4')
+  await expect(view).toContainText('194 EUR')
+  await view.getByRole('button', { name: 'Undo' }).click()
+  await expect(number).toHaveValue('2')
+  await view.getByRole('button', { name: 'Redo' }).click()
+  await view.getByRole('button', { name: 'Expand reply' }).click()
+  const dialog = page.getByRole('dialog', { name: 'Expanded reply' })
+  await expect(dialog.getByRole('textbox', { name: 'Worker nodes' })).toHaveValue('4')
+  await dialog.getByRole('button', { name: 'Use as copy' }).click()
+  await dialog.getByRole('button', { name: 'Return to chat' }).click()
+  await expect(number).toHaveValue('2')
+  await page.getByRole('button', { name: 'Replay stream' }).click()
+  await expect(view.getByRole('status')).toContainText('Receiving')
+  await expect(view.getByRole('button', { name: 'Add results to draft' })).toBeEnabled()
+  await page.getByLabel('Simulated edits', { exact: true }).fill('{"estimate_0_units":7}')
+  await expect(page.getByText('Total: 320 EUR', { exact: false }).first()).toBeVisible()
+  const download = page.waitForEvent('download')
+  await page.getByRole('button', { name: 'Export fixture' }).click()
+  expect((await download).suggestedFilename()).toBe('interactive-case.json')
+})
+
+test('interactive replies navigate a guided form and review ordered answers', async ({ page }) => {
+  await page.goto(`${address}scripts/fixtures/reply-playground.html`)
+  const view = page.getByRole('region', { name: 'Interactive reply' })
+  await view.getByLabel('Release date', { exact: true }).fill('2028-02-29')
+  await view.getByRole('button', { name: 'Next', exact: true }).click()
+  await view.getByRole('button', { name: 'Documentation', exact: true }).click()
+  await view.getByRole('button', { name: 'API', exact: true }).click()
+  await view.getByRole('button', { name: 'Move up' }).last().click()
+  await view.getByRole('button', { name: 'Add row' }).click()
+  await view.getByLabel('Name 1', { exact: false }).fill('Check release')
+  await view.getByRole('button', { name: 'Duplicate' }).click()
+  await view.getByRole('button', { name: 'Review', exact: true }).click()
+  await expect(view).toContainText('API, Documentation')
+  await view.getByText('Review and export', { exact: true }).click()
+  await view.getByRole('button', { name: 'Add structured reply to draft' }).click()
+  await expect(page.locator('output')).toContainText('"blockId":"delivery"')
+})
+
+test('interactive replies regression gallery with theme, large text and phone layouts', async ({ page }, testInfo) => {
+  await page.goto(`${address}scripts/fixtures/reply-playground.html`)
+  for (const [i, title] of ['Plan a release', 'Estimate monthly spend', 'Compare test runs'].entries()) {
+    await page.getByLabel('Example', { exact: true }).selectOption({ label: title })
+    await page.getByLabel('Phone', { exact: true }).setChecked(i !== 2)
+    await page.getByLabel('Dark', { exact: true }).setChecked(i === 1)
+    await page.getByLabel('Large text', { exact: true }).setChecked(i === 0)
+    const preview = page.getByRole('region', { name: 'Interactive reply' })
+    await expect(preview).toContainText(title)
+    await expect(preview).not.toContainText('unavailable')
+    await page.evaluate(() => document.fonts.ready)
+    expect(await preview.evaluate(el => el.scrollWidth - el.clientWidth)).toBeLessThan(3)
+    await testInfo.attach(`gallery-${i}`, { body: await preview.screenshot(), contentType: 'image/png' })
+  }
+})
+
+test('interactive replies brush a linked chart and review local grid edits', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const source = JSON.stringify({
+    version: 1,
+    id: 'scenario',
+    summary: 'Run times',
+    nodes: [
+      {
+        kind: 'table',
+        id: 'jobs',
+        label: 'Job times',
+        source: 'Simulated',
+        columns: [
+          { id: 'job', label: 'Name', type: 'string' },
+          {
+            id: 'minutes',
+            label: 'Duration',
+            type: 'number',
+            editable: true,
+            min: 0,
+          },
+        ],
+        rows: [{ id: 'tests', cells: ['Tests', 7] }, { id: 'build', cells: ['Build', 2] }, { id: 'deploy', cells: ['Deploy', 5] }],
+      },
+      {
+        kind: 'chart',
+        id: 'trend',
+        label: 'Trend',
+        plot: 'line',
+        from: 'jobs',
+        link: 'jobs',
+      },
+      {
+        kind: 'table',
+        id: 'detail',
+        label: 'Detail',
+        from: 'jobs',
+        link: 'jobs',
+        linkedFilter: true,
+        aggregate: { op: 'sum', column: 'minutes' },
+      },
+    ],
+  })
+  await page.evaluate(text => window.setReply(text), `\`\`\`cairn-ui\n${source}\n\`\`\``)
+  const grid = page.locator('[data-reply-node="jobs"]')
+  const plot = page.locator('[data-reply-node="trend"]')
+  const detail = page.locator('[data-reply-node="detail"]')
+  const total = detail.getByRole('region', { name: 'Aggregation' })
+  await expect(total).toContainText('14')
+  await plot.locator('figure circle').nth(1).click()
+  await expect(grid.getByLabel('Select build')).toBeChecked()
+  await expect(total).toContainText('2')
+  await plot.getByRole('button', { name: 'Start range' }).click()
+  await plot.getByRole('slider').press('ArrowRight')
+  await expect(detail.getByRole('row')).toHaveCount(3)
+  await expect(total).toContainText('7')
+  await plot.getByRole('button', { name: /Zoom/ }).click()
+  await expect(plot.getByRole('button', { name: /Zoom/ })).toContainText('2×')
+  const input = grid.getByLabel('build · Duration')
+  await input.fill('-1')
+  const save = grid.getByRole('button', { name: 'Commit locally' })
+  await expect(save).toBeDisabled()
+  await input.fill('17')
+  await expect(total).toContainText('7')
+  await save.click()
+  await expect(total).toContainText('22')
+  await grid.getByText('Paste or fill editable cells').click()
+  await grid.getByLabel(/Tab-separated/).fill('4')
+  await grid.getByRole('button', { name: 'Fill down' }).click()
+  await save.click()
+  await expect(total).toContainText('8')
+  await plot.getByRole('button', { name: 'Ask about selection' }).click()
+  await expect(page.locator('[data-selection-review]')).toContainText('build, deploy')
+  await expect(page.locator('output')).toBeEmpty()
+  await expect(page.locator('body')).toHaveJSProperty('scrollWidth', 390)
+})
+
+test('interactive inspection loads only chosen chat images and stages attachments locally', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply !== undefined)
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const requests: string[] = []
+  await page.route('**/artifacts/**', (route) => {
+    requests.push(route.request().url())
+    return route.fulfill({ contentType: 'image/png', body: png })
+  })
+  // Larger images have no automatic thumbnail in the surrounding artifact rail.
+  await page.evaluate(() => {
+    const source = JSON.stringify({
+      version: 1,
+      id: 'assets',
+      summary: 'Media',
+      nodes: [
+        {
+          id: 'image',
+          kind: 'visual',
+          label: 'Screenshots',
+          artifact: 'current',
+          before: 'old',
+        },
+        {
+          id: 'cross',
+          kind: 'visual',
+          label: 'Another chat',
+          artifact: 'unavailable',
+        },
+        { id: 'pick', kind: 'upload', label: 'Photo' },
+      ],
+    })
+    window.setReply(`\`\`\`cairn-ui\n${source}\n\`\`\``, ['current', 'old', 'unavailable'].map(id => ({
+      id,
+      key: id,
+      title: id,
+      chatId: id === 'unavailable' ? 'other' : 'thread',
+      messageId: null,
+      name: `${id}.png`,
+      group: '',
+      kind: 'image',
+      mediaType: 'image/png',
+      size: 256 * 1024,
+      url: 'https://invalid.test',
+      version: 1,
+      createdAt: 1,
+      previewStatus: 'none',
+    })))
+  })
+  const image = page.locator('[data-reply-node="image"]')
+  await expect(page.locator('[data-reply-node="cross"]')).toContainText('Unavailable file')
+  await expect(image.locator('img')).toHaveCount(0)
+  expect(requests).toHaveLength(0)
+  await image.getByRole('button', { name: 'Load preview' }).click()
+  await expect(image.locator('img')).toHaveCount(2)
+  await expect.poll(() => requests.length).toBe(2)
+  expect(requests.every(url => url.includes('/chats/thread/artifacts/'))).toBe(true)
+  await image.getByRole('combobox', { name: 'Display' }).selectOption('overlay')
+  await image.getByRole('slider', { name: 'Left %' }).fill('15')
+  await expect(image).toContainText('x 15%')
+  const upload = page.locator('[data-reply-node="pick"]')
+  const picked = { name: 'local.png', mimeType: 'image/png', buffer: png }
+  await upload.locator('input[type=file]').setInputFiles(picked)
+  await expect(upload.locator('img')).toHaveAttribute('src', /^blob:/)
+  await upload.getByRole('button', { name: 'Remove' }).click()
+  await expect(upload.locator('img')).toHaveCount(0)
+  await expect(page.locator('[data-draft-files]')).toBeEmpty()
+  await upload.locator('input[type=file]').setInputFiles(picked)
+  await upload.getByRole('button', { name: 'Attach original to draft' }).click()
+  await expect(page.locator('[data-draft-files]')).toHaveText('local.png')
+  await expect(page.locator('output')).toBeEmpty()
 })

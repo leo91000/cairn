@@ -2,6 +2,7 @@
 import type { Field, ReplyActions } from '../interactive-reply'
 import { computed, useId } from 'vue'
 import { toggleOption } from '../interactive-reply'
+import ReplyCollection from './ReplyCollection.vue'
 import UiSwitch from './UiSwitch.vue'
 
 const props = defineProps<{
@@ -68,18 +69,31 @@ function change(value: Field['value']) {
       autocomplete="off"
       @input="change(read($event))"
     />
-    <input
-      v-else-if="node.kind === 'input'"
-      type="text"
-      :aria-label="label"
-      :aria-invalid="!!error"
-      :aria-describedby="`${uid}-help`"
-      :value="node.value"
-      maxlength="1000"
-      dir="auto"
-      autocomplete="off"
-      @input="change(read($event))"
-    >
+    <template v-else-if="node.kind === 'input'">
+      <input
+        :type="['date', 'time'].includes(node.format ?? '') ? node.format : 'text'"
+        :list="node.suggestions ? `${uid}-values` : undefined"
+        :placeholder="node.format === 'date' ? 'YYYY-MM-DD' : node.format === 'time' ? 'HH:MM' : node.format === 'zone' ? 'UTC+02:00' : node.format === 'color' ? '#123456' : node.format === 'tags' ? 'Tag, tag' : undefined"
+        :aria-label="label"
+        :aria-invalid="!!error"
+        :aria-describedby="`${uid}-help`"
+        :value="node.value"
+        maxlength="1000"
+        dir="auto"
+        autocomplete="off"
+        @input="change(read($event))"
+      >
+      <input
+        v-if="node.format === 'color'"
+        type="color"
+        :aria-label="`${label} picker`"
+        :value="node.value || '#000000'"
+        @input="change(read($event))"
+      >
+      <datalist v-if="node.suggestions" :id="`${uid}-values`">
+        <option v-for="item of node.suggestions" :key="item" :value="item" />
+      </datalist>
+    </template>
     <div v-else-if="node.kind === 'number' || node.kind === 'slider'" class="flex flex-wrap items-center gap-2">
       <input
         v-if="node.kind === 'slider'"
@@ -105,6 +119,7 @@ function change(value: Field['value']) {
         @input="change(read($event))"
       >
     </div>
+    <ReplyCollection v-else-if="node.format && ['rank', 'search', 'gallery'].includes(node.format)" :node="node" :actions="actions" />
     <select
       v-else-if="node.kind === 'select'"
       :aria-label="label"
@@ -144,6 +159,14 @@ function change(value: Field['value']) {
         Clear selection
       </button>
     </div>
+    <button
+      v-if="node.options && !node.format && node.value && String(node.value)"
+      type="button"
+      class="min-h-11 text-accent"
+      @click="actions.ask(`${node.label} · ${node.options.filter(o => Array.isArray(node.value) ? node.value.includes(o.id) : node.value === o.id).map(o => o.label).join(', ')}`)"
+    >
+      Ask about selection
+    </button>
     <div :id="`${uid}-help`" class="text-xs text-muted" :class="{ 'mt-2': description || error }">
       {{ description }}
       <p v-if="error" class="text-danger">

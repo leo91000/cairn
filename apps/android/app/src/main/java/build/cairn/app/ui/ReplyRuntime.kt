@@ -111,3 +111,23 @@ internal fun JsonObject.items(key: String) =
     (get(key) as? JsonArray).orEmpty().map { it.jsonObject }
 
 internal fun JsonObject.number(key: String) = (get(key) as? JsonPrimitive)?.doubleOrNull
+
+// Process-local aggregates. Only fixed labels can be recorded.
+private val replyCounts =
+    listOf(
+            "repaired",
+            "invalid",
+            "unsupported",
+            "stale",
+            "pending",
+            "accepted",
+            "rejected",
+            "drafted",
+        )
+        .associateWith { java.util.concurrent.atomic.AtomicLong() }
+
+internal fun countReplyEvent(event: String) {
+    replyCounts[event]?.incrementAndGet()
+}
+
+internal fun replyEventCounts() = replyCounts.mapValues { it.value.get() }

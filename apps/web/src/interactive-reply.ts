@@ -1,3 +1,4 @@
+import type { Inspection, InspectionState } from './reply-inspection'
 import interactive from '../../../packages/interactive/reply.js'
 import { clientPerformance } from './client-performance'
 
@@ -15,6 +16,11 @@ export interface Column {
   label: string
   unit?: string
   type: 'number' | 'string'
+  editable?: boolean
+  min?: number
+  max?: number
+  required?: boolean
+  formula?: unknown
 }
 
 export interface DataRow {
@@ -22,7 +28,29 @@ export interface DataRow {
   cells: (string | number | null)[]
 }
 
+export interface CellChange {
+  row: string
+  column: string
+  value: string
+}
+
+export interface Aggregate {
+  column: string
+  by?: string
+  pivot?: string
+  op: string
+  p?: number
+}
+
 export interface TableState {
+  pending?: CellChange[]
+  committed?: CellChange[]
+  aggregate?: Aggregate
+  zoom?: number
+  hidden?: string[]
+  drill?: boolean
+  collapsed?: string[]
+  trace?: boolean
   query?: string
   sort?: string
   descending?: boolean
@@ -45,13 +73,46 @@ export interface Dataset extends Base {
   value: TableState
   source: string
   total: number
-  plot?: 'bar' | 'stacked' | 'line' | 'area' | 'scatter' | 'sparkline'
+  plot?: string
+  selected: string[]
+  selectionId?: string
+  locked?: boolean
+  zone?: string
+  toggleSeries?: boolean
+  targetLine?: number
+  annotations?: { row: string, label: string }[]
+  related?: string[]
+  critical?: string[]
+  edges?: [string, string][]
+  scene?: {
+    height: number
+    marks: [string, number, number, number, ...number[]][]
+    labels: [number, number, string][]
+    notes: string[]
+    axis?: (string | number)[]
+    scale?: number[]
+  }
+  review: (CellChange & { valid: boolean, before: string | number | null })[]
+  analysis?: {
+    spec: Aggregate
+    total: number | null
+    headings: DataRow['cells']
+    groups: { key: string | number | null, cells: DataRow['cells'] }[]
+  }
 }
 
 export interface Field extends Base {
   kind: 'toggle' | 'checkbox' | 'input' | 'textarea' | 'number' | 'slider' | 'radio' | 'select' | 'segmented' | 'multi'
   value: boolean | string | number | string[] | null
-  options?: { id: string, label: string, recommended?: boolean }[]
+  options?: {
+    id: string
+    label: string
+    recommended?: boolean
+    caption?: string
+    resource?: string
+  }[]
+  suggestions?: string[]
+  format?: string
   min?: number
   max?: number
   step?: number
@@ -59,8 +120,16 @@ export interface Field extends Base {
   required?: boolean
 }
 
-export type ReplyNode = Field | Dataset | (Base & (
-  | { kind: 'stack' | 'row' | 'wrap' | 'grid' | 'card' | 'details' | 'tabs', children: ReplyNode[], columns?: number }
+export interface Repeating extends Base {
+  kind: 'repeat'
+  fields: { id: string, label: string, required?: boolean }[]
+  min: number
+  max: number
+  value: Record<string, string>[]
+}
+
+export type ReplyNode = Repeating | (Base & Inspection) | Field | Dataset | (Base & (
+  | { kind: 'stack' | 'row' | 'wrap' | 'grid' | 'card' | 'details' | 'steps' | 'tabs', children: ReplyNode[], columns?: number }
   | { kind: 'divider' | 'spacer' | 'text' | 'heading' | 'quote' | 'badge' | 'callout' | 'code' }
   | { kind: 'jump', target: string }
   | { kind: 'list', items: string[] }
@@ -73,9 +142,15 @@ export type ReplyNode = Field | Dataset | (Base & (
   }
 ))
 
-export type ReplyValues = Record<string, Field['value'] | TableState>
+export type ReplyValues = Record<string, Repeating['value'] | InspectionState | Field['value'] | TableState>
 
-interface Preview {
+export interface Preview {
+  discarded?: string[]
+  review: string
+  questionId?: string
+  questionField?: string
+  revision: string
+  explanation: string
   memo?: object
   id: string
   summary: string
@@ -87,6 +162,8 @@ interface Preview {
 }
 
 export interface ReplyActions {
+  ask: (selection: string) => void
+  summary: () => string
   change: (key: string, value: ReplyValues[string]) => void
   raw: (key: string) => ReplyValues[string] | undefined
   jump: (key: string) => void
@@ -107,7 +184,12 @@ export function replySnapshot(text: string): string {
   return text.includes('```cairn-ui') ? JSON.parse(interactive(JSON.stringify({ text }))).snapshot ?? text : text
 }
 
-export function evaluateReply(source: string, values: ReplyValues, options: { previous?: string, disabled?: string[], memo?: object } = {}): Preview | { error: string, summary?: string } {
+export function evaluateReply(source: string, values: ReplyValues, options: {
+  reconcile?: boolean
+  previous?: string
+  disabled?: string[]
+  memo?: object
+} = {}): Preview | { error: string, summary?: string } {
   // Use the existing opt-in Markdown timing counters. No labels or edits are recorded.
   const finish = clientPerformance.begin('MARKDOWN')
   const result = JSON.parse(interactive(JSON.stringify({ source, values, ...options })))
@@ -127,4 +209,23 @@ const replyNumbers = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6
 
 export function displayValue(value: number | string | null | undefined) {
   return typeof value === 'number' ? replyNumbers.format(value) : value ?? '—'
+}
+
+// Process-local totals only. Never put documents, values or IDs in diagnostics.
+const events = {
+  repaired: 0,
+  invalid: 0,
+  unsupported: 0,
+  stale: 0,
+  pending: 0,
+  accepted: 0,
+  rejected: 0,
+  drafted: 0,
+}
+export function countReplyEvent(event: keyof typeof events) {
+  events[event]++
+}
+
+export function replyEventCounts() {
+  return { ...events }
 }

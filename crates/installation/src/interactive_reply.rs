@@ -1,5 +1,9 @@
 //! Evaluate the same static interpreter as both native clients. Documents and
 //! sample edits cross into its fresh, host-free context as one string argument.
+mod bindings;
+
+pub(crate) use bindings::Access;
+
 use crate::error::{Error, Result};
 use cairn_contracts::{
     InteractiveReplyData, PreviewInteractiveReplyInput, PreviewInteractiveReplyOutput,
@@ -10,7 +14,19 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 const INTERPRETER: &str = include_str!("../../../packages/interactive/reply.js");
-const GUIDE: &str = include_str!("../../../packages/interactive/guide.md");
+
+const GUIDE: &str = concat!(
+    include_str!("../../../packages/interactive/guide.md"),
+    "\n",
+    include_str!("../../../packages/interactive/forms.md"),
+    "\n",
+    include_str!("../../../packages/interactive/decisions.md"),
+    "\n",
+    include_str!("../../../packages/interactive/data.md"),
+    "\n",
+    include_str!("../../../packages/interactive/inspection.md"),
+);
+
 static PREVIEWS: Semaphore = Semaphore::const_new(4);
 
 fn evaluate(request: String) -> Result<InteractiveReplyData> {
@@ -37,9 +53,25 @@ fn evaluate(request: String) -> Result<InteractiveReplyData> {
         .map_err(|_| Error::bad("Invalid reply result. Check the document encoding."))
 }
 
-pub(crate) async fn preview(args: Value) -> Result<Value> {
-    let input: PreviewInteractiveReplyInput = serde_json::from_value(args)
+pub(crate) async fn authorized(args: Value, access: Access<'_>) -> Result<Value> {
+    render(args, Some(access)).await
+}
+
+async fn render(args: Value, access: Option<Access<'_>>) -> Result<Value> {
+    let mut input: PreviewInteractiveReplyInput = serde_json::from_value(args)
         .map_err(|_| Error::bad("Expected an optional JSON source string and values object."))?;
+    // Reject malformed or oversized calls before looking up any references.
+    if let Some(access) = access
+        && input.source.as_ref().is_some_and(|s| s.contains("bind"))
+    {
+        if crate::validation::encoded_size(&input)? > 64 * 1024 {
+            return Err(Error::too_large("Reduce the preview arguments to 64 KiB."));
+        }
+        if let Some(source) = &mut input.source {
+            bindings::materialize(source, access).await?;
+        }
+    }
+
     let Some(source) = &input.source else {
         if input.values.is_some() {
             return Err(Error::bad("Supply source to preview edited values."));
@@ -151,6 +183,10 @@ fn snapshot_label(source: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    async fn preview(args: Value) -> Result<Value> {
+        render(args, None).await
+    }
 
     #[test]
     fn transcript_preserves_examples_and_never_activates_summary_markup() {

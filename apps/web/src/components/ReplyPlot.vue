@@ -1,130 +1,219 @@
 <script setup lang="ts">
-import type { Dataset } from '../interactive-reply'
-import { computed } from 'vue'
-import { columnTitle, displayValue } from '../interactive-reply'
+import type { Dataset, TableState } from '../interactive-reply'
+import { computed, ref } from 'vue'
+import { columnTitle, displayValue, toggleOption } from '../interactive-reply'
 
 const props = defineProps<{ node: Dataset }>()
+const emit = defineEmits<{ update: [TableState], select: [string[]] }>()
+const scene = computed(() => props.node.scene)
+const state = computed(() => props.node.value)
 const colors = ['accent', 'success', 'answer', 'danger', 'warning', 'ink', 'muted']
+const color = (i: number) => `var(--color-${colors[i]})`
 const dashes = ['', '8 3', '3 3', '10 2 2 2', '4 8', '2 5', '12 5']
-const width = 480
-const height = 180
-const plot = computed(() => {
-  const { rows, columns, plot } = props.node
-  const scatter = plot === 'scatter'
-  const stacked = plot === 'stacked'
-  const x = rows.map(row => row.cells[0])
-  if (rows.some(row => row.cells.includes(null)))
-    return
-  const left = scatter ? Math.min(...x.map(Number)) : x[0]
-  const right = scatter ? Math.max(...x.map(Number)) : x.at(-1)
-  const values = rows.map(row => row.cells.slice(1).map(Number))
-  const max = Math.max(...values.map(row => stacked ? row.reduce((sum, n) => sum + n, 0) : Math.max(...row))) || 1
-  const band = width / rows.length
-  const barWidth = band * 0.8 / (stacked ? 1 : columns.length - 1)
-  const series = columns.slice(1).map((col, i) => {
-    const points = values.map((row, j) => {
-      const offset = stacked ? row.slice(0, i).reduce((sum, n) => sum + n, 0) : 0
-      const center = rows.length === 1 ? width / 2 : width * j / (rows.length - 1)
-      const position = scatter && left !== right ? width * (Number(x[j]) - Number(left)) / (Number(right) - Number(left)) : scatter ? width / 2 : center
-      return {
-        label: `${displayValue(x[j])} · ${columnTitle(col)} · ${displayValue(row[i])}`,
-        x: position,
-        y: height - height * (row[i]! + offset) / max,
-        start: band * (j + 0.1) + (stacked ? 0 : barWidth * i),
-        h: height * row[i]! / max,
-      }
-    })
-    return {
-      col,
-      color: `var(--color-${colors[i]})`,
-      dash: dashes[i],
-      points,
-      line: points.map(p => `${p.x},${p.y}`).join(' '),
-    }
-  })
+const muted = computed(() => state.value.hidden ?? [])
+const locked = computed(() => props.node.disabled || props.node.locked)
+const anchor = ref<string>()
+const details = computed(() => props.node.rows.map(row => row.cells.map((cell, j) => `${columnTitle(props.node.columns[j]!)} · ${displayValue(cell)}`).join(' / ')))
+const cursor = computed(() => Math.max(0, props.node.rows.findIndex(row => row.id === props.node.selected.at(-1))))
+const focus = computed(() => new Set([...props.node.selected, ...props.node.related ?? []]))
+const marks = computed(() => scene.value?.marks.map(([kind, index, tone, opacity, ...points]) => {
+  const row = props.node.rows[index]?.id
+  const active = row && focus.value.has(row)
   return {
-    max,
-    series,
-    left,
-    right,
-    barWidth,
+    kind,
+    index,
+    row,
+    active,
+    tone,
+    opacity: row && focus.value.size && !active ? opacity * 0.35 : opacity,
+    points,
+    x: points[0],
+    y: points[1],
+    w: points[2],
+    h: points[3],
   }
-})
+}))
+
+function select(i: number) {
+  if (locked.value || !props.node.rows[i])
+    return
+  const start = props.node.rows.findIndex(row => row.id === anchor.value)
+  const chosen = start < 0 ? [props.node.rows[i]!] : props.node.rows.slice(Math.min(i, start), Math.max(i, start) + 1)
+  anchor.value = undefined
+  emit('select', chosen.map(row => row.id))
+}
 </script>
 
 <template>
-  <figure v-if="plot" class="space-y-2 text-xs">
-    <figcaption class="flex flex-wrap gap-3">
-      <span v-for="(series, i) in plot.series" :key="series.col.id" class="flex min-w-0 items-center gap-1">
-        <svg
-          width="20"
-          height="6"
-          aria-hidden="true"
-          class="shrink-0"
+  <figure v-if="scene" class="space-y-2 text-xs">
+    <figcaption class="flex flex-wrap items-center gap-x-3">
+      <strong class="capitalize">{{ node.plot }}</strong>
+      <span v-if="node.zone">{{ node.zone }}</span>
+      <template v-for="(series, i) of node.columns.slice(1)" :key="series.id">
+        <button
+          v-if="node.toggleSeries"
+          type="button"
+          class="flex min-h-11 items-center gap-1 aria-[pressed=false]:line-through"
+          :aria-pressed="!muted.includes(series.id)"
+          :disabled="node.disabled || (!muted.includes(series.id) && muted.length === node.columns.length - 2)"
+          @click="emit('update', { hidden: toggleOption(muted, series.id) })"
         >
-          <path
+          <svg width="20" height="6" aria-hidden="true"><path
             d="M0 3 H20"
-            :stroke="series.color"
+            :stroke="color(i)"
             stroke-width="4"
-            :stroke-dasharray="series.dash"
-          />
-        </svg>
-        {{ i + 1 }} · {{ columnTitle(series.col) }}
-      </span>
+            :stroke-dasharray="dashes[i]"
+          /></svg>
+          {{ columnTitle(series) }}
+        </button>
+        <span v-else-if="!node.zone">{{ columnTitle(series) }}</span>
+      </template>
+      <span v-if="node.targetLine !== undefined" class="text-danger">Target · {{ displayValue(node.targetLine) }}</span>
     </figcaption>
-    <div class="flex gap-2" aria-hidden="true" dir="ltr">
-      <div class="flex max-w-[25%] flex-col justify-between text-end tabular-nums text-muted">
-        <span>{{ plot.max.toLocaleString(undefined, { maximumFractionDigits: 6 }) }}</span><span>0</span>
-      </div>
-      <svg :viewBox="`-6 -6 ${width + 12} ${height + 12}`" class="w-full min-w-0">
-        <path :d="`M0 0 V${height} H${width} M0 0 H${width} M0 ${height / 2} H${width}`" stroke="var(--color-control)" fill="none" />
-        <g v-for="(series, i) in plot.series" :key="series.col.id" :fill="series.color">
-          <template v-if="node.plot === 'bar' || node.plot === 'stacked'">
+    <div class="max-h-96 overflow-auto rounded-lg bg-inset p-2" dir="ltr">
+      <div :style="{ width: `${(state.zoom ?? 1) * 100}%` }">
+        <div v-if="scene.scale" class="text-muted">
+          {{ displayValue(scene.scale[0]) }} – {{ displayValue(scene.scale[1]) }}{{ node.plot === 'composition' ? '%' : '' }}
+        </div>
+        <svg :viewBox="`-6 -6 492 ${scene.height + 12}`" class="w-full" aria-hidden="true">
+          <g
+            v-for="(shape, i) in marks"
+            :key="i"
+            :opacity="shape.opacity"
+            :class="{ 'cursor-pointer': shape.row && !locked }"
+            :fill="color(shape.tone)"
+            :stroke="shape.active ? 'var(--color-ink)' : 'none'"
+            stroke-width="2"
+            @click="select(shape.index)"
+          >
+            <title v-if="shape.row">{{ details[shape.index] }}</title>
             <rect
-              v-for="(p, j) in series.points"
-              :key="j"
-              :x="p.start"
-              :y="p.y"
-              :width="plot.barWidth"
-              :height="p.h"
-            ><title>{{ p.label }}</title></rect>
-          </template>
-          <template v-else>
-            <polygon v-if="node.plot === 'area' && node.rows.length > 1" :points="`0,${height} ${series.line} ${width},${height}`" opacity=".14" />
-            <polyline
-              v-if="node.plot !== 'scatter'"
-              fill="none"
-              :points="series.line"
-              :stroke="series.color"
-              stroke-width="3"
-              :stroke-dasharray="series.dash"
+              v-if="shape.kind === 'r'"
+              :x="shape.x"
+              :y="shape.y"
+              :width="shape.w"
+              :height="shape.h"
+              rx="1"
             />
-            <template v-for="(p, j) in series.points" :key="j">
-              <rect
-                v-if="i % 2"
-                :x="p.x - 3"
-                :y="p.y - 3"
-                width="6"
-                height="6"
-              ><title>{{ p.label }}</title></rect>
-              <circle
-                v-else
-                :cx="p.x"
-                :cy="p.y"
-                r="3"
-              ><title>{{ p.label }}</title></circle>
-            </template>
-          </template>
-        </g>
-      </svg>
+            <circle
+              v-else-if="shape.kind === 'd'"
+              :cx="shape.x"
+              :cy="shape.y"
+              :r="shape.active ? 6 : 4"
+            />
+            <polygon v-else-if="shape.kind === 'p'" :points="shape.points.join(' ')" pointer-events="none" />
+            <line
+              v-else-if="shape.tone === 6 && shape.points.length === 4 && shape.y === shape.h"
+              :x1="shape.x"
+              :y1="shape.y"
+              :x2="shape.w"
+              :y2="shape.h"
+              :stroke="color(shape.tone)"
+              pointer-events="none"
+            />
+            <polyline
+              v-else
+              :points="shape.points.join(' ')"
+              fill="none"
+              :stroke="color(shape.tone)"
+              :stroke-dasharray="dashes[shape.tone]"
+              pointer-events="none"
+            />
+          </g>
+          <text
+            v-for="([x, y, text], i) of scene.labels"
+            :key="i"
+            :x="x"
+            :y="y"
+            text-anchor="middle"
+            dominant-baseline="central"
+            fill="var(--color-ink)"
+            font-size="12"
+            pointer-events="none"
+          >{{ text }}</text>
+        </svg>
+        <div v-if="scene.axis" class="flex justify-between gap-2 text-muted">
+          <span>{{ displayValue(scene.axis[0]) }}</span>
+          <span>{{ columnTitle(node.columns[node.zone || ['box', 'distribution', 'histogram'].includes(node.plot!) ? 1 : 0]!) }}</span>
+          <span>{{ displayValue(scene.axis[1]) }}</span>
+        </div>
+      </div>
     </div>
-    <div dir="ltr" class="flex justify-between gap-2 text-muted">
-      <span>{{ displayValue(plot.left) }}</span>
-      <span>{{ columnTitle(node.columns[0]!) }}</span>
-      <span v-if="plot.left !== plot.right">{{ displayValue(plot.right) }}</span>
+    <p v-for="note in scene.notes" :key="note">
+      {{ note }}
+    </p>
+    <p v-if="node.critical">
+      Critical path · {{ node.critical.join(' → ') }}
+    </p>
+    <p v-for="(note, i) of node.annotations" :key="i">
+      <button
+        type="button"
+        class="min-h-11 text-accent underline"
+        :disabled="locked || !node.rows.some(row => row.id === note.row)"
+        @click="emit('select', [note.row])"
+      >
+        {{ note.row }} · {{ note.label }}
+      </button>
+    </p>
+    <div class="flex flex-wrap items-center gap-x-3">
+      <button
+        type="button"
+        class="min-h-11 text-accent"
+        :disabled="node.disabled"
+        @click="emit('update', { zoom: state.zoom === 4 ? 1 : (state.zoom ?? 1) * 2 })"
+      >
+        Zoom · {{ state.zoom ?? 1 }}×
+      </button>
+      <button
+        type="button"
+        class="min-h-11 text-accent"
+        :disabled="locked"
+        @click="anchor = anchor ? undefined : node.rows[cursor]!.id"
+      >
+        {{ anchor ? `Cancel range · ${anchor}` : 'Start range' }}
+      </button>
+      <button
+        v-if="node.edges"
+        type="button"
+        class="min-h-11 text-accent"
+        :aria-pressed="!!state.trace"
+        :disabled="node.disabled"
+        @click="emit('update', { trace: !state.trace })"
+      >
+        {{ state.trace ? 'Stop tracing' : 'Trace dependencies' }}
+      </button>
+      <button
+        v-if="node.edges"
+        type="button"
+        class="min-h-11 text-accent"
+        :disabled="node.disabled || (!state.collapsed?.length && !node.selected.length)"
+        @click="emit('update', { collapsed: state.collapsed?.length ? [] : node.selected })"
+      >
+        {{ state.collapsed?.length ? 'Expand all' : 'Collapse selected' }}
+      </button>
     </div>
+    <label v-if="node.rows.length > 1">
+      {{ anchor ? 'Select range end' : 'Explore rows' }} · {{ details[cursor] }}
+      <input
+        type="range"
+        min="0"
+        :max="node.rows.length - 1"
+        :value="cursor"
+        :disabled="locked"
+        :aria-valuetext="details[cursor]"
+        @change="select(Number(($event.target as HTMLInputElement).value))"
+      >
+    </label>
+    <details v-if="node.edges">
+      <summary class="min-h-11">
+        Connections · {{ node.edges.length }}
+      </summary>
+      <p v-for="([a, b], i) of node.edges" :key="i" :class="{ 'font-bold': focus.has(a) || focus.has(b) }">
+        {{ a }} → {{ b }}
+      </p>
+    </details>
   </figure>
   <p v-else class="text-muted">
-    Some values are missing. Review the data below.
+    Review missing values below.
   </p>
 </template>

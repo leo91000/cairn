@@ -663,9 +663,38 @@ fn tool_names(listing: &Value) -> Vec<String> {
 
 #[tokio::test]
 async fn workspace_interactive_reply_preview_is_available_without_installation_access() {
-    let (_root, s, _) = fixture().await;
+    let (_root, s, projects) = fixture().await;
     let (_, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
     let token = running_run_token(&s, &run).await;
+    for (id, allowed) in [
+        (projects[0]["id"].clone(), true),
+        (json!(cairn_installation::config::id()), false),
+    ] {
+        let source = json!({
+            "version":1,"id":"resources","summary":"Project",
+            "nodes":[{"id":"choose","kind":"select","label":"Project","bind":[{"kind":"project","id":id}]}]
+        });
+        let response = workspace_rpc(
+            &s,
+            &token,
+            "tools/call",
+            json!({
+                "name":"preview_interactive_reply","arguments":{"source":source.to_string()}
+            }),
+        )
+        .await;
+        if allowed {
+            let item =
+                &response["result"]["structuredContent"]["preview"]["nodes"][0]["options"][0];
+            assert_eq!(
+                item["resource"],
+                format!("project:{}", id.as_str().unwrap()),
+                "{response}"
+            );
+        } else {
+            assert_eq!(response["result"]["isError"], true, "{response}");
+        }
+    }
     let guide = workspace_rpc(
         &s,
         &token,

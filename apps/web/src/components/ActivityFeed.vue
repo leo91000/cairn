@@ -1276,6 +1276,7 @@ defineExpose({
                       :streaming="active && entry.streaming"
                       :resolve-artifact="resolveArtifact"
                       :can-draft="canDraftResults"
+                      :fork-source="forkSources?.get(entry.id)"
                       @draft="draftResults"
                     />
                     <MessageActions
