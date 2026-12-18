@@ -341,7 +341,7 @@ impl Controller {
 
     async fn observe_turn(&self, turn: &str) -> Result<i32> {
         uuid(turn)?;
-        let start_url = format!("{}/turn/{turn}/start", self.url);
+        let mut start_url = format!("{}/turn/{turn}/start", self.url);
         let fixed = std::env::var(NATIVE_START_OBSERVE_UNTIL_ENV)
             .ok()
             .and_then(|value| value.parse::<i64>().ok())
@@ -396,9 +396,17 @@ impl Controller {
                         } else {
                             cutoff
                         };
+                    }
+                    // Only controllers reporting the authenticated age support
+                    // this long poll. Wake on cursor publication, including
+                    // during the short Antigravity Stop drain.
+                    if !provider {
+                        start_url.push('?');
+                        start_url.push_str(super::NATIVE_CURSOR_QUERY);
                         provider = true;
                     }
                     interrupted = None;
+                    continue;
                 }
                 TurnStart::NotAdmitted => break None,
                 TurnStart::Pending(progress) => {
@@ -423,7 +431,7 @@ impl Controller {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             let pace = if provider {
-                TURN_RECONNECT_DELAY
+                Duration::from_millis(50)
             } else {
                 Duration::from_millis(250)
             };

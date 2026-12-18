@@ -197,6 +197,13 @@ pub struct TurnReceipt {
     pub log_end: u64,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum StartWait {
+    Offset,
+    NativeReadiness,
+    NativeCursor,
+}
+
 enum StoppedTurn {
     Unstarted(String),
     Finished(TurnReceipt),
@@ -841,21 +848,31 @@ impl Control {
     }
 
     pub async fn start_offset(&self, turn: &str) -> Result<u64> {
-        let (offset, _) = self.observe_start(turn, false).await?;
+        let (offset, _) = self.observe_start(turn, StartWait::Offset).await?;
         offset.ok_or_else(|| Error::unavailable("Missing turn start."))
     }
 
     /// Report authentication immediately, even when it happened between
     /// polls or a previous response was lost near the preparation cutoff.
-    pub(crate) async fn native_start(&self, turn: &str) -> Result<(Option<u64>, Option<Duration>)> {
-        self.observe_start(turn, true).await
+    pub(crate) async fn native_start(
+        &self,
+        turn: &str,
+        wait_for_cursor: bool,
+    ) -> Result<(Option<u64>, Option<Duration>)> {
+        let wait = if wait_for_cursor {
+            StartWait::NativeCursor
+        } else {
+            StartWait::NativeReadiness
+        };
+        self.observe_start(turn, wait).await
     }
 
     async fn observe_start(
         &self,
         turn: &str,
-        native: bool,
+        wait: StartWait,
     ) -> Result<(Option<u64>, Option<Duration>)> {
+        let native = wait != StartWait::Offset;
         let until = Instant::now() + Duration::from_secs(20);
         loop {
             let changed = self.changed.notified();
@@ -882,7 +899,9 @@ impl Control {
                         .as_ref()
                         .filter(|(id, _)| id == turn)
                         .map(|(_, ready)| ready.elapsed());
-                    if elapsed.is_some() || Instant::now() >= until {
+                    if (wait == StartWait::NativeReadiness && elapsed.is_some())
+                        || Instant::now() >= until
+                    {
                         return Ok((None, elapsed));
                     }
                 }
@@ -992,9 +1011,33 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cursor_wait_wakes_on_publication_during_the_stop_drain() {
+        let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
+        let (manager, _peer) = tokio::net::UnixStream::pair().unwrap();
+        let (channel, _events) = Channel::attach(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        assert_eq!(
+            control.native_start("turn", false).await.unwrap(),
+            (None, Some(Duration::ZERO))
+        );
+        let wait = control.native_start("turn", true);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+
+        let delay = Duration::from_millis(1100);
+        tokio::time::advance(delay).await;
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        control.begin("turn", 23).await.unwrap();
+        assert_eq!(
+            futures_util::poll!(&mut wait).map(Result::unwrap),
+            std::task::Poll::Ready((Some(23), Some(delay)))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn native_start_keeps_the_authenticated_age_across_log_delay_and_completion() {
         let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
-        let poll = control.native_start("turn");
+        let poll = control.native_start("turn", false);
         tokio::pin!(poll);
         assert!(futures_util::poll!(&mut poll).is_pending());
 
@@ -1005,18 +1048,21 @@ mod tests {
         let ready = Instant::now();
         tokio::time::advance(Duration::from_secs(20)).await;
         assert_eq!(
-            control.native_start("turn").await.unwrap(),
+            control.native_start("turn", false).await.unwrap(),
             (None, Some(Duration::from_secs(20)))
         );
-        assert_eq!(control.native_start("another").await.unwrap(), (None, None));
+        assert_eq!(
+            control.native_start("another", false).await.unwrap(),
+            (None, None)
+        );
 
         let observed = Instant::now();
         tokio::time::advance(Duration::from_secs(150)).await;
         control.begin_observed("turn", 23, observed).await.unwrap();
         let expected = (Some(23), Some(observed.duration_since(ready)));
-        assert_eq!(control.native_start("turn").await.unwrap(), expected);
+        assert_eq!(control.native_start("turn", false).await.unwrap(), expected);
         control.finished("attempt", "turn", 0, 29).await.unwrap();
-        assert_eq!(control.native_start("turn").await.unwrap(), expected);
+        assert_eq!(control.native_start("turn", false).await.unwrap(), expected);
     }
 
     #[tokio::test(start_paused = true)]

@@ -2247,11 +2247,14 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    for retained in [false, true] {
+    for (retained, pending) in [(false, false), (true, false), (false, true), (true, true)] {
+        let waiting_for_cursor = CancellationToken::new();
+        let waiting = waiting_for_cursor.clone();
         let posts = Arc::new(AtomicUsize::new(0));
         let stopped = CancellationToken::new();
         let stop_request = stopped.clone();
         let stop_logs = stopped.clone();
+        let stop_cursor = stopped.clone();
         let attempt = uuid::Uuid::new_v4().to_string();
         let turn = uuid::Uuid::new_v4().to_string();
         let receipt = json!({
@@ -2291,7 +2294,22 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
             )
             .route(
                 "/runs/{attempt}/turn/{turn}/start",
-                get(|| async { Json(json!({ "offset": 0 })) }),
+                get(move |uri: axum::http::Uri| async move {
+                    if pending {
+                        if uri.query() != Some("waitForCursor=1") {
+                            return (
+                                StatusCode::ACCEPTED,
+                                Json(json!({
+                                    "pending": true,
+                                    "nativeProviderElapsedMs": 1,
+                                })),
+                            );
+                        }
+                        waiting.cancel();
+                        stop_cursor.cancelled().await;
+                    }
+                    (StatusCode::OK, Json(json!({ "offset": 0 })))
+                }),
             )
             .route(
                 "/runs/{attempt}/turn/{turn}",
@@ -2330,15 +2348,25 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
             .unwrap();
 
         let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
-        let first = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&first).unwrap()["type"],
-            "thread.started"
-        );
+        let expect_first =
+            async |stdout: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>| {
+                let first = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<Value>(&first).unwrap()["type"],
+                    "thread.started"
+                );
+            };
+        if pending {
+            tokio::time::timeout(Duration::from_secs(5), waiting_for_cursor.cancelled())
+                .await
+                .unwrap();
+        } else {
+            expect_first(&mut stdout).await;
+        }
         if retained {
             reqwest::Client::new()
                 .delete(format!("{url}/runs/{attempt}"))
@@ -2352,6 +2380,9 @@ async fn managed_antigravity_stop_relays_late_activity_from_the_same_turn() {
             assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
         }
 
+        if pending {
+            expect_first(&mut stdout).await;
+        }
         let tail = tokio::time::timeout(Duration::from_secs(5), stdout.next_line())
             .await
             .unwrap()

@@ -18,6 +18,8 @@ pub(crate) use client::{
 pub use client::{TerminalReason, client};
 pub(crate) use client::{native_cleanup_failure, native_start_refusal};
 
+pub(crate) const NATIVE_CURSOR_QUERY: &str = "waitForCursor=1";
+
 pub(crate) const CODEX_RECEIPT_QUERY: &str = "observe=codex-receipt";
 
 pub(crate) const CODEX_RECEIPT_REQUEST_TIMEOUT: std::time::Duration =
