@@ -101,7 +101,8 @@ const members = computed(() => groupMode.value ? waitMembers(polled.value, finis
 
 const links = computed(() => githubWaitLinks(polled.value?.condition, polled.value?.display?.details, observation.value))
 const job = computed(() => polled.value?.condition?.type === 'job_finished' || observation.value?.type === 'job_finished')
-const compact = computed(() => pending.value && !resume.value && (members.value.length || links.value.length || job.value))
+const receipt = computed(() => job.value && finished.value && !resume.value && observation.value?.jobResult ? waitOutcome(observation.value).detail : '')
+const compact = computed(() => pending.value && !resume.value && (members.value.length > 0 || links.value.length > 0 || job.value))
 const showDetails = ref(false)
 watch(() => wakeup.value?.id, () => showDetails.value = false)
 const remaining = computed(() => members.value.filter(member => !member.outcome))
@@ -111,15 +112,20 @@ const focus = computed(() => {
   if (problem.value)
     return problem.value.title
   if (groupMode.value === 'any')
-    return 'First result'
+    return remaining.value.find(member => member.jobStatus)?.title ?? 'First result'
   if (members.value.length)
     return remaining.value.length === 1 ? remaining.value[0]!.title : `${remaining.value.length} remaining`
-  return job.value ? target.value!.short : polled.value?.condition?.type === 'plugin' && polled.value.condition.conditionType === 'github_pr_checks' ? 'Required checks' : 'GitHub Actions'
+  if (job.value)
+    return target.value!.short
+  const condition = polled.value?.condition
+  return condition?.type === 'plugin' && condition.conditionType === 'github_pr_checks' ? 'Required checks' : 'GitHub Actions'
 })
 const summary = computed(() => {
+  const retry = problem.value?.lastError || polled.value?.lastError
+  const issue = problem.value?.outcome?.title || (retry ? 'Check failed' : '')
   if (waitDue(polled.value!, now.value))
-    return 'Resuming soon'
-  const status = problem.value?.outcome?.title || (problem.value?.lastError || polled.value?.lastError ? 'Check failed · retrying' : groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
+    return [issue, 'Resuming soon'].filter(Boolean).join(' · ')
+  const status = issue || (groupMode.value === 'any' ? 'Waiting for any' : 'In progress')
   return `${status} · deadline ${wakeTime(polled.value!.wakeAt, now.value)}`
 })
 const visibleLinks = computed(() => {
@@ -190,7 +196,7 @@ const view = computed<{
       icon,
       title: outcome.title,
       // Like a pending one, a finished card says why it waited, above this.
-      detail: [awaited(), outcome.detail, resolution()].filter(Boolean).join(' · '),
+      detail: [awaited(), receipt.value ? '' : outcome.detail, resolution()].filter(Boolean).join(' · '),
     }
   }
 
@@ -274,7 +280,7 @@ const checked = computed(() => {
   const next = polled.value?.nextCheckAt
   // Cairn checks a plugin condition only once the turn has ended, and until the deadline.
   // A group times each of its conditions in its own list.
-  if (!pending.value || !props.live?.settled || waitDue(polled.value!, now.value) || !polled.value?.condition || ['run_finished', 'group'].includes(polled.value.condition.type))
+  if (!pending.value || !props.live?.settled || waitDue(polled.value!, now.value) || !polled.value?.condition || ['run_finished', 'group', 'job_finished'].includes(polled.value.condition.type))
     return ''
   if (polled.value.lastError)
     return ''
@@ -360,15 +366,15 @@ const tones: Record<string, string> = {
             {{ expanded ? 'Show less' : 'Show more' }}
           </button>
         </template>
-        <details v-if="job && view.detail && finished && !resume" class="text-xs text-muted">
-          <summary class="cursor-pointer">
-            {{ resolution() || 'Details' }}
-          </summary>
-          <span class="whitespace-pre-wrap wrap-anywhere">{{ view.detail }}</span>
-        </details>
-        <p v-else-if="view.detail" class="m-0! mt-0.5 text-xs text-muted wrap-anywhere">
+        <p v-if="view.detail" class="m-0! mt-0.5 text-xs text-muted wrap-anywhere">
           {{ view.detail }}
         </p>
+        <details v-if="receipt" class="text-xs text-muted">
+          <summary class="cursor-pointer">
+            Details
+          </summary>
+          <span class="whitespace-pre-wrap wrap-anywhere">{{ receipt }}</span>
+        </details>
         <p v-if="chips.length || checked || (pending && polled?.lastError)" class="m-0! mt-2 flex flex-wrap gap-1.5 text-2xs">
           <span v-for="chip in chips" :key="chip" class="rounded-full bg-hover px-2 py-0.5 font-mono text-muted">{{ chip }}</span>
           <span v-if="pending && polled?.lastError" class="flex items-center gap-1 rounded-full bg-warning-surface px-2 py-0.5 font-semibold text-warning" :title="polled.lastError">
@@ -404,7 +410,7 @@ const tones: Record<string, string> = {
     <div v-if="members.length && (!compact || showDetails)" class="px-3.5 pb-3">
       <WaitMembers
         :members="members"
-        :inline="!!compact"
+        :inline="compact"
         :mode="groupMode!"
         :live="pending"
         :finished="finished"

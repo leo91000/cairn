@@ -39,8 +39,8 @@ internal fun githubWaitLinks(
         (data?.get(key) as? JsonPrimitive)?.takeUnless { it.isString }?.longOrNull
     val pr =
         if (workflow)
-            number(result, "prNumber")
-                ?: details.firstOrNull { it.startsWith("PR #") }?.drop(4)?.toLongOrNull()
+            if (result.string("type") == "github_workflow") number(result, "prNumber")
+            else details.firstOrNull { it.startsWith("PR #") }?.drop(4)?.toLongOrNull()
         else number(source, "prNumber")
     val run = number(source, "runId")
     return buildList {
@@ -105,7 +105,8 @@ internal fun WaitSummary(
     val title =
         when {
             problem != null -> problem.title
-            mode == "any" -> "Premier résultat"
+            mode == "any" ->
+                remaining.firstOrNull { it.jobStatus != null }?.title ?: "Premier résultat"
             remaining.size == 1 -> remaining.first().title
             members.isNotEmpty() -> "${remaining.size} résultats attendus"
             wakeup.conditionJson.string("type") == "job_finished" -> waitTarget(wakeup, now).short
@@ -113,6 +114,7 @@ internal fun WaitSummary(
             else -> "GitHub Actions"
         }
     val retry = problem?.lastError != null || !wakeup.lastError.isNullOrBlank()
+    val issue = problem?.outcome?.title ?: if (retry) "Contrôle échoué" else null
     val status =
         problem?.outcome?.title
             ?: when {
@@ -165,8 +167,9 @@ internal fun WaitSummary(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (waitDue(wakeup, now)) "Reprise imminente"
-                    else "$status · limite à ${wakeTime(wakeup.wakeAt,now)}",
+                    if (waitDue(wakeup, now))
+                        listOfNotNull(issue, "Reprise imminente").joinToString(" · ")
+                    else "$status · limite à ${wakeTime(wakeup.wakeAt, now)}",
                     style = MaterialTheme.typography.bodySmall,
                     color =
                         if (problem != null || retry) MaterialTheme.colorScheme.error

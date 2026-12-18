@@ -250,6 +250,72 @@ class WaitGroupViewsTest {
         compose.onNodeWithText("11–20 sur 23").assertExists()
     }
 
+    @Test
+    fun failureRemainsExplicitWhenDeadlinePasses() {
+        val due = pending.copy(wakeAt = now - 1000)
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(due, false)) {
+                    WaitCard(ActivityWait(due))
+                }
+            }
+        }
+        compose.onNodeWithText("La tâche a échoué · Reprise imminente").assertIsDisplayed()
+    }
+
+    @Test
+    fun completedWorkflowWithoutUniquePullDiscardsRegistrationLink() {
+        val workflow = buildJsonObject {
+            put("pluginId", "github")
+            put("type", "github_workflow")
+            put("runId", 42)
+        }
+        val result = JsonObject(workflow + ("repository" to JsonPrimitive("fixture/repo")))
+        val links = githubWaitLinks(workflow, listOf("fixture/repo", "PR #7"), result)
+        assertEquals(listOf("Actions #42"), links.map { it.label })
+    }
+
+    @Test
+    fun pausedJobKeepsItsNameAndStatusOutsideTheReceipt() {
+        val job =
+            wakeup(
+                    buildJsonObject {
+                        put("type", "job_finished")
+                        put("jobId", "android")
+                    }
+                )
+                .copy(
+                    display =
+                        build.cairn.contracts.WaitDisplay(
+                            short = "Tests Android",
+                            title = "Tests Android",
+                        )
+                )
+        val result = buildJsonObject {
+            put("type", "job_finished")
+            put("state", "completed")
+            putJsonObject("jobResult") {
+                putJsonObject("receipt") {
+                    put("exitCode", 0)
+                    put("elapsedMs", 2000)
+                }
+            }
+        }
+        compose.setContent {
+            CairnTheme {
+                CompositionLocalProvider(LocalLiveWait provides LiveWait(job, true)) {
+                    WaitCard(ActivityWait(job, result, observed = true))
+                }
+            }
+        }
+        compose
+            .onNodeWithText("Tests Android · Reprise quand vous reprendrez la conversation")
+            .assertIsDisplayed()
+        compose.onNodeWithText("Code 0", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("Détails").performClick()
+        compose.onNodeWithText("Code 0", substring = true).assertIsDisplayed()
+    }
+
     private fun shot(name: String) {
         val dir = System.getProperty("cairn.screenshots.dir") ?: return
         File(dir).mkdirs()

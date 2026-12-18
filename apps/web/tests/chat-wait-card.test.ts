@@ -119,6 +119,9 @@ it('lists the conditions of a group with their results as they arrive', async ()
   expect(waitMembers(group)[1]?.nextCheckAt).toBe(group.members![1]?.nextCheckAt)
   expect(list).toContain(`/chats/${chatId}`)
 
+  const due = await render({ wakeup: group }, { wakeup: { ...group, wakeAt: 1 }, paused: false })
+  expect(due).toContain('The task failed · Resuming soon')
+
   const first = {
     state: 'completed',
     type: 'group',
@@ -213,6 +216,8 @@ it('links authorized GitHub waits and results without trusting arbitrary URLs', 
   expect(html).toContain('https://github.com/test/repo/actions/runs/42')
   expect(html).toContain('https://github.com/test/repo/pull/7')
   expect(githubWaitLinks(wakeup.condition, ['test/repo'])[0]?.url).toBe('https://github.com/test/repo/pull/1')
+  const completed = { state: 'completed', type: 'github_workflow', pluginResult: { pluginId: 'github', repository: 'test/repo', runId: 42 } }
+  expect(githubWaitLinks(condition, github.display.details, completed).map(link => link.label)).toEqual(['Actions #42'])
   expect(githubWaitLinks(condition, ['test/..'])).toEqual([])
   expect(githubWaitLinks(condition, ['test/repo'], { state: 'unavailable' })).toEqual([])
   expect(githubWaitLinks(undefined, [], {
@@ -225,4 +230,13 @@ it('links authorized GitHub waits and results without trusting arbitrary URLs', 
       url: 'https://other.invalid',
     },
   })[0]?.url).toBe('https://github.com/test/repo/actions/runs/42')
+})
+
+it('keeps the name and pause status visible outside a completed job receipt', async () => {
+  const name = 'Android tests'
+  const single: ChatWakeup = { ...wakeup, condition: { type: 'job_finished', jobId: 'job' }, display: { short: name, title: name, details: [] } }
+  const observation = { state: 'completed', type: 'job_finished', jobResult: { receipt: { exitCode: 0, elapsedMs: 2000 } } }
+  const html = await render({ wakeup: single, observation }, { wakeup: single, paused: true })
+  expect(html.split('<details')[0]).toContain('Android tests · Resumes when you resume the conversation')
+  expect(html.split('<details')[1]).toContain('Exit 0')
 })

@@ -731,6 +731,10 @@ internal fun WaitCard(wait: ActivityWait) {
     val job =
         latest?.conditionJson.string("type") == "job_finished" ||
             observation.string("type") == "job_finished"
+    val receipt =
+        if (job && finished && resume == null && observation?.get("jobResult") is JsonObject)
+            waitOutcome(observation).detail
+        else ""
     val compact = pending && resume == null && (members.isNotEmpty() || links.isNotEmpty() || job)
     var expanded by rememberSaveable(wakeup?.id) { mutableStateOf(false) }
     fun duration() =
@@ -805,7 +809,7 @@ internal fun WaitCard(wait: ActivityWait) {
                             else if (wakeup.condition != null)
                                 waitTarget(latest ?: wakeup, now).short
                             else "",
-                            outcome.detail,
+                            if (receipt.isEmpty()) outcome.detail else "",
                             time,
                         )
                         .filter { it.isNotBlank() }
@@ -911,14 +915,13 @@ internal fun WaitCard(wait: ActivityWait) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(view.title, style = MaterialTheme.typography.titleSmall)
                         if (reason.isNotBlank()) WaitReason(reason)
-                        if (job && finished && resume == null && view.detail.isNotBlank()) {
-                            JobDetails(view.detail)
-                        } else if (view.detail.isNotBlank())
+                        if (view.detail.isNotBlank())
                             Text(
                                 view.detail,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+                        if (receipt.isNotBlank()) JobDetails(receipt)
                         val chips =
                             if (!finished && !cancelled && !state.replaced && wakeup != null)
                                 waitTarget(latest ?: wakeup, now).details

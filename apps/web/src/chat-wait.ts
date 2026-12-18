@@ -119,7 +119,9 @@ export function githubWaitLinks(condition: WaitCondition | undefined, details: s
 
   const links: WaitLink[] = []
   const base = `https://github.com/${repository}`
-  const pr = workflow ? plugin?.prNumber ?? Number(details.find(value => /^PR #\d+$/.test(value))?.slice(4)) : source?.input.prNumber ?? plugin?.prNumber
+  // A completed workflow can lose the unique PR association it had at registration.
+  const associated = plugin ? plugin.prNumber : Number(details.find(value => /^PR #\d+$/.test(value))?.slice(4))
+  const pr = workflow ? associated : source?.input.prNumber ?? plugin?.prNumber
   const run = source?.input.runId ?? plugin?.runId
   if (typeof pr === 'number' && Number.isSafeInteger(pr) && pr > 0)
     links.push({ label: `PR #${pr}`, url: `${base}/pull/${pr}` })
