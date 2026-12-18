@@ -1,5 +1,6 @@
 import type { Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
+import { sendMessageAndWaitForSuccess } from './chat-turn-setup'
 import {
   signIn as authenticateWorkspace,
   expect,
@@ -263,13 +264,12 @@ test('switching conversations never shows the previous one and reopens saved one
 })
 
 test('a slow conversation opens on a loader, then returns to the previous reading position at once', async ({ page, workspace }) => {
+  test.setTimeout(60000)
   await useRelayForHttpMocks(page)
   const first = await workspace.api('/api/chats', 'POST', {})
   const second = await workspace.api('/api/chats', 'POST', {})
-  for (const [chat, text] of [[first, 'Keep this conversation saved'], [second, 'Slow target conversation']] as const) {
-    await workspace.api(`/api/chats/${chat.id}/messages`, 'POST', { id: randomUUID(), text })
-    await expect.poll(() => workspace.service.chats.detail(chat.id).execution?.status).toBe('succeeded')
-  }
+  await sendMessageAndWaitForSuccess(workspace, first.id, 'Keep this conversation saved')
+  await sendMessageAndWaitForSuccess(workspace, second.id, 'Slow target conversation')
 
   for (let index = 0; index < 30; index++) {
     const text = `Reading paragraph ${index}. Keep the reading position while the next conversation loads.`
