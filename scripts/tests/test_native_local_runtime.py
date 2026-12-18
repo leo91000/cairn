@@ -9,6 +9,25 @@ from unittest.mock import Mock, patch
 import native_runtime_test as runtime
 
 class NativeRuntimeEntrypointTests(unittest.TestCase):
+    def test_repair_restores_each_loop_before_releasing_it(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(runtime, 'command'):
+            pool = Mock()
+            fixture = runtime.FixturePool(pool, Path(root))
+            for minor in (1, 2):
+                pool.stat.return_value.st_dev = os.makedev(7, minor)
+                bdi = Path(root) / f'7:{minor}' / 'bdi'
+                bdi.mkdir(parents=True)
+                ratio = bdi / 'max_ratio_fine'
+                strict = bdi / 'strict_limit'
+                ratio.write_text(str(10000 * minor))
+                strict.write_text('0')
+                fixture.mount('image')
+                ratio.write_text('200')
+                strict.write_text('1')
+                fixture.unmount()
+                self.assertEqual(strict.read_text(), '0')
+                self.assertEqual(ratio.read_text(), str(10000 * minor))
+
     def test_namespace_pid_is_resolved_only_within_the_owned_cgroup(self):
         with tempfile.TemporaryDirectory() as root:
             proc = Path(root)
