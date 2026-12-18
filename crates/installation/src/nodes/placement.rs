@@ -3973,6 +3973,20 @@ mod tests {
                 assert!(snapshot.pressure(db, &refused, true, Some(&ready), &HashSet::new())?.is_none());
                 assert_eq!(
                     snapshot.pressure(db, &refused, true, None, &HashSet::new())?,
+                    None,
+                    "the replacement fits without expiring another workspace",
+                );
+                let mut constrained = measured.clone();
+                constrained.free_bytes = 1024 * MIB;
+                constrained.observed_free_bytes = Some(constrained.free_bytes);
+                constrained.stamp = Some(pressure_sample.stamp.clone());
+                constrained.staging = Some(staging);
+                constrained.reclaimable = pressure_sample.reclaimable.clone();
+                let original = snapshot.nodes[0].clone();
+                db.0.execute_batch("SAVEPOINT refused_pressure")?;
+                publish(&mut snapshot.nodes[0], &mut constrained)?;
+                assert_eq!(
+                    snapshot.pressure(db, &refused, true, None, &HashSet::new())?,
                     Some(Pressure::Reclaim {
                         node: primary.clone(),
                         name: primary.clone(),
@@ -3980,6 +3994,8 @@ mod tests {
                     }),
                     "only a lone refusable node can retry through a newer capacity report"
                 );
+                db.0.execute_batch("ROLLBACK TO refused_pressure; RELEASE refused_pressure")?;
+                snapshot.nodes[0] = original;
 
                 // A change to the separately mounted staging reserve takes
                 // effect before its fresh controller telemetry arrives.

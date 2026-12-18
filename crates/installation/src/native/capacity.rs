@@ -405,10 +405,10 @@ impl Capacity {
     }
 
     pub fn apply(&mut self, reply: &Value, limit: u64) {
-        self.apply_checked(reply, limit, true);
+        self.apply_checked(reply, limit, u64::MAX);
     }
 
-    pub fn apply_checked(&mut self, reply: &Value, limit: u64, allow_increases: bool) {
+    pub fn apply_checked(&mut self, reply: &Value, limit: u64, mut budget: u64) {
         self.configured = true;
         self.measure_reclaimable = reply["measureReclaimable"] == true;
         self.reclamation_runs = reply["reclaimableMeasurementRuns"]
@@ -449,16 +449,26 @@ impl Capacity {
             {
                 continue;
             }
-            if bytes > attempt.bytes && !allow_increases {
-                attempt.deferred_grant = true;
+            let increase = bytes - attempt.bytes;
+            let applied = if increase <= budget {
+                increase
+            } else if (4096 * MIB..32768 * MIB).contains(&attempt.bytes) {
+                // Writes can consume headroom between the manager grant and
+                // this local check. Reconcile the remainder on the next report.
+                budget / (4 * MIB) * (4 * MIB)
+            } else {
+                0
+            };
+            attempt.deferred_grant = applied < increase;
+            if applied == 0 && attempt.deferred_grant {
                 continue;
             }
-            if bytes > attempt.bytes {
+            if applied > 0 {
                 attempt.recovery_requested = false;
             }
-            attempt.deferred_grant = false;
+            budget -= applied;
             attempt.requested = false;
-            attempt.bytes = bytes;
+            attempt.bytes += applied;
             attempt.reason = grant["reason"].as_str().unwrap_or("shared-capacity").into();
         }
     }
@@ -1616,6 +1626,33 @@ mod tests {
                     .is_none()
             );
             assert!(capacity.attempts["attempt"].requested);
+        }
+    }
+
+    #[test]
+    fn small_grants_reconcile_writes_during_transit_without_double_spending_headroom() {
+        let mut capacity = Capacity::default();
+        for id in ["one", "two"] {
+            capacity.register(id, id, 4096 * MIB);
+        }
+        let reply = json!({"grants": [
+            {"attemptId": "one", "allowanceMiB": 8192},
+            {"attemptId": "two", "allowanceMiB": 8192}
+        ]});
+        let limit = 16384 * MIB;
+        capacity.apply_checked(&reply, limit, 4089 * MIB);
+        assert_eq!(capacity.attempts["one"].bytes, 8184 * MIB);
+        assert_eq!(capacity.attempts["two"].bytes, 4096 * MIB);
+        assert!(
+            capacity
+                .attempts
+                .values()
+                .all(Allowance::requests_ordinary_growth)
+        );
+        capacity.apply_checked(&reply, limit, 4104 * MIB);
+        for attempt in capacity.attempts.values() {
+            assert_eq!(attempt.bytes, 8192 * MIB);
+            assert!(!attempt.requests_ordinary_growth());
         }
     }
 

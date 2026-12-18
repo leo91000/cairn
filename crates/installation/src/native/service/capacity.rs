@@ -427,10 +427,7 @@ impl Controller {
         ) {
             Ok(storage) => storage,
             Err(error) if error.status == 409 => {
-                self.capacity
-                    .lock()
-                    .await
-                    .apply_checked(reply, limit, false);
+                self.capacity.lock().await.apply_checked(reply, limit, 0);
                 return Ok(());
             }
             Err(error) => return Err(error),
@@ -444,20 +441,22 @@ impl Controller {
         let increase = proposed
             .promised_bytes()
             .saturating_sub(current.promised_bytes());
-        let fits = if increase == 0 {
-            true
+        let budget = if increase == 0 {
+            0
         } else {
-            self.allowance_headroom(current, limit, None)
-                .await?
-                .fits(increase)
+            let room = self.allowance_headroom(current, limit, None).await?;
+            u64::try_from(room.logical.min(room.physical).max(0)).unwrap_or(u64::MAX)
         };
-        if !fits {
+        if budget < increase {
             tracing::debug!(
                 increase,
                 "Native disk growth deferred by current pool commitments"
             );
         }
-        self.capacity.lock().await.apply_checked(reply, limit, fits);
+        self.capacity
+            .lock()
+            .await
+            .apply_checked(reply, limit, budget);
         Ok(())
     }
 

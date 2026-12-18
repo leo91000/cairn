@@ -218,9 +218,7 @@ fun NodesScreen(
                                 )
                             }
                             disk.estimatedStarts?.let {
-                                Text(
-                                    "Démarrages estimés avant préparation (8 Gio chacun) · $it"
-                                )
+                                Text("Démarrages estimés avant préparation (8 Gio chacun) · $it")
                             }
                             Text(
                                 "Ces mesures se recoupent. Les disques restent sur cette node ; expiration et suppression libèrent de l’espace. Les conversations en attente passent avant un nouvel agrandissement.",

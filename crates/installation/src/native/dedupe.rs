@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    ffi::{CString, OsStr, OsString},
+    ffi::{CStr, CString, OsStr, OsString},
     fs::{File, OpenOptions},
     os::{
         fd::{AsRawFd, FromRawFd},
@@ -137,9 +137,9 @@ impl Pass<'_> {
 
     fn scan(&mut self, run: &str, attempt: &str) -> Result<()> {
         let pool = File::open(workspace::data_root(self.state))?;
-        let mut stack = vec![(PathBuf::from(run), false)];
+        let mut stack = vec![(PathBuf::from(run), false, 0)];
         let mut throttle = 0;
-        while let Some((relative, cache)) = stack.pop() {
+        while let Some((relative, cache, cookie)) = stack.pop() {
             if self.stopped() {
                 break;
             }
@@ -154,32 +154,39 @@ impl Pass<'_> {
                     continue;
                 }
                 let mut files = Vec::new();
-                for entry in std::fs::read_dir(proc_fd(&dir))?.take(8192) {
+                let mut listing = Listing::open(&dir, cookie)?;
+                let mut resume = cookie;
+                for _ in 0..512 {
+                    let Some((next, name, kind)) = listing.next_entry() else {
+                        resume = 0;
+                        break;
+                    };
+                    resume = next;
+                    self.visited += 1;
+                    throttle += 1;
+                    if name == "." || name == ".." {
+                        continue;
+                    }
+                    if kind == libc::DT_DIR {
+                        let path = relative.join(name);
+                        if stack.len() < 8192 && path.as_os_str().len() <= 1024 {
+                            stack.push((path, cache || eligible(name), 0));
+                        }
+                    } else if cache
+                        && kind == libc::DT_REG
+                        && let Ok(pinned) = pin(&dir, Path::new(name))
+                    {
+                        let metadata = pinned.metadata()?;
+                        if regular(&metadata) && (65536..=512 * MIB).contains(&metadata.len()) {
+                            files.push((name.to_owned(), metadata.len()));
+                        }
+                    }
                     if self.stopped() || started.elapsed() > Duration::from_millis(100) {
                         break;
                     }
-                    self.visited += 1;
-                    throttle += 1;
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    let kind = entry.file_type()?;
-                    if kind.is_dir() {
-                        let path = relative.join(&name);
-                        if stack.len() < 8192 && path.as_os_str().len() <= 1024 {
-                            stack.push((path, cache || eligible(&name)));
-                        }
-                        continue;
-                    }
-                    if !cache || !kind.is_file() {
-                        continue;
-                    }
-                    let Ok(pinned) = pin(&dir, Path::new(&name)) else {
-                        continue;
-                    };
-                    let metadata = pinned.metadata()?;
-                    if regular(&metadata) && (65536..=512 * MIB).contains(&metadata.len()) {
-                        files.push((name, metadata.len()));
-                    }
+                }
+                if resume != 0 && resume != cookie {
+                    stack.push((relative.clone(), cache, resume));
                 }
                 files
             };
@@ -221,30 +228,71 @@ impl Pass<'_> {
         let mut offset = 0;
         while offset < size && !self.stopped() {
             let length = (size - offset).min(4 * MIB);
-            // Yield between chunks, never sleeping with a foreground lock held.
-            std::thread::sleep(Duration::from_micros(length / 64));
-            let _priority =
-                file_lock::exclusive(&self.state.join("storage-foreground.lock"), BUSY)?;
-            let _storage = file_lock::exclusive(&self.state.join("storage.lock"), BUSY)?;
-            let (_first, src) = source.open(self.state, size, false)?;
-            let (_second, dst) = dest.open(self.state, size, true)?;
-            if self.stopped() {
-                break;
-            }
-            let locked = Instant::now();
-            let Some(shared) = share(&src, &dst, offset, length, &|| {
-                if self.stopped() || locked.elapsed() > Duration::from_millis(50) {
-                    return Err(Error::timeout(BUSY));
+            let outcome = {
+                let _priority =
+                    file_lock::exclusive(&self.state.join("storage-foreground.lock"), BUSY)?;
+                let _storage = file_lock::exclusive(&self.state.join("storage.lock"), BUSY)?;
+                let (_first, src) = source.open(self.state, size, false)?;
+                let (_second, dst) = dest.open(self.state, size, true)?;
+                if self.stopped() {
+                    break;
                 }
-                Ok(())
-            })?
-            else {
+                let locked = Instant::now();
+                share(&src, &dst, offset, length, &|| {
+                    if self.stopped() || locked.elapsed() > Duration::from_millis(50) {
+                        return Err(Error::timeout(BUSY));
+                    }
+                    Ok(())
+                })
+            };
+            // Already shared ranges require metadata only. Rate limit actual
+            // data comparisons after releasing all locks and file descriptors.
+            if !matches!(outcome, Ok(Some(0))) {
+                std::thread::sleep(Duration::from_micros(length / 64));
+            }
+            let Some(shared) = outcome? else {
                 break;
             };
             self.saved.fetch_add(shared, Ordering::Relaxed);
             offset += length;
         }
         Ok(())
+    }
+}
+
+/// Reopen by pinned descriptor and resume at the Linux directory cookie.
+/// Bound each inventory slice without keeping a workload open across sleeps.
+struct Listing(*mut libc::DIR);
+
+impl Listing {
+    fn open(dir: &File, cookie: libc::c_long) -> std::io::Result<Self> {
+        let path = CString::new(proc_fd(dir))?;
+        let handle = unsafe { libc::opendir(path.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        if cookie != 0 {
+            unsafe { libc::seekdir(handle, cookie) };
+        }
+        Ok(Self(handle))
+    }
+
+    fn next_entry(&mut self) -> Option<(libc::c_long, &OsStr, u8)> {
+        // The name is valid until the next readdir or closedir, both of
+        // which need exclusive access to this listing.
+        let entry = unsafe { libc::readdir(self.0).as_ref()? };
+        let name = unsafe { CStr::from_ptr(entry.d_name.as_ptr()) };
+        Some((
+            unsafe { libc::telldir(self.0) },
+            OsStr::from_bytes(name.to_bytes()),
+            entry.d_type,
+        ))
+    }
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        unsafe { libc::closedir(self.0) };
     }
 }
 
@@ -403,6 +451,11 @@ mod tests {
         pass.scan(&run, "first").unwrap();
         assert_eq!(pass.files.len(), 1);
         assert!(pass.files.contains_key(&("dep".into(), 65536)));
+        for i in 0..530 {
+            fs::write(deps.join(format!("dep-{i}")), vec![2; 65536]).unwrap();
+        }
+        pass.scan(&run, "first").unwrap();
+        assert_eq!(pass.files.len(), 531);
         let file = File::open(root).unwrap();
         for path in [
             "node_modules/alias",
