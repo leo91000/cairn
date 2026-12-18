@@ -64,13 +64,30 @@ export async function servedTools(publicUrl, { fetch = globalThis.fetch } = {}) 
   return Object.fromEntries(Object.entries(environment).filter(([, variable]) => variables.get(variable)).map(([tool, variable]) => [tool, variables.get(variable)]))
 }
 
+const rollbackEngines = ['claude', 'opencode', 'codex']
+
 // The engine releases a rollback to the served image would run.
 export function rollbackTargets(tools) {
-  return Object.fromEntries(['claude', 'opencode'].map((tool) => {
-    if (!tools[tool])
+  return Object.fromEntries(rollbackEngines.map((tool) => {
+    if (!/^\d+\.\d+\.\d+$/.test(tools[tool] ?? ''))
       throw new Error(`The served image does not record its ${engines[tool].name} release`)
     return [tool, tools[tool]]
   }))
+}
+
+// All three consumers (record, reuse, deploy) must see the same complete set.
+export function qualifiedTargets(env) {
+  if (env.SERVED_FOUND !== 'true')
+    return null
+  return rollbackTargets({
+    claude: env.SERVED_CLAUDE,
+    opencode: env.SERVED_OPENCODE,
+    codex: env.SERVED_CODEX,
+  })
+}
+
+export function sameTargets(left, right) {
+  return rollbackEngines.every(tool => left?.[tool] && left[tool] === right?.[tool])
 }
 
 // The release CI resumes sessions with in both directions, or null when no rollback
@@ -111,7 +128,7 @@ async function printServed() {
   }
 
   if (process.env.GITHUB_OUTPUT)
-    await appendFile(process.env.GITHUB_OUTPUT, `found=${!!targets}\nclaude=${targets?.claude ?? ''}\nopencode=${targets?.opencode ?? ''}\n`)
+    await appendFile(process.env.GITHUB_OUTPUT, `found=${!!targets}\nclaude=${targets?.claude ?? ''}\nopencode=${targets?.opencode ?? ''}\ncodex=${targets?.codex ?? ''}\n`)
   console.log(JSON.stringify(targets))
 }
 
@@ -119,11 +136,10 @@ async function printServed() {
 // rollback checks used, since another deploy may have happened after validation,
 // or already serves this release's own engines, as when a deploy is retried.
 export async function verifyServed({ qualified, resolved, publicUrl }, options = {}) {
-  if (!qualified)
+  if (!qualified || !rollbackEngines.every(tool => qualified[tool]))
     throw new Error('This release\'s validation could not read the served release, so its rollback checks did not run.')
   const current = await currentTargets(publicUrl, options)
-  const matches = expected => Object.keys(qualified).every(tool => current[tool] === expected[tool])
-  if (!matches(qualified) && !matches(resolved))
+  if (!sameTargets(current, qualified) && !sameTargets(current, resolved))
     throw new Error(`Production now serves ${JSON.stringify(current)}, not the ${JSON.stringify(qualified)} this release's rollback checks used. Re-run the release.`)
   return current
 }
@@ -133,8 +149,8 @@ if (import.meta.main) {
     try {
       const { env } = process
       const current = await verifyServed({
-        qualified: env.SERVED_FOUND === 'true' ? { claude: env.SERVED_CLAUDE, opencode: env.SERVED_OPENCODE } : null,
-        resolved: { claude: env.CLAUDE_VERSION, opencode: env.OPENCODE_VERSION },
+        qualified: qualifiedTargets(env),
+        resolved: { codex: env.CODEX_VERSION, claude: env.CLAUDE_VERSION, opencode: env.OPENCODE_VERSION },
       })
       console.log(`Production serves the engine releases this release was qualified with: ${JSON.stringify(current)}.`)
     }

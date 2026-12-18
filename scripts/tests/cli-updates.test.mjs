@@ -129,14 +129,10 @@ describe('application image tool versions', () => {
     // Evidence records the served releases the rollback checks used, or null when
     // production was unknown, which prevents its reuse.
     const record = jobs.publish.steps.find(step => step.name === 'Record the validated image')
-    const recordScript = readFileSync(new URL('../ci/record-release-evidence.mjs', import.meta.url), 'utf8')
-    expect(record.run).toBe('node scripts/ci/record-release-evidence.mjs')
-    expect(recordScript).toContain('process.env.SERVED_FOUND === \'true\'')
-    expect(recordScript).toContain('{ claude: process.env.SERVED_CLAUDE, opencode: process.env.SERVED_OPENCODE }')
     // Reuse compares recorded rollback targets with the release served now.
     const reuse = jobs.resolve.steps.find(step => step.id === 'resolve')
     expect(jobs.resolve.steps.indexOf(served)).toBeLessThan(jobs.resolve.steps.indexOf(reuse))
-    for (const output of ['found', 'claude', 'opencode']) {
+    for (const output of ['found', 'codex', 'claude', 'opencode']) {
       expect(jobs.resolve.outputs[`served-${output}`]).toBe(expression(`steps.served.outputs.${output}`))
       expect(record.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`needs.resolve.outputs.served-${output}`))
       expect(reuse.env[`SERVED_${output.toUpperCase()}`]).toBe(expression(`steps.served.outputs.${output}`))
@@ -169,6 +165,13 @@ describe('application image tool versions', () => {
       expect(claude.run).toContain(test)
     for (const test of ['native_cli_lists_providers_and_models', 'pinned_native_cli_executes_and_resumes_without_global_plugins'])
       expect(opencode.run).toContain(test)
+    const codex = qualification.steps.find(step => step.name === 'Qualify the resolved Codex release against its native adapter')
+    expect(codex.run).toContain('rollback-target codex "$SERVED_CODEX" "$CODEX_VERSION"')
+    expect(codex.run).toContain('native codex native_codex_loads_the_requested_context_window_and_compaction_threshold')
+    expect(codex.run).toContain('CODEX_NATIVE_BIN="$1" CODEX_NATIVE_RESUME_BIN="$2" native native_codex native_codex_resumes_with_history_mcp_and_approval_policy')
+    expect(codex.run).toContain('qualify "$resolved" "$resolved"')
+    expect(codex.run).toContain('qualify "$previous" "$resolved"')
+    expect(codex.run).toContain('qualify "$resolved" "$previous"')
     // Only Antigravity's current release is downloadable, so it is the one qualified.
     const antigravity = qualification.steps.find(step => step.name === 'Qualify the resolved Antigravity release against its native adapter')
     expect(antigravity.env).toEqual({
@@ -212,6 +215,8 @@ describe('application image tool versions', () => {
     expect(guard).toBeLessThan(deploy)
     expect(jobs.deploy.steps[guard].env).toMatchObject({
       SERVED_FOUND: `\${{ needs.resolve.outputs.served-found }}`,
+      SERVED_CODEX: `\${{ needs.resolve.outputs.served-codex }}`,
+      CODEX_VERSION: `\${{ needs.resolve.outputs.codex }}`,
       SERVED_CLAUDE: `\${{ needs.resolve.outputs.served-claude }}`,
       CLAUDE_VERSION: `\${{ needs.resolve.outputs.claude }}`,
     })

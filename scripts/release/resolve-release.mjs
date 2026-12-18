@@ -10,6 +10,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { setTimeout } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { qualifiedTargets, sameTargets } from './served-tools.mjs'
 
 const exec = promisify(execFile)
 
@@ -70,8 +71,7 @@ async function validatedImage(config, gh) {
       const currentTools = !config.tools || Object.entries(config.tools).every(([tool, version]) => evidence.tools?.[tool] === version)
       // Rollbacks were qualified against the release production served then. It must
       // still be the one served now; a validation that could not find it never vouches.
-      const servedQualified = !config.tools || (!!config.served && !!evidence.served
-        && Object.entries(config.served).every(([tool, version]) => evidence.served[tool] === version))
+      const servedQualified = !config.tools || sameTargets(config.served, evidence.served)
       if (currentTools && servedQualified)
         return { ...image, runId: run.id }
     }
@@ -136,7 +136,7 @@ if (import.meta.main) {
     commit: process.env.GITHUB_SHA,
     tree: process.env.GIT_TREE,
     tools,
-    served: process.env.SERVED_FOUND === 'true' ? { claude: process.env.SERVED_CLAUDE, opencode: process.env.SERVED_OPENCODE } : null,
+    served: qualifiedTargets(process.env),
   }
   let result = null
   // A tag can reuse or wait for scheduled qualification of its exact tree.

@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import process from 'node:process'
+import { qualifiedTargets } from '../release/served-tools.mjs'
 
 mkdirSync('release-evidence', { recursive: true })
 writeFileSync('release-evidence/image.json', JSON.stringify({
@@ -17,7 +18,5 @@ writeFileSync('release-evidence/image.json', JSON.stringify({
     opencode: process.env.OPENCODE_VERSION,
     antigravity: process.env.ANTIGRAVITY_VERSION,
   },
-  served: process.env.SERVED_FOUND === 'true'
-    ? { claude: process.env.SERVED_CLAUDE, opencode: process.env.SERVED_OPENCODE }
-    : null,
+  served: qualifiedTargets(process.env),
 }))
