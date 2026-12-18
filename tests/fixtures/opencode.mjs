@@ -187,6 +187,16 @@ async function main() {
       return
     }
 
+    if (body.includes('fixture:resumed-child')) {
+      const child = id('ses')
+      sessions[child] = { id: child, parentID: session.id, messages: [] }
+      session.job = { kind: 'subagent', sessionID: session.id, childSessionID: child }
+      // A resumed child has no session.created event.
+      emit('permission.asked', { sessionID: child, id: 'per_child' })
+      await finishAnswer(session, 'Child started.')
+      return
+    }
+
     if (body.includes('fixture:opencode-hang')) {
       hanging.add(session.id)
       return
@@ -267,6 +277,8 @@ async function main() {
     }
 
     if (url.pathname === '/api/model') {
+      if (auth.openai?.options?.apiKey === 'fixture-no-enabled-models')
+        providers.all.find(p => p.id === 'openai').models = {}
       json(200, { data: providers.all.flatMap(p => Object.values(p.models).map(model => ({ ...model, providerID: p.id }))) })
       return
     }
@@ -299,6 +311,17 @@ async function main() {
       return
     }
 
+    if (url.pathname === '/api/experimental/job') {
+      const job = sessions[url.searchParams.get('sessionID')]?.job
+      json(200, { data: job && url.searchParams.get('descendants') === 'true' ? [job] : [] })
+      return
+    }
+
+    if (url.pathname === '/api/session/active') {
+      json(200, { data: {} })
+      return
+    }
+
     let input = ''
     for await (const chunk of request)
       input += chunk
@@ -312,7 +335,18 @@ async function main() {
       }
       sessions[session.id] = session
       await persist()
-      json(200, { data: { id: session.id, location: session.location } })
+      json(200, { data: { id: session.id, parentID: session.parentID, location: session.location } })
+      return
+    }
+
+    const denied = url.pathname.match(/^\/api\/session\/(ses_\w+)\/permission\/per_child\/reply$/)
+    if (denied && body.decision === 'reject') {
+      json(204)
+      const parent = sessions[sessions[denied[1]].parentID]
+      setTimeout(() => {
+        delete parent.job
+        void finishAnswer(parent, 'Child finished.')
+      }, 400)
       return
     }
 
@@ -377,7 +411,7 @@ async function main() {
     }
 
     if (request.method === 'GET') {
-      json(200, { data: { id: session.id, location: session.location } })
+      json(200, { data: { id: session.id, parentID: session.parentID, location: session.location } })
       return
     }
 

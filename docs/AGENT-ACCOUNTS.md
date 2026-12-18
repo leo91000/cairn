@@ -89,6 +89,14 @@ engine does not implement Cairn's read-only/workspace-write sandbox. Production
 runner isolation still applies. OAuth, custom endpoints and quota reporting are
 outside this first integration. See [ADR 0042](adr/0042-opencode-api-key-integration.md).
 
+Before reporting completion, Cairn checks OpenCode jobs, pending inputs and
+active sessions for the current turn, including subagents. A persistent shell
+does not keep a conversation open. The per-turn server shuts down at the end
+of the turn. Use a managed Cairn job for work that needs to survive it.
+A shell launcher removes inline model and MCP configuration and listener
+passwords before running the configured shell (Bash by default), including
+for newly created and resumed subagents. OpenCode still requires YOLO access.
+
 ### Session upgrades and rollback
 
 Keep the entire private OpenCode run directory when moving a conversation,

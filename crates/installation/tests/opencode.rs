@@ -505,6 +505,44 @@ async fn rejected_credentials_are_masked_and_truncated_responses_fail_without_ha
 }
 
 #[tokio::test]
+async fn resumed_child_denial_and_background_completion_precede_the_final_receipt() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    let input = plan(&root, "fixture:resumed-child");
+    run(&s, input).await.0.unwrap();
+    let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
+    assert_eq!(answer, "Child started.\n\nChild finished.");
+}
+
+#[tokio::test]
+async fn a_provider_without_enabled_models_keeps_other_auto_routes_available() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    connect(&s).await;
+    s.accounts
+        .connect_api_key(
+            &s,
+            Provider::Opencode,
+            "Empty",
+            "openai",
+            "fixture-no-enabled-models",
+            None,
+        )
+        .await
+        .unwrap();
+    let models = s.opencode.models(&s).await.unwrap();
+    assert!(models.to_string().contains(MODEL));
+    assert!(!models.to_string().contains("openai/fixture-model"));
+    let selected = s
+        .opencode
+        .route(&s, "auto/ling-3-1-flash-free", "opencode")
+        .await
+        .unwrap();
+    assert!(selected.is_some());
+}
+
+#[tokio::test]
 async fn persisted_usage_errors_do_not_poison_the_replacement_provider() {
     let root = TempDir::new().unwrap();
     let s = service(&root).await;
@@ -552,6 +590,16 @@ async fn persisted_usage_errors_do_not_poison_the_replacement_provider() {
     resumed["sessionId"] = session.clone().into();
     resumed["model"] = MODEL.into();
     resumed["execution"]["recovery"] = true.into();
+    resumed["opencodeConfig"] = json!({ "fixtureStopAfterEnqueue": true });
+    assert!(
+        run(&s, resumed.clone())
+            .await
+            .0
+            .unwrap_err()
+            .message
+            .contains("503")
+    );
+    resumed["opencodeConfig"] = json!({});
     let (result, events) = run(&s, resumed).await;
     result.unwrap();
     let admission = events
@@ -1011,23 +1059,42 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
     // Model requests, to check that a resumed session sends its earlier turns.
     let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let recorded = requests.clone();
+    let check_child = v1.is_none();
     let router = Router::new().route("/v1/chat/completions", post(move |headers: HeaderMap, body: axum::body::Bytes| async move {
         assert_eq!(headers["authorization"], format!("Bearer {KEY}"));
         let request: Value = serde_json::from_slice(&body).unwrap();
         let tools = request["tools"].to_string();
         let messages = request["messages"].to_string();
-        let call = if tools.contains("probe_allowed") && !messages.contains("called-allowed") {
+        let child = request["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"].to_string().contains("Child isolation request")
+        });
+        let call = if child {
+            (!messages.contains("child-shell-check")).then_some("shell")
+        } else if tools.contains("probe_allowed") && !messages.contains("called-allowed") {
             Some("probe_allowed")
         } else if tools.contains("probe_confirm") && messages.contains("called-allowed") && !messages.contains("probe_confirm") {
             Some("probe_confirm")
         } else if tools.contains("probe_allowed") && messages.contains("probe_confirm") && !messages.contains("shell-isolated") {
             Some("shell")
+        } else if check_child && tools.contains("probe_allowed") && !messages.contains("Child isolation request") {
+            Some("subagent")
         } else {
             None
         };
         recorded.lock().unwrap().push(request);
         let (delta, finish) = if let Some(name) = call {
-            let arguments = if name == "shell" {
+            let arguments = if name == "subagent" {
+                json!({
+                    "agent": "general",
+                    "prompt": "Child isolation request",
+                    "description": "Check child shell environment",
+                })
+            } else if name == "shell" && child {
+                json!({
+                    "command": "test -z \"$OPENCODE_CONFIG_CONTENT$OPENCODE_PASSWORD$OPENCODE_SERVER_PASSWORD\" && touch child-shell-check",
+                    "description": "Check child environment",
+                })
+            } else if name == "shell" {
                 json!({
                     "command": "test -z \"$OPENCODE_CONFIG_CONTENT$OPENCODE_PASSWORD$OPENCODE_SERVER_PASSWORD\" && printf shell-isolated",
                     "description": "Check shell environment",
@@ -1148,11 +1215,21 @@ async fn native_round_trip(v1: Option<&str>, upgrade: Option<&str>) {
     result.expect("native execution timed out").unwrap();
     let events = output.await.unwrap();
     assert!(events.iter().any(|e| e["type"] == "turn.completed"));
-    assert_eq!(
-        tokio::fs::read_to_string(root.path().join("result.md"))
-            .await
-            .unwrap(),
-        "Native OpenCode local model passed."
+    if check_child {
+        assert!(
+            root.path().join("child-shell-check").is_file(),
+            "native child must run with a clean environment before completion"
+        );
+    }
+    let answer = tokio::fs::read_to_string(root.path().join("result.md"))
+        .await
+        .unwrap();
+    // The local model returns the same text on every stop. The child can
+    // finish before the first stop or wake a second parent response.
+    let response = "Native OpenCode local model passed.";
+    assert!(
+        answer == response || (check_child && answer == format!("{response}\n\n{response}")),
+        "{answer}"
     );
     assert!(!lease.home.join("data/opencode/auth.json").exists());
 

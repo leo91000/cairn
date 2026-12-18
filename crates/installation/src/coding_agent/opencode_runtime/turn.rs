@@ -310,6 +310,7 @@ struct Turn<'a> {
     resumed_prompt: Option<String>,
     abort_confirmed: bool,
     started: bool,
+    settling: bool,
 }
 
 impl Turn<'_> {
@@ -468,6 +469,9 @@ impl Turn<'_> {
         let mut wake = None;
         self.receipt.submissions.retain(|(id, wire)| {
             if queued.contains(wire) && !received.contains(wire) {
+                if *id == self.receipt.message_id && self.plan["execution"]["recovery"] == true {
+                    self.resumed_prompt = Some(wire.clone());
+                }
                 wake = Some(wire.clone());
             } else if !received.contains(wire) && !self.receipt.delivered.contains(id) {
                 // A receipt predates the POST. Keep the idempotency key even
@@ -582,6 +586,91 @@ impl Turn<'_> {
         Ok(())
     }
 
+    // A resumed child does not emit session.created again. Only remember
+    // ancestors after their chain reaches a session owned by this turn.
+    async fn owns_session(&mut self, id: &str) -> Result<bool> {
+        let mut child = id.to_owned();
+        let mut visited = HashSet::new();
+        while !self.sessions.contains(&child) {
+            if !valid_id(&child, "ses_") || visited.len() >= 32 || !visited.insert(child.clone()) {
+                return Ok(false);
+            }
+            let session = self.server.get(&format!("/api/session/{child}")).await?;
+            if session["data"]["id"] != child {
+                return Ok(false);
+            }
+            child = text(&session["data"], "parentID").to_owned();
+        }
+        self.sessions.extend(visited);
+        Ok(true)
+    }
+
+    // OpenCode can report root success while a background shell or child
+    // is still working. A completion moves from job to inbox to execution.
+    // Read in that order, then settle from the final transcript.
+    async fn background_pending(&mut self) -> Result<bool> {
+        let path = format!(
+            "/api/experimental/job?sessionID={}&descendants=true",
+            self.session
+        );
+        let jobs = self.server.get(&path).await?;
+        let rows = jobs["data"]
+            .as_array()
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode job list."))?;
+        let mut pending = false;
+        for job in rows {
+            if job["kind"] == "shell" && job["persistent"] == true {
+                continue;
+            }
+            if let (Some(since), Some(started)) =
+                (self.receipt.submitted_at, job["time"]["started"].as_i64())
+                && started < since
+            {
+                continue;
+            }
+            pending = true;
+            for key in ["sessionID", "childSessionID"] {
+                let owner = text(job, key);
+                if valid_id(owner, "ses_") {
+                    self.sessions.insert(owner.into());
+                }
+            }
+        }
+        if pending {
+            return Ok(true);
+        }
+        for id in &self.sessions {
+            let path = format!("/api/session/{id}/inbox");
+            let inbox = self
+                .server
+                .bounded_get(&path, 64 * 1024 * 1024)
+                .await?
+                .ok_or_else(|| {
+                    Error::bad_gateway("OpenCode inbox exceeded the supported limit.")
+                })?;
+            if !inbox["data"]
+                .as_array()
+                .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?
+                .is_empty()
+            {
+                return Ok(true);
+            }
+        }
+        let active = self.server.get("/api/session/active").await?;
+        let sessions = active["data"]
+            .as_object()
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode active sessions."))?;
+        Ok(sessions.keys().any(|id| self.sessions.contains(id)))
+    }
+
+    async fn settle_when_idle(&mut self, recovering: bool) -> Result<bool> {
+        self.settling = self.background_pending().await?;
+        if self.settling {
+            return Ok(false);
+        }
+        self.settle(recovering).await
+    }
+
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
         let kind = text(event, "type");
         let data = &event["data"];
@@ -597,7 +686,7 @@ impl Turn<'_> {
         if kind == "form.created" {
             let form = &data["form"];
             let owner = text(form, "sessionID");
-            if self.sessions.contains(owner) || owner == "global" {
+            if owner == "global" || self.owns_session(owner).await? {
                 let id = text(form, "id");
                 if !valid_id(id, "frm_") {
                     return Err(Error::bad_gateway("OpenCode returned an invalid form."));
@@ -611,7 +700,7 @@ impl Turn<'_> {
                     .await?;
             }
         }
-        if kind == "permission.asked" && self.sessions.contains(session) {
+        if kind == "permission.asked" && self.owns_session(session).await? {
             let id = text(data, "id");
             if !valid_id(id, "per_") {
                 return Err(Error::bad_gateway(
@@ -652,7 +741,7 @@ impl Turn<'_> {
                 self.started = true;
                 emit(&self.events, json!({ "type": "turn.started" })).await?;
             }
-            "session.execution.succeeded" => return self.settle(false).await,
+            "session.execution.succeeded" => return self.settle_when_idle(false).await,
             "session.execution.interrupted" if !self.abort_confirmed => {
                 return Err(Error::bad_gateway("OpenCode execution stopped."));
             }
@@ -901,8 +990,14 @@ impl Turn<'_> {
         // continues mid-text. Keep the stream IDs and the entire answer.
         self.receipt.answer.clear();
         self.receipt.items.clear();
+        let mut separate = false;
         for response in turn.iter().rev().filter(|row| answer_fragment(row)) {
-            self.receipt.answer.push_str(&content_text(response));
+            let fragment = content_text(response);
+            if separate && !self.receipt.answer.is_empty() && !fragment.is_empty() {
+                self.receipt.answer.push_str("\n\n");
+            }
+            self.receipt.answer.push_str(&fragment);
+            separate = response["finish"] == "stop";
             for (ordinal, part) in response["content"]
                 .as_array()
                 .into_iter()
@@ -1108,13 +1203,14 @@ async fn execute(
         resumed_prompt: None,
         abort_confirmed: false,
         started: false,
+        settling: false,
     };
     let mut stream = turn.server.subscribe().await?;
-    if !turn.recover().await? {
-        // Recover a native result saved just before the manager's completion receipt.
-        if !turn.receipt.submissions.is_empty() && turn.settle(true).await? {
-            return turn.complete().await;
-        }
+    let woke_inbox = turn.recover().await?;
+    if !woke_inbox && !turn.receipt.submissions.is_empty() && turn.settle_when_idle(true).await? {
+        return turn.complete().await;
+    }
+    if !woke_inbox && !turn.settling {
         let mut message = crate::chats::execution_text(&plan);
         if plan["execution"]["recovery"] == true {
             message = format!(
@@ -1134,7 +1230,7 @@ async fn execute(
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
                 turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
-                if turn.abort_confirmed && turn.settle(false).await? {
+                if turn.abort_confirmed && turn.settle_when_idle(false).await? {
                     return turn.complete().await;
                 }
                 if turn.drain_for_pause(&mut stream).await? {
@@ -1145,7 +1241,12 @@ async fn execute(
                 }
                 return Err(crate::coding_agent::stopped(502, "OpenCode execution stopped."));
             }
-            _ = timer.tick() => turn.poll_inbox().await?,
+            _ = timer.tick() => {
+                turn.poll_inbox().await?;
+                if turn.settling && turn.settle_when_idle(false).await? {
+                    return turn.complete().await;
+                }
+            }
             event = stream.recv() => {
                 let event = event.unwrap_or_else(|| Err(Error::bad_gateway("OpenCode event stream closed.")))?;
                 if turn.on_event(&event).await? {

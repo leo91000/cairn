@@ -127,6 +127,23 @@ fn environment(config: &Config, home: &Path) -> Environment {
     env
 }
 
+// A v2 subagent's first shell can run before its creation event is
+// consumed. Install the same boundary at shell launch for every session,
+// including resumed children whose environment override was process-local.
+async fn isolated_shell(home: &Path, settings: &mut Value) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let shell = settings["shell"].as_str().unwrap_or("/bin/bash");
+    let path = home.join("cairn-shell");
+    let script = format!(
+        "#!/bin/sh\nunset OPENCODE_CONFIG_CONTENT OPENCODE_PASSWORD OPENCODE_SERVER_PASSWORD\nexec '{}' \"$@\"\n",
+        shell.replace('\'', "'\\''")
+    );
+    crate::skills::atomic_write(&path, script.as_bytes()).await?;
+    tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).await?;
+    settings["shell"] = json!(path);
+    Ok(())
+}
+
 pub(super) struct Server {
     child: Child,
     drains: Vec<JoinHandle<()>>,
@@ -181,6 +198,9 @@ impl Server {
         // V2 no longer reads OPENCODE_AUTH_CONTENT. Inline options avoid writing
         // credentials to the session database and keep Go and Zen keys distinct.
         let mut settings = native.clone();
+        if native["model"].is_string() {
+            isolated_shell(home, &mut settings).await?;
+        }
         // Local MCP processes inherit the server environment unless overridden.
         for mcp in settings
             .get_mut("mcp")
@@ -422,6 +442,14 @@ impl Server {
                 return Ok(response);
             }
             if start.elapsed() >= Duration::from_secs(5) {
+                // A connected provider can legitimately expose no chat models.
+                // Keep healthy routes after giving late plugins time to load.
+                if rows.iter().any(|row| {
+                    row["enabled"] != false
+                        && connected.iter().any(|id| row["providerID"] == id.as_str())
+                }) {
+                    return Ok(response);
+                }
                 return Err(Error::bad_gateway("OpenCode catalog unavailable."));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
