@@ -636,16 +636,19 @@ impl Controller {
         &self,
         id: &str,
         commands: &mut tokio::task::JoinSet<bool>,
-        check: impl Future<Output = bool> + Send + 'static,
+        check: impl Future<Output = Option<super::disk_recovery::Observation>> + Send + 'static,
     ) {
         let (capacity, attempt) = (self.capacity.clone(), id.to_owned());
         commands.spawn(async move {
             // Stop can cancel the reader's wait between two samples. Commit
             // each observation in its own task before publishing the result.
-            if !check.await {
+            let Some(sample) = check.await else {
                 return false;
-            }
-            capacity.lock().await.record_disk_failure(&attempt, None);
+            };
+            capacity
+                .lock()
+                .await
+                .record_disk_failure(&attempt, None, sample.quota_bytes);
             true
         });
     }
@@ -1746,7 +1749,10 @@ impl Controller {
                 attempt = id,
                 "Native execution reported a disk-space or disk-quota error"
             );
-            self.capacity.lock().await.record_disk_failure(id, None);
+            self.capacity
+                .lock()
+                .await
+                .record_disk_failure(id, None, None);
         }
         self.append(id, stderr, bytes, LogPurpose::Execution).await
     }

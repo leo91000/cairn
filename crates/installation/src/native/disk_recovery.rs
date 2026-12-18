@@ -264,9 +264,9 @@ impl Recovery {
         });
     }
 
-    pub fn record(&mut self, job: Option<(&str, &Receipt)>) {
+    pub fn record(&mut self, job: Option<(&str, &Receipt)>, from_bytes: Option<u64>) {
         let episode = Episode {
-            from_bytes: None,
+            from_bytes,
             started_at: Instant::now(),
             timeout: DiskRecovery::ObservationTimedOut,
         };
@@ -534,9 +534,9 @@ mod tests {
     #[test]
     fn an_older_sample_cannot_settle_a_newer_foreground_failure() {
         let mut recovery = Recovery::default();
-        recovery.record(None);
+        recovery.record(None, None);
         let earlier = sample(ROOM, 32);
-        recovery.record(None);
+        recovery.record(None, None);
         let later = recovery.foreground.back_mut().unwrap();
         later.started_at = earlier.sampled_at + std::time::Duration::from_nanos(1);
 
@@ -550,9 +550,31 @@ mod tests {
     }
 
     #[test]
+    fn growth_between_failure_and_first_monitor_tick_settles_both_paths() {
+        let mut recovery = Recovery::default();
+        recovery.record(None, Some(32));
+        recovery.record(Some(("job", &failed_receipt())), Some(32));
+        let committed = Allowance {
+            bytes: 40,
+            ordinary_request: true,
+            ..STANDARD
+        };
+        assert!(!recovery.observe(sample(ROOM, 40), committed).0);
+        assert!(!recovery.pending());
+        let applied = DiskRecovery::QuotaApplied { quota_bytes: 40 };
+        assert_eq!(
+            recovery.disk_activity().unwrap().results[0].recovery,
+            applied
+        );
+        assert!(
+            matches!(recovery.job_status("job"), Some(JobStatus::Finished(result)) if result == applied)
+        );
+    }
+
+    #[test]
     fn job_wait_includes_the_outcome_only_after_quota_is_usable() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         assert!(recovery.observe(sample(FULL_QUOTA, 32), STANDARD).0);
         let committed = Allowance {
             bytes: 40,
@@ -576,14 +598,14 @@ mod tests {
                 quota_bytes: 40
             }))
         ));
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         assert!(!recovery.pending(), "a reread must not ask for more quota");
     }
 
     #[test]
     fn overlapping_jobs_keep_separate_baselines_and_deadlines() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("first", &failed_receipt())));
+        recovery.record(Some(("first", &failed_receipt())), None);
         assert!(recovery.observe(sample(FULL_QUOTA, 32), STANDARD).0);
         let Some(JobStatus::Pending(first)) =
             recovery.jobs.get_mut("first").map(|job| &mut job.status)
@@ -591,7 +613,7 @@ mod tests {
             panic!()
         };
         first.started_at -= Duration::from_secs(29);
-        recovery.record(Some(("second", &failed_receipt())));
+        recovery.record(Some(("second", &failed_receipt())), None);
         let mut observed = sample(ROOM, 40);
         observed.sampled_at += Duration::from_secs(2);
         let ordinary = Allowance {
@@ -639,7 +661,7 @@ mod tests {
             (Pressure::Unconfirmed, DiskRecovery::Unconfirmed),
         ] {
             let mut recovery = Recovery::default();
-            recovery.record(Some(("job", &failed_receipt())));
+            recovery.record(Some(("job", &failed_receipt())), None);
             assert!(!recovery.observe(sample(pressure, 32), STANDARD).0);
             assert!(
                 matches!(recovery.job_status("job"), Some(JobStatus::Finished(outcome)) if outcome == expected)
@@ -650,7 +672,7 @@ mod tests {
     #[test]
     fn deferred_confirmed_grant_has_a_distinct_timeout() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         let mut observed = sample(FULL_QUOTA, 32);
         let deferred = Allowance {
             deferred_grant: true,
@@ -668,7 +690,7 @@ mod tests {
     #[test]
     fn a_missing_monitor_cannot_release_an_unannotated_result() {
         let mut recovery = Recovery::default();
-        recovery.record(Some(("job", &failed_receipt())));
+        recovery.record(Some(("job", &failed_receipt())), None);
         let Some(JobStatus::Pending(episode)) =
             recovery.jobs.get_mut("job").map(|job| &mut job.status)
         else {
@@ -690,7 +712,7 @@ mod tests {
     #[test]
     fn a_stalled_probe_cannot_keep_a_foreground_failure_pending() {
         let mut recovery = Recovery::default();
-        recovery.record(None);
+        recovery.record(None, None);
         let observed = Observation {
             pressure: Pressure::ProbeUnavailable,
             quota_bytes: None,

@@ -2,6 +2,16 @@ use super::tests::fixture;
 use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
+fn exhausted_quota() -> super::super::disk_recovery::Observation {
+    super::super::disk_recovery::Observation {
+        pressure: super::super::disk_recovery::Pressure::Available {
+            quota_reached: true,
+        },
+        quota_bytes: Some(32 << 30),
+        sampled_at: std::time::Instant::now(),
+    }
+}
+
 #[tokio::test]
 async fn foreground_capacity_is_verified_before_sealing_an_immediate_turn_end() {
     use crate::background_jobs::{channel::Channel, controller::Control};
@@ -43,9 +53,13 @@ async fn foreground_capacity_is_verified_before_sealing_an_immediate_turn_end() 
             grow(&log, MAX_LOG + 1).await;
         }
         let mut commands = tokio::task::JoinSet::new();
-        controller.spawn_command_check(&id, &mut commands, std::future::ready(exhausted));
+        controller.spawn_command_check(
+            &id,
+            &mut commands,
+            std::future::ready(exhausted.then(exhausted_quota)),
+        );
         if recheck {
-            controller.spawn_command_check(&id, &mut commands, std::future::ready(false));
+            controller.spawn_command_check(&id, &mut commands, std::future::ready(None));
         }
         controller
             .finish_command_checks(&id, &mut commands, false)
@@ -91,7 +105,11 @@ async fn antigravity_stop_seals_the_turn_while_a_foreground_probe_is_blocked() {
         .lock()
         .await
         .register(&id, "run", 32 << 30);
-    controller.spawn_command_check(&id, &mut commands, std::future::ready(true));
+    controller.spawn_command_check(
+        &id,
+        &mut commands,
+        std::future::ready(Some(exhausted_quota())),
+    );
     controller.spawn_command_check(&id, &mut commands, std::future::pending());
     let finished = root.path().join("finished");
     let unstarted = root.path().join("unstarted");
@@ -133,7 +151,7 @@ async fn disconnect_retains_a_foreground_observation_for_exit_diagnosis() {
     let mut commands = tokio::task::JoinSet::new();
     controller.spawn_command_check(&id, &mut commands, async {
         tokio::task::yield_now().await;
-        true
+        Some(exhausted_quota())
     });
     Controller::drain_capacity_checks(&id, &mut tokio::task::JoinSet::new(), &mut commands).await;
     assert!(controller.capacity.lock().await.disk_recovery_pending(&id));
@@ -191,7 +209,7 @@ async fn slow_failed_jobs_do_not_block_terminal_frames() {
                     started.take().unwrap().send(()).unwrap();
                     async {
                         gate.cancelled().await;
-                        super::super::disk_recovery::Pressure::PoolFull
+                        Some(exhausted_quota())
                     }
                 })
                 .await;

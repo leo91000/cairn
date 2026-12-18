@@ -764,8 +764,12 @@ async fn concurrent_job_observers_share_a_retry_and_keep_the_first_capacity_deci
         let probes = AtomicUsize::new(0);
         let measure = |_| async {
             match probes.fetch_add(1, Ordering::SeqCst) {
-                0 => Pressure::ProbeUnavailable,
-                1 => pressure,
+                0 => None,
+                1 => Some(super::super::disk_recovery::Observation {
+                    pressure,
+                    quota_bytes: Some(32 << 30),
+                    sampled_at: std::time::Instant::now(),
+                }),
                 _ => panic!("a settled job was probed again"),
             }
         };
@@ -815,7 +819,7 @@ async fn reaped_disk_failure_remains_available_when_the_guest_does_not_answer() 
         .capacity
         .lock()
         .await
-        .record_disk_failure(&attempt, Some((&job, &receipt)));
+        .record_disk_failure(&attempt, Some((&job, &receipt)), None);
 
     let status = async |path: &str| {
         let response = tokio::time::timeout(
@@ -901,7 +905,7 @@ async fn foreground_recovery_activity_survives_the_provider_and_reports_the_resu
         .capacity
         .lock()
         .await
-        .record_disk_failure(&attempt, None);
+        .record_disk_failure(&attempt, None, None);
 
     let activity = async || {
         let response = handler(

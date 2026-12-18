@@ -627,12 +627,17 @@ impl Capacity {
         Some((attempt.run.clone(), probe.clone()))
     }
 
-    pub fn record_disk_failure(&mut self, id: &str, job: Option<(&str, &Receipt)>) {
+    pub fn record_disk_failure(
+        &mut self,
+        id: &str,
+        job: Option<(&str, &Receipt)>,
+        from_bytes: Option<u64>,
+    ) {
         if let Some(attempt) = self.attempts.get_mut(id) {
             if !attempt.recovery.may_request() {
                 attempt.recovery_requested = false;
             }
-            attempt.recovery.record(job);
+            attempt.recovery.record(job, from_bytes);
         }
     }
 
@@ -1073,7 +1078,7 @@ mod tests {
         };
         capacity.register("attempt", "run", bytes);
         capacity.register("late", "late-run", bytes);
-        capacity.record_disk_failure("attempt", None);
+        capacity.record_disk_failure("attempt", None, None);
         let sample = || disk_recovery::Observation {
             pressure: disk_recovery::Pressure::Available {
                 quota_reached: true,
@@ -1089,7 +1094,7 @@ mod tests {
         assert!(capacity.attempts["attempt"].requests_reactive_growth());
         capacity.finish_process("attempt");
         capacity.finish_process("late");
-        capacity.record_disk_failure("late", None);
+        capacity.record_disk_failure("late", None, None);
         let mut report = json!({
             "diskGrowth": {
                 "requests": [
@@ -1127,7 +1132,7 @@ mod tests {
     fn rejected_notice_publish_leaves_the_result_queued_for_retry() {
         let mut capacity = Capacity::default();
         capacity.register("attempt", "run", 32 << 30);
-        capacity.record_disk_failure("attempt", None);
+        capacity.record_disk_failure("attempt", None, None);
         capacity.observe_disk_recovery(
             "attempt",
             disk_recovery::Observation {
@@ -1145,7 +1150,7 @@ mod tests {
         );
         capacity.finish_recovery_notice("attempt", &notice, true);
         assert!(capacity.claim_recovery_notice("attempt").is_none());
-        capacity.record_disk_failure("attempt", None);
+        capacity.record_disk_failure("attempt", None, None);
         capacity.observe_disk_recovery(
             "attempt",
             disk_recovery::Observation {
