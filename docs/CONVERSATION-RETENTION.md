@@ -38,8 +38,34 @@ that many standard conversation disk allowances per eligible native node, even
 when no conversation is waiting.
 The target is limited by the node's available slots and applies to nodes where
 a currently authorized account can start a conversation with an eligible agent.
-It covers disk allowances for standard starts (up to 32 GiB each). Project
-and home staging still need their own space.
+It covers standard native starts of up to 8 GiB each. Project and home staging
+still need their own space. The storage panel estimates how many free slots
+fit that disk budget before staging. Project size, inode availability and
+authorization can reduce the actual count.
+
+Measured fresh native workspaces use the smallest of 4, 8 or 16 GiB that
+leaves at least half the byte and inode allowances free, falling back to
+the previous 32 GiB ceiling. Existing grants are preserved. At 4 or 8 GiB
+the node requests growth with 2 GiB remaining. Growth still requires shared
+capacity and a manager grant. At 75% of the inode limit, the node also requests
+growth for builds with many small files. Below 32 GiB a partial grant in 4 MiB
+increments is possible when a whole step would exceed capacity. The 80% byte
+warning threshold is unchanged. The free-space display uses the filesystem
+reading before reserves and pending staging are deducted.
+
+On verified reflink pools a low priority pass runs at most every 30 minutes
+for up to ten minutes. It compares retained build outputs and dependency caches
+between conversations on the same node. It skips links, sparse files and files
+outside 64 KiB to 512 MiB. Names and lengths select candidates. Only the kernel
+can share identical ranges, with private writes afterwards. The pass yields to
+foreground work and cancels for focused reclamation measurements. During the
+pass the node withholds exclusive reclamation proofs and lets old proofs age
+out before sharing blocks.
+
+The deduplication figure counts newly shared bytes since controller startup.
+It is cumulative and may include blocks subsequently rewritten or deleted.
+Only measured free space affects admission. Quotas still charge each copy.
+Expiration still removes local changes. Sharing blocks does not back them up.
 The cleanup pass alternates which policy gets first priority every 15 seconds.
 Each pass processes at most one conversation. The reserve uses the same
 oldest-first eligibility checks and measured exclusive backing as admission.

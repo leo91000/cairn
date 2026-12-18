@@ -430,6 +430,22 @@ const reserve = computed(() => {
               <dd class="text-right tabular-nums">
                 {{ formatBytes(node.diskAccounting.hostFreeBytes) }}
               </dd>
+              <template v-if="node.diskAccounting.deduplicatedBytes != null">
+                <dt class="text-muted">
+                  Deduplicated since node start
+                </dt>
+                <dd class="text-right tabular-nums">
+                  {{ formatBytes(node.diskAccounting.deduplicatedBytes) }}
+                </dd>
+              </template>
+              <template v-if="node.diskAccounting.estimatedStarts != null">
+                <dt class="text-muted">
+                  Estimated starts before staging (8 GiB each)
+                </dt>
+                <dd class="text-right tabular-nums">
+                  {{ node.diskAccounting.estimatedStarts }}
+                </dd>
+              </template>
             </dl>
             <p class="mt-3 text-xs text-muted">
               These figures overlap. Disks remain on this node. Environment expiration and deletion release space; waiting conversations take priority over further growth.

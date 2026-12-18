@@ -331,7 +331,11 @@ pub(super) fn reclaimable_workload_bytes(
     Ok(bytes)
 }
 
-fn exclusive_extents(file: &std::fs::File, check: &impl Fn() -> Result<()>) -> Result<u64> {
+pub(super) fn exclusive_extents(
+    file: &std::fs::File,
+    range: std::ops::Range<u64>,
+    check: &impl Fn() -> Result<()>,
+) -> Result<u64> {
     use std::os::fd::AsRawFd;
 
     const FS_IOC_FIEMAP: libc::c_ulong = 0xc020_660b;
@@ -361,13 +365,13 @@ fn exclusive_extents(file: &std::fs::File, check: &impl Fn() -> Result<()>) -> R
 
     // Open the pinned regular inode, never the mutable path supplied by the agent.
     let data = std::fs::File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
-    let mut start = 0;
+    let mut start = range.start;
     let mut total = 0u64;
-    loop {
+    while start < range.end {
         check()?;
         let mut map = Map {
             start,
-            length: u64::MAX - start,
+            length: range.end - start,
             flags: 0,
             mapped: 0,
             count: EXTENTS as u32,
@@ -387,7 +391,8 @@ fn exclusive_extents(file: &std::fs::File, check: &impl Fn() -> Result<()>) -> R
         for extent in extents {
             // Unknown, shared, inline and delayed extents do not attest freed space.
             if extent.flags & !(LAST | UNWRITTEN) == 0 && extent.physical != 0 {
-                total = total.saturating_add(extent.len);
+                let end = extent.logical.saturating_add(extent.len).min(range.end);
+                total = total.saturating_add(end.saturating_sub(extent.logical.max(start)));
             }
         }
         let end = last.logical.saturating_add(last.len);
@@ -503,7 +508,7 @@ fn measure_with_seen(
                     metadata.len().min(allocated)
                 }
                 Measurement::Reclaimable if metadata.nlink() == 1 && allocated > 0 => {
-                    exclusive_extents(&file, check)?.min(allocated)
+                    exclusive_extents(&file, 0..u64::MAX, check)?.min(allocated)
                 }
                 Measurement::ExclusiveCredit | Measurement::Reclaimable => 0,
             };

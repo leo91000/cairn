@@ -989,6 +989,9 @@ generated `access.backend` and `nodePriorities` through agent create/replace.
 
 Native disk capacity: web and Android show the same `list_nodes` disk-accounting
 breakdown of local usage, unused disk allocations and host free space.
+Both show cumulative bytes newly deduplicated since controller startup on supported
+pools and an estimate of free slots covered by 8 GiB allowances before staging.
+Public and installation MCP expose both optional values through list_nodes.
 Android uses French Material text; web uses an English capacity section.
 Both explain overlapping figures. VM nodes omit the breakdown.
 In queued conversations both clients display the manager's `accountWaitReason`

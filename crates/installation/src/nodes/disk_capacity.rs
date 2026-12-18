@@ -307,6 +307,8 @@ impl ExclusivePoolUsage {
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Observation {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deduplicated_bytes: Option<u64>,
     pub captured_at: i64,
     pub used_bytes: u64,
     pub free_bytes: u64,
@@ -460,6 +462,8 @@ pub(crate) fn pause_reclamation_measurement_for_account(db: &Db<'_>, run_id: &st
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct PressureSample {
+    #[serde(default)]
+    pub deduplicated_bytes: Option<u64>,
     pub stamp: PoolStamp,
     #[serde(default)]
     independent_storage_generation: Option<String>,
@@ -1332,6 +1336,7 @@ pub(super) fn save_observation(
             "capturedAt": sample.captured_at,
             "stamp": stamp,
             "independentStorageGeneration": sample.independent_storage_generation.take(),
+            "deduplicatedBytes": sample.deduplicated_bytes.take(),
             "observedFreeBytes": sample.observed_free_bytes.take(),
             "retainedQuota": std::mem::take(&mut sample.retained_quota),
             "reclaimable": std::mem::take(&mut sample.reclaimable),
@@ -1352,6 +1357,7 @@ pub(super) fn save_observation(
             "staging": sample.staging.take(),
         }),
     )?;
+    sample.deduplicated_bytes = None;
     sample.reclaimable.clear();
     sample.observed_free_bytes = None;
     sample.retained_quota.clear();
@@ -1455,6 +1461,28 @@ pub(super) struct AdmissionCapacity<'a> {
 }
 
 impl AdmissionCapacity<'_> {
+    fn growth_step(&self, attempts: &[super::attempts::Attempt], current: u64, step: u64) -> u64 {
+        if self.growth_fits(attempts, step * MIB) {
+            return step;
+        }
+        // Small starts should still reach the previous default on a tight pool.
+        // Keep the all-or-nothing growth contract above that threshold.
+        let remaining = super::placement::defaults()
+            .disk_mi_b
+            .saturating_sub(current);
+        let mut low = 0;
+        let mut high = step.min(remaining) / 4;
+        while low < high {
+            let blocks = low + (high - low).div_ceil(2);
+            if self.growth_fits(attempts, blocks * 4 * MIB) {
+                low = blocks;
+            } else {
+                high = blocks - 1;
+            }
+        }
+        low * 4
+    }
+
     /// The pre-retirement budget must use its own usage and inventory.
     /// A later heartbeat can already reflect partially deleted blocks.
     fn growth_fits(&self, attempts: &[super::attempts::Attempt], increment: u64) -> bool {
@@ -1595,6 +1623,56 @@ impl Observation {
     }
 }
 
+/// Disk-only estimate for an empty start using the same pre-retirement
+/// accounting fence as placement. The authorized project seed is still unknown.
+fn estimated_starts(
+    db: &Db<'_>,
+    node: &Value,
+    attempts: &[super::attempts::Attempt],
+) -> Result<u64> {
+    if node["executionReady"] != true
+        || node["accepting"] != true
+        || node["nativeEnabled"] != true
+        || node["revoked"] == true
+        || node["pressure"].is_string()
+        || node["maintenance"].is_string()
+        || node["exclusiveReservation"].is_object()
+        || node["runtimeId"] != super::component_runtime()
+        || !super::seen_within(node, super::placement::FRESH_HEARTBEAT_MS)
+        || crate::environment_expiration::background_disk_deletion(db, text(node, "id"))?
+            == Some(crate::environment_expiration::BackgroundDeletion::InFlight)
+    {
+        return Ok(0);
+    }
+    let Some(capacity) = admission_capacity(db, node)? else {
+        return Ok(0);
+    };
+    let node = capacity.node.as_ref();
+    let Some((sample, pressure)) = observation(node).zip(capacity.pressure) else {
+        return Ok(0);
+    };
+    let slots = node["availableSlots"].as_u64().unwrap_or(0).min(
+        node["runtimeSlots"]
+            .as_u64()
+            .unwrap_or(u64::MAX)
+            .saturating_sub(node["occupiedSlots"].as_u64().unwrap_or_default()),
+    );
+    let mut low = 0;
+    let mut high = slots;
+    while low < high {
+        let count = low + (high - low).div_ceil(2);
+        let bytes = count.saturating_mul(super::placement::STANDARD_NATIVE_MIB * MIB);
+        let start_model = pressure.admission_model(node, attempts, &sample, "", bytes);
+        if admission_shortfall(node, attempts, &sample, "", bytes, false, start_model) == 0 {
+            low = count;
+        } else {
+            high = count - 1;
+        }
+    }
+
+    Ok(low)
+}
+
 /// Current physical capacity and outstanding disk allowances.
 pub(super) fn accounting(
     db: &Db<'_>,
@@ -1607,12 +1685,17 @@ pub(super) fn accounting(
     let Some(pressure) = pressure_sample(db, node, &sample)? else {
         return Ok(Value::Null);
     };
-    let model = pressure.model(node, attempts);
+    let estimated_starts = pressure
+        .staging
+        .map(|_| estimated_starts(db, node, attempts))
+        .transpose()?;
     Ok(json!({
+        "estimatedStarts": estimated_starts,
+        "deduplicatedBytes": pressure.deduplicated_bytes,
         "capturedAt": sample.captured_at,
         "localBytes": sample.used_bytes,
         "unusedGrantedBytes": unused(attempts, node, &sample).0,
-        "hostFreeBytes": sample.free_bytes.saturating_sub(model.preparations().pool.saturating_add(model.preparations().pending_pool))
+        "hostFreeBytes": pressure.observed_free_bytes.unwrap_or(sample.free_bytes)
     }))
 }
 
@@ -1991,23 +2074,18 @@ pub(crate) fn report(db: &Db<'_>, node: &mut Value, body: &Value) -> Result<Valu
             }
         }
         let current = attempt.resources.disk_mi_b;
-        let next = (current < task_limit_mib)
-            .then(|| current.saturating_add(STEP_MIB).min(task_limit_mib));
-        let increment_mib = next.map_or(0, |next| next - current);
-        let allowance = if request.current_mi_b < current {
-            current
-        } else if request.current_mi_b == current
-            && next.is_some()
-            && admission
-                .as_ref()
-                .is_some_and(|capacity| capacity.growth_fits(&attempts, increment_mib * MIB))
+        let mut allowance = current;
+        if request.current_mi_b == current
+            && current < task_limit_mib
+            && let Some(capacity) = admission.as_ref()
         {
-            let next = next.unwrap();
-            persist_grant(db, &mut attempts[index], next)?;
-            next
-        } else {
-            current
-        };
+            let increment = STEP_MIB.min(task_limit_mib - current);
+            let extra = capacity.growth_step(&attempts, current, increment);
+            if extra > 0 {
+                allowance += extra;
+                persist_grant(db, &mut attempts[index], allowance)?;
+            }
+        }
         grants.push(json!({
             "attemptId": request.attempt_id, "allowanceMiB": allowance,
             // This authenticated pre-request value lets a controller reconcile
@@ -2639,6 +2717,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn elastic_growth_preserves_small_pool_capacity() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(directory.path()).unwrap();
+        store.transaction(|db| {
+            let gib = 1024 * MIB;
+            let id = crate::config::id();
+            let mut node = json!({
+                "id": id, "capabilities": {"backend": "native"}, "limits": {"diskMiB": 10 * 1024},
+            });
+            let attempts = [crate::attempt_fixture::attempt(&json!({
+                "id": "live", "nodeId": id, "resources": { "diskMiB": 4096 }
+            }))?];
+            report(db, &mut node, &json!({
+                "capturedAt": now(), "usedBytes": gib, "freeBytes": 20 * gib,
+                "ownedBytes": {}, "requests": [],
+                "stamp": {"bootId": "node", "bootMs": 1},
+                "independentStorageGeneration": "",
+            }))?;
+            let capacity = admission_capacity(db, &node)?.unwrap();
+            assert_eq!(capacity.growth_step(&attempts, 4096, STEP_MIB), 5 * 1024);
+            Ok(())
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn partial_deletion_keeps_reflink_credit_on_the_pre_delete_budget() {
         use crate::{environment_expiration as expiration, node_fixture::DbNodeFixture};
 
@@ -2671,6 +2774,14 @@ mod tests {
                 let capacity = admission_capacity(db, &node)?.unwrap();
                 assert!(capacity.growth_fits(&attempts, 8 * gib));
                 assert!(!capacity.growth_fits(&attempts, 21 * gib));
+                let mut visible = node.clone();
+                visible["nativeEnabled"] = true.into();
+                visible["runtimeId"] = super::super::component_runtime().into();
+                visible["executionReady"] = true.into();
+                visible["accepting"] = true.into();
+                visible["availableSlots"] = 8.into();
+                visible["lastSeen"] = now().into();
+                assert!(estimated_starts(db, &visible, &attempts)? <= 2);
             }
             Ok(())
         }).await.unwrap();

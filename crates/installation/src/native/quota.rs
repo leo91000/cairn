@@ -919,13 +919,24 @@ pub(super) fn usage(root_path: &Path) -> Result<u64> {
 }
 
 pub(super) fn usage_with_inodes(root_path: &Path) -> Result<(u64, u64)> {
+    let quota = workload_quota(root_path)?;
+    Ok((quota.space, quota.inodes))
+}
+
+pub(super) fn monitored_usage(root_path: &Path) -> Result<(u64, bool)> {
+    let quota = workload_quota(root_path)?;
+    let pressure =
+        quota.inode_hard > 0 && quota.inodes >= quota.inode_hard.saturating_mul(3).div_ceil(4);
+    Ok((quota.space, pressure))
+}
+
+fn workload_quota(root_path: &Path) -> Result<Quota> {
     let root = open(root_path)?;
     let project = owned_project(root_path, &root)?;
     if project == 0 {
         return Err(Error::conflict("Native directory has no project quota."));
     }
-    let usage = current(&root, project)?;
-    Ok((usage.space, usage.inodes))
+    current(&root, project)
 }
 
 pub(super) struct RecoveryQuota {

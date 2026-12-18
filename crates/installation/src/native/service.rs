@@ -2500,9 +2500,9 @@ impl Controller {
                 _ = timer.tick() => {
                     let leased = self.leased(id).await;
                     let expired = self.expired(id, plan["expires"].as_i64()).await;
-                    let (workspace_bytes, temporary_bytes) = directory::usage(&self.state, text(&plan, "runId")).await?;
+                    let (workspace_bytes, temporary_bytes, inode_pressure) = directory::usage(&self.state, text(&plan, "runId")).await?;
                     let conversation_bytes = workspace_bytes.saturating_add(temporary_bytes);
-                    let conversation_limit = self.monitor_capacity(id, &plan, workspace_bytes, temporary_bytes).await?;
+                    let conversation_limit = self.monitor_capacity(id, &plan, workspace_bytes, temporary_bytes, inode_pressure).await?;
                     let node_bytes = disk::actual_used(&self.data, &self.state).await?;
                     let node_limit = self.disk_limit().await?;
                     let reason = supervision_stop_reason(

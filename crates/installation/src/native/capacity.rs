@@ -55,6 +55,7 @@ pub(super) struct Capacity {
     measure_reclaimable: bool,
     reclamation_runs: Arc<[String]>,
     reclamation: Arc<Mutex<ReclamationScan>>,
+    dedupe: Arc<super::dedupe::Maintenance>,
     reclamation_stop: CancellationToken,
 }
 
@@ -65,6 +66,7 @@ impl Default for Capacity {
             attempts: HashMap::new(),
             retired_recovery: HashMap::new(),
             reclamation: Arc::default(),
+            dedupe: Arc::default(),
             reclamation_stop: CancellationToken::new(),
             max_task_bytes: u64::from(cairn_contracts::DEFAULT_TASK_DISK_GIB) * 1024 * MIB,
             measure_reclaimable: false,
@@ -107,7 +109,7 @@ impl MeasuredFootprint {
     }
 }
 
-type Targets = HashMap<String, (String, PathBuf, u64)>;
+pub(super) type Targets = HashMap<String, (String, PathBuf, u64)>;
 
 fn reattest_captured_footprints(
     captured: &mut HashMap<String, ReclaimableFootprint>,
@@ -461,12 +463,24 @@ impl Capacity {
         }
     }
 
+    #[cfg(test)]
     pub fn observe(
         &mut self,
         id: &str,
         workspace: u64,
         temporary: u64,
         filesystem: u64,
+    ) -> Option<(u64, Option<Value>)> {
+        self.observe_usage(id, workspace, temporary, filesystem, false)
+    }
+
+    pub fn observe_usage(
+        &mut self,
+        id: &str,
+        workspace: u64,
+        temporary: u64,
+        filesystem: u64,
+        inode_pressure: bool,
     ) -> Option<(u64, Option<Value>)> {
         let attempt = self.attempts.get_mut(id)?;
         if !self.configured {
@@ -477,6 +491,10 @@ impl Capacity {
         let used = workspace.saturating_add(temporary);
         let pressure = used >= attempt.bytes.saturating_mul(4) / 5
             || workspace >= filesystem.saturating_mul(4) / 5;
+        // Small starts need more than the standard 20% margin for bursty
+        // installers. Request growth early without emitting a premature warning.
+        let small_start = attempt.bytes == 4096 * MIB || attempt.bytes == 8192 * MIB;
+        let early_growth = small_start && used >= attempt.bytes - 2048 * MIB;
         let at_task_limit = attempt.bytes >= self.max_task_bytes;
         if !at_task_limit && attempt.reason == "task-limit" {
             attempt.reason.clear();
@@ -484,7 +502,7 @@ impl Capacity {
         if at_task_limit {
             attempt.requested = false;
             attempt.reason = "task-limit".into();
-        } else if pressure && filesystem >= attempt.bytes {
+        } else if (pressure || early_growth || inode_pressure) && filesystem >= attempt.bytes {
             attempt.requested = true;
         }
         let tier = if used >= attempt.bytes.saturating_mul(9) / 10 {
@@ -703,6 +721,7 @@ impl Capacity {
     ) -> Result<Observation> {
         let (state, attempts) = (state.to_owned(), self.attempts.clone());
         let reclamation = self.reclamation.clone();
+        let dedupe = self.dedupe.clone();
         let reclamation_stop = self.reclamation_stop.clone();
         let max_task_bytes = self.max_task_bytes;
         let measure_reclaimable = self.measure_reclaimable;
@@ -826,12 +845,19 @@ impl Capacity {
                             .max(max_retained)
                             .saturating_add(active_allowances));
             let target_count = targets.len();
-            if !scan_now {
+            let (maintaining, deduplicated_bytes) = dedupe.poll(
+                &state,
+                &targets,
+                reflink == Some(true),
+                measure_reclaimable,
+                &reclamation_stop,
+            );
+            if !scan_now || maintaining {
                 targets.clear();
             }
             let (mut reclaimable, measuring_reclaimable) = ReclamationScan::sample(
                 &reclamation,
-                (!retained_inventory_busy).then_some(targets),
+                (maintaining || !retained_inventory_busy).then_some(targets),
                 &reclamation_runs,
                 captured,
                 &reclamation_stop,
@@ -840,6 +866,7 @@ impl Capacity {
             let can_measure_reclaimable = active_only && reclaimable.len() < target_count;
             reclaimable.extend(unavailable);
             Ok(Observation {
+                deduplicated_bytes,
                 captured_at: crate::config::now(),
                 used_bytes,
                 free_bytes,
@@ -1569,6 +1596,43 @@ mod tests {
         assert_eq!(configured.preparation_bytes[&attempt], 1024 * MIB);
         assert_eq!(configured.used_bytes, 512 * MIB);
         assert!(released.preparation_bytes.is_empty());
+    }
+
+    #[test]
+    fn small_starts_request_growth_with_two_gib_left_without_a_warning() {
+        for size in [4096, 8192] {
+            let bytes = size * MIB;
+            let mut capacity = Capacity::default();
+            capacity.register("attempt", "run", bytes);
+            capacity.configured = true;
+            let used = bytes - 2048 * MIB;
+            capacity.observe("attempt", used - 1, 0, bytes).unwrap();
+            assert!(!capacity.attempts["attempt"].requested);
+            assert!(
+                capacity
+                    .observe("attempt", used, 0, bytes)
+                    .unwrap()
+                    .1
+                    .is_none()
+            );
+            assert!(capacity.attempts["attempt"].requested);
+        }
+    }
+
+    #[test]
+    fn inode_pressure_requests_growth_even_on_a_byte_light_project() {
+        let mut capacity = Capacity::default();
+        capacity.register("attempt", "run", 4096 * MIB);
+        capacity.configured = true;
+        capacity
+            .observe_usage("attempt", MIB, 0, 4096 * MIB, true)
+            .unwrap();
+        assert!(capacity.attempts["attempt"].requested);
+        capacity.apply(
+            &json!({"grants": [{"attemptId":"attempt","allowanceMiB": 9216}]}),
+            10240 * MIB,
+        );
+        assert_eq!(capacity.attempts["attempt"].bytes, 9216 * MIB);
     }
 
     #[test]

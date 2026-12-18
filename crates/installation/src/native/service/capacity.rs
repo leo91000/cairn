@@ -242,6 +242,7 @@ impl Controller {
         plan: &Value,
         workspace: u64,
         temporary: u64,
+        inode_pressure: bool,
     ) -> Result<u64> {
         let run = text(plan, "runId");
         let mounted = self.mounted.lock().await.get(run).cloned();
@@ -264,7 +265,7 @@ impl Controller {
         let (allowance, notice, recovery, configured) = {
             let mut capacity = self.capacity.lock().await;
             let (allowance, notice) = capacity
-                .observe(id, workspace, temporary, filesystem)
+                .observe_usage(id, workspace, temporary, filesystem, inode_pressure)
                 .unwrap_or((self.disk_budget(plan), None));
             let recovery = pressure.and_then(|sample| capacity.observe_disk_recovery(id, sample));
             (allowance, notice, recovery, capacity.configured)
