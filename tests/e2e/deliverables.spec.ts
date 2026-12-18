@@ -116,7 +116,8 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
   await publish('Review notes', 'review.md', 'markdown', new TextEncoder().encode(`# Mobile review\n\nThe controls stay within reach.\n\n- More room for the conversation\n- A clear place for every deliverable\n\n**Ready for your feedback.**\n\n![Report screenshot](/api/chats/${chatId}/artifacts/${second.id})\n\n![Chat only](artifact:${second.id})`))
   await publish('Component changes', 'chat.ts', 'code', new TextEncoder().encode('export const preview = {\n  fullscreen: true,\n  persistent: true,\n}\n'))
   const video = await publish('A quick walkthrough', 'walkthrough.mp4', 'video', await readFile('tests/fixtures/artifacts/walkthrough.mp4'))
-  await publish('Audio notes', 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
+  const audioTitle = 'W'.repeat(160)
+  await publish(audioTitle, 'notes.wav', 'audio', await readFile('tests/fixtures/artifacts/notes.wav'))
   await publish('Printable review', 'review.pdf', 'pdf', await readFile('tests/fixtures/artifacts/review.pdf'))
   const notes = files.find(item => item.kind === 'markdown')!
   const answer = `The review is ready. [Read the report](/api/chats/${chatId}/artifacts/${notes.id}) · [View image](${workspace.url}/api/installations/${workspace.installationId}/api/chats/${chatId}/artifacts/${second.id}) · [Documentation](https://example.test/docs) · [Missing file](/api/chats/${chatId}/artifacts/missing)`
@@ -212,6 +213,12 @@ test('persistent deliverables have a gallery, revisions, mobile viewer, and play
     v.currentTime = 1
   })
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-video-mobile.png') })
+  await page.setViewportSize({ width: 640, height: 320 })
+  await page.getByRole('button', { name: `View ${audioTitle}`, exact: true }).click()
+  const audio = page.getByRole('dialog').locator('audio')
+  await audio.scrollIntoViewIfNeeded()
+  await expect(audio).toBeInViewport({ ratio: 0.99 })
+  await page.setViewportSize({ width: 390, height: 844 })
   await page.getByRole('button', { name: 'Close viewer', exact: true }).click()
   await page.emulateMedia({ colorScheme: 'light' })
   await page.getByRole('button', { name: 'Files: 6', exact: true }).click()
@@ -280,6 +287,14 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-html-page.png') })
   await viewer.getByRole('button', { name: 'Source', exact: true }).click()
   await expect(viewer.locator('pre')).toContainText('<h1>Launch ready</h1>')
+
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.copied = value } },
+    })
+  })
+  await viewer.getByRole('button', { name: 'Copy source' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', /<h1>Launch ready<\/h1>/)
 
   await viewer.getByRole('button', { name: 'All deliverables', exact: true }).click()
   await viewer.getByRole('button', { name: 'Open Run summary', exact: true }).click()

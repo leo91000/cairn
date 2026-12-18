@@ -20,6 +20,9 @@ Les aperçus HTML restent sans script ni accès au réseau. Sur Android, si le
 processus de rendu est arrêté, le lecteur propose de réessayer et laisse
 la source et l’enregistrement accessibles. Les fichiers HTML au-delà de 1 Mo
 sur Android ou de 512 Ko sur le web se téléchargent pour une lecture complète.
+La vue source HTML permet de copier le texte original. Sur Android, au-delà
+de 320 000 unités UTF-16, le lecteur propose d’enregistrer le fichier pour
+éviter de dépasser les limites du presse-papiers.
 
 Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
 déjà les versions et les octets via `list_chat_artifacts` et

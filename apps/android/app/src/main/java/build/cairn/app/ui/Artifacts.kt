@@ -26,7 +26,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
@@ -45,6 +48,7 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -813,7 +817,13 @@ internal fun FileContent(
                         Text("Image trop volumineuse pour un aperçu. Enregistrez-la pour l’ouvrir.")
                     }
                 else
-                    InertWebPage(it, name) { image ->
+                    InertWebPage(
+                        it,
+                        name,
+                        onInterrupted = {
+                            if (actions?.immersive == true) actions.toggle()
+                        },
+                    ) { image ->
                         ZoomableImage(active, zoomChanged, actions = actions, content = image)
                     }
             }
@@ -851,12 +861,22 @@ internal fun FileContent(
             var source by remember(current) { mutableStateOf(false) }
             Column(Modifier.fillMaxSize()) {
                 if (page || table)
-                    FilterChip(
-                        selected = source,
-                        onClick = { source = !source },
-                        label = { Text("Source") },
-                        modifier = Modifier.padding(horizontal = 20.dp),
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilterChip(
+                            selected = source,
+                            onClick = { source = !source },
+                            label = { Text("Source") },
+                            modifier = Modifier.padding(horizontal = 20.dp),
+                        )
+                        // Match the rule editor's safe limit for plain-text clipboard transactions.
+                        if (
+                            page &&
+                                source &&
+                                text.length <= 320_000 &&
+                                current.length() <= 1024 * 1024
+                        )
+                            CopyButton("Copier la source", text, sensitive = true)
+                    }
                 if (page && !source) {
                     if (current.length() > 1024 * 1024)
                         Text(
@@ -865,16 +885,27 @@ internal fun FileContent(
                         )
                     else InertWebPage(text, name)
                 } else if (page) {
-                    // A minified HTML file can otherwise become a single enormous text layout.
-                    val chunks = remember(text) { text.chunked(4096) }
-                    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) {
-                        items(chunks) { Code(it) }
-                        if (current.length() > 1024 * 1024)
-                            item {
+                    val chunks = remember(text) { htmlSourceChunks(text) }
+                    if (current.length() > 1024 * 1024)
+                        Text(
+                            "Aperçu limité à 1 Mo. Enregistrez le fichier pour lire la suite.",
+                            Modifier.padding(horizontal = 20.dp),
+                        )
+                    else if (text.length > 320_000)
+                        Text(
+                            "Enregistrez le fichier pour copier toute la source.",
+                            Modifier.padding(horizontal = 20.dp),
+                        )
+                    SelectionContainer {
+                        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(20.dp)) {
+                            items(chunks) { chunk ->
                                 Text(
-                                    "Aperçu limité à 1 Mo. Enregistrez le fichier pour lire la suite."
+                                    chunk,
+                                    fontFamily = FontFamily.Monospace,
+                                    style = MaterialTheme.typography.bodySmall,
                                 )
                             }
+                        }
                     }
                 } else
                     Page {
@@ -1005,8 +1036,9 @@ private fun NativeMedia(file: File, active: Boolean, audioTitle: String?) {
         }
         return
     }
+    val container = Modifier.fillMaxSize()
     Column(
-        Modifier.fillMaxSize(),
+        if (audioTitle != null) container.verticalScroll(rememberScrollState()) else container,
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {

@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
@@ -277,13 +278,24 @@ class ArtifactPreviewDeviceTest {
             """<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160"><rect width="160" height="160" fill="red"/></svg>"""
         )
         try {
+            val immersive = mutableStateOf(false)
             compose.setContent {
-                FileContent(file, file.name, "image/svg+xml", "image", true, {})
+                FileContent(
+                    file,
+                    file.name,
+                    "image/svg+xml",
+                    "image",
+                    true,
+                    {},
+                    ImageActions(immersive.value, { immersive.value = !immersive.value }, {}),
+                )
             }
             compose.waitUntil(15000) { screenContains(Color.RED) }
             compose.onNodeWithTag("artifact-image-gestures").performTouchInput { doubleClick() }
             compose.onNodeWithText("250 %").assertExists()
-            interruptRendererAndRetry()
+            compose.onNodeWithTag("artifact-image-gestures").performTouchInput { click() }
+            compose.waitUntil(5000) { immersive.value }
+            interruptRendererAndRetry { assertFalse(immersive.value) }
             compose.waitUntil(15000) { screenContains(Color.RED) }
             compose.onNodeWithText("100 %").assertExists()
         } finally {
@@ -292,7 +304,7 @@ class ArtifactPreviewDeviceTest {
     }
 
     @androidx.annotation.RequiresApi(29)
-    private fun interruptRendererAndRetry() {
+    private fun interruptRendererAndRetry(checkInterrupted: () -> Unit = {}) {
         fun findWebView(view: View): WebView? {
             if (view is WebView) return view
             if (view is ViewGroup)
@@ -310,6 +322,7 @@ class ArtifactPreviewDeviceTest {
         compose.waitUntil(15000) {
             compose.onAllNodesWithText("Aperçu interrompu").fetchSemanticsNodes().isNotEmpty()
         }
+        checkInterrupted()
         compose.onNodeWithText("Réessayer").performTouchInput { click() }
     }
 

@@ -136,14 +136,27 @@ internal fun imageDocument(bytes: ByteArray, mediaType: String): String {
         "<img alt=\"\" style=\"max-width:100%;max-height:100vh\" src=\"data:$mediaType;base64,$data\">"
 }
 
+// Keep each text layout small, including when a minifier emits a single long line.
+internal fun htmlSourceChunks(text: String): List<String> = buildList {
+    var start = 0
+    while (start < text.length) {
+        var end = minOf(start + 4096, text.length)
+        if (end < text.length && text[end - 1].isHighSurrogate()) end--
+        add(text.substring(start, end))
+        start = end
+    }
+}
+
 /** Renders untrusted HTML without JavaScript, network, file or content access. */
 @Composable
 internal fun InertWebPage(
     html: String,
     description: String,
+    onInterrupted: () -> Unit = {},
     layout: @Composable (content: @Composable (Modifier) -> Unit) -> Unit = { it(Modifier) },
 ) {
     key(html) {
+        val notifyInterruption by rememberUpdatedState(onInterrupted)
         var interrupted by remember { mutableStateOf(false) }
         if (interrupted) {
             Column(
@@ -181,6 +194,7 @@ internal fun InertWebPage(
                                         detail: RenderProcessGoneDetail,
                                     ): Boolean {
                                         interrupted = true
+                                        notifyInterruption()
                                         return true
                                     }
 

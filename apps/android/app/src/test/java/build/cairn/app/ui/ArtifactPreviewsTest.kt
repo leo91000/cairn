@@ -10,8 +10,10 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
@@ -81,6 +83,31 @@ class ArtifactPreviewsTest {
         val document = imageDocument(bytes, "image/gif")
         val data = document.substringAfter("data:image/gif;base64,").substringBefore('"')
         assertArrayEquals(bytes, Base64.decode(data, Base64.DEFAULT))
+    }
+
+    @Test
+    fun copyUsesTheOriginalHtmlAcrossUnicodeChunkBoundaries() {
+        val text = "x".repeat(4095) + "🌄" + "y".repeat(4096)
+        val chunks = htmlSourceChunks(text)
+        assertTrue(chunks.none { it.first().isLowSurrogate() || it.last().isHighSurrogate() })
+        assertEquals(text, chunks.joinToString(""))
+        val file = File.createTempFile("source", ".html")
+        try {
+            file.writeText(text)
+            compose.setContent {
+                FileContent(file, file.name, "text/html", "code", true, {})
+            }
+            compose.waitUntil(10000) {
+                compose.onAllNodesWithText("Source").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithText("Source").performClick()
+            compose.onNodeWithText("Copier la source").performClick()
+            val clipboard =
+                compose.activity.getSystemService(android.content.ClipboardManager::class.java)
+            assertEquals(text, clipboard.primaryClip!!.getItemAt(0).text.toString())
+        } finally {
+            file.delete()
+        }
     }
 
     @Test

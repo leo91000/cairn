@@ -19,6 +19,7 @@ import {
   ArrowDown,
   ChevronLeft,
   ChevronRight,
+  Copy,
   FileCode,
   FileText,
   Images,
@@ -212,6 +213,16 @@ function imageFailed() {
   error.value = 'Image preview unavailable. Download the original to open it.'
 }
 
+async function copySource() {
+  try {
+    await navigator.clipboard.writeText(content.value)
+    notify('Source copied.')
+  }
+  catch {
+    notify('Could not copy the source. Select the text to copy it manually.')
+  }
+}
+
 function shortcut(event: KeyboardEvent) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || !current.value || pending.value)
     return
@@ -293,6 +304,15 @@ onBeforeUnmount(() => {
               @click="source = !source"
             >
               Source
+            </button>
+            <button
+              v-if="rendering === 'page' && source"
+              :class="iconButton"
+              title="Copy source"
+              aria-label="Copy source"
+              @click="copySource"
+            >
+              <Icon :name="Copy" />
             </button>
           </div>
           <button
@@ -430,21 +450,21 @@ onBeforeUnmount(() => {
               @close="emit('close')"
               @error="imageFailed"
             />
-            <div v-else-if="current.kind === 'video' || current.kind === 'audio'" class="flex size-full items-center justify-center">
-              <video
-                v-if="current.kind === 'video'"
-                :key="current.id"
-                :src="artifactUrl(current)"
-                :poster="current.previewStatus === 'ready' ? artifactUrl(current, 'preview') : undefined"
-                controls
-                playsinline
-                preload="metadata"
-                :aria-label="current.title"
-                class="size-full object-contain"
-                @error="error = 'Your browser cannot play this format. Download the original to open it.'"
-              />
-              <div v-else class="mx-4 flex w-full max-w-lg flex-col items-center gap-4 rounded-2xl border border-line bg-surface px-6 py-8 shadow-lg">
-                <Icon :name="Play" :size="36" class="text-accent" />
+            <video
+              v-else-if="current.kind === 'video'"
+              :key="current.id"
+              :src="artifactUrl(current)"
+              :poster="current.previewStatus === 'ready' ? artifactUrl(current, 'preview') : undefined"
+              controls
+              playsinline
+              preload="metadata"
+              :aria-label="current.title"
+              class="size-full object-contain"
+              @error="error = 'Your browser cannot play this format. Download the original to open it.'"
+            />
+            <div v-else-if="current.kind === 'audio'" class="flex size-full overflow-auto p-4">
+              <div class="m-auto flex w-full min-w-0 max-w-lg shrink-0 flex-col items-center gap-4 rounded-2xl border border-line bg-surface px-6 py-8 shadow-lg short:gap-1 short:py-2">
+                <Icon :name="Play" :size="36" class="text-accent short:hidden" />
                 <h3 class="max-w-full text-center wrap-anywhere">
                   {{ current.title }}
                 </h3>
