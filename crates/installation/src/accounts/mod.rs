@@ -110,7 +110,13 @@ pub trait Driver: Send + Sync {
     /// Codex never schedules on unknown usage; Claude Code's usage may be unavailable.
     fn requires_usage(&self) -> bool;
 
-    /// The name `usage` windows know a saved `model` by.
+    /// The model the CLI runs for a saved selection. Account summaries skip this
+    /// step because their empty model always means global windows only.
+    fn run_model<'a>(&self, saved: &'a str) -> &'a str {
+        saved
+    }
+
+    /// The name `usage` windows know a `model` by.
     fn usage_model<'a>(&self, _usage: &Usage, model: &'a str) -> Cow<'a, str> {
         Cow::Borrowed(model)
     }
@@ -236,7 +242,8 @@ pub(crate) fn replenish(account: &mut Account, driver: &dyn Driver) {
         .and_then(|u| u.checked_at)
         .is_some_and(|checked| checked > at);
     let current = account.usage();
-    let model = &*driver.usage_model(&current, &exhausted.model);
+    let run_model = driver.run_model(&exhausted.model);
+    let model = &*driver.usage_model(&current, run_model);
     let retry_unknown_capacity = !driver.requires_usage()
         && (!read_since || current.uses_balance())
         && now() - at >= driver.fresh_for();
@@ -511,7 +518,7 @@ impl Accounts {
         s: &Service,
         run_id: &str,
         provider: Provider,
-        model: &str,
+        saved_model: &str,
         speed: &str,
         previous: Option<&str>,
     ) -> Result<Option<Lease>> {
@@ -524,6 +531,7 @@ impl Accounts {
             return Ok(None);
         }
         timing.next("availability");
+        let model = driver.run_model(saved_model);
         driver.warm(s, model).await?;
         let available = {
             let leases = s.store.read(|db| db.account_leases()).await?;
@@ -574,7 +582,7 @@ impl Accounts {
                 account_id: account.id.clone(),
                 provider,
                 run_id: run_id.into(),
-                model: model.into(),
+                model: saved_model.into(),
                 home: driver.home(s, run_id),
             };
             timing.next("prepare_home");
