@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// A stand-in for Google's Antigravity CLI (`agy`) 1.5.14: the commands and the
-// stream-json protocol Cairn's adapter relies on, with scripted failures.
+// Google Antigravity CLI stand-in with the 1.5.14 stream-json protocol,
+// usage --json for manager quota reads and scripted failures.
 //
 // Scenarios follow markers in a user message:
 //   fixture:agy-tools         list_dir, run_command and write_file calls, each through the hooks
@@ -181,7 +181,7 @@ async function quota() {
   const current = credential()
   if (current?.kind !== 'google' || current.token.token.refresh_token
     || current.token.token.access_token === 'fixture-quota-unavailable'
-    || option('--output-format') !== 'json') {
+    || args.length !== 2 || args[1] !== '--json') {
     process.stderr.write('Antigravity quota fixture unavailable\n')
     process.exit(2)
   }
@@ -710,7 +710,7 @@ else if (args[0] === 'models') {
 else if (args[0] === 'acp' && args.includes('--login')) {
   login()
 }
-else if (option('-p') === '/usage') {
+else if (args[0] === 'usage') {
   void quota()
 }
 else if (args.includes('-p=') || args.includes('-p')) {

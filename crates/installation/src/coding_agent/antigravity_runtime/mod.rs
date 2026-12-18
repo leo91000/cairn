@@ -12,7 +12,7 @@ pub mod hook;
 mod side;
 
 pub(crate) use side::SIDE_QUESTIONS;
-pub(crate) use turn::PLAN_HOME;
+pub(crate) use turn::{PLAN_HOME, restricted};
 
 mod turn;
 
@@ -320,7 +320,7 @@ pub(crate) fn repository_commands(cwd: &Path) -> Option<std::path::PathBuf> {
 
 pub(crate) fn repository_commands_refusal(path: &Path) -> Error {
     Error::conflict(format!(
-        "{} defines commands that Antigravity runs even when Cairn refuses a tool, so this plan turn or side question cannot be bounded. Remove or rename that file, or ask in an ordinary turn.",
+        "{} defines commands that Antigravity runs even when Cairn refuses a tool, so this plan turn, side question or compaction cannot be bounded. Remove or rename that file, or ask in an ordinary turn.",
         path.display()
     ))
 }

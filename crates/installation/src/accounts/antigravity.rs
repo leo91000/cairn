@@ -281,14 +281,7 @@ async fn read_quota(s: &Service, credential: &Value) -> Result<AntigravityQuota>
     let output = crate::process::bounded_output(
         crate::process::command(
             &s.config.antigravity_bin,
-            &[
-                "-p".into(),
-                "/usage".into(),
-                "--output-format".into(),
-                "json".into(),
-                "--log-file".into(),
-                "/dev/null".into(),
-            ],
+            &["usage".into(), "--json".into()],
             &env,
             Some(home.path()),
         ),
