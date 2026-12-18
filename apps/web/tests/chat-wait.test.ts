@@ -3,6 +3,7 @@ import type { ChatEvent } from '../../../packages/contracts/contracts'
 import { describe, expect, it } from 'vitest'
 import sample from '../../../tests/fixtures/activity-events.json'
 import {
+  githubWaitLinks,
   liveWakeup,
   observedTarget,
   recordedTitle,
@@ -753,4 +754,22 @@ describe('a wait blocked by the turn that scheduled it', () => {
       canResume: false,
     })
   })
+})
+
+it('uses the resumed GitHub associations for both single and grouped waits', () => {
+  const workflow = { ...checks, conditionType: 'github_workflow', input: { runId: 42, headSha: sha } }
+  const old = { ...display, details: ['fixture/repo', 'PR #7'] }
+  const latest = { ...display, details: ['fixture/repo'] }
+  const scheduled = wakeup({ condition: workflow, display: old })
+  const resumed = { ...scheduled, display: latest, observation: { state: 'timed_out' } }
+  const group = wakeup({ id: 'group', condition: { type: 'group', mode: 'any', conditions: [workflow, checks] }, members: [{}, {}] })
+  const entries = fixtureEntries([
+    event('chat.wait', { ...scheduled }),
+    event('chat.wakeup', resumed),
+    event('chat.wait', { ...group }),
+    event('chat.wakeup', { ...group, members: [{ display: old }, {}] }),
+  ], true)
+  const waits = entries.flatMap(entry => entry.kind === 'wait' ? [entry.wait.wakeup] : [])
+  expect(githubWaitLinks(workflow, waits[0]?.display?.details).map(link => link.label)).toEqual(['Actions #42'])
+  expect(waitMembers(waits[1])[0]?.links?.map(link => link.label)).toEqual(['PR #7', 'Actions #42'])
 })

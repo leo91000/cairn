@@ -383,7 +383,29 @@ internal fun timelineEntries(
                                 result.lastIndex
                             }
                     updateWait(index) {
+                        // Keep the registered label if a plugin clears its display.
+                        // Link details must come from resumption, even when absent.
+                        val original = it.wakeup
+                        val latest =
+                            if (wakeup?.condition != null && original != null) {
+                                original.copy(
+                                    display =
+                                        wakeup.display
+                                            ?: original.display?.copy(details = emptyList()),
+                                    members =
+                                        wakeup.members?.mapIndexed { position, member ->
+                                            val previous =
+                                                original.members?.getOrNull(position)?.display
+                                            member.copy(
+                                                display =
+                                                    member.display
+                                                        ?: previous?.copy(details = emptyList())
+                                            )
+                                        },
+                                )
+                            } else original
                         it.copy(
+                            wakeup = latest,
                             observation = wakeup?.observationJson ?: it.observation,
                             observed = true,
                             resumedAt = event.createdAt,

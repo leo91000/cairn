@@ -446,6 +446,59 @@ class ChatWaitTest {
     }
 
     @Test
+    fun resumedDisplaysReplaceRegistrationLinks() {
+        val workflow = buildJsonObject {
+            put("type", "github_workflow")
+            put("pluginId", "github")
+            put("runId", 42)
+        }
+        val original =
+            build.cairn.contracts.WaitDisplay(
+                title = "Actions",
+                short = "Actions",
+                details = listOf("fixture/repo", "PR #7"),
+            )
+        val scheduled = wakeup(workflow).copy(display = original)
+        val resumed = scheduled.copy(display = original.copy(details = listOf("fixture/repo")))
+        val group =
+            wakeup(
+                    buildJsonObject {
+                        put("type", "group")
+                        put("mode", "any")
+                        put("conditions", JsonArray(listOf(workflow, checks)))
+                    }
+                )
+                .copy(id = "group")
+        val polled =
+            group.copy(
+                members =
+                    listOf(
+                        build.cairn.contracts.WaitMemberProgress(display = original),
+                        build.cairn.contracts.WaitMemberProgress(),
+                    )
+            )
+        val entries =
+            fixtureEntries(
+                listOf(
+                    event("chat.wait", scheduled.json()),
+                    event("chat.wakeup", resumed.json()),
+                    event("chat.wait", group.json()),
+                    event("chat.wakeup", polled.json()),
+                ),
+                chat = true,
+            )
+        val waits = entries.mapNotNull { it.wait?.wakeup }
+        assertEquals(
+            listOf("Actions #42"),
+            githubWaitLinks(workflow, waits[0].display!!.details, null).map { it.label },
+        )
+        assertEquals(
+            listOf("PR #7", "Actions #42"),
+            waitMembers(waits[1])[0].links.map { it.label },
+        )
+    }
+
+    @Test
     fun `folds the wait tool and its events into one card that ends with the resumption`() {
         val scheduled = wakeup(checks)
         val observation = buildJsonObject {

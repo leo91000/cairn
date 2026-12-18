@@ -757,6 +757,21 @@ export function activityEntries(events: ChatEvent[], chat = false, groups = new 
         })
       }
 
+      // A completed plugin can clear its waiting display. Retain the registered
+      // label, but only use details from resumption for links (even when absent).
+      if (wait.wakeup && wakeup.condition && wait.wakeup !== wakeup) {
+        const original = wait.wakeup
+        const label = (display: ChatWakeup['display']) => display && { ...display, details: [] }
+        wait.wakeup = {
+          ...original,
+          display: wakeup.display ?? label(original.display),
+          members: wakeup.members?.map((member, index) => ({
+            ...member,
+            display: member.display ?? label(original.members?.[index]?.display),
+          })),
+        }
+      }
+
       wait.observation = wakeup.observation ?? wait.observation ?? null
       wait.resumedAt = event.createdAt
       if (wait === openWait)
