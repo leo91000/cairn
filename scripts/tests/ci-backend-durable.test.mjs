@@ -378,24 +378,30 @@ it('preserves the workload failure even when all evidence commits succeed', asyn
 
 it('rechecks the API clock after a startup remote commit before launching the workload', async (t) => {
   const f = fixture(t)
-  f.receipt.clock.startedAt = Date.now() - 28 * 60000 + 200
-  f.env.CI_JOB_STARTED_AT = f.receipt.clock.startedAt / 1000
+  const now = vi.spyOn(Date, 'now')
+  onTestFinished(() => now.mockRestore())
+
   const marker = path.join(f.root, 'too-late-child')
   const status = await runDurableBackend({
     ...f.options,
     args: ['-e', `require('node:fs').writeFileSync(${JSON.stringify(marker)},'bad')`],
     publish: async (payload, options) => {
       const result = await f.publish(payload, options)
+      // Keep real uploader timers. Reach the workload deadline only after
+      // the startup receipt has committed, regardless of process startup time.
       if (payload.acquisition === 'admitted-before-command')
-        await delay(250)
+        now.mockReturnValue(payload.proof.deadline)
       return result
     },
-
   })
   assert.equal(status, 124)
   assert.ok(!existsSync(marker))
-  assert.equal(committed(f.sink)[0].acquisition, 'admitted-before-command')
-  assert.equal(committed(f.sink).at(-1).proof.timedOut, true)
+  const receipts = committed(f.sink)
+  assert.equal(receipts[0].acquisition, 'admitted-before-command')
+  assert.equal(receipts[0].proof.timedOut, false)
+  assert.equal(receipts.at(-1).acquisition, 'finished')
+  assert.equal(receipts.at(-1).proof.timedOut, true)
+  assert.equal(receipts.at(-1).proof.samples.at(-1).reason, 'no-time-before-evidence-reserve')
 })
 
 it.each(['hang', 'before-admission'])('bounds each uploader by the actual remaining API budget (%s)', async (mode, t) => {
