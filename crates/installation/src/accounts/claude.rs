@@ -677,11 +677,6 @@ impl Driver for Claude {
         false
     }
 
-    /// Without `--model`, Claude Code runs the catalog's default alias.
-    fn run_model<'a>(&self, saved: &'a str) -> &'a str {
-        if saved.is_empty() { "default" } else { saved }
-    }
-
     /// A model a window names, such as a catalog alias, keeps its own windows.
     fn usage_model<'a>(&self, usage: &Usage, model: &'a str) -> Cow<'a, str> {
         if usage.names(model) {
@@ -896,8 +891,7 @@ mod tests {
         assert_eq!(driver.usage_model(&usage, "opusplan[1m]"), "opusplan[1m]");
         assert_eq!(driver.usage_model(&usage, "opus[1m]"), "opus");
         // Other engines match their usage windows by the exact saved model.
-        for provider in [Provider::Codex, Provider::Opencode, Provider::Antigravity] {
-            assert_eq!(provider.driver().run_model(""), "", "{provider:?}");
+        for provider in [Provider::Codex, Provider::Opencode] {
             for saved in ["opus[1m]", "gpt-5.5[1m]", "opencode-go/claude-opus-4-6"] {
                 let model = provider.driver().usage_model(&usage, saved);
                 assert_eq!(model, saved, "{provider:?}");

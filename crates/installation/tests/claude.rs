@@ -3063,11 +3063,7 @@ async fn opus_windows_limit_every_model_that_runs_opus() {
     });
     std::fs::write(home.join("fixture-usage.json"), payload.to_string()).unwrap();
     s.accounts.refresh(&s, &id).await.unwrap();
-
-    // Connections summarizes global windows even when the CLI default is out of quota.
-    let summary = view(&s, &id).await;
-    assert_eq!(summary["status"], "next");
-    assert_eq!(summary["remainingPercent"], 80.0);
+    assert_eq!(view(&s, &id).await["remainingPercent"], 80.0);
     for model in ["opus", "default", ""] {
         assert!(
             acquire(&s, FIRST_RUN, model)
@@ -3079,6 +3075,21 @@ async fn opus_windows_limit_every_model_that_runs_opus() {
         );
     }
     let lease = acquire(&s, FIRST_RUN, "sonnet").await.unwrap().unwrap();
+    s.accounts.release(&s, &lease).await.unwrap();
+
+    // A worker can record exhaustion with the original empty snapshot model.
+    s.accounts.exhausted(&s, &id, "").await.unwrap();
+    let mut payload = payload;
+    for (used, status) in [(100, "waiting"), (40, "next")] {
+        reset_usage_backoff(&s, &id).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        payload["rate_limits"]["seven_day_opus"]["utilization"] = used.into();
+        std::fs::write(home.join("fixture-usage.json"), payload.to_string()).unwrap();
+        s.accounts.refresh(&s, &id).await.unwrap();
+        assert_eq!(view(&s, &id).await["status"], status);
+    }
+    let lease = acquire(&s, FIRST_RUN, "").await.unwrap().unwrap();
+    assert_eq!(lease.model, "default");
     s.accounts.release(&s, &lease).await.unwrap();
 }
 
@@ -3116,7 +3127,7 @@ async fn implicit_default_uses_its_family_for_account_ranking_and_recovery() {
     assert_eq!(view(&s, &most_global).await["status"], "next");
     let lease = acquire(&s, FIRST_RUN, "").await.unwrap().unwrap();
     assert_eq!(lease.account_id, most_sonnet);
-    assert!(lease.model.is_empty());
+    assert_eq!(lease.model, "default");
     s.accounts.release(&s, &lease).await.unwrap();
 
     // The worker records the empty model from the run snapshot. A global reset
