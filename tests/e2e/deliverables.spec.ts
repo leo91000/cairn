@@ -329,6 +329,10 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await viewer.getByRole('button', { name: 'Open Architecture', exact: true }).click()
   const vector = viewer.getByRole('img', { name: 'Architecture', exact: true })
   await expect.poll(() => vector.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(4096)
+  const nativeMenuAllowed = await vector.evaluate(image =>
+    image.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })),
+  )
+  expect(nativeMenuAllowed).toBe(true)
   await page.screenshot({ animations: 'disabled', path: test.info().outputPath('deliverables-svg.png') })
 
   // The gallery tile and the fullscreen button lose focus when they disappear.

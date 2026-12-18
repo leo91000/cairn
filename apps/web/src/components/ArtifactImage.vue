@@ -226,7 +226,6 @@ defineExpose({ adjust: (factor: number) => zoom(scale.value * factor) })
       @pointermove="move"
       @pointerup="up"
       @pointercancel="cancel"
-      @contextmenu.prevent
     >
       <img
         ref="image"
