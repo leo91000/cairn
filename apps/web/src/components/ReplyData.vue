@@ -15,7 +15,7 @@ import ReplyPlot from './ReplyPlot.vue'
 const props = defineProps<{ node: Dataset, actions: ReplyActions }>()
 const expanded = ref<string[]>([])
 const state = computed(() => props.node.value)
-const selected = computed(() => props.node.selected)
+const selected = computed(() => props.node.selection)
 const pending = computed(() => state.value.pending ?? [])
 const chosen = computed(() => props.node.rows.filter(row => selected.value.includes(row.id)))
 const paste = ref('')
@@ -69,7 +69,7 @@ function sort(column: string) {
   update({ sort: column, descending: state.value.sort === column && !state.value.descending })
 }
 
-function filter(column: string, value: string) {
+function filter(column: string, value: string | null) {
   update({ filter: column ? { column, value } : undefined })
 }
 
@@ -163,7 +163,7 @@ async function copy(row: DataRow) {
         type="text"
         class="flex-[1_1_9rem]"
         aria-label="Exact value"
-        placeholder="Exact value"
+        :placeholder="state.filter.value === null ? 'Missing value' : 'Exact value'"
         maxlength="200"
         :value="state.filter.value"
         autocomplete="off"
@@ -312,7 +312,7 @@ async function copy(row: DataRow) {
                         class="block min-h-11 text-start text-accent underline"
                         :aria-label="`Filter by ${columnTitle(col)}`"
                         :disabled="node.disabled"
-                        @click="filter(col.id, String(row.cells[i]))"
+                        @click="filter(col.id, row.cells[i] === null ? null : String(row.cells[i]))"
                       >
                         Filter by this value
                       </button>

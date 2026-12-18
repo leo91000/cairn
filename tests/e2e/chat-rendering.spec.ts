@@ -1285,6 +1285,7 @@ test('interactive replies link table state to metrics, navigate tabs and isolate
   await page.evaluate(text => window.setReply(text), blocks.map(body => `\`\`\`cairn-ui\n${body}\n\`\`\``).join('\n\n'))
   await expect(page.getByText('Unknown widget', { exact: true })).toBeVisible()
   await expect(page.getByText(/unsupported version/)).toBeVisible()
+  expect(await page.evaluate(() => window.replyEventCounts().unsupported)).toBe(1)
   await page.getByRole('button', { name: 'Go to jobs' }).click()
   await expect(page.getByRole('tab', { name: 'Results' })).toHaveAttribute('aria-selected', 'true')
   await expect(page.locator('figure polyline')).toBeVisible()
@@ -1813,4 +1814,39 @@ test('interactive inspection loads only chosen chat images and stages attachment
   await expect(upload.locator('input[type=file]')).toHaveCount(0)
   await expect(upload.locator('img')).toHaveCount(0)
   await expect(upload.getByRole('button', { name: 'Attach original to draft' })).toHaveCount(0)
+})
+
+test('interactive replies preserve owner selections and distinguish missing cells', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply !== undefined)
+  const table = {
+    id: 'owner',
+    kind: 'table',
+    label: 'Items',
+    source: 'Example',
+    columns: [{ id: 'title', type: 'string', label: 'Title' }],
+    rows: [{ id: 'a', cells: [null] }, { id: 'b', cells: ['null'] }],
+  }
+  const doc = {
+    version: 1,
+    id: 'filter',
+    summary: 'Check linked data',
+    nodes: [table, {
+      ...table,
+      id: 'subset',
+      label: 'Subset',
+      rows: table.rows.slice(1),
+      link: 'owner',
+    }],
+  }
+  await page.evaluate(source => window.setReply(`\`\`\`cairn-ui\n${source}\n\`\`\``), JSON.stringify(doc))
+  const owner = page.locator('[data-reply-node="owner"]')
+  await owner.getByLabel('Select a').check()
+  await page.locator('[data-reply-node="subset"]').getByLabel('Select b').check()
+  await expect(owner.getByLabel('Select a')).toBeChecked()
+  await expect(owner.getByLabel('Select b')).toBeChecked()
+  await owner.getByRole('button', { name: /^—/ }).click()
+  await owner.getByRole('button', { name: 'Filter by Title' }).click()
+  await expect(owner.getByLabel('Select b')).toHaveCount(0)
+  await expect(owner.getByLabel('Select a')).toBeChecked()
 })

@@ -55,7 +55,7 @@ export interface TableState {
   sort?: string
   descending?: boolean
   selected?: string[]
-  filter?: { column: string, value: string }
+  filter?: { column: string, value: string | null }
 }
 
 interface Base {
@@ -75,6 +75,7 @@ export interface Dataset extends Base {
   total: number
   plot?: string
   selected: string[]
+  selection: string[]
   selectionId?: string
   locked?: boolean
   zone?: string
@@ -218,6 +219,7 @@ const events = {
   unsupported: 0,
   stale: 0,
   pending: 0,
+  cancelled: 0,
   accepted: 0,
   rejected: 0,
   drafted: 0,

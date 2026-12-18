@@ -13,6 +13,7 @@ internal data class DecisionChat(
     val vm: CairnViewModel,
     val state: Workspace,
     val chat: Chat,
+    val resumes: Boolean,
     val canReview: Boolean,
     val source: Long?,
     val fork: (Long, ForkProposal) -> Unit,
@@ -35,9 +36,15 @@ internal val LocalQuestionReview = compositionLocalOf<QuestionReview?> { null }
 internal fun Chat.replyDestination() =
     listOfNotNull(title, agentName, provider).filter { it.isNotBlank() }.joinToString(" · ")
 
-internal fun Chat.replyRoute() =
+internal fun Chat.replyRoute(resumes: Boolean = false) =
     when {
-        paused || exclusiveSuspended -> "Mise en file jusqu’à la reprise."
+        exclusiveSuspended || (paused && !resumes) ->
+            if (wakeup != null)
+                "L’envoi remplace l’attente programmée. Mise en file jusqu’à la reprise."
+            else "Mise en file jusqu’à la reprise."
+        resumes ->
+            if (wakeup != null) "L’envoi remplace l’attente programmée et relance la conversation."
+            else "L’envoi relance la conversation."
         wakeup != null -> "L’envoi remplace l’attente programmée."
         execution?.status == "running" ->
             "Oriente le travail en cours si possible, sinon lance un tour ensuite."
@@ -52,7 +59,7 @@ internal fun ReplyDecision(result: JsonObject, payload: String) {
     val chat = context.chat
     val destination = chat.replyDestination()
     val style = MaterialTheme.typography.labelMedium
-    Text("Cairn · $destination · ${chat.replyRoute()}", style = style)
+    Text("Cairn · $destination · Message · ${chat.replyRoute(context.resumes)}", style = style)
     if (context.canReview && context.source != null && payload.isNotBlank()) {
         val proposal =
             remember(chat.id, chat.agentId, context.source, payload) { ForkProposal(payload) }

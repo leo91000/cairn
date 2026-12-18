@@ -50,7 +50,7 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     )
     Text("Source · ${node.string("source")}", style = MaterialTheme.typography.bodySmall)
     if ("scene" in node) {
-        ReplyPlot(node, controls, selected, enabled, ::update, ::select)
+        ReplyPlot(node, controls, node.elements("selected"), enabled, ::update, ::select)
     }
     if (selected.isNotEmpty()) {
         val summary =
@@ -97,7 +97,9 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
     if (filter != null) {
         val label = columns.firstOrNull { it.string("id") == filter.string("column") }?.caption()
         TextButton({ state.edit(id, JsonObject(controls - "filter")) }, enabled = enabled) {
-            Text("Effacer le filtre · $label = ${filter.string("value")}")
+            Text(
+                "Effacer le filtre · $label = ${if(filter["value"] is JsonNull)"—" else filter.string("value")}"
+            )
         }
     }
     Text(
@@ -262,7 +264,11 @@ internal fun ReplyTable(node: JsonObject, state: ReplyState, enabled: Boolean) {
                                         "filter",
                                         buildJsonObject {
                                             put("column", columns[index].string("id"))
-                                            put("value", cell)
+                                            put(
+                                                "value",
+                                                if (cells[index] is JsonNull) JsonNull
+                                                else JsonPrimitive(cell),
+                                            )
                                         },
                                     )
                                 },

@@ -200,12 +200,15 @@ internal fun QuestionDialog(
                         TextButton(
                             onClick = {
                                 vm.perform {
-                                    api.cancelChatQuestion(
-                                        ChatQuestionInput(
-                                            chatId = question.chatId,
-                                            questionId = question.id,
+                                    val cancelled =
+                                        api.cancelChatQuestion(
+                                            ChatQuestionInput(
+                                                chatId = question.chatId,
+                                                questionId = question.id,
+                                            )
                                         )
-                                    )
+                                    if (cancelled.status == "cancelled")
+                                        countReplyEvent("cancelled")
                                     answers = emptyMap()
                                     selected = emptyMap()
                                     close()

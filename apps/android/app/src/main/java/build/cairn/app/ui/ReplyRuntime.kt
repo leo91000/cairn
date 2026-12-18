@@ -120,6 +120,7 @@ private val replyCounts =
             "unsupported",
             "stale",
             "pending",
+            "cancelled",
             "accepted",
             "rejected",
             "drafted",

@@ -191,7 +191,9 @@ async function withdraw() {
   busy.value = true
   error.value = ''
   try {
-    await cancelChatQuestion(api, { chatId: current.chatId, questionId: current.id })
+    const cancelled = await cancelChatQuestion(api, { chatId: current.chatId, questionId: current.id })
+    if (cancelled.status === 'cancelled')
+      countReplyEvent('cancelled')
     navigator.serviceWorker?.controller?.postMessage({ type: 'question-answered', installationId: state.installationId, questionId: current.id })
     delete answers.value[current.id]
     delete custom.value[current.id]

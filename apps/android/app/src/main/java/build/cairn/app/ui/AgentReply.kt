@@ -98,6 +98,14 @@ internal class ReplyState(
     val open: (String, String) -> Unit,
 ) {
     var target by mutableStateOf<String?>(null)
+    val galleries = mutableMapOf<String, ReplyGalleryState>()
+    val uploads = mutableMapOf<String, ReplyUploadState>()
+
+    fun release() {
+        for (upload in uploads.values) upload.clear()
+        uploads.clear()
+        galleries.clear()
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -264,6 +272,9 @@ private fun ReplyBlock(
             )
         }
 
+    DisposableEffect(state, revision, plain) {
+        onDispose { state.release() }
+    }
     ReplyWorkspace(wide, { wide = false }) {
         OutlinedCard(
             Modifier.fillMaxWidth()

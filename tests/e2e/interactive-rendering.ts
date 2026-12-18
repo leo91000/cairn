@@ -2,6 +2,7 @@ import type { Deliverable } from '../../packages/contracts/artifacts'
 import type { TimelineEntry } from '../../packages/contracts/live'
 import { createApp, h, ref } from 'vue'
 import ActivityFeed from '../../apps/web/src/components/ActivityFeed.vue'
+import { replyEventCounts } from '../../apps/web/src/interactive-reply'
 import { useChatAttachments } from '../../apps/web/src/use-chat-attachments'
 
 const deliverables = ref<Deliverable[]>([])
@@ -64,10 +65,12 @@ createApp({
 
 declare global {
   interface Window {
+    replyEventCounts: typeof replyEventCounts
     setReply: (text: string, files?: Deliverable[]) => void
   }
 }
 
+window.replyEventCounts = replyEventCounts
 window.setReply = (text, files = []) => {
   deliverables.value = files
   revision.value++

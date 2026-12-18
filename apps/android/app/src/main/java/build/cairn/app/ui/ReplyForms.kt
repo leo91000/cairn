@@ -82,18 +82,25 @@ internal fun ReplyRepeat(node: JsonObject, state: ReplyState) {
     OutlinedButton({ add() }, enabled = rows.size < max) { Text("Ajouter une ligne") }
 }
 
+internal class ReplyGalleryState(format: String) {
+    var query by mutableStateOf("")
+    var mode by mutableStateOf(if (format == "gallery") "Grille" else "Liste")
+    var page by mutableIntStateOf(0)
+}
+
 @Composable
 internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boolean) {
     val choices = node.items("options")
     val id = node.string("id")
     val format = node.string("format")
-    var query by remember(id) { mutableStateOf("") }
-    var mode by remember(id) { mutableStateOf(if (format == "gallery") "Grille" else "Liste") }
+    val gallery = state.galleries.getOrPut(id) { ReplyGalleryState(format) }
+    val query = gallery.query
+    val mode = gallery.mode
     val results = choices.filter {
         (it.string("label") + " " + it.string("caption")).contains(query, true)
     }
     val size = if (mode == "Carrousel") 1 else 6
-    var page by remember(query, mode, choices) { mutableIntStateOf(0) }
+    val page = gallery.page
     val multi = node.string("kind") == "multi"
     val raw = state.edits()[id] ?: node.getValue("value")
     val selected =
@@ -110,7 +117,10 @@ internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boole
     }
     OutlinedTextField(
         query,
-        { query = it.take(120) },
+        {
+            gallery.query = it.take(120)
+            gallery.page = 0
+        },
         Modifier.fillMaxWidth(),
         singleLine = true,
         label = { Text("Rechercher") },
@@ -120,7 +130,10 @@ internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boole
             listOf("Liste", "Grille", "Carrousel", "Compact").forEach { style ->
                 FilterChip(
                     selected = mode == style,
-                    onClick = { mode = style },
+                    onClick = {
+                        gallery.mode = style
+                        gallery.page = 0
+                    },
                     label = { Text(style) },
                 )
             }
@@ -149,8 +162,10 @@ internal fun ReplyCollection(node: JsonObject, state: ReplyState, enabled: Boole
     if (results.isEmpty()) Text("Aucun résultat")
     if (results.size > size)
         FlowRow {
-            TextButton({ page-- }, enabled = page > 0) { Text("Précédent") }
-            TextButton({ page++ }, enabled = (page + 1) * size < results.size) { Text("Suivant") }
+            TextButton({ gallery.page-- }, enabled = page > 0) { Text("Précédent") }
+            TextButton({ gallery.page++ }, enabled = (page + 1) * size < results.size) {
+                Text("Suivant")
+            }
         }
     selected.forEachIndexed { index, option ->
         choices

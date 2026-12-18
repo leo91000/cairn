@@ -51,10 +51,8 @@ internal class ReplyHistory {
 
 @Composable
 internal fun ReplyWorkspace(wide: Boolean, close: () -> Unit, content: @Composable () -> Unit) {
-    // Move the existing composition between the row and dialog. Recreating it
-    // would discard picker ownership, local searches and nested scroll state.
-    val latest by rememberUpdatedState(content)
-    val panel = remember { movableContentOf { latest() } }
+    // Dialog windows use a distinct composition. Long-lived interaction
+    // state is owned by the block, outside the two presentation branches.
     val scroll = rememberScrollState()
     if (wide) {
         Dialog(
@@ -65,12 +63,12 @@ internal fun ReplyWorkspace(wide: Boolean, close: () -> Unit, content: @Composab
                 Column(Modifier.safeDrawingPadding().imePadding()) {
                     TextButton(close) { Text("Retour à la conversation") }
                     Column(Modifier.weight(1f).verticalScroll(scroll).padding(8.dp)) {
-                        panel()
+                        content()
                     }
                 }
             }
         }
-    } else panel()
+    } else content()
 }
 
 @Composable

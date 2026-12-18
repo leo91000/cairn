@@ -298,13 +298,13 @@ export default (function interactive(input) {
               {
                 ...field,
                 id: `${key}_from`,
-                label: 'Min',
+                label: ['concat', node.label, ' · Min'],
                 value: node.value[0],
               },
               {
                 ...field,
                 id: `${key}_to`,
-                label: 'Max',
+                label: ['concat', node.label, ' · Max'],
                 value: node.value[1],
                 validate: ['not', ['lt', ['get', `${key}_to`], ['get', `${key}_from`]]],
                 message: 'Check the range',
@@ -834,6 +834,7 @@ export default (function interactive(input) {
   // Inspection surfaces consume only bounded snapshots. The renderer can resolve
   // an opaque file ID in the current chat after an explicit local action.
   function inspection(node, out) {
+    const location = path
     const { kind, id: key } = node
     const state = owns(edits, key) ? edits[key] : {}
     check(record(state), 'provide inspection controls')
@@ -922,6 +923,7 @@ export default (function interactive(input) {
       view.breadcrumb = file.split('/').join(' › ')
       let lineCount = 0
       files.forEach((item, index) => {
+        path = `${location}.files[${index}]`
         known(item, 'path text start symbols artifact')
         const start = item.start === undefined ? 1 : integer(item.start)
         const lines = string(item.text, 12000, true).split('\n')
@@ -934,7 +936,8 @@ export default (function interactive(input) {
         const symbols = item.symbols === undefined ? [] : list(item.symbols, 40)
         const names = dictionary()
         const hidden = []
-        for (const symbol of symbols) {
+        for (const [j, symbol] of symbols.entries()) {
+          path = `${location}.files[${index}].symbols[${j}]`
           known(symbol, 'line name end')
           const line = integer(symbol.line, start, last)
           names[line] = string(symbol.name, 80)
@@ -982,7 +985,8 @@ export default (function interactive(input) {
       const reviews = state.reviews === undefined ? {} : state.reviews
       check(record(reviews) && (state.review === undefined || typeof state.review === 'boolean'), 'provide a patch review draft')
       const notes = []
-      for (const hunk of hunks) {
+      for (const [i, hunk] of hunks.entries()) {
+        path = `${location}.hunks[${i}]`
         known(hunk, 'id path line severity before after')
         const anchor = id(hunk.id)
         check(!indexed.includes(anchor), 'use unique hunk IDs')
@@ -1076,19 +1080,28 @@ export default (function interactive(input) {
     else if (kind === 'logs') {
       spec('events', 'focus query severity attempt from to mode')
       const events = list(node.events, 100)
-      const severity = choice('severity', ['', ...events.map(e => string(e.severity, 24))])
-      const attempt = choice('attempt', ['', ...events.map(e => e.attempt === undefined ? '' : string(e.attempt, 32))])
+      events.forEach((event, index) => {
+        path = `${location}.events[${index}]`
+        check(record(event), 'provide a log entry')
+        string(event.severity, 24, false, 'severity')
+        if (event.attempt !== undefined)
+          string(event.attempt, 32, false, 'attempt')
+      })
+      path = location
+      const severity = choice('severity', ['', ...events.map(e => e.severity)])
+      const attempt = choice('attempt', ['', ...events.map(e => e.attempt ?? '')])
       const from = text('from')
       const to = text('to')
       const mode = choice('mode', ['timeline', 'group', 'compare'])
       const groups = new Map()
       events.forEach((event, index) => {
+        path = `${location}.events[${index}]`
         known(event, 'time text severity attempt evidence artifact')
-        const time = string(event.time, 40)
-        const message = string(event.text, 3000)
+        const time = string(event.time, 40, false, 'time')
+        const message = string(event.text, 3000, false, 'text')
         const entry = { id: String(index), label: [time, event.severity, event.attempt].filter(Boolean).join(' · '), text: message }
         if (event.evidence !== undefined)
-          entry.evidence = string(event.evidence, 3000)
+          entry.evidence = string(event.evidence, 3000, false, 'evidence')
         if (event.artifact !== undefined)
           entry.source = artifact(event.artifact)
         const visible = (!severity || event.severity === severity) && (!attempt || event.attempt === attempt)
@@ -1128,6 +1141,7 @@ export default (function interactive(input) {
         const cues = node.cues === undefined ? [] : list(node.cues, 100)
         let previous = -1
         cues.forEach((cue, index) => {
+          path = `${location}.cues[${index}]`
           known(cue, 'at text')
           previous = integer(cue.at, previous + 1, 86400)
           const caption = string(cue.text, 500)
@@ -1321,9 +1335,12 @@ export default (function interactive(input) {
   // row in stable order. Group and pivot appear beside the original rows.
   function transformRows(steps, columns, rows) {
     check(Array.isArray(steps) && steps.length <= 8, 'use at most eight transforms')
-    for (const step of steps) {
+    const parent = path
+    for (const [i, step] of steps.entries()) {
+      const here = `${parent}.transform[${i}]`
+      path = here
       check(record(step), 'provide a transformation')
-      const op = string(step.op, 16)
+      const op = string(step.op, 16, false, 'op')
       check(has('filter sort search dedupe join', op), 'choose filter, sort, search, dedupe or join')
       if (op === 'search') {
         known(step, 'op value')
@@ -1332,13 +1349,19 @@ export default (function interactive(input) {
         continue
       }
 
+      path = `${here}.column`
       const j = columnIndex(columns, step.column)
+      path = here
       if (op === 'join') {
         known(step, 'op column from key take as')
+        path = `${here}.from`
         const other = earlierData(step.from)
         check(other && columns.length < 8, 'join an earlier table within the column limit')
+        path = `${here}.key`
         const key = columnIndex(other.columns, step.key)
+        path = `${here}.take`
         const take = columnIndex(other.columns, step.take)
+        path = `${here}.as`
         const as = id(step.as)
         check(columns[j].type === other.columns[key].type && !columns.some(col => col.id === as), 'match key types and choose a new column ID')
         const { type, label, unit } = other.columns[take]
@@ -1356,7 +1379,7 @@ export default (function interactive(input) {
       else if (op === 'filter') {
         known(step, 'op column test value')
         check(has('eq gt lt', string(step.test, 2)), 'use eq, gt or lt')
-        const match = evaluate(step.value, columns[j].type)
+        const match = step.test === 'eq' && step.value === null ? null : evaluate(step.value, columns[j].type, 'value')
         rows = rows.filter((row) => {
           const value = row.cells[j]
           if (step.test === 'eq')
@@ -1381,6 +1404,7 @@ export default (function interactive(input) {
       }
     }
 
+    path = parent
     return rows
   }
 
@@ -1544,6 +1568,8 @@ export default (function interactive(input) {
             const key = `${row.id}.${column.id}`
             if (column.formula !== undefined)
               check(cell === null, 'use null placeholders for formula columns')
+            if (column.formula !== undefined)
+              path = `${location}.columns[${j}].formula`
             const initial = evaluate(column.formula === undefined ? cell : column.formula, column.type)
             const value = changes.has(key) ? changes.get(key) : initial
             rowScope[column.id] = { value, type: column.type }
@@ -1569,6 +1595,9 @@ export default (function interactive(input) {
       check(owner && typeof node.linkedFilter === 'boolean', 'linkedFilter requires link')
     const selected = owner ? owner.selected : state.selected === undefined ? [] : state.selected
     check(owner || (Array.isArray(selected) && selected.length <= Object.keys(rowKeys).length && selected.every((v, i) => typeof v === 'string' && owns(rowKeys, v) && selected.indexOf(v) === i)), 'select unique rows')
+    // A linked projection can have no matching selected rows even when
+    // there is an active selection in the owner. Keep both meanings.
+    out.selection = selected
     out.selected = selected.filter(key => owns(rowKeys, key))
     out.total = evaluated.length
     const query = state.query === undefined ? '' : string(state.query, 200, true).toLowerCase()
@@ -1576,9 +1605,10 @@ export default (function interactive(input) {
     if (filter !== undefined) {
       check(record(filter), 'provide a filter')
       known(filter, 'column value')
-      string(filter.value, 200, true)
+      if (filter.value !== null)
+        string(filter.value, 200, true)
       const j = columnIndex(out.columns, filter.column)
-      view = view.filter(row => String(row.cells[j]) === filter.value)
+      view = view.filter(row => row.cells[j] === null ? filter.value === null : String(row.cells[j]) === filter.value)
     }
 
     if (query)
@@ -2427,7 +2457,7 @@ export default (function interactive(input) {
           rows.push([result.id, result.revision, node.label, 'View', JSON.stringify(filters), '', node.source])
           const table = ['Row', ...cols.map(c => c.label + (c.unit ? ` (${c.unit})` : ''))]
           lines.push(`| ${table.map(cell).join(' | ')} |`, `| ${table.map(() => '---').join(' | ')} |`)
-          const chosen = node.selected ?? node.value.selected ?? []
+          const chosen = node.selection ?? []
           for (const row of node.rows) {
             if (chosen.length && !chosen.includes(row.id))
               continue

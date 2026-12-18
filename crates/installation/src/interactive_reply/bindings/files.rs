@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use tokio::io::AsyncReadExt;
 
 const DATA_LIMIT: u64 = 16 * 1024;
+const MEDIA_LIMIT: u64 = 64 * 1024 * 1024;
 
 pub(super) async fn read(access: &Access<'_>, reference: &Reference) -> Result<(Value, Vec<u8>)> {
     let id = reference.id.clone();
@@ -72,16 +73,16 @@ pub(super) fn bind(node: &mut Value, file: &Value, data: &[u8], source: &str) ->
     let name = text(file, "name");
     let size = file["size"].as_u64().ok_or_else(invalid)?;
     let (kind, mime) = crate::artifacts::file::classify(name, data);
-    if size == 0
-        || size > crate::artifacts::file::MAX_FILE
-        || kind != file["kind"]
-        || mime != file["mediaType"]
-    {
+    if size == 0 || size > MEDIA_LIMIT || kind != file["kind"] || mime != file["mediaType"] {
         return Err(invalid());
     }
     let source = format!("{source} · v{} · {mime} · {size} B", file["version"]);
     match (target.as_str(), kind) {
-        ("visual", "image") if mime != "image/svg+xml" => (),
+        ("visual", "image")
+            if matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            ) => {}
         ("media", "pdf") if node.get("pages").is_some() => (),
         ("media", "video" | "audio") if node.get("pages").is_none() => (),
         ("table" | "chart" | "json", "code") if size <= DATA_LIMIT && size == data.len() as u64 => {
@@ -187,6 +188,29 @@ fn rows(schema: &Value, extension: &str, data: &[u8]) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_fits_both_native_viewers() {
+        let header = b"0000ftypisom";
+        let mut movie = json!({"kind":"media"});
+        let mut file = json!({
+            "name":"demo.mp4","size":MEDIA_LIMIT,"kind":"video","id":"demo",
+            "version":1,"mediaType":"video/mp4",
+        });
+        bind(&mut movie, &file, header, "Demo").unwrap();
+        assert_eq!(movie["artifact"], "demo");
+        file["size"] = json!(MEDIA_LIMIT + 1);
+        assert!(bind(&mut movie, &file, header, "Demo").is_err());
+
+        for (name, bytes) in [
+            ("test.bmp", b"BM".as_slice()),
+            ("test.avif", b"0000ftypavif"),
+        ] {
+            let (kind, mime) = crate::artifacts::file::classify(name, bytes);
+            let image = json!({"name":name,"size":bytes.len(),"kind":kind,"mediaType":mime,"id":"x","version":1});
+            assert!(bind(&mut json!({"kind":"visual"}), &image, bytes, "Image").is_err());
+        }
+    }
 
     #[test]
     fn typed_data_requires_the_exact_version_and_literal_cells() {

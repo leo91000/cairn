@@ -30,5 +30,13 @@ class ReplyDecisionTest {
             )
         assertTrue(waiting.replyRoute().contains("remplace"))
         assertTrue(waiting.copy(paused = true).replyRoute().contains("reprise"))
+        assertTrue(waiting.copy(paused = true).replyRoute().contains("remplace"))
+        val stopped =
+            chat.copy(
+                paused = true,
+                execution = ConversationExecution(chatId = chat.id, status = "cancelled"),
+            )
+        assertTrue(stopped.replyRoute(resumesOnSend(stopped, 0)).contains("relance"))
+        assertTrue(stopped.replyRoute(resumesOnSend(stopped, 1)).contains("reprise"))
     }
 }

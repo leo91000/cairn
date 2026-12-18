@@ -105,3 +105,109 @@ describe('linked data snapshots', () => {
     expect(result.values.notes).toBe('Keep')
   })
 })
+
+describe('linked selection export and nullable data', () => {
+  const view = {
+    kind: 'table',
+    id: 'list',
+    label: 'Results',
+    source: 'Test',
+    columns: [{
+      id: 'text',
+      label: 'Field',
+      type: 'string',
+      editable: true,
+    }],
+    rows: [{ id: 'a', cells: [null] }, { id: 'b', cells: ['null'] }],
+  }
+  it('accepts a null literal for equality transforms only', () => {
+    const filtered = test => ({
+      ...view,
+      transform: [{
+        op: 'filter',
+        column: 'text',
+        test,
+        value: null,
+      }],
+    })
+    const doc = { version: 1, id: 'check', summary: 'Example' }
+    expect(run({ ...doc, nodes: [filtered('eq')] }).nodes[0].rows).toEqual([view.rows[0]])
+    expect(run({ ...doc, nodes: [filtered('gt')] }).error).toContain('transform[0].value')
+  })
+
+  it('distinguishes a missing cell from the string null', () => {
+    const doc = {
+      version: 1,
+      id: 'test',
+      summary: 'Example',
+      nodes: [view],
+    }
+    for (const [value, expected] of [[null, 'a'], ['null', 'b']]) {
+      const result = run(doc, { list: { filter: { column: 'text', value } } })
+      expect(result.nodes[0].rows.map(row => row.id)).toEqual([expected])
+    }
+  })
+  it('exports no rows for an empty intersection with a linked selection', () => {
+    const subset = {
+      ...view,
+      id: 'subset',
+      link: 'list',
+      rows: [view.rows[1]],
+    }
+    const doc = {
+      version: 1,
+      id: 'test',
+      summary: 'Example',
+      nodes: [view, subset],
+    }
+    const values = { list: { selected: ['a'] }, subset: { committed: [{ column: 'text', row: 'b', value: 'OMIT' }] } }
+    expect(run(doc, values).nodes[1]).toMatchObject({ selection: ['a'], selected: [] })
+    for (const format of ['csv', 'json', 'markdown']) {
+      const file = run(doc, values, { export: format }).text
+      expect(file).toContain('Example')
+      expect(file).not.toContain('OMIT')
+    }
+  })
+})
+
+describe('agent repair locations and handoff', () => {
+  function report(nodes) {
+    return run({
+      version: 1,
+      id: 'test',
+      summary: 'Test',
+      nodes,
+    })
+  }
+
+  it('distinguishes multiple ranges', () => {
+    const range = {
+      kind: 'range',
+      min: 0,
+      max: 10,
+      value: [2, 8],
+    }
+    const result = report([{ ...range, label: 'Weight', id: 'weight' }, { ...range, label: 'Cost', id: 'cost' }])
+    expect(result.draft).toContain('Weight · Min: 2')
+    expect(result.review).toContain('Cost · Max: 8')
+  })
+  it('points to the authored field inside derived and nested structures', () => {
+    const table = {
+      kind: 'table',
+      label: 'Data',
+      id: 't',
+      source: 'Example',
+      rows: [{ id: 'one', cells: [null] }],
+      columns: [{ id: 'c', label: 'C', type: 'number' }],
+    }
+    expect(report([{ ...table, transform: [{ op: 'sort', column: 'missing' }] }]).error).toContain('nodes[0].transform[0].column')
+    expect(report([{ ...table, columns: [{ ...table.columns[0], formula: ['+', 2, ['cell', 'typo']] }] }]).error).toContain('nodes[0].columns[0].formula[2]')
+    const event = { time: '10:00', severity: 'info', text: 'Task' }
+    expect(report([{
+      kind: 'logs',
+      id: 'l',
+      label: 'Log',
+      events: [event, { ...event, bad: 1 }],
+    }]).error).toContain('nodes[0].events[1].bad')
+  })
+})

@@ -172,7 +172,7 @@ watch(preview, (next, old) => {
     countReplyEvent(next.error.includes('unsupported') ? 'unsupported' : 'invalid')
   if (next && 'nodes' in next && old && 'error' in old)
     countReplyEvent('repaired')
-})
+}, { immediate: true })
 const actions: ReplyActions = {
   ask(selection) {
     if (!ready.value)

@@ -9,6 +9,7 @@ import {
 import {
   decisionChat,
   decisionFork,
+  decisionResumes,
   decisionSource,
   replyDestination,
   replyRoute,
@@ -18,6 +19,7 @@ import UiButton from './UiButton.vue'
 
 const props = defineProps<{ questionId?: string, questionField?: string, payload?: string }>()
 const context = inject(decisionChat, undefined)
+const resumes = inject(decisionResumes, () => false)
 const chat = computed(() => context?.())
 const fork = inject(decisionFork, undefined)
 const source = inject(decisionSource, undefined)
@@ -74,7 +76,7 @@ watch([destination, () => chat.value?.id, () => chat.value?.agentId, () => props
 
 <template>
   <div v-if="chat" class="space-y-2 border-t border-line pt-3 text-xs text-muted">
-    <p>Cairn · {{ destination }} · {{ replyRoute(chat) }}</p>
+    <p>Cairn · {{ destination }} · Composer · {{ replyRoute(chat, resumes()) }}</p>
     <UiButton v-if="fork && source?.() !== undefined && payload" size="small" @click="proposeFork">
       Draft in a fork
     </UiButton>

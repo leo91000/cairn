@@ -192,6 +192,21 @@ private fun InspectionImages(
         }
 }
 
+internal class ReplyUploadState(private val storage: build.cairn.app.data.Files) {
+    val picked = mutableStateOf<Uri?>(null)
+    val staged = mutableStateOf<DraftAttachment?>(null)
+    val preview = mutableStateOf<Bitmap?>(null)
+    val notice = mutableStateOf("")
+
+    fun clear() {
+        staged.value?.let { storage.discard(listOf(it)) }
+        staged.value = null
+        picked.value = null
+        preview.value = null
+        notice.value = ""
+    }
+}
+
 @Composable
 private fun InspectionUpload(
     node: JsonObject,
@@ -202,18 +217,12 @@ private fun InspectionUpload(
 ) {
     val attach = LocalInspectionAttachment.current
     val storage = files.vm.files
-    var picked by remember { mutableStateOf<Uri?>(null) }
-    var staged by remember { mutableStateOf<DraftAttachment?>(null) }
-    var preview by remember { mutableStateOf<Bitmap?>(null) }
-    var notice by remember { mutableStateOf("") }
-    fun clear() {
-        staged?.let { storage.discard(listOf(it)) }
-        staged = null
-        picked = null
-        preview = null
-        notice = ""
-    }
-    DisposableEffect(storage) { onDispose { clear() } }
+    val held = state.uploads.getOrPut(node.string("id")) { ReplyUploadState(storage) }
+    var picked by held.picked
+    var staged by held.staged
+    var preview by held.preview
+    var notice by held.notice
+    fun clear() = held.clear()
     val picker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
             if (uri != null) {
@@ -223,6 +232,7 @@ private fun InspectionUpload(
         }
     LaunchedEffect(picked) {
         val uri = picked ?: return@LaunchedEffect
+        if (staged != null || notice.isNotEmpty()) return@LaunchedEffect
         // The user can leave before the staging call resumes on the UI thread.
         // Retain the local file for cleanup until the preview takes ownership.
         var pending: DraftAttachment? = null
