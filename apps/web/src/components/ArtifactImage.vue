@@ -21,6 +21,8 @@ const image = ref<HTMLImageElement>()
 const scale = ref(1)
 const actualSize = ref(1)
 const maximum = computed(() => Math.max(8, actualSize.value))
+let fittedWidth = 0
+let fittedHeight = 0
 const x = ref(0)
 const y = ref(0)
 
@@ -37,8 +39,9 @@ function zoom(to: number, anchorX = 0, anchorY = 0, dx = 0, dy = 0) {
   const next = Math.max(1, Math.min(maximum.value, to))
   const ratio = next / scale.value
   scale.value = next
-  x.value = bound(anchorX + (x.value - anchorX) * ratio + dx, image.value.offsetWidth, stage.value.clientWidth)
-  y.value = bound(anchorY + (y.value - anchorY) * ratio + dy, image.value.offsetHeight, stage.value.clientHeight)
+  const viewport = stage.value.getBoundingClientRect()
+  x.value = bound(anchorX + (x.value - anchorX) * ratio + dx, fittedWidth, viewport.width)
+  y.value = bound(anchorY + (y.value - anchorY) * ratio + dy, fittedHeight, viewport.height)
 }
 
 function wheel(event: WheelEvent) {
@@ -141,16 +144,28 @@ function cancel() {
 
 function measure() {
   const img = image.value
-  if (!img || !img.naturalWidth || !img.offsetWidth)
+  if (!img || !img.naturalWidth || !fittedWidth || !fittedHeight)
     return
 
-  // Zoom percentages are relative to fit. A wide screenshot may need more
-  // than 8× to display one source pixel per CSS pixel on a phone.
-  actualSize.value = Math.max(1, img.naturalWidth / img.offsetWidth)
+  // Use the longer side to minimize layout rounding on very tall or wide images.
+  const nativeScale = img.naturalHeight > img.naturalWidth
+    ? img.naturalHeight / fittedHeight
+    : img.naturalWidth / fittedWidth
+  actualSize.value = Math.max(1, nativeScale)
   zoom(scale.value)
 }
 
-const observer = new ResizeObserver(measure)
+// contentRect retains fractional CSS pixels and excludes the zoom transform.
+const observer = new ResizeObserver((entries) => {
+  for (const entry of entries) {
+    if (entry.target === image.value) {
+      fittedWidth = entry.contentRect.width
+      fittedHeight = entry.contentRect.height
+    }
+  }
+
+  measure()
+})
 onMounted(() => {
   observer.observe(stage.value!)
   observer.observe(image.value!)

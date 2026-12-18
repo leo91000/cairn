@@ -391,6 +391,25 @@ test('structured documents preview as tables, formatted data, inert pages, and v
   await expect(viewer.getByRole('button', { name: 'Close viewer' })).toBeVisible()
 })
 
+test('actual size preserves the dimensions of a tall screenshot on a phone', async ({ page, workspace }) => {
+  const { chat, publish } = await deliverableChat(workspace)
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="360" height="16000"><rect width="360" height="16000" fill="#2f855a"/></svg>'
+  await publish('Tall screenshot', 'tall.svg', 'image', new TextEncoder().encode(svg))
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('button', { name: 'Open Tall screenshot' }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  const image = viewer.getByRole('img', { name: 'Tall screenshot' })
+  await expect(image).toBeVisible()
+  await viewer.getByRole('button', { name: 'Actual size' }).click()
+  await expect.poll(async () => {
+    const bounds = await image.boundingBox()
+    return bounds && [Math.round(bounds.width), Math.round(bounds.height)]
+  }).toEqual([360, 16000])
+})
+
 test('conversation sharing defaults to one day, includes every private revision and revokes anonymous access', async ({ page, browser, workspace }) => {
   test.setTimeout(60000)
   const { chat, publish } = await deliverableChat(workspace)
