@@ -400,9 +400,14 @@ impl Turn<'_> {
             .bounded_get(&path, 64 * 1024 * 1024)
             .await?
             .ok_or_else(|| Error::bad_gateway("OpenCode inbox exceeded the supported limit."))?;
-        let mut queued = inbox["data"]
+        let rows = inbox["data"]
             .as_array()
-            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?
+            .ok_or_else(|| Error::bad_gateway("Invalid OpenCode inbox."))?;
+        let notice = rows
+            .iter()
+            .find(|row| row["type"] == "synthetic")
+            .map(|row| text(row, "id").to_owned());
+        let mut queued = rows
             .iter()
             .filter(|row| row["type"] == "user")
             .map(|row| text(row, "id").to_owned())
@@ -458,13 +463,20 @@ impl Turn<'_> {
         if self.receipt.submissions.is_empty() {
             return Ok(false);
         }
-        let received = self
-            .messages()
-            .await?
-            .into_iter()
-            .filter(|row| row["type"] == "user")
-            .map(|row| text(&row, "id").to_owned())
-            .collect::<HashSet<_>>();
+        // Each attempt starts a fresh, unmanaged server. It lists jobs
+        // persisted by its predecessor but cannot reattach their workers.
+        // Never poll those records as live work or implicitly redo them.
+        if self.jobs_pending().await? {
+            return Err(Error::conflict(
+                "OpenCode lost contact with background work during restart. Check the workspace and send a new message before repeating any actions.",
+            ));
+        }
+        let messages = self.messages().await?;
+        let mut received = HashSet::new();
+        for row in messages.iter().filter(|row| row["type"] == "user") {
+            self.observe_user(row)?;
+            received.insert(text(row, "id").to_owned());
+        }
 
         let mut wake = None;
         self.receipt.submissions.retain(|(id, wire)| {
@@ -484,7 +496,45 @@ impl Turn<'_> {
         });
         self.pending = self.submitted.clone();
 
-        let Some(wire) = wake else { return Ok(false) };
+        let Some(wire) = wake else {
+            if self.receipt.submissions.is_empty() {
+                return Ok(false);
+            }
+            // A promoted notice starts new work after a previous idle
+            // marker. A length fragment can also precede its own notice.
+            // Resume within the same native user turn to keep both pieces.
+            let mut work = messages
+                .iter()
+                .take_while(|row| !matches!(text(row, "type"), "idle" | "user"));
+            let interrupted =
+                work.find(|row| row["type"] == "synthetic" || row["type"] == "assistant");
+            let unfinished = interrupted
+                .is_some_and(|row| row["type"] == "synthetic" || row["finish"] == "length");
+            if notice.is_none() && !unfinished {
+                return Ok(false);
+            }
+            let mut input = json!({
+                "text": "Continue from the latest result or interrupted response. Preserve completed work and verify external effects before repeating any action.",
+                "delivery": "steer",
+            });
+            if let Some(id) = notice {
+                if !valid_id(&id, "msg_") {
+                    return Err(Error::bad_gateway("Invalid OpenCode notice ID."));
+                }
+                input["id"] = id.into();
+            }
+            self.server
+                .post(&format!("/api/session/{}/synthetic", self.session), &input)
+                .await?;
+            // This continuation has no new user delivery event. The
+            // transcript proves which original submissions were admitted.
+            for (id, wire) in self.receipt.submissions.clone() {
+                if received.contains(&wire) {
+                    self.deliver(&id, true).await?;
+                }
+            }
+            return Ok(true);
+        };
         // A repeated prompt ID reconciles with the stored item before
         // waking execution. PATCH only changes a different delivery mode.
         self.server
@@ -605,10 +655,7 @@ impl Turn<'_> {
         Ok(true)
     }
 
-    // OpenCode can report root success while a background shell or child
-    // is still working. A completion moves from job to inbox to execution.
-    // Read in that order, then settle from the final transcript.
-    async fn background_pending(&mut self) -> Result<bool> {
+    async fn jobs_pending(&mut self) -> Result<bool> {
         let path = format!(
             "/api/experimental/job?sessionID={}&descendants=true",
             self.session
@@ -636,7 +683,14 @@ impl Turn<'_> {
                 }
             }
         }
-        if pending {
+        Ok(pending)
+    }
+
+    // OpenCode can report root success while a background shell or child
+    // is still working. A completion moves from job to inbox to execution.
+    // Read in that order, then settle from the final transcript.
+    async fn background_pending(&mut self) -> Result<bool> {
+        if self.jobs_pending().await? {
             return Ok(true);
         }
         for id in &self.sessions {
@@ -663,12 +717,12 @@ impl Turn<'_> {
         Ok(sessions.keys().any(|id| self.sessions.contains(id)))
     }
 
-    async fn settle_when_idle(&mut self, recovering: bool) -> Result<bool> {
+    async fn settle_when_idle(&mut self) -> Result<bool> {
         self.settling = self.background_pending().await?;
         if self.settling {
             return Ok(false);
         }
-        self.settle(recovering).await
+        self.settle(false).await
     }
 
     async fn on_event(&mut self, event: &Value) -> Result<bool> {
@@ -741,7 +795,7 @@ impl Turn<'_> {
                 self.started = true;
                 emit(&self.events, json!({ "type": "turn.started" })).await?;
             }
-            "session.execution.succeeded" => return self.settle_when_idle(false).await,
+            "session.execution.succeeded" => return self.settle_when_idle().await,
             "session.execution.interrupted" if !self.abort_confirmed => {
                 return Err(Error::bad_gateway("OpenCode execution stopped."));
             }
@@ -935,18 +989,37 @@ impl Turn<'_> {
                 .rposition(|row| row["type"] == "user")
                 .map_or(0, |previous| previous + 1);
             let turn = &messages[start..at];
-            let terminal = turn.iter().find(|row| row["type"] == "idle");
-            let latest = turn.iter().find(|row| row["type"] == "assistant");
+            // The transcript is newest first. An earlier execution's
+            // answer or idle marker cannot complete a later notification.
+            let latest_work = turn
+                .split(|row| row["type"] == "synthetic")
+                .next()
+                .unwrap_or_default();
+            let terminal = latest_work.iter().find(|row| row["type"] == "idle");
+            let latest = latest_work.iter().find(|row| row["type"] == "assistant");
             let error = terminal
                 .and_then(|idle| idle.get("error"))
                 .or_else(|| latest.and_then(|m| m.get("error")));
             if let Some(error) = error.filter(|e| !e.is_null()) {
+                if error["type"] == "output-limit" && current == Some(wire) {
+                    return Err(Error::bad_gateway(
+                        "OpenCode exhausted its output limit continuations.",
+                    ));
+                }
                 if recovering || current != Some(wire) {
                     return Ok(false);
                 }
                 return Err(native_error(error, self.plan["backend"] == "native"));
             }
             if terminal.is_some_and(|idle| idle["outcome"] == "interrupted") {
+                return Ok(false);
+            }
+            if latest_work.len() < turn.len() && (terminal.is_none() || latest.is_none()) {
+                if recovering && latest.is_some_and(|row| row["finish"] == "stop") {
+                    return Err(Error::conflict(
+                        "OpenCode saved a response without confirming completion. Check the conversation before retrying.",
+                    ));
+                }
                 return Ok(false);
             }
             let Some(latest) = latest else { continue };
@@ -1207,10 +1280,10 @@ async fn execute(
     };
     let mut stream = turn.server.subscribe().await?;
     let woke_inbox = turn.recover().await?;
-    if !woke_inbox && !turn.receipt.submissions.is_empty() && turn.settle_when_idle(true).await? {
+    if !woke_inbox && !turn.receipt.submissions.is_empty() && turn.settle(true).await? {
         return turn.complete().await;
     }
-    if !woke_inbox && !turn.settling {
+    if !woke_inbox {
         let mut message = crate::chats::execution_text(&plan);
         if plan["execution"]["recovery"] == true {
             message = format!(
@@ -1230,7 +1303,7 @@ async fn execute(
                 let abort = turn.server.abort(&turn.session);
                 let confirmed = tokio::time::timeout(Duration::from_secs(1), abort).await;
                 turn.abort_confirmed = matches!(confirmed, Ok(Ok(true)));
-                if turn.abort_confirmed && turn.settle_when_idle(false).await? {
+                if turn.abort_confirmed && turn.settle_when_idle().await? {
                     return turn.complete().await;
                 }
                 if turn.drain_for_pause(&mut stream).await? {
@@ -1243,7 +1316,7 @@ async fn execute(
             }
             _ = timer.tick() => {
                 turn.poll_inbox().await?;
-                if turn.settling && turn.settle_when_idle(false).await? {
+                if turn.settling && turn.settle_when_idle().await? {
                     return turn.complete().await;
                 }
             }

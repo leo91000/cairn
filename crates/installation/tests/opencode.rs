@@ -461,6 +461,129 @@ async fn output_limit_continuation_keeps_both_fragments_in_receipt_output_and_ro
     assert_eq!(projected, answer);
 }
 
+// Model a server exit between durable session updates and Cairn's completion
+// receipt. Keep the actual submission IDs and acknowledgements from a real turn.
+async fn interrupted_turn(root: &TempDir, s: &Service, phase: &str) -> Value {
+    let mut input = plan(root, "Run this once");
+    let (result, events) = run(s, input.clone()).await;
+    result.unwrap();
+    let session = events
+        .iter()
+        .find(|e| e["type"] == "thread.started")
+        .unwrap()["thread_id"]
+        .clone();
+    let receipt_path = root.path().join("result.opencode-receipt.json");
+    let mut receipt: Value =
+        serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+    receipt["complete"] = false.into();
+    receipt["items"] = json!([]);
+    receipt["answer"] = "".into();
+    std::fs::write(receipt_path, receipt.to_string()).unwrap();
+    std::fs::remove_file(root.path().join("result.md")).unwrap();
+
+    let path = Provider::Opencode
+        .driver()
+        .home(s, "protocol-test")
+        .join("data/opencode/fixture-sessions.json");
+    let mut history: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let saved = &mut history[session.as_str().unwrap()];
+    let messages = saved["messages"].as_array_mut().unwrap();
+    assert_eq!(messages[2]["type"], "idle");
+    messages[1]["content"][0]["text"] = "Partial.".into();
+    let notice = json!({
+        "type": "synthetic",
+        "id": "msg_pending",
+        "text": "Result available",
+    });
+    match phase {
+        "orphan" => {
+            saved["job"] = json!({
+                "kind": "shell",
+                "status": "running",
+                "sessionID": session,
+                "time": { "started": receipt["submittedAt"] },
+            })
+        }
+        "queued" => saved["pending"] = notice,
+        "promoted" => messages.push(notice),
+        "unconfirmed" => {
+            messages.push(notice);
+            messages.push(json!({
+                "type": "assistant",
+                "id": "msg_later",
+                "finish": "stop",
+                "time": { "completed": 2 },
+                "content": [{ "type": "text", "text": "No idle yet." }],
+            }));
+        }
+        "truncated" => {
+            messages.pop();
+            messages[1]["finish"] = "length".into();
+        }
+        "exhausted" => {
+            messages[1]["finish"] = "length".into();
+            messages[2] = json!({
+                "type": "idle",
+                "outcome": "failed",
+                "error": { "type": "output-limit" },
+            });
+        }
+        _ => unreachable!(),
+    }
+    std::fs::write(path, history.to_string()).unwrap();
+    input["sessionId"] = session;
+    input["execution"]["recovery"] = true.into();
+    input
+}
+
+#[tokio::test]
+async fn restarted_server_never_waits_for_or_replays_unconfirmed_background_work() {
+    for (phase, expected) in [
+        ("orphan", "background work"),
+        ("exhausted", "output limit"),
+        ("unconfirmed", "without confirming completion"),
+    ] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let input = interrupted_turn(&root, &s, phase).await;
+        let (result, events) = run(&s, input).await;
+        assert!(result.unwrap_err().message.contains(expected));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["type"] == "turn.completed" || e["type"] == "turn.started")
+        );
+        assert!(!root.path().join("result.md").exists());
+    }
+}
+
+#[tokio::test]
+async fn restart_continues_pending_work_before_completing_the_original_request() {
+    for phase in ["queued", "promoted", "truncated"] {
+        let root = TempDir::new().unwrap();
+        let s = service(&root).await;
+        connect(&s).await;
+        let input = interrupted_turn(&root, &s, phase).await;
+        run(&s, input.clone()).await.0.unwrap();
+        let answer = std::fs::read_to_string(root.path().join("result.md")).unwrap();
+        let expected = if phase == "truncated" {
+            "Partial.Continued."
+        } else {
+            "Partial.\n\nContinued."
+        };
+        assert_eq!(answer, expected, "{phase}");
+        run(&s, input).await.0.unwrap();
+        let path = Provider::Opencode
+            .driver()
+            .home(&s, "protocol-test")
+            .join("data/opencode/fixture-sessions.json");
+        let history = std::fs::read_to_string(path).unwrap();
+        assert_eq!(history.matches("Run this once").count(), 1);
+        assert_eq!(history.matches("Continued.").count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn oversized_historical_images_do_not_block_text_settlement() {
     let root = TempDir::new().unwrap();

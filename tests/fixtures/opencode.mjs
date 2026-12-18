@@ -364,7 +364,7 @@ async function main() {
       return
     }
 
-    const route = url.pathname.match(/^\/api\/session\/(ses_\w+)(\/message|\/prompt|\/interrupt|\/model|\/move|\/environment|\/inbox(?:\/msg_\w+)?)?$/)
+    const route = url.pathname.match(/^\/api\/session\/(ses_\w+)(\/message|\/prompt|\/synthetic|\/interrupt|\/model|\/move|\/environment|\/inbox(?:\/msg_\w+)?)?$/)
     const session = route && sessions[route[1]]
     if (!session) {
       json(404, {})
@@ -433,6 +433,21 @@ async function main() {
       }
 
       json(200, { interrupted: true })
+      return
+    }
+
+    if (route[2] === '/synthetic') {
+      if (session.pending && session.pending.id !== body.id) {
+        json(409, {})
+        return
+      }
+
+      const notice = session.pending || { type: 'synthetic', id: id('msg'), text: body.text }
+      delete session.pending
+      session.messages.push(notice)
+      json(200, { data: notice })
+      emit('session.execution.started', { sessionID: session.id })
+      await finishAnswer(session, 'Continued.')
       return
     }
 
