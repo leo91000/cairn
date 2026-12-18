@@ -492,7 +492,10 @@ impl Controller {
                 }
             }
         } else {
-            control.request(start()).await?
+            tokio::select! {
+                () = stop.cancelled() => return Ok(()),
+                reply = control.request(start()) => reply?,
+            }
         };
         if let EnvironmentEvent::Refused { message, .. } =
             self.retain_native_resume_refusal(id, turn, initial).await?

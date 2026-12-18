@@ -23,6 +23,13 @@ use crate::{
 
 pub(super) type StoragePaused<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
+enum RequestMode<'a> {
+    Command,
+    Observation,
+    InitialTurn(Instant),
+    Resume(StoragePaused<'a>),
+}
+
 struct Reply {
     sender: oneshot::Sender<Event>,
     closing: bool,
@@ -223,11 +230,11 @@ impl Channel {
     }
 
     pub async fn request(&self, request: Request) -> Result<Event> {
-        self.request_with_fence(request, true, None).await
+        self.dispatch(request, RequestMode::Command).await
     }
 
     pub(crate) async fn observe(&self, request: Request) -> Result<Event> {
-        self.request_with_fence(request, false, None).await
+        self.dispatch(request, RequestMode::Observation).await
     }
 
     pub(super) async fn resume_with_storage_pause(
@@ -235,16 +242,20 @@ impl Channel {
         request: Request,
         storage_paused: StoragePaused<'_>,
     ) -> Result<Event> {
-        self.request_with_fence(request, true, Some(storage_paused))
+        self.dispatch(request, RequestMode::Resume(storage_paused))
             .await
     }
 
-    async fn request_with_fence(
-        &self,
-        request: Request,
-        fence_on_timeout: bool,
-        storage_paused: Option<StoragePaused<'_>>,
-    ) -> Result<Event> {
+    pub(super) async fn initial_turn(&self, request: Request, deadline: Instant) -> Result<Event> {
+        if Instant::now() >= deadline {
+            return Err(Error::timeout("Native provider startup deadline elapsed."));
+        }
+        self.dispatch(request, RequestMode::InitialTurn(deadline))
+            .await
+    }
+
+    async fn dispatch(&self, request: Request, mode: RequestMode<'_>) -> Result<Event> {
+        let fence_on_timeout = !matches!(mode, RequestMode::Observation);
         let id = match &request {
             Request::StartJob { request_id, .. }
             | Request::JobStatus { request_id, .. }
@@ -287,12 +298,16 @@ impl Channel {
                 .map_err(|_| self.disconnect_error())?;
             receiver.await.map_err(|_| self.disconnect_error())
         };
-        let observed = if let Some(storage_paused) = storage_paused {
-            observe_resume(dispatch, storage_paused).await
-        } else {
-            tokio::time::timeout(Duration::from_secs(10), dispatch)
-                .await
-                .ok()
+        let observed = match mode {
+            RequestMode::Resume(paused) => observe_resume(dispatch, paused).await,
+            RequestMode::InitialTurn(deadline) => {
+                tokio::time::timeout_at(deadline, dispatch).await.ok()
+            }
+            RequestMode::Command | RequestMode::Observation => {
+                tokio::time::timeout(Duration::from_secs(10), dispatch)
+                    .await
+                    .ok()
+            }
         };
         let result = observed.ok_or_else(|| {
             if fence_on_timeout {

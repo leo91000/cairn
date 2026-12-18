@@ -44,7 +44,9 @@ pressure stall information shows at least 20% full I/O stalls or
 50% CPU contention over ten seconds, the initial allowance rises to five
 minutes. Sustained pressure alone cannot renew it. Missing pressure data
 keeps the normal allowance. Once the native controller authenticates
-the environment, a separate 180-second allowance covers provider startup.
+the environment, a separate 180-second allowance covers provider startup,
+including the first command’s preparation and acknowledgement. Other control
+requests and storage-gated continuations keep their existing limits.
 The controller records the elapsed time at the turn-start event, before
 waiting for the output log. The client allows up to 30 additional seconds
 to read a delayed cursor for an on-time start. A lost start response allows one retry of the

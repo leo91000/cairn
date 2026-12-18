@@ -38,6 +38,10 @@ use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 pub const CONTROLLER_INTERRUPTED: i32 = 75;
+
+/// Shared by the native environment's initial dispatch and the runner's cursor observation.
+pub(crate) const TURN_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 pub(crate) const START_LEASE_EXPIRED: &str = "execution_start_lease_expired";
 /// The controller itself failed while running the attempt (EX_SOFTWARE). The
 /// disk is kept; the manager retries a bounded number of times, even on remote

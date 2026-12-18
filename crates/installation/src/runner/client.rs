@@ -1,5 +1,5 @@
 //! Guest-side `runner` client: starts an attempt and relays its output and exit.
-use super::CONTROLLER_INTERRUPTED;
+use super::{CONTROLLER_INTERRUPTED, TURN_START_TIMEOUT};
 use crate::{
     background_jobs::controller::{ANTIGRAVITY_TURN_NOT_ADMITTED, TURN_RECEIPT_TERMINAL},
     background_jobs::protocol::{CONTROL_INTERRUPTED, INVALID_CONTROL_FRAME},
@@ -26,9 +26,6 @@ const STOPPED: i32 = 143;
 const ERROR_BODY_LIMIT: usize = 10_000;
 const LOCAL_OUTPUT_FAILURE: &str = "Local output forwarding failed.";
 const OUTPUT_INTERRUPTED_EVENT: &[u8] = b"\n{\"type\":\"runner.output_interrupted\"}\n";
-// Native startup can spend two minutes waiting for disk ownership before it
-// initializes the filesystem and starts the provider.
-const TURN_START_TIMEOUT: Duration = Duration::from_secs(180);
 const NATIVE_PREPARATION_LIMIT: Duration = Duration::from_secs(480);
 
 enum TurnStart {

@@ -518,7 +518,7 @@ impl Control {
         } else {
             None
         };
-        let (channel, guest_socket, native_bindings, first_turn) = {
+        let (channel, guest_socket, native_bindings, first_turn, initial_deadline) = {
             let mut state = self.state.lock().await;
             if let Some(error) = &state.failure {
                 return Err(error.clone());
@@ -572,11 +572,23 @@ impl Control {
                     state.preparing_turn = Some(turn_id.clone());
                 }
             }
+            // The helper acknowledges the first turn only after preparing
+            // the command. Count from authentication, even on a repeated request.
+            let first_turn = state.starts.is_empty();
+            let initial_deadline = match (&request, &state.native_ready) {
+                (Request::ResumeTurn { turn_id, .. }, Some((id, ready)))
+                    if first_turn && turn_id == id && storage_paused.is_none() =>
+                {
+                    Some(*ready + crate::runner::TURN_START_TIMEOUT)
+                }
+                _ => None,
+            };
             (
                 state.channel.clone(),
                 state.guest_socket.clone(),
                 state.native_bindings.clone(),
-                state.starts.is_empty(),
+                first_turn,
+                initial_deadline,
             )
         };
         if let Some(channel) = channel {
@@ -613,6 +625,9 @@ impl Control {
                 return channel
                     .resume_with_storage_pause(request, storage_paused)
                     .await;
+            }
+            if let Some(deadline) = initial_deadline {
+                return channel.initial_turn(request, deadline).await;
             }
             // A native storage freeze can delay an observation. A late reply
             // to a read can be discarded by its ID without fencing the guest.
@@ -918,6 +933,55 @@ mod tests {
     use super::*;
 
     #[tokio::test(start_paused = true)]
+    async fn initial_native_dispatch_waits_for_the_provider_without_relaxing_other_requests() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({
+            "id": "attempt",
+            "runId": "run",
+            "turnId": "initial",
+            "backend": "native",
+            "chat": {},
+        });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        let (read, mut write) = peer.into_split();
+        let mut read = BufReader::new(read);
+        let start = Request::ResumeTurn {
+            request_id: "start".into(),
+            turn_id: "initial".into(),
+            plan,
+        };
+
+        let respond = async {
+            let frame = wire::read(&mut read).await.unwrap().unwrap();
+            assert_eq!(frame["operation"], "resume_turn");
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            wire::write(
+                &mut write,
+                &Event::Accepted {
+                    request_id: "start".into(),
+                },
+            )
+            .await
+            .unwrap();
+        };
+        let (reply, ()) = tokio::join!(control.request(start), respond);
+        assert!(matches!(reply, Ok(Event::Accepted { .. })), "{reply:?}");
+
+        let job = Request::Activity {
+            request_id: "activity".into(),
+        };
+        let reply = tokio::time::timeout(Duration::from_secs(11), control.request(job))
+            .await
+            .unwrap();
+        assert_eq!(reply.unwrap_err().status, 504);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn native_start_keeps_the_authenticated_age_across_log_delay_and_completion() {
         let control = Control::for_plan(serde_json::json!({ "turnId": "turn" }));
         let poll = control.native_start("turn");
@@ -943,6 +1007,34 @@ mod tests {
         assert_eq!(control.native_start("turn").await.unwrap(), expected);
         control.finished("attempt", "turn", 0, 29).await.unwrap();
         assert_eq!(control.native_start("turn").await.unwrap(), expected);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_native_dispatch_cannot_restart_the_authenticated_clock() {
+        use crate::microvm::wire;
+        use tokio::{io::BufReader, net::UnixStream};
+
+        let plan = serde_json::json!({ "turnId": "initial", "chat": {} });
+        let control = Control::for_plan(plan.clone());
+        let (manager, peer) = UnixStream::pair().unwrap();
+        let (channel, _events, _reader) = Channel::attach_native(manager);
+        control.attach(channel, "generation".into()).await.unwrap();
+        tokio::time::advance(Duration::from_secs(160)).await;
+
+        let start = Request::ResumeTurn {
+            request_id: "start".into(),
+            turn_id: "initial".into(),
+            plan,
+        };
+        let mut read = BufReader::new(peer);
+        let dispatched = async {
+            wire::read(&mut read).await.unwrap().unwrap();
+        };
+        let since = Instant::now();
+        let (reply, ()) = tokio::join!(control.request(start), dispatched);
+        assert_eq!(reply.unwrap_err().status, 408);
+        assert!((Duration::from_secs(20)..Duration::from_secs(21)).contains(&since.elapsed()));
+        assert!(wire::read(&mut read).await.unwrap().is_none());
     }
 
     #[tokio::test]
