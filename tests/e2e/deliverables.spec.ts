@@ -700,3 +700,34 @@ test('Live owner opens, explicitly shares, revokes and stops a preview', async (
   await expect(dialog).toContainText('Ask the agent')
   expect(actions).toEqual(['list', 'open', 'share', 'list', 'revoke', 'list', 'stop', 'list'])
 })
+
+test('thumbnails leave large originals unfetched until selected', async ({ page, workspace }) => {
+  await useRelayForHttpMocks(page)
+  const { chat, publish } = await deliverableChat(workspace)
+  const encode = (text: string) => new TextEncoder().encode(text)
+  await publish('Notes', 'notes.md', 'markdown', encode('# Travel notes'))
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320"><!--${'x'.repeat(256 * 1024)}--></svg>`
+  const large = await publish('Map', 'map.svg', 'image', encode(svg))
+  const originals: string[] = []
+  page.on('request', (request) => {
+    const url = new URL(request.url())
+    if (url.pathname.endsWith(`/artifacts/${large.id}`) && !url.searchParams.has('preview'))
+      originals.push(url.pathname)
+  })
+
+  await page.goto(workspacePath('/'))
+  await authenticateWorkspace(page)
+  await page.goto(workspacePath(`/chats/${chat.id}`))
+  await page.getByRole('button', { name: 'Open Notes', exact: true }).click()
+  const viewer = page.getByRole('dialog', { name: 'Deliverables viewer' })
+  await expect(viewer.getByRole('heading', { name: 'Travel notes' })).toBeVisible()
+  await expect(viewer.getByRole('button', { name: 'View Map' })).toHaveText('svg')
+  await viewer.getByRole('button', { name: 'All deliverables' }).click()
+  const map = viewer.getByRole('button', { name: 'Open Map' })
+  await expect(map).toBeVisible()
+  await expect(map.locator('img')).toHaveCount(0)
+  expect(originals).toHaveLength(0)
+  await map.click()
+  await expect.poll(() => originals.length).toBeGreaterThan(0)
+  await expect(viewer.getByRole('img', { name: 'Map' })).toBeVisible()
+})

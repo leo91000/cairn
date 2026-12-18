@@ -13,14 +13,13 @@ import { fileSize, latestArtifacts } from '../../../../packages/contracts/artifa
 import { deleteChatArtifacts } from '../../../../packages/contracts/generated/deleteChatArtifacts'
 import { api, notify, state } from '../api'
 import { formatJson, inertDocument, parseDelimited } from '../artifact-preview'
-import { artifactUrl } from '../deliverables'
+import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
 import { highlight } from '../highlight'
 import {
   ArrowDown,
   ChevronLeft,
   ChevronRight,
   Copy,
-  FileCode,
   FileText,
   Images,
   Link,
@@ -580,14 +579,14 @@ onBeforeUnmount(() => {
               @click="selected = file.id"
             >
               <img
-                v-if="file.previewStatus === 'ready' || file.kind === 'image'"
+                v-if="hasArtifactThumbnail(file)"
                 :src="artifactUrl(file, file.previewStatus === 'ready' ? 'preview' : undefined)"
                 alt=""
                 loading="lazy"
                 class="size-full object-cover"
               >
               <template v-else>
-                <Icon :name="file.kind === 'code' ? FileCode : file.kind === 'audio' || file.kind === 'video' ? Play : FileText" />
+                <Icon :name="artifactIcon(file)" />
                 <span class="max-w-full truncate px-1 text-[10px] uppercase">{{ file.name.split('.').at(-1) }}</span>
               </template>
             </button>

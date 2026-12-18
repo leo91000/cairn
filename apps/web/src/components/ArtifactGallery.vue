@@ -2,8 +2,8 @@
 import type { Deliverable } from '../../../../packages/contracts/artifacts'
 import { computed } from 'vue'
 import { fileSize } from '../../../../packages/contracts/artifacts'
-import { artifactUrl } from '../deliverables'
-import { FileCode, FileText, Play } from '../icons'
+import { artifactIcon, artifactUrl, hasArtifactThumbnail } from '../deliverables'
+import { Play } from '../icons'
 import Icon from './Icon.vue'
 
 const props = defineProps<{ items: Deliverable[], selecting: boolean }>()
@@ -46,7 +46,7 @@ const groups = computed(() => {
           >
             <div class="relative flex aspect-[16/10] w-full items-center justify-center overflow-hidden bg-inset">
               <img
-                v-if="item.previewStatus === 'ready' || item.kind === 'image'"
+                v-if="hasArtifactThumbnail(item)"
                 :src="artifactUrl(item, item.previewStatus === 'ready' ? 'preview' : undefined)"
                 :alt="item.title"
                 loading="lazy"
@@ -57,7 +57,7 @@ const groups = computed(() => {
               </p>
               <Icon
                 v-else
-                :name="item.kind === 'code' ? FileCode : item.kind === 'video' || item.kind === 'audio' ? Play : FileText"
+                :name="artifactIcon(item)"
                 :size="32"
                 class="text-accent/70"
               />
