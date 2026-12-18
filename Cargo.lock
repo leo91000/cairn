@@ -804,6 +804,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rquickjs",
  "rtc",
  "rusqlite",
  "rustls",

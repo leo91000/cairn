@@ -28,6 +28,40 @@ Ces interactions sont locales. Le MCP public et `cairn_installation` exposent
 déjà les versions et les octets via `list_chat_artifacts` et
 `read_chat_artifact`. Le partage et la suppression conservent leurs droits.
 
+## Réponses interactives
+
+Dans une réponse d’agent, les blocs `cairn-ui` utilisent le même évaluateur
+borné sur Android, le web et les outils MCP. Android dessine les contrôles
+en Compose et les graphiques sur un Canvas accompagné d’un tableau lisible.
+Seul le programme empaqueté avec l’application tourne dans QuickJS. Les
+messages, les données et les choix lui parviennent comme des valeurs JSON.
+Les fichiers, les citations et les liens gardent les lecteurs Markdown
+existants. La rédaction d’un suivi ne déclenche aucun envoi.
+
+Un bloc ouvert pendant la diffusion attend sa fermeture. Une nouvelle
+révision de la carte conserve les modifications locales compatibles grâce
+aux identifiants de carte, de bloc et de champ. Si le nouveau document les
+refuse, l’application signale leur réinitialisation. Un nouveau message
+commence avec ses propres valeurs. Sur Android le modèle de vue garde en
+mémoire les 32 derniers brouillons interactifs, y compris après rotation
+ou recyclage de la ligne. Un changement d’installation ou de compte efface
+ce cache. Le Web conserve les choix tant que le bloc reste monté.
+Le mode texte seul s’applique à toutes les réponses sur l’appareil.
+L’interaction ou la prise de focus d’un contrôle suspend le suivi automatique
+des nouvelles lignes. « Copier le message » copie le texte d’origine avec les
+résumés des blocs, sans inclure les choix ou les valeurs saisis localement.
+« Voir la source » conserve le document d’origine.
+
+Le tableau mobile fait défiler ses colonnes et ouvre les détails de la ligne
+dans la largeur du téléphone. Une pression sur un en-tête change le tri.
+« Ajouter au brouillon » ajoute un résumé modifiable au texte déjà saisi.
+Le bouton disparaît en lecture seule ou pendant la modification d’un
+message en attente. Un format inconnu conserve le résumé et la source.
+
+`InteractiveReplyDeviceTest` rejoue les exemples communs et vérifie le
+rendu à 320 dp, les modifications pendant la diffusion et la sélection
+de lignes. `ReplyDraftsTest` vérifie la séparation des brouillons.
+
 ## Fork de conversation
 
 Sous chaque message, **Copier le message** copie le texte et **Forker à

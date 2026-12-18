@@ -626,7 +626,7 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             unopened repositories are not on disk):\n{}\n\n{tooling}\n{storage}\n\nSelected skills (read a skill's SKILL.md before using it; its \
             scripts and references sit beside it):\n{skills}\n\n{plugins}\n\nRun this task to completion within \
             its stated scope. Preserve unrelated files. Do not expose credentials. \
-            {interaction}\n{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
+            {interaction}\n{interactive_replies}{deliverables}{requested}\n{waiting}{delegation} All task-authorized effects such as creating \
             PRs or releasing must follow their checks. Use .agents/skills for skills. \
             Summarize actual changes, validation, external links and remaining blockers \
             at the end.",
@@ -636,6 +636,15 @@ pub fn prompt(run: &Value, _chat: bool) -> String {
             "No projects assigned; use the task workspace."
         } else {
             &projects
+        },
+        interactive_replies = if run["isolated"] == true && !crate::chats::planning(run) {
+            "Use prose for facts and simple tables for short comparisons. When readers can explore \
+                assumptions, data or choices, call cairn_workspace.preview_interactive_reply with {} \
+                for the format, validate the document and place its returned Markdown in your reply. \
+                Include a readable conclusion and assumptions. Respect requests for text alone. \
+                Never use interactive blocks for credentials or approvals.\n"
+        } else {
+            ""
         },
         requested = if run["requestedBy"].is_object() && run["isolated"] == true {
             " Another agent's work started this run. When the steps left belong to that work, \

@@ -748,6 +748,13 @@ function persistDraft(key: string, text: string | null, plan: string | null, opt
   rememberWorkingDraft(activeWorkingDraftId(), workspaceDraftStorageScope(draftScope))
 }
 
+function appendResults(summary: string) {
+  if (readOnly.value || editing.value || busy.value || inactive.value || noAgent.value)
+    return
+  draft.value = [draft.value, summary].filter(Boolean).join('\n\n')
+  textarea.value?.focus()
+}
+
 function saveDraft(key = draftKey, text = draft.value, plan = planning.value) {
   if (key)
     persistDraft(key, text, String(plan))
@@ -2166,7 +2173,9 @@ function key(event: KeyboardEvent) {
             :side-questions="sideQuestionCounts"
             compact-toolbar
             chat
+            :can-draft-results="!readOnly && !editing && !busy && !inactive && !noAgent"
             :can-implement="!readOnly && !hasDraft && !editing && !busy && !inactive && !active && !pending.length && !delivery.sending.length"
+            @draft-results="appendResults"
             @fork="openFork"
             @ask="sideQuestions?.ask($event)"
             @side-questions="sideQuestions?.show($event)"

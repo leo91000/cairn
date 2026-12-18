@@ -297,9 +297,25 @@ freely composed ordinary messages.
 
 | Scope | Conversation operations |
 | --- | --- |
-| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
+| `read` | `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_interactive_reply`, `list_chat_questions`, `list_chat_side_questions`, `list_chat_artifacts`, `read_chat_artifact`, `list_chat_attachments`, `read_chat_attachment` |
 | `manage` | `create_chat`, `fork_chat`, `rename_chat`, `delete_chat`, `upload_chat_attachment`, `set_chat_artifact_visibility`, `delete_chat_artifacts` |
 | `run` | `send_chat_message`, `edit_chat_message`, `delete_chat_message`, `resolve_chat_delivery`, `set_chat_paused`, `stop_chat`, `resume_chat`, `resume_chat_wait`, `compact_chat`, `answer_chat_question`, `cancel_chat_question`, `ask_chat_side_question`, `cancel_chat_side_question` |
+
+`preview_interactive_reply` accepts an empty object for the current authoring
+guide. Supply `source` as a JSON string without Markdown fences and optional
+`values` keyed by component ID to exercise a local scenario. Arguments are
+limited to 64 KiB. Read `preview.nodes`, `preview.values`, `preview.errors`
+and `preview.valid` to inspect the result. A required field can legitimately
+start unanswered. Correct a document diagnostic in `preview.error` before
+embedding the returned `markdown` in an agent reply. The block uses the
+original document, excluding simulated edits. Include the conclusion and
+assumptions in ordinary text and keep secrets out of both arguments.
+
+The public and installation operations use the same evaluator as the
+`cairn_workspace` tool in ordinary agent turns. Previewing a document never
+reads anyone's local edits, fetches data or submits an answer. To follow up,
+review the computed `preview.draft` and use the existing authorized messaging
+operation explicitly. Only conversation history records a sent message.
 
 `list_chats` lists active conversations, with agent/project filters. Lists and
 `get_chat` take `offset` and `limit` (default 50, maximum 100); follow `nextOffset`
@@ -482,7 +498,7 @@ consent from the owner.
 
 | Scope | Operations |
 | --- | --- |
-| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
+| `read` | `list_agents`, `list_agent_accounts`, `list_models`, `list_projects`, `list_chats`, `get_chat`, `read_chat_history`, `read_chat_timeline`, `read_chat_content`, `preview_interactive_reply`, `preview_schedule`, `list_skills`, `read_skill`, `list_mcps` |
 | `manage` | `save_agent`, `update_agent`, `save_project`, `create_chat`, `create_hook_rule`, `replace_hook_rule`, `mark_read`, `snooze_chat`, `save_skill`, `edit_skill_files`, `create_mcp`, `update_mcp`, `probe_mcp`, `test_mcp`, `disconnect_mcp`, `delete_mcp` |
 | `run` | `send_chat_message`, `run_hook_rule`, `stop_chat`, `resume_chat` |
 

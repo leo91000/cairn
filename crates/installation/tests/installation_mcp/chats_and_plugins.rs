@@ -1,6 +1,49 @@
 use super::*;
 
 #[tokio::test]
+async fn interactive_reply_preview_is_a_read_on_both_mcp_endpoints() {
+    let root = TempDir::new().unwrap();
+    let s = service(&root).await;
+    let main = enabled_main(&s).await;
+    let (_, client) = active_run(&s, &main).await;
+    let name = "preview_interactive_reply";
+    let source = json!({
+        "version": 1,
+        "id": "ci",
+        "summary": "Estimate",
+        "nodes": [
+            { "kind": "toggle", "id": "fast", "label": "Parallel", "value": true },
+            {
+                "kind": "bar", "id": "duration", "label": "Time", "unit": "min",
+                "value": ["if", ["get", "fast"], 10, 18], "max": 18,
+            },
+        ],
+    })
+    .to_string();
+    let denied = public_call(&s, &["run"], name, json!({})).await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+    for internal in [false, true] {
+        let invoke = client.caller(internal, &["read"]);
+        let edited = invoke(
+            name,
+            json!({
+                "source": source,
+                "values": { "fast": false },
+            }),
+        )
+        .await;
+        assert_eq!(result(&edited)["preview"]["nodes"][1]["value"], 18);
+        assert_eq!(
+            result(&edited)["markdown"],
+            format!("```cairn-ui\n{source}\n```")
+        );
+        let original = invoke(name, json!({ "source": source })).await;
+        assert_eq!(result(&original)["preview"]["nodes"][1]["value"], 10);
+        assert_eq!(result(&edited)["markdown"], result(&original)["markdown"]);
+    }
+}
+
+#[tokio::test]
 async fn both_mcp_endpoints_steer_by_default_and_keep_explicit_queue_out_of_the_inbox() {
     for internal in [false, true] {
         let root = TempDir::new().unwrap();
@@ -1297,13 +1340,14 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
             )
             .await
             .unwrap();
+        let reply = "Reply\n```cairn-ui\n{\"summary\":\"Forecast\",\"nodes\":[]}\n```\nConclusion";
         s.store
             .event(
                 chat,
                 &EventKind::ItemCompleted,
-                "Reply",
+                reply,
                 Some(json!({
-                    "item": { "id": "reply", "type": "agent_message", "text": "Reply" },
+                    "item": { "id": "reply", "type": "agent_message", "text": reply },
                 })),
             )
             .await
@@ -1369,7 +1413,7 @@ async fn both_mcp_endpoints_fork_running_chats_without_reusing_the_session() {
         let timeline = invoke("read_chat_timeline", json!({ "chatId": fork })).await;
         assert_eq!(
             result(&timeline)["entries"][1]["entry"]["content"]["text"],
-            "Reply"
+            "Reply\n```text\nForecast\n```\nConclusion"
         );
         let copied = &result(&timeline)["entries"][3]["entry"]["content"];
         assert_eq!(copied["text"], answer);

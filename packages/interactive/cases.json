@@ -1,0 +1,183 @@
+[
+  {
+    "name": "CI 0",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": false,
+      "parallel": false,
+      "split": false
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: false\nParallel: false\nSplit: false\nDuration: 18 min\nSaved: 0 min"
+    }
+  },
+  {
+    "name": "CI 1",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": true,
+      "parallel": false,
+      "split": false
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: true\nParallel: false\nSplit: false\nDuration: 17 min\nSaved: 1 min"
+    }
+  },
+  {
+    "name": "CI 2",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": false,
+      "parallel": true,
+      "split": false
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: false\nParallel: true\nSplit: false\nDuration: 14 min\nSaved: 4 min"
+    }
+  },
+  {
+    "name": "CI 3",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": true,
+      "parallel": true,
+      "split": false
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: true\nParallel: true\nSplit: false\nDuration: 13 min\nSaved: 5 min"
+    }
+  },
+  {
+    "name": "CI 4",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": false,
+      "parallel": false,
+      "split": true
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: false\nParallel: false\nSplit: true\nDuration: 14 min\nSaved: 4 min"
+    }
+  },
+  {
+    "name": "CI 5",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": true,
+      "parallel": false,
+      "split": true
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: true\nParallel: false\nSplit: true\nDuration: 13 min\nSaved: 5 min"
+    }
+  },
+  {
+    "name": "CI 6",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": false,
+      "parallel": true,
+      "split": true
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: false\nParallel: true\nSplit: true\nDuration: 10 min\nSaved: 8 min"
+    }
+  },
+  {
+    "name": "CI 7",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {
+      "cache": true,
+      "parallel": true,
+      "split": true
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Estimated minutes without overhead\nCache: true\nParallel: true\nSplit: true\nDuration: 9 min\nSaved: 9 min"
+    }
+  },
+  {
+    "name": "Travel",
+    "source": "{\"version\":1,\"id\":\"budget\",\"summary\":\"Budget estimate\",\"nodes\":[{\"kind\":\"grid\",\"id\":\"fields\",\"columns\":2,\"children\":[{\"kind\":\"number\",\"id\":\"cost\",\"label\":\"Price\",\"value\":1,\"min\":0,\"max\":100,\"step\":0.01},{\"kind\":\"slider\",\"id\":\"count\",\"label\":\"Seats\",\"min\":1,\"max\":10,\"value\":3}]},{\"kind\":\"metric\",\"id\":\"total\",\"label\":\"Total\",\"value\":[\"*\",[\"get\",\"cost\"],[\"get\",\"count\"]],\"unit\":\"€\"}]}",
+    "values": {
+      "cost": "2,05",
+      "count": 3
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Budget estimate\nPrice: 2.05\nSeats: 3\nTotal: 6.15 €"
+    }
+  },
+  {
+    "name": "Out of range",
+    "source": "{\"version\":1,\"id\":\"budget\",\"summary\":\"Budget estimate\",\"nodes\":[{\"kind\":\"grid\",\"id\":\"fields\",\"columns\":2,\"children\":[{\"kind\":\"number\",\"id\":\"cost\",\"label\":\"Price\",\"value\":1,\"min\":0,\"max\":100,\"step\":0.01},{\"kind\":\"slider\",\"id\":\"count\",\"label\":\"Seats\",\"min\":1,\"max\":10,\"value\":3}]},{\"kind\":\"metric\",\"id\":\"total\",\"label\":\"Total\",\"value\":[\"*\",[\"get\",\"cost\"],[\"get\",\"count\"]],\"unit\":\"€\"}]}",
+    "values": {
+      "cost": -1
+    },
+    "expect": {
+      "valid": false,
+      "draft": ""
+    }
+  },
+  {
+    "name": "No implicit consent",
+    "source": "{\"version\":1,\"id\":\"scope\",\"summary\":\"Scope\",\"nodes\":[{\"kind\":\"multi\",\"id\":\"items\",\"label\":\"Choose\",\"options\":[{\"id\":\"one\",\"label\":\"One\",\"recommended\":true},{\"id\":\"two\",\"label\":\"Two\"}],\"min\":1,\"max\":1}]}",
+    "values": {},
+    "expect": {
+      "valid": false,
+      "draft": ""
+    }
+  },
+  {
+    "name": "Choice",
+    "source": "{\"version\":1,\"id\":\"scope\",\"summary\":\"Scope\",\"nodes\":[{\"kind\":\"multi\",\"id\":\"items\",\"label\":\"Choose\",\"options\":[{\"id\":\"one\",\"label\":\"One\",\"recommended\":true},{\"id\":\"two\",\"label\":\"Two\"}],\"min\":1,\"max\":1}]}",
+    "values": {
+      "items": [
+        "two"
+      ]
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Scope\nChoose: Two"
+    }
+  },
+  {
+    "name": "Filtered data",
+    "source": "{\"version\":1,\"id\":\"run\",\"summary\":\"Example\",\"nodes\":[{\"kind\":\"chart\",\"plot\":\"line\",\"id\":\"jobs\",\"label\":\"Jobs\",\"source\":\"Simulated\",\"columns\":[{\"id\":\"name\",\"type\":\"string\",\"label\":\"Job\"},{\"id\":\"time\",\"type\":\"number\",\"label\":\"Duration\",\"unit\":\"min\"}],\"rows\":[{\"id\":\"one\",\"cells\":[\"Build\",4]},{\"id\":\"two\",\"cells\":[\"Tests\",8]}]},{\"kind\":\"metric\",\"id\":\"visible\",\"label\":\"Visible\",\"value\":[\"field\",[\"get\",\"jobs\"],\"count\"]}]}",
+    "values": {
+      "jobs": {
+        "query": "te",
+        "selected": [
+          "two"
+        ]
+      }
+    },
+    "expect": {
+      "valid": true,
+      "draft": "Example\nJobs: two\nVisible: 1"
+    }
+  },
+  {
+    "name": "Unsupported",
+    "source": "{\"version\":2,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"id\":\"cache\",\"label\":\"Cache\",\"kind\":\"toggle\"},{\"id\":\"parallel\",\"label\":\"Parallel\",\"kind\":\"toggle\"},{\"id\":\"split\",\"label\":\"Split\",\"kind\":\"toggle\"},{\"kind\":\"bar\",\"id\":\"time\",\"label\":\"Duration\",\"unit\":\"min\",\"max\":18,\"value\":[\"+\",[\"if\",[\"get\",\"cache\"],5,6],[\"+\",[\"if\",[\"get\",\"parallel\"],0,4],[\"if\",[\"get\",\"split\"],4,8]]]},{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {},
+    "expect": {
+      "error": "source.version: unsupported version, use 1"
+    }
+  },
+  {
+    "name": "Invalid reference",
+    "source": "{\"version\":1,\"id\":\"ci\",\"summary\":\"Estimated minutes without overhead\",\"nodes\":[{\"kind\":\"metric\",\"id\":\"saved\",\"label\":\"Saved\",\"unit\":\"min\",\"value\":[\"-\",18,[\"get\",\"time\"]]}]}",
+    "values": {},
+    "expect": {
+      "error": "nodes[0].value[2]: reference an earlier input or binding"
+    }
+  }
+]

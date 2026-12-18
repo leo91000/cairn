@@ -107,6 +107,7 @@ async fn empty_start_does_not_touch_unselected_repositories_and_selected_start_l
     empty["isolated"] = true.into();
     let prompt = run_output::prompt(&empty, true);
     assert!(prompt.contains("open_project"));
+    assert!(prompt.contains("cairn_workspace.preview_interactive_reply"));
     assert!(
         !prompt.contains(text(&projects[0], "path")),
         "host paths must not be advertised as guest workspaces"
@@ -115,6 +116,7 @@ async fn empty_start_does_not_touch_unselected_repositories_and_selected_start_l
     let plan_prompt = run_output::prompt(&empty, true);
     assert!(plan_prompt.contains("Plan turns cannot import project files"));
     assert!(!plan_prompt.contains("call cairn_workspace.open_project"));
+    assert!(!plan_prompt.contains("cairn_workspace.preview_interactive_reply"));
     std::fs::create_dir(text(&projects[1], "path")).unwrap();
     let (_, selected) = run(&s, projects[0]["id"].clone(), MAIN_AGENT_ID).await;
     let prepared = execution::prepare(&selected, &s.config, &RunCredentials::default(), None, None)
@@ -579,7 +581,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
             if method == "tools/list" {
                 // Plugin tools such as 1Password's appear only for agents granted an instance.
                 let tools = value["result"]["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 15);
+                assert_eq!(tools.len(), 16);
                 assert!(tools.iter().any(|tool| tool["name"] == "start_job"));
                 assert!(
                     !tools
@@ -588,6 +590,7 @@ async fn builtin_mcp_endpoint_exposes_scoped_workspace_tools_and_checks_the_run_
                 );
                 for name in [
                     "ask_questions",
+                    "preview_interactive_reply",
                     "wait_for",
                     "acquire_exclusive",
                     "release_exclusive",
@@ -656,6 +659,50 @@ fn tool_names(listing: &Value) -> Vec<String> {
         .collect::<Vec<_>>();
     names.sort();
     names
+}
+
+#[tokio::test]
+async fn workspace_interactive_reply_preview_is_available_without_installation_access() {
+    let (_root, s, _) = fixture().await;
+    let (_, run) = run(&s, Value::Null, MAIN_AGENT_ID).await;
+    let token = running_run_token(&s, &run).await;
+    let guide = workspace_rpc(
+        &s,
+        &token,
+        "tools/call",
+        json!({ "name": "preview_interactive_reply" }),
+    )
+    .await;
+    let source = guide["result"]["structuredContent"]["guide"]
+        .as_str()
+        .unwrap()
+        .split_once("```json\n")
+        .unwrap()
+        .1
+        .split_once("\n```")
+        .unwrap()
+        .0;
+    let example = workspace_rpc(
+        &s,
+        &token,
+        "tools/call",
+        json!({ "name": "preview_interactive_reply", "arguments": { "source": source } }),
+    )
+    .await;
+    assert_eq!(
+        example["result"]["structuredContent"]["preview"]["valid"], true,
+        "{example}"
+    );
+    let response = workspace_rpc(
+        &s,
+        &token,
+        "tools/call",
+        json!({ "name": "preview_interactive_reply", "arguments": { "source": "not JSON" } }),
+    )
+    .await;
+    let output = &response["result"]["structuredContent"];
+    assert!(output["preview"]["error"].is_string(), "{response}");
+    assert!(output.get("markdown").is_none());
 }
 
 #[tokio::test]
@@ -793,7 +840,7 @@ async fn plan_turns_list_and_call_only_workspace_tools_without_effects() {
     let run = s.store.run(text(&run, "chatId")).await.unwrap();
     let token = run_token(&s, &run).await;
     let listing = workspace_rpc(&s, &token, "tools/list", json!({})).await;
-    assert_eq!(tool_names(&listing).len(), 15);
+    assert_eq!(tool_names(&listing).len(), 16);
     assert!(tool_names(&listing).contains(&"start_job".to_owned()));
 }
 

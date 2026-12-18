@@ -1152,3 +1152,346 @@ test('graph links and loops meet every supported shape outline in all directions
     }
   }
 })
+
+test('interactive replies preserve focused edits while streaming, with local draft and text fallback', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 750 })
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const open = 'Before\n\n```cairn-ui\n'
+  const source = JSON.stringify({
+    version: 1,
+    id: 'pricing',
+    summary: 'Monthly estimates',
+    nodes: [
+      {
+        id: 'servers',
+        kind: 'slider',
+        label: 'Servers',
+        min: 1,
+        max: 10,
+        step: 0.5,
+        value: 3,
+      },
+      {
+        id: 'price',
+        kind: 'metric',
+        label: 'Monthly cost',
+        unit: 'EUR',
+        value: ['*', ['get', 'servers'], 42],
+      },
+      {
+        id: 'note',
+        kind: 'text',
+        label: '<img src="https://example.test/">',
+        visible: ['gt', ['get', 'servers'], 3],
+      },
+    ],
+  })
+  const completed = `${open}${source}\n\`\`\``
+  await page.evaluate(text => window.setReply(text), open + source)
+  const reply = page.getByRole('region', { name: 'Interactive reply' })
+  await expect(reply).toContainText('Receiving interactive reply')
+  const field = reply.getByRole('textbox', { name: 'Servers' })
+  await expect(field).toHaveCount(0)
+  await page.evaluate(text => window.setReply(text), completed)
+  await field.fill('4,5')
+  await expect(reply.getByText('189 EUR')).toBeVisible()
+  await expect(reply.locator('img')).toHaveCount(0)
+  await page.evaluate(text => window.setReply(text), `${completed}\n\nAfter`)
+  await expect(page.getByText('After')).toBeVisible()
+  await expect(field).toBeFocused()
+  await expect(field).toHaveValue('4,5')
+  await page.evaluate(text => window.setReply(text), completed + '\n\nAfter'.repeat(70))
+  await expect(page.getByText('After', { exact: true })).toHaveCount(70)
+  await expect(field).toBeInViewport()
+  await expect(page.locator('output')).toHaveText('')
+  const add = reply.getByRole('button', { name: 'Add results to draft' })
+  await add.click()
+  await expect(page.locator('output')).toContainText('Monthly cost: 189 EUR')
+  await field.fill('-')
+  await expect(add).toBeDisabled()
+  await reply.getByRole('button', { name: 'Reset' }).click()
+  await expect(field).toHaveValue('3')
+  await expect(reply.getByText('126 EUR')).toBeVisible()
+  await reply.getByRole('button', { name: 'Text only' }).click()
+  await expect(field).toHaveCount(0)
+  await expect(reply.getByText('Monthly estimates', { exact: true })).toBeVisible()
+  await expect(page.locator('body')).toHaveJSProperty('scrollWidth', 320)
+})
+
+test('interactive replies link table state to metrics, navigate tabs and isolate incompatible blocks', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const source = JSON.stringify({
+    version: 1,
+    id: 'preview',
+    summary: 'CI explorer',
+    nodes: [
+      {
+        kind: 'jump',
+        id: 'shortcut',
+        label: 'Go to jobs',
+        target: 'jobs',
+      },
+      {
+        kind: 'tabs',
+        id: 'pages',
+        label: 'Views',
+        children: [
+          {
+            kind: 'stack',
+            id: 'intro',
+            label: 'About',
+            children: [{ kind: 'text', id: 'lead', label: 'View CI data.' }],
+          },
+          {
+            kind: 'stack',
+            id: 'results',
+            label: 'Results',
+            children: [
+              {
+                kind: 'chart',
+                plot: 'line',
+                id: 'jobs',
+                label: 'Job times',
+                source: 'Simulated',
+                columns: [
+                  { id: 'job', label: 'Name', type: 'string' },
+                  {
+                    id: 'duration',
+                    label: 'Duration',
+                    type: 'number',
+                    unit: 'min',
+                  },
+                ],
+                rows: [{ id: 'tests', cells: ['Tests', 7] }, { id: 'build', cells: ['Build', 2] }],
+              },
+              {
+                kind: 'metric',
+                id: 'shown',
+                label: 'Visible',
+                value: ['field', ['get', 'jobs'], 'count'],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  })
+  const blocks = [source, '{"version":42,"id":"new","summary":"Unknown widget"}']
+  await page.evaluate(text => window.setReply(text), blocks.map(body => `\`\`\`cairn-ui\n${body}\n\`\`\``).join('\n\n'))
+  await expect(page.getByText('Unknown widget', { exact: true })).toBeVisible()
+  await expect(page.getByText(/unsupported version/)).toBeVisible()
+  await page.getByRole('button', { name: 'Go to jobs' }).click()
+  await expect(page.getByRole('tab', { name: 'Results' })).toHaveAttribute('aria-selected', 'true')
+  await expect(page.locator('figure polyline')).toBeVisible()
+  const table = page.getByRole('table', { name: 'Job times' })
+  await table.getByRole('button', { name: /Duration/ }).click()
+  await expect(table.getByRole('row').nth(1)).toContainText('Build')
+  await table.getByLabel('Select tests').check()
+  await page.getByLabel('Search rows').fill('bui')
+  await expect(page.locator('[data-reply-node="shown"]')).toContainText('1')
+  await expect(table.getByRole('row')).toHaveCount(2)
+  await table.getByRole('button', { name: /Build/ }).click()
+  await expect(table.getByRole('button', { name: 'Copy row' })).toBeVisible()
+  await page.getByRole('button', { name: 'Add results to draft' }).click()
+  await expect(page.locator('output')).toContainText('Job times: tests')
+  await expect(page.locator('body')).toHaveJSProperty('scrollWidth', 390)
+})
+
+test('interactive replies mobile rendering measurements', async ({ page }, testInfo) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const metrics = []
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 })
+    const timings = await page.evaluate(async () => {
+      const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+      const ready = async (selector: string) => {
+        for (let i = 0; i < 60; i++) {
+          await frame()
+          const target = document.querySelector<HTMLElement>(selector)
+          if (target && target.getBoundingClientRect().height > 0)
+            return target
+        }
+
+        throw new Error(`Missing render target ${selector}`)
+      }
+
+      window.setReply('')
+      await frame()
+      await document.fonts.ready
+      const summary = 'Parallel jobs can shorten the test run.'
+      const block = JSON.stringify({
+        version: 1,
+        id: 'run',
+        summary: 'Estimated CI time',
+        nodes: [
+          { id: 'parallel', kind: 'toggle', label: 'Run suites together' },
+          {
+            id: 'time',
+            kind: 'bar',
+            label: 'Duration',
+            unit: 'min',
+            value: ['if', ['get', 'parallel'], 10, 18],
+            max: 18,
+          },
+          {
+            id: 'saved',
+            kind: 'metric',
+            label: 'Time saved',
+            unit: 'min',
+            value: ['-', 18, ['get', 'time']],
+          },
+        ],
+      })
+      const start = performance.now()
+      window.setReply(summary)
+      const paragraph = await ready('.activity-message .markdown p')
+      const firstProseMs = performance.now() - start
+      const top = paragraph.getBoundingClientRect().top
+      window.setReply(`${summary}\n\n\`\`\`cairn-ui\n${block}\n`)
+      await ready('[data-interactive-reply]')
+      const close = performance.now()
+      window.setReply(`${summary}\n\n\`\`\`cairn-ui\n${block}\n\`\`\``)
+      const toggle = await ready('[role=switch]')
+      const firstControlMs = performance.now() - start
+      const closeToControlMs = performance.now() - close
+      const paragraphShiftPx = Math.abs(document.querySelector('.activity-message .markdown p')!.getBoundingClientRect().top - top)
+      const latencies = []
+      for (let i = 0; i < 15; i++) {
+        const input = performance.now()
+        toggle.click()
+        const amount = await ready('[data-reply-node=time] strong')
+        if (amount.textContent?.trim() !== (i % 2 ? '18 min' : '10 min'))
+          throw new Error('Expected the new value by the next frame')
+        latencies.push(performance.now() - input)
+      }
+
+      latencies.sort((a, b) => a - b)
+      return {
+        firstProseMs,
+        firstControlMs,
+        closeToControlMs,
+        paragraphShiftPx,
+        inputToFrameMedianMs: latencies[7],
+        inputToFrameMaxMs: latencies.at(-1),
+        documentLength: block.length,
+        usedJSHeapBytes: (performance as Performance & { memory?: { usedJSHeapSize: number } }).memory?.usedJSHeapSize ?? null,
+      }
+    })
+    metrics.push({ width, ...timings })
+    await page.screenshot({ path: testInfo.outputPath(`interactive-${width}.png`), animations: 'disabled' })
+  }
+
+  await testInfo.attach('interactive-rendering', { contentType: 'application/json', body: JSON.stringify(metrics) })
+})
+
+test('interactive replies preserve compatible corrections, validate choices and discard stale inputs', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const source = JSON.stringify({
+    version: 1,
+    id: 'preferences',
+    summary: 'Test preferences',
+    nodes: [
+      {
+        id: 'modes',
+        kind: 'multi',
+        label: 'Target',
+        min: 1,
+        max: 1,
+        options: [{ id: 'phone', label: 'Phone', recommended: true }, { id: 'desktop', label: 'Desktop' }],
+      },
+      {
+        id: 'note',
+        kind: 'input',
+        label: 'Note',
+        required: true,
+      },
+      {
+        id: 'comment',
+        kind: 'input',
+        label: 'Comment',
+        disabled: true,
+        help: 'Comments closed',
+      },
+    ],
+  })
+  const block = `\`\`\`cairn-ui\n${source}\n\`\`\``
+  await page.evaluate(text => window.setReply(text), block)
+  const phone = page.getByRole('checkbox', { name: /Phone/ })
+  const desktop = page.getByRole('checkbox', { name: 'Desktop' })
+  await expect(page.getByRole('textbox', { name: 'Comment' })).toBeDisabled()
+  await expect(page.getByText('Unavailable · Comments closed', { exact: true })).toBeVisible()
+  const note = page.getByRole('textbox', { name: 'Note' })
+  const add = page.getByRole('button', { name: 'Add results to draft' })
+  await expect(phone).not.toBeChecked()
+  await expect(add).toBeDisabled()
+  await phone.check()
+  await note.fill('Keep this comment')
+  await expect(add).toBeEnabled()
+  await page.evaluate(() => {
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async (value: string) => { document.body.dataset.copied = value } },
+    })
+  })
+  await page.getByRole('button', { name: 'Copy message' }).click()
+  await expect(page.locator('body')).toHaveAttribute('data-copied', /Test preferences/)
+  await expect(page.locator('body')).not.toHaveAttribute('data-copied', /cairn-ui|Keep this comment/)
+  await note.focus()
+  await page.evaluate(text => window.setReply(text), block.replace('Test preferences', 'Updated preferences'))
+  await expect(note).toBeFocused()
+  await expect(note).toHaveValue('Keep this comment')
+  await expect(phone).toBeChecked()
+  await desktop.check()
+  await expect(add).toBeDisabled()
+  await desktop.uncheck()
+  await expect(add).toBeEnabled()
+  await page.evaluate(text => window.setReply(text), block.replace('"phone"', '"tablet"'))
+  await expect(page.getByText('This reply changed.', { exact: false })).toBeVisible()
+  await expect(phone).not.toBeChecked()
+  await expect(add).toBeDisabled()
+  await expect(page.locator('output')).toHaveText('')
+})
+
+test('interactive replies never turn an earlier text entry into a choice on revision', async ({ page }) => {
+  await page.addScriptTag({ type: 'module', url: '/tests/e2e/interactive-rendering.ts' })
+  await page.waitForFunction(() => window.setReply != null)
+  const block = (field: object) => [
+    '```cairn-ui',
+    JSON.stringify({
+      version: 1,
+      id: 'preferences',
+      summary: 'Test preferences',
+      nodes: [{ id: 'mode', ...field }],
+    }),
+    '```',
+  ].join('\n')
+  for (const textOnly of [false, true]) {
+    const input = block({ kind: 'input', label: 'Notes' })
+    await page.evaluate(text => window.setReply(text), input)
+    await page.getByRole('textbox', { name: 'Notes' }).fill('phone')
+    if (textOnly)
+      await page.getByRole('button', { name: 'Text only' }).click()
+    const choice = block({
+      kind: 'radio',
+      label: 'Choose a device',
+      options: [{ id: 'phone', label: 'Phone' }, { id: 'desktop', label: 'Desktop' }],
+      required: true,
+    })
+    await page.evaluate(text => window.setReply(text), choice)
+    if (textOnly)
+      await page.getByRole('button', { name: 'Enable interactive replies' }).click()
+    const phone = page.getByRole('radio', { name: 'Phone' })
+    await expect(phone).toBeVisible()
+    await expect(phone).not.toBeChecked()
+    await expect(page.getByText('This reply changed.', { exact: false })).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Add results to draft' })).toBeDisabled()
+    await phone.check()
+    await page.getByRole('button', { name: 'Clear selection' }).click()
+    await expect(phone).not.toBeChecked()
+    await expect(page.getByRole('button', { name: 'Add results to draft' })).toBeDisabled()
+  }
+})

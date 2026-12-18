@@ -1687,6 +1687,8 @@ internal fun ChatPage(
                                             CompositionLocalProvider(
                                                 LocalOpenSubagent provides openSubagent,
                                                 LocalSideQuestions provides sideActions,
+                                                LocalReplyInteraction provides
+                                                    followGesture::pauseForReply,
                                                 LocalMessageFiles provides
                                                     if (it.message || it.proposal) messageFiles
                                                     else null,
@@ -1719,6 +1721,25 @@ internal fun ChatPage(
                                                         if (it.key == implementable)
                                                             ({ implementPlan(it) })
                                                         else null,
+                                                    appendResults =
+                                                        if (
+                                                            !composerEnabled ||
+                                                                editing != null ||
+                                                                chat?.lifecycle != "active"
+                                                        )
+                                                            null
+                                                        else
+                                                            { summary ->
+                                                                composer.setTextAndPlaceCursorAtEnd(
+                                                                    listOf(draft, summary)
+                                                                        .filter { it.isNotEmpty() }
+                                                                        .joinToString("\n\n")
+                                                                )
+                                                                persistDraft()
+                                                                if (fullscreen) fullscreen = false
+                                                                else if (selected)
+                                                                    composerFocus.requestFocus()
+                                                            },
                                                     canImplement =
                                                         !readOnly &&
                                                             !state.busy &&
@@ -2797,7 +2818,7 @@ private fun TimelineCard.canForkHere(): Boolean =
     }
 
 @Composable
-private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
+internal fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val text = card.messageText()
     val showFork = canFork && card.canForkHere()
@@ -2811,6 +2832,7 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
             horizontalArrangement = if (card.userMessage) Arrangement.End else Arrangement.Start,
         ) {
             if (text.isNotEmpty()) {
+                val scope = rememberCoroutineScope()
                 var copied by remember(card.source) { mutableStateOf(false) }
                 if (copied)
                     LaunchedEffect(Unit) {
@@ -2822,10 +2844,17 @@ private fun MessageActions(card: TimelineCard, canFork: Boolean, fork: (Long) ->
                     if (copied) Icons.Default.Check else CairnIcons.Copy,
                     compact = true,
                 ) {
-                    context
-                        .getSystemService(android.content.ClipboardManager::class.java)
-                        .setPrimaryClip(android.content.ClipData.newPlainText("Message", text))
-                    copied = true
+                    scope.launch {
+                        val snapshot =
+                            if (card.userMessage || !text.contains("```cairn-ui")) text
+                            else ReplyRuntime.snapshot(context.assets, text)
+                        context
+                            .getSystemService(android.content.ClipboardManager::class.java)
+                            .setPrimaryClip(
+                                android.content.ClipData.newPlainText("Message", snapshot)
+                            )
+                        copied = true
+                    }
                 }
             }
             if (showFork) {

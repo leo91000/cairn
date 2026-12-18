@@ -1,0 +1,59 @@
+package build.cairn.app.ui
+
+import build.cairn.app.data.ReplyDrafts
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class ReplyDraftsTest {
+    @Test
+    fun localizedDisplayRoundsTiesAwayFromZero() {
+        val numbers = replyNumberFormat(java.util.Locale.FRANCE)
+        assertEquals("0,007813", JsonPrimitive(0.0078125).displayValue(numbers))
+        assertEquals("-0,007813", JsonPrimitive(-0.0078125).displayValue(numbers))
+    }
+
+    @Test
+    fun editsBelongToOneConversationAndOneBlock() {
+        val drafts = ReplyDrafts()
+        val key = ReplyDrafts.Key("chat", "entry", "block")
+        val entry =
+            ReplyDrafts.Draft(
+                "original definition",
+                buildJsonObject { put("quantity", 3) },
+                mapOf("tabs" to "next"),
+            )
+        drafts[key] = entry
+        val second = key.copy(chat = "second")
+        assertNull(drafts[second])
+        assertNull(drafts[key.copy(block = "another")])
+        assertNull(drafts[key.copy(card = "later")])
+        drafts[second] = entry
+        drafts.discard("chat")
+        assertNull(drafts[key])
+        assertEquals(entry, drafts[second])
+        drafts.clear()
+        assertNull(drafts[second])
+    }
+
+    @Test
+    fun copyFallbackPreservesProseQuotedExamplesAndLineEndings() {
+        val example = "> ```cairn-ui\n> sample\n> ```\n\n````md\n```cairn-ui\nexample\n```\n````\n"
+        val source =
+            example +
+                "before\r\n```cairn-ui\r\n{\"id\":\"one\"}\r\n ```\r\nafter\n```cairn-ui\npartial"
+        assertEquals(
+            example + "before\r\n[Réponse interactive]\r\nafter\n[Réponse interactive]",
+            ReplyRuntime.fallbackSnapshot(source),
+        )
+    }
+
+    @Test
+    fun oversizedSnapshotOmitsOnlyActiveBlocks() {
+        val text = "a".repeat(500001) + "\n~~~md\n```cairn-ui\nexample\n```\n~~~\n"
+        assertEquals(
+            text + "[Réponse interactive]\nend",
+            ReplyRuntime.fallbackSnapshot(text + "```cairn-ui\nprivate\n```\nend"),
+        )
+    }
+}
